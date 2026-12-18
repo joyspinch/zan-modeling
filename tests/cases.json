@@ -1,0 +1,17 @@
+{
+  "modeling_industrial": {
+    "arc": true,
+    "out": "tests/conformance/modeling_industrial.out",
+    "src": "tests/conformance/modeling_industrial.zan"
+  },
+  "modeling_inspection": {
+    "arc": true,
+    "out": "tests/conformance/modeling_inspection.out",
+    "src": "tests/conformance/modeling_inspection.zan"
+  },
+  "modeling_shapes": {
+    "arc": true,
+    "out": "tests/conformance/modeling_shapes.out",
+    "src": "tests/conformance/modeling_shapes.zan"
+  }
+}
