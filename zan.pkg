@@ -3,7 +3,7 @@ version = "1.0.0"
 description = "Procedural Mesh3D shapes, mesh inspection and offline model previews"
 author = "Zan Team"
 license = "MIT"
-capabilities = ["Clipboard", "File", "Native", "Process", "Registry"]
+capabilities = ["Native"]
 
 [dependencies]
 Zan.Game = { version = "^1.0.0", source = "github:joyspinch/zan-game#main" }
