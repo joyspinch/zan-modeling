@@ -1,0 +1,809 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Numerics;
+using System.Text;
+using Zan.Game.Animation;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.Characters;
+using Zan.Modeling.Scene;
+
+namespace Zan.Modeling.Factory;
+
+// End-to-end 2D CAD (AutoCAD / ZanCAD ASCII .dxf) & declarative floorplan (.twin) compiler into
+// kinematic, ray-pickable 3D Digital Twin Smart Factories with safety-helmeted CC0 inspection engineers.
+public static class FactoryTwinBuilder {
+    // Builds a V-Gard style molded ABS industrial safety hard hat with rain-gutter brim, front visor peak, and crest rib.
+    public static Mesh3D BuildSafetyHelmetMesh() {
+        Vector2[] domeProfile = new Vector2[] {
+            new Vector2(0.104f, 0.000f),
+            new Vector2(0.114f, 0.009f),
+            new Vector2(0.107f, 0.024f),
+            new Vector2(0.101f, 0.068f),
+            new Vector2(0.084f, 0.110f),
+            new Vector2(0.048f, 0.136f),
+            new Vector2(0.000f, 0.146f)
+        };
+        Mesh3D m = Shapes.Revolve(domeProfile, 28, true);
+
+        // Top impact-deflecting crest rib
+        FactoryBuilding.AppendAt(m, FactoryBuilding.SafeBox(0.032f, 0.022f, 0.184f, 0.006f),
+                                 new Vector3(0.0f, 0.138f, -0.004f));
+        // Front anti-glare visor peak tilted slightly downward toward +Z
+        FactoryBuilding.AppendPart(m,
+            FactoryBuilding.SafeBox(0.148f, 0.009f, 0.058f, 0.003f),
+            new Vector3(0.0f, 0.008f, 0.114f),
+            Quaternion.FromEulerDegrees(10.0f, 0.0f, 0.0f),
+            Vector3.One);
+        return m;
+    }
+
+    // Spawns a high-precision CC0 MorphableHuman factory inspection engineer in industrial workwear
+    // with a single-source cranially fitted 3D ABS safety hard hat derived directly from posed HeadSkin vertices.
+    public static int AddFactoryEngineer(SceneBuilder scene, string engineerId,
+                                         Vector3 position, float yawDeg = 0.0f,
+                                         string preset = "male", string pose = "inspect",
+                                         int helmetRgb = 0xFACC15, string overrides = "") {
+        if (scene == null) { throw new ArgumentNullException("scene"); }
+        string id = (engineerId != null && engineerId != "") ? engineerId : "ENG_01";
+        string pKey = preset != null ? preset.Trim().ToLower() : "male";
+        bool isFemale = pKey == "female" || pKey == "woman";
+
+        HumanoidParams hp = isFemale ? HumanoidParams.AdultFemale() : HumanoidParams.AdultMale();
+        hp.Name = id;
+        hp.HairStyle = isFemale ? HumanoidHairStyle.BobCut : HumanoidHairStyle.ShortCrop;
+        hp.OutfitStyle = HumanoidOutfitStyle.JacketAndJeans;
+        hp.TopRgb = isFemale ? 0x1D4ED8 : 0x1E3A8A;
+        hp.InnerTopRgb = 0xE2E8F0;
+        hp.BottomRgb = 0x1E293B;
+        hp.ShoeRgb = 0x18181B;
+        hp.Smile = 0.22f;
+        if (pose != null && pose != "") {
+            hp.ApplyPose(pose, 1.0f);
+        }
+        if (overrides != null && overrides != "") {
+            hp.ApplyOverrides(overrides);
+        }
+
+        HumanoidModel human = MorphableHuman.Build(hp);
+
+        // Derive cranial crown apex & horizontal centroid directly from posed HeadSkin vertices
+        float headMaxY = hp.Height * 0.965f;
+        float sumX = 0.0f;
+        float sumZ = 0.0f;
+        int countTop = 0;
+        int headIdx = -1;
+        for (int i = 0; i < human.PartNames.Count; i = i + 1) {
+            if (human.PartNames[i] == "HeadSkin") { headIdx = i; break; }
+        }
+        if (headIdx >= 0) {
+            Mesh3D headMesh = human.Parts[headIdx];
+            float[] hv = headMesh.VertexArray();
+            int step = headMesh.StrideFloats();
+            int vc = headMesh.VertexCount();
+            float maxY = -float.MaxValue;
+            for (int v = 0; v < vc; v = v + 1) {
+                float y = hv[v * step + 1];
+                if (y > maxY) { maxY = y; }
+            }
+            if (maxY > 0.3f) {
+                headMaxY = maxY;
+                float bandCut = maxY - 0.095f * hp.HeadScale;
+                for (int v = 0; v < vc; v = v + 1) {
+                    int o = v * step;
+                    if (hv[o + 1] >= bandCut) {
+                        sumX = sumX + hv[o];
+                        sumZ = sumZ + hv[o + 2];
+                        countTop = countTop + 1;
+                    }
+                }
+            }
+        }
+
+        float crownX = countTop > 0 ? (sumX / (float)countTop) : 0.0f;
+        float crownZ = countTop > 0 ? (sumZ / (float)countTop) : 0.0f;
+        float seatY = headMaxY - 0.098f * hp.HeadScale;
+        float hScale = (isFemale ? 1.00f : 1.04f) * hp.HeadScale;
+
+        Mesh3D rawHelmet = FactoryTwinBuilder.BuildSafetyHelmetMesh();
+        Mesh3D placedHelmet = new Mesh3D();
+        FactoryBuilding.AppendPart(
+            placedHelmet,
+            rawHelmet,
+            new Vector3(crownX, seatY, crownZ - 0.006f),
+            Quaternion.FromEulerDegrees(hp.HeadPitchDeg * 0.85f, hp.HeadYawDeg, hp.HeadRollDeg),
+            new Vector3(hScale, hScale, hScale * 1.04f));
+
+        human.EmitTexturedPart("SafetyHelmet", placedHelmet, helmetRgb, 0.20f, 0.04f, null, false, false);
+        int root = scene.AddHumanoid(human, position, yawDeg, 1.0f, false);
+        scene.TagEquipment(root, id, "FactoryEngineer", isFemale ? "QA ENGINEER | PPE OK" : "AUTOMATION LEAD | PPE OK");
+        return root;
+    }
+
+    // Appends a yellow safety guardrail run along a multi-point 3D floor polyline.
+    public static int AddGuardrailRun(SceneBuilder scene, string guardId, List<Vector3> points, float height = 1.06f) {
+        if (scene == null || points == null || points.Count < 2) { return -1; }
+        string id = (guardId != null && guardId != "") ? guardId : "GUARD_01";
+        int root = scene.AddEmptyNode(id, Transform3D.Identity, -1);
+        scene.TagEquipment(root, id, "SafetyGuardrail", "ISO-14120 PERIMETER");
+
+        ScenePbrMaterial yellowCoat = ScenePbrMaterial.FromClearcoat(id + "_SafetyYellow", 0xFACC15, 0.30f, 0.24f, 0.50f, 0.12f, null);
+        int matYellow = scene.AddMaterial(yellowCoat);
+
+        for (int i = 0; i < points.Count - 1; i = i + 1) {
+            Vector3 p0 = points[i];
+            Vector3 p1 = points[i + 1];
+            Vector3 d = new Vector3(p1.X - p0.X, 0.0f, p1.Z - p0.Z);
+            float len = d.Length();
+            if (len < 0.25f) { continue; }
+            // Guardrail local axis runs along +X, so yaw rotates +X onto (d.X, 0, d.Z)
+            float yawDeg = -(float)Math.Atan2((double)d.Z, (double)d.X) * (180.0f / (float)Math.PI);
+            Vector3 mid = new Vector3((p0.X + p1.X) * 0.5f, p0.Y, (p0.Z + p1.Z) * 0.5f);
+            Mesh3D segMesh = FactoryBuilding.BuildGuardrailMesh(len, height);
+            scene.AddMeshAt(id + "_Seg" + i.ToString(), segMesh, mid, yawDeg, 1.0f, matYellow, root);
+        }
+        return root;
+    }
+
+    // Loads an AutoCAD / ZanCAD ASCII .dxf floorplan from disk and elevates it into a 3D Digital Twin scene.
+    public static SceneBuilder LoadDxfFile(string dxfPath, float unitScale = 1.0f) {
+        if (dxfPath == null || !File.Exists(dxfPath)) {
+            throw new FileNotFoundException("DXF file not found: " + (dxfPath != null ? dxfPath : "<null>"));
+        }
+        string text = File.ReadAllText(dxfPath);
+        return FactoryTwinBuilder.BuildFromDxf(text, unitScale);
+    }
+
+    private sealed class DxfEntityRecord {
+        public string Kind = "";
+        public string Layer = "0";
+        public string BlockName = "";
+        public string TextAttr = "";
+        public int Flags = 0;
+        public float X1 = 0.0f;
+        public float Y1 = 0.0f;
+        public float Z1 = 0.0f;
+        public float X2 = 0.0f;
+        public float Y2 = 0.0f;
+        public float Z2 = 0.0f;
+        public float Radius = 0.0f;
+        public float ScaleX = 1.0f;
+        public float ScaleY = 1.0f;
+        public float ScaleZ = 1.0f;
+        public float RotationDeg = 0.0f;
+        public float Elevation = 0.0f;
+        public float Thickness = 0.0f;
+        public List<Vector2> PolyPts = new List<Vector2>();
+    }
+
+    private static float ParseDxfFloat(string s, float fallback) {
+        double v = 0.0;
+        return double.TryParse(s, out v) && double.IsFinite(v) ? (float)v : fallback;
+    }
+
+    private static int ParseDxfInt(string s, int fallback) {
+        int v = 0;
+        return int.TryParse(s, out v) ? v : fallback;
+    }
+
+    // Compiles a standard AutoCAD / ZanCAD ASCII .dxf 2D layout (`ENTITIES` section: `LWPOLYLINE`, `LINE`, `CIRCLE`,
+    // `INSERT`, `TEXT`) into a full kinematic 3D Digital Twin Smart Factory scene.
+    // Convention: 2D CAD `(X_cad, Y_cad)` maps to 3D world `(X = X_cad * unitScale, Z = -Y_cad * unitScale)` (+Y up).
+    public static SceneBuilder BuildFromDxf(string dxfText, float unitScale = 1.0f) {
+        if (dxfText == null || dxfText.Trim() == "") {
+            throw new ArgumentException("DXF content cannot be empty.");
+        }
+        float scale = (float.IsFinite(unitScale) && unitScale > 1.0e-6f) ? unitScale : 1.0f;
+        List<string> rawLines = dxfText.Split('\n');
+        bool hasEntitiesHeader = dxfText.IndexOf("ENTITIES") >= 0;
+        bool inEntities = !hasEntitiesHeader;
+        string pendingSection = "";
+
+        List<DxfEntityRecord> records = new List<DxfEntityRecord>();
+        DxfEntityRecord cur = null;
+        bool hasPendingX = false;
+        float pendingPolyX = 0.0f;
+
+        for (int i = 0; i + 1 < rawLines.Count; i = i + 2) {
+            int code = FactoryTwinBuilder.ParseDxfInt(rawLines[i].Trim(), -999);
+            string val = rawLines[i + 1].Trim();
+            if (code == -999) { continue; }
+
+            if (code == 0) {
+                if (cur != null) {
+                    records.Add(cur);
+                    cur = null;
+                }
+                hasPendingX = false;
+                string upper = val.ToUpper();
+                if (upper == "SECTION") {
+                    pendingSection = "WAIT_NAME";
+                    continue;
+                }
+                if (upper == "ENDSEC") {
+                    if (hasEntitiesHeader) { inEntities = false; }
+                    pendingSection = "";
+                    continue;
+                }
+                if (upper == "EOF") { break; }
+                if (inEntities && (upper == "LINE" || upper == "LWPOLYLINE" || upper == "CIRCLE"
+                                   || upper == "INSERT" || upper == "TEXT")) {
+                    cur = new DxfEntityRecord();
+                    cur.Kind = upper;
+                }
+                continue;
+            }
+
+            if (pendingSection == "WAIT_NAME" && code == 2) {
+                inEntities = val.ToUpper() == "ENTITIES";
+                pendingSection = "";
+                continue;
+            }
+            if (cur == null) { continue; }
+
+            if (code == 8) { cur.Layer = val.ToUpper(); }
+            else if (code == 2) { cur.BlockName = val; }
+            else if (code == 1) { cur.TextAttr = val; }
+            else if (code == 70) { cur.Flags = FactoryTwinBuilder.ParseDxfInt(val, 0); }
+            else if (code == 38) { cur.Elevation = FactoryTwinBuilder.ParseDxfFloat(val, 0.0f); }
+            else if (code == 39) { cur.Thickness = FactoryTwinBuilder.ParseDxfFloat(val, 0.0f); }
+            else if (code == 40) { cur.Radius = FactoryTwinBuilder.ParseDxfFloat(val, 0.0f); }
+            else if (code == 41) { cur.ScaleX = FactoryTwinBuilder.ParseDxfFloat(val, 1.0f); }
+            else if (code == 42) { cur.ScaleY = FactoryTwinBuilder.ParseDxfFloat(val, 1.0f); }
+            else if (code == 43) { cur.ScaleZ = FactoryTwinBuilder.ParseDxfFloat(val, 1.0f); }
+            else if (code == 50) { cur.RotationDeg = FactoryTwinBuilder.ParseDxfFloat(val, 0.0f); }
+            else if (code == 10) {
+                float xv = FactoryTwinBuilder.ParseDxfFloat(val, 0.0f);
+                if (cur.Kind == "LWPOLYLINE") {
+                    pendingPolyX = xv;
+                    hasPendingX = true;
+                } else {
+                    cur.X1 = xv;
+                }
+            } else if (code == 20) {
+                float yv = FactoryTwinBuilder.ParseDxfFloat(val, 0.0f);
+                if (cur.Kind == "LWPOLYLINE" && hasPendingX) {
+                    cur.PolyPts.Add(new Vector2(pendingPolyX, yv));
+                    hasPendingX = false;
+                } else {
+                    cur.Y1 = yv;
+                }
+            } else if (code == 30) { cur.Z1 = FactoryTwinBuilder.ParseDxfFloat(val, 0.0f); }
+            else if (code == 11) { cur.X2 = FactoryTwinBuilder.ParseDxfFloat(val, 0.0f); }
+            else if (code == 21) { cur.Y2 = FactoryTwinBuilder.ParseDxfFloat(val, 0.0f); }
+            else if (code == 31) { cur.Z2 = FactoryTwinBuilder.ParseDxfFloat(val, 0.0f); }
+        }
+        if (cur != null) { records.Add(cur); }
+
+        SceneBuilder scene = new SceneBuilder("ZanDigitalTwinFactory");
+        bool builtHall = false;
+        float hallEaveY = 8.4f;
+        Vector3 hallOffset = Vector3.Zero;
+
+        // Pass 1: Detect HALL footprint so the 3D hall & equipment share a clean world origin
+        for (int i = 0; i < records.Count; i = i + 1) {
+            DxfEntityRecord r = records[i];
+            if ((r.Layer == "HALL" || r.Layer == "BUILDING") && r.Kind == "LWPOLYLINE" && r.PolyPts.Count >= 3) {
+                float minX = float.MaxValue; float maxX = -float.MaxValue;
+                float minZ = float.MaxValue; float maxZ = -float.MaxValue;
+                for (int p = 0; p < r.PolyPts.Count; p = p + 1) {
+                    float wx = r.PolyPts[p].X * scale;
+                    float wz = -r.PolyPts[p].Y * scale;
+                    if (wx < minX) { minX = wx; }
+                    if (wx > maxX) { maxX = wx; }
+                    if (wz < minZ) { minZ = wz; }
+                    if (wz > maxZ) { maxZ = wz; }
+                }
+                float spanX = Math.Max(12.0f, maxX - minX);
+                float spanZ = Math.Max(14.0f, maxZ - minZ);
+                hallOffset = new Vector3((minX + maxX) * 0.5f, 0.0f, (minZ + maxZ) * 0.5f);
+                hallEaveY = r.Thickness > 3.0f ? r.Thickness * scale : 8.4f;
+                int bays = Math.Clamp((int)Math.Round((double)(spanZ / 6.0f)), 3, 16);
+                int hallNode = FactoryBuilding.AddHall(
+                    scene, r.TextAttr != "" ? r.TextAttr : "HALL_01", spanX, spanZ, hallEaveY, bays, true);
+                if (hallOffset.LengthSquared() > 1.0e-4f) {
+                    scene.Entries[hallNode].LocalTransform = new Transform3D(hallOffset, Quaternion.Identity, Vector3.One);
+                }
+                builtHall = true;
+                break;
+            }
+        }
+
+        int convSeq = 1;
+        int guardSeq = 1;
+        int pipeSeq = 1;
+        int traySeq = 1;
+        int robSeq = 1;
+        int cncSeq = 1;
+        int agvSeq = 1;
+        int rackSeq = 1;
+        int engSeq = 1;
+        List<string> deferredTelemetry = new List<string>();
+
+        // Pass 2: Elevate 2D lines, polylines, circles, and equipment blocks into 3D Digital Twin assemblies
+        for (int i = 0; i < records.Count; i = i + 1) {
+            DxfEntityRecord r = records[i];
+            if ((r.Layer == "HALL" || r.Layer == "BUILDING") && r.Kind == "LWPOLYLINE") { continue; }
+
+            if (r.Kind == "TEXT" && r.Layer == "TELEMETRY" && r.TextAttr != "") {
+                deferredTelemetry.Add(r.TextAttr);
+                continue;
+            }
+
+            if (r.Kind == "LINE" || r.Kind == "LWPOLYLINE") {
+                List<Vector3> pts = new List<Vector3>();
+                float elevY = (r.Elevation != 0.0f ? r.Elevation : r.Z1) * scale;
+                if (r.Kind == "LINE") {
+                    pts.Add(new Vector3(r.X1 * scale, elevY, -r.Y1 * scale));
+                    pts.Add(new Vector3(r.X2 * scale, (r.Z2 != 0.0f ? r.Z2 * scale : elevY), -r.Y2 * scale));
+                } else {
+                    for (int p = 0; p < r.PolyPts.Count; p = p + 1) {
+                        pts.Add(new Vector3(r.PolyPts[p].X * scale, elevY, -r.PolyPts[p].Y * scale));
+                    }
+                    if ((r.Flags & 1) != 0 && pts.Count >= 3) {
+                        pts.Add(pts[0]);
+                    }
+                }
+                if (pts.Count < 2) { continue; }
+
+                if (r.Layer.StartsWith("CONVEYOR")) {
+                    float convH = elevY > 0.25f ? elevY : 0.78f;
+                    float convW = r.Radius > 0.30f ? r.Radius * scale : 0.84f;
+                    for (int s = 0; s < pts.Count - 1; s = s + 1) {
+                        string cid = (r.TextAttr != "" && pts.Count == 2)
+                            ? r.TextAttr
+                            : ("CONV_" + (convSeq < 10 ? "0" : "") + convSeq.ToString());
+                        convSeq = convSeq + 1;
+                        Vector3 a = new Vector3(pts[s].X, 0.0f, pts[s].Z);
+                        Vector3 b = new Vector3(pts[s + 1].X, 0.0f, pts[s + 1].Z);
+                        ConveyorAndAgv.AddStraightRollerConveyor(scene, cid, a, b, convH, convW, 3);
+                    }
+                } else if (r.Layer.StartsWith("GUARD")) {
+                    string gid = r.TextAttr != "" ? r.TextAttr : ("GUARD_" + (guardSeq < 10 ? "0" : "") + guardSeq.ToString());
+                    guardSeq = guardSeq + 1;
+                    FactoryTwinBuilder.AddGuardrailRun(scene, gid, pts, 1.06f);
+                } else if (r.Layer.StartsWith("PIPE")) {
+                    float pipeY = elevY > 0.5f ? elevY : (hallEaveY - 1.95f);
+                    for (int p = 0; p < pts.Count; p = p + 1) {
+                        if (pts[p].Y < 0.2f) { pts[p] = new Vector3(pts[p].X, pipeY, pts[p].Z); }
+                    }
+                    string medium = "air";
+                    if (r.Layer.IndexOf("FIRE") >= 0) { medium = "fire"; }
+                    else if (r.Layer.IndexOf("COOL") >= 0 || r.Layer.IndexOf("WATER") >= 0) { medium = "coolant"; }
+                    else if (r.Layer.IndexOf("OIL") >= 0 || r.Layer.IndexOf("GAS") >= 0) { medium = "oil"; }
+                    string pid = r.TextAttr != "" ? r.TextAttr : ("PIPE_" + (pipeSeq < 10 ? "0" : "") + pipeSeq.ToString());
+                    pipeSeq = pipeSeq + 1;
+                    float rad = r.Radius > 0.015f ? r.Radius * scale : 0.068f;
+                    MepAndMachinery.AddMepPipeRun(scene, pid, pts, rad, medium, hallEaveY - 0.12f);
+                } else if (r.Layer.StartsWith("CABLE") || r.Layer.StartsWith("TRAY")) {
+                    float trayY = elevY > 0.5f ? elevY : (hallEaveY - 2.35f);
+                    for (int s = 0; s < pts.Count - 1; s = s + 1) {
+                        string tid = (r.TextAttr != "" && pts.Count == 2)
+                            ? r.TextAttr
+                            : ("TRAY_" + (traySeq < 10 ? "0" : "") + traySeq.ToString());
+                        traySeq = traySeq + 1;
+                        MepAndMachinery.AddCableTrayRun(
+                            scene, tid,
+                            new Vector3(pts[s].X, trayY, pts[s].Z),
+                            new Vector3(pts[s + 1].X, trayY, pts[s + 1].Z),
+                            0.48f, hallEaveY - 0.12f);
+                    }
+                }
+                continue;
+            }
+
+            if (r.Kind == "INSERT" || r.Kind == "CIRCLE") {
+                Vector3 pos = new Vector3(r.X1 * scale, r.Z1 * scale, -r.Y1 * scale);
+                string tag = (r.BlockName != "" ? r.BlockName : r.Layer).ToUpper();
+                float yaw = r.RotationDeg;
+
+                if (tag.StartsWith("CONV_CURVE") || r.Layer == "CONV_CURVE") {
+                    string cid = r.TextAttr != "" ? r.TextAttr : ("CONV_CURVE_0" + convSeq.ToString());
+                    convSeq = convSeq + 1;
+                    float arcR = r.Radius > 0.5f ? r.Radius * scale : (r.ScaleX > 0.5f ? r.ScaleX * scale : 1.35f);
+                    ConveyorAndAgv.AddCurvedRollerConveyor90(scene, cid, pos, arcR, yaw, 0.78f, 0.84f);
+                } else if (tag.StartsWith("ROB") || r.Layer.StartsWith("ROBOT")) {
+                    string rid = (r.BlockName != "" && r.BlockName.ToUpper() != "ROBOT")
+                        ? r.BlockName
+                        : ("ROB_" + (robSeq < 10 ? "0" : "") + robSeq.ToString());
+                    robSeq = robSeq + 1;
+                    int paintRgb = (robSeq % 3 == 0) ? 0xEAB308 : 0xEA580C;
+                    RoboticArm6Axis.AddRobot(scene, rid, pos, yaw, 1.0f, paintRgb);
+                    if (r.TextAttr != "") { deferredTelemetry.Add(r.TextAttr); }
+                } else if (tag.StartsWith("CNC") || r.Layer.StartsWith("CNC")) {
+                    string cid = (r.BlockName != "" && r.BlockName.ToUpper() != "CNC")
+                        ? r.BlockName
+                        : ("CNC_" + (cncSeq < 10 ? "0" : "") + cncSeq.ToString());
+                    cncSeq = cncSeq + 1;
+                    string status = (r.TextAttr != "" && r.TextAttr.IndexOf("=") < 0) ? r.TextAttr : "RUN";
+                    MepAndMachinery.AddCncCenter(scene, cid, pos, yaw, status);
+                    if (r.TextAttr != "" && r.TextAttr.IndexOf("=") > 0) { deferredTelemetry.Add(r.TextAttr); }
+                } else if (tag.StartsWith("AGV") || r.Layer.StartsWith("AGV")) {
+                    string aid = (r.BlockName != "" && r.BlockName.ToUpper() != "AGV")
+                        ? r.BlockName
+                        : ("AGV_" + (agvSeq < 10 ? "0" : "") + agvSeq.ToString());
+                    agvSeq = agvSeq + 1;
+                    ConveyorAndAgv.AddAgv(scene, aid, pos, yaw, true);
+                    if (r.TextAttr != "") { deferredTelemetry.Add(r.TextAttr); }
+                } else if (tag.StartsWith("RACK") || r.Layer.StartsWith("RACK")) {
+                    string kid = (r.BlockName != "" && r.BlockName.ToUpper() != "RACK")
+                        ? r.BlockName
+                        : ("RACK_" + (rackSeq < 10 ? "0" : "") + rackSeq.ToString());
+                    rackSeq = rackSeq + 1;
+                    int bays = r.ScaleX >= 1.5f ? (int)Math.Round((double)r.ScaleX) : 4;
+                    int levels = r.ScaleY >= 1.5f ? (int)Math.Round((double)r.ScaleY) : 4;
+                    float occ = (r.ScaleZ > 0.05f && r.ScaleZ <= 1.0f) ? r.ScaleZ : 0.88f;
+                    MepAndMachinery.AddHighBayRack(scene, kid, pos, yaw, bays, levels, 2.70f, 1.28f, 1.10f, occ);
+                } else if (tag.StartsWith("ENG") || tag.StartsWith("OP") || r.Layer.StartsWith("OPERATOR") || r.Layer.StartsWith("ENGINEER")) {
+                    string eid = (r.BlockName != "" && r.BlockName.ToUpper() != "ENGINEER" && r.BlockName.ToUpper() != "OPERATOR")
+                        ? r.BlockName
+                        : ("ENG_" + (engSeq < 10 ? "0" : "") + engSeq.ToString());
+                    bool female = (r.TextAttr.ToLower().IndexOf("female") >= 0) || (engSeq % 2 == 0);
+                    string pose = r.TextAttr.ToLower().IndexOf("walk") >= 0 ? "walk"
+                                : (r.TextAttr.ToLower().IndexOf("welcome") >= 0 ? "welcome" : "inspect");
+                    int hatRgb = female ? 0xF8FAFC : 0xFACC15;
+                    engSeq = engSeq + 1;
+                    FactoryTwinBuilder.AddFactoryEngineer(scene, eid, pos, yaw, female ? "female" : "male", pose, hatRgb, "");
+                }
+            }
+        }
+
+        if (!builtHall && scene.Entries.Count == 0) {
+            FactoryBuilding.AddHall(scene, "HALL_01", 28.0f, 36.0f, 8.4f, 6, true);
+        }
+
+        for (int t = 0; t < deferredTelemetry.Count; t = t + 1) {
+            scene.ApplyTelemetry(deferredTelemetry[t]);
+        }
+        return scene;
+    }
+
+    // Compiles a concise declarative `.twin` layout script into a 3D Digital Twin scene.
+    // Supported statements (one per line, `#` comments):
+    //   hall <id> <widthX> <lengthZ> <eaveHeight> <bays>
+    //   robot <id> <x> <y> <z> <yawDeg> [paintHex]
+    //   cnc <id> <x> <y> <z> <yawDeg> [RUN|WARN|ALARM]
+    //   conveyor <id> <x1> <z1> <x2> <z2> [height] [totes]
+    //   curve_conveyor <id> <cx> <cz> <radius> <startAngleDeg>
+    //   agv <id> <x> <z> <yawDeg>
+    //   rack <id> <x> <z> <yawDeg> <bays> <levels> [occupancy]
+    //   guardrail <id> <x1> <z1> <x2> <z2>
+    //   engineer <id> <x> <z> <yawDeg> [male|female] [pose]
+    //   telemetry <key=val;key=val>
+    public static SceneBuilder BuildFromTwinScript(string script) {
+        if (script == null || script.Trim() == "") {
+            throw new ArgumentException("Twin script cannot be empty.");
+        }
+        SceneBuilder scene = new SceneBuilder("ZanTwinScriptFactory");
+        List<string> lines = script.Split('\n');
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string line = lines[i].Trim();
+            if (line == "" || line.StartsWith("#") || line.StartsWith("//")) { continue; }
+            if (line.StartsWith("telemetry ")) {
+                scene.ApplyTelemetry(line.Substring(10).Trim());
+                continue;
+            }
+            List<string> rawTok = line.Split(' ');
+            List<string> tok = new List<string>(rawTok.Count);
+            for (int k = 0; k < rawTok.Count; k = k + 1) {
+                string t = rawTok[k].Trim();
+                if (t != "") { tok.Add(t); }
+            }
+            if (tok.Count < 2) { continue; }
+            string cmd = tok[0].ToLower();
+            string id = tok[1];
+
+            if (cmd == "hall" && tok.Count >= 6) {
+                FactoryBuilding.AddHall(scene, id,
+                    FactoryTwinBuilder.ParseDxfFloat(tok[2], 28.0f),
+                    FactoryTwinBuilder.ParseDxfFloat(tok[3], 36.0f),
+                    FactoryTwinBuilder.ParseDxfFloat(tok[4], 8.4f),
+                    FactoryTwinBuilder.ParseDxfInt(tok[5], 6), true);
+            } else if (cmd == "robot" && tok.Count >= 6) {
+                int rgb = tok.Count >= 7 ? HumanoidParams.ParseHexRgb(tok[6], 0xEA580C) : 0xEA580C;
+                RoboticArm6Axis.AddRobot(scene, id,
+                    new Vector3(FactoryTwinBuilder.ParseDxfFloat(tok[2], 0.0f),
+                                FactoryTwinBuilder.ParseDxfFloat(tok[3], 0.0f),
+                                FactoryTwinBuilder.ParseDxfFloat(tok[4], 0.0f)),
+                    FactoryTwinBuilder.ParseDxfFloat(tok[5], 0.0f), 1.0f, rgb);
+            } else if (cmd == "cnc" && tok.Count >= 6) {
+                string st = tok.Count >= 7 ? tok[6] : "RUN";
+                MepAndMachinery.AddCncCenter(scene, id,
+                    new Vector3(FactoryTwinBuilder.ParseDxfFloat(tok[2], 0.0f),
+                                FactoryTwinBuilder.ParseDxfFloat(tok[3], 0.0f),
+                                FactoryTwinBuilder.ParseDxfFloat(tok[4], 0.0f)),
+                    FactoryTwinBuilder.ParseDxfFloat(tok[5], 0.0f), st);
+            } else if (cmd == "conveyor" && tok.Count >= 6) {
+                float h = tok.Count >= 7 ? FactoryTwinBuilder.ParseDxfFloat(tok[6], 0.78f) : 0.78f;
+                int totes = tok.Count >= 8 ? FactoryTwinBuilder.ParseDxfInt(tok[7], 3) : 3;
+                ConveyorAndAgv.AddStraightRollerConveyor(scene, id,
+                    new Vector3(FactoryTwinBuilder.ParseDxfFloat(tok[2], 0.0f), 0.0f, FactoryTwinBuilder.ParseDxfFloat(tok[3], 0.0f)),
+                    new Vector3(FactoryTwinBuilder.ParseDxfFloat(tok[4], 0.0f), 0.0f, FactoryTwinBuilder.ParseDxfFloat(tok[5], 2.0f)),
+                    h, 0.84f, totes);
+            } else if (cmd == "curve_conveyor" && tok.Count >= 6) {
+                ConveyorAndAgv.AddCurvedRollerConveyor90(scene, id,
+                    new Vector3(FactoryTwinBuilder.ParseDxfFloat(tok[2], 0.0f), 0.0f, FactoryTwinBuilder.ParseDxfFloat(tok[3], 0.0f)),
+                    FactoryTwinBuilder.ParseDxfFloat(tok[4], 1.35f),
+                    FactoryTwinBuilder.ParseDxfFloat(tok[5], 0.0f), 0.78f, 0.84f);
+            } else if (cmd == "agv" && tok.Count >= 5) {
+                ConveyorAndAgv.AddAgv(scene, id,
+                    new Vector3(FactoryTwinBuilder.ParseDxfFloat(tok[2], 0.0f), 0.0f, FactoryTwinBuilder.ParseDxfFloat(tok[3], 0.0f)),
+                    FactoryTwinBuilder.ParseDxfFloat(tok[4], 0.0f), true);
+            } else if (cmd == "rack" && tok.Count >= 7) {
+                float occ = tok.Count >= 8 ? FactoryTwinBuilder.ParseDxfFloat(tok[7], 0.88f) : 0.88f;
+                MepAndMachinery.AddHighBayRack(scene, id,
+                    new Vector3(FactoryTwinBuilder.ParseDxfFloat(tok[2], 0.0f), 0.0f, FactoryTwinBuilder.ParseDxfFloat(tok[3], 0.0f)),
+                    FactoryTwinBuilder.ParseDxfFloat(tok[4], 0.0f),
+                    FactoryTwinBuilder.ParseDxfInt(tok[5], 4),
+                    FactoryTwinBuilder.ParseDxfInt(tok[6], 4),
+                    2.70f, 1.28f, 1.10f, occ);
+            } else if (cmd == "guardrail" && tok.Count >= 6) {
+                List<Vector3> gp = new List<Vector3>(2);
+                gp.Add(new Vector3(FactoryTwinBuilder.ParseDxfFloat(tok[2], 0.0f), 0.0f, FactoryTwinBuilder.ParseDxfFloat(tok[3], 0.0f)));
+                gp.Add(new Vector3(FactoryTwinBuilder.ParseDxfFloat(tok[4], 0.0f), 0.0f, FactoryTwinBuilder.ParseDxfFloat(tok[5], 1.0f)));
+                FactoryTwinBuilder.AddGuardrailRun(scene, id, gp, 1.06f);
+            } else if (cmd == "engineer" && tok.Count >= 5) {
+                string gender = tok.Count >= 6 ? tok[5] : "male";
+                string pose = tok.Count >= 7 ? tok[6] : "inspect";
+                int hat = gender.ToLower() == "female" ? 0xF8FAFC : 0xFACC15;
+                FactoryTwinBuilder.AddFactoryEngineer(scene, id,
+                    new Vector3(FactoryTwinBuilder.ParseDxfFloat(tok[2], 0.0f), 0.0f, FactoryTwinBuilder.ParseDxfFloat(tok[3], 0.0f)),
+                    FactoryTwinBuilder.ParseDxfFloat(tok[4], 0.0f), gender, pose, hat, "");
+            }
+        }
+        return scene;
+    }
+
+    private static void DxfPair(StringBuilder sb, int code, string val) {
+        sb.Append(code.ToString());
+        sb.Append('\n');
+        sb.Append(val);
+        sb.Append('\n');
+    }
+
+    // Exports a complete, standards-compliant AutoCAD / ZanCAD ASCII `.dxf` 2D CAD floorplan of a 28m x 36m
+    // Smart Manufacturing Digital Twin Workshop (2 five-axis CNCs, 3 six-axis articulated robots, closed-curve
+    // instanced roller conveyor line, 2 Laser-SLAM AGVs, AS/RS high-bay pallet racks, 3-medium ISO MEP pipe
+    // gallery + cable tray, safety guardrails, and 2 safety-helmeted CC0 factory inspection engineers).
+    public static string ExportSmartFactoryDxf(bool highDensityWarehouse = false) {
+        StringBuilder sb = new StringBuilder(8192);
+        FactoryTwinBuilder.DxfPair(sb, 0, "SECTION");
+        FactoryTwinBuilder.DxfPair(sb, 2, "HEADER");
+        FactoryTwinBuilder.DxfPair(sb, 9, "$ACADVER");
+        FactoryTwinBuilder.DxfPair(sb, 1, "AC1015");
+        FactoryTwinBuilder.DxfPair(sb, 9, "$INSUNITS");
+        FactoryTwinBuilder.DxfPair(sb, 70, "6");
+        FactoryTwinBuilder.DxfPair(sb, 0, "ENDSEC");
+
+        FactoryTwinBuilder.DxfPair(sb, 0, "SECTION");
+        FactoryTwinBuilder.DxfPair(sb, 2, "ENTITIES");
+
+        // 1. 28m x 36m Long-Span Steel-Structure Factory Hall (`HALL_01`, eave height 8.4m)
+        FactoryTwinBuilder.DxfPair(sb, 0, "LWPOLYLINE");
+        FactoryTwinBuilder.DxfPair(sb, 8, "HALL");
+        FactoryTwinBuilder.DxfPair(sb, 1, "HALL_01");
+        FactoryTwinBuilder.DxfPair(sb, 70, "1");
+        FactoryTwinBuilder.DxfPair(sb, 39, "8.4");
+        FactoryTwinBuilder.DxfPair(sb, 10, "-14.0"); FactoryTwinBuilder.DxfPair(sb, 20, "-18.0");
+        FactoryTwinBuilder.DxfPair(sb, 10,  "14.0"); FactoryTwinBuilder.DxfPair(sb, 20, "-18.0");
+        FactoryTwinBuilder.DxfPair(sb, 10,  "14.0"); FactoryTwinBuilder.DxfPair(sb, 20,  "18.0");
+        FactoryTwinBuilder.DxfPair(sb, 10, "-14.0"); FactoryTwinBuilder.DxfPair(sb, 20,  "18.0");
+
+        // 2. Two 5-Axis CNC Machining Centers facing +X toward robotic tending aisle
+        // Note: Y_cad = -Z_world, so Z_world = -5.4 -> Y_cad = 5.4; Z_world = +3.6 -> Y_cad = -3.6
+        FactoryTwinBuilder.DxfPair(sb, 0, "INSERT");
+        FactoryTwinBuilder.DxfPair(sb, 8, "CNC");
+        FactoryTwinBuilder.DxfPair(sb, 2, "CNC_01");
+        FactoryTwinBuilder.DxfPair(sb, 1, "RUN");
+        FactoryTwinBuilder.DxfPair(sb, 10, "-6.8"); FactoryTwinBuilder.DxfPair(sb, 20, "5.4"); FactoryTwinBuilder.DxfPair(sb, 30, "0.0");
+        FactoryTwinBuilder.DxfPair(sb, 50, "90.0");
+
+        FactoryTwinBuilder.DxfPair(sb, 0, "INSERT");
+        FactoryTwinBuilder.DxfPair(sb, 8, "CNC");
+        FactoryTwinBuilder.DxfPair(sb, 2, "CNC_02");
+        FactoryTwinBuilder.DxfPair(sb, 1, "WARN");
+        FactoryTwinBuilder.DxfPair(sb, 10, "-6.8"); FactoryTwinBuilder.DxfPair(sb, 20, "-3.6"); FactoryTwinBuilder.DxfPair(sb, 30, "0.0");
+        FactoryTwinBuilder.DxfPair(sb, 50, "90.0");
+
+        FactoryTwinBuilder.DxfPair(sb, 0, "INSERT");
+        FactoryTwinBuilder.DxfPair(sb, 8, "CNC");
+        FactoryTwinBuilder.DxfPair(sb, 2, "CNC_03");
+        FactoryTwinBuilder.DxfPair(sb, 1, "RUN");
+        FactoryTwinBuilder.DxfPair(sb, 10, "-6.8"); FactoryTwinBuilder.DxfPair(sb, 20, "-11.2"); FactoryTwinBuilder.DxfPair(sb, 30, "0.0");
+        FactoryTwinBuilder.DxfPair(sb, 50, "90.0");
+
+        // 3. Three 6-Axis Articulated Industrial Robots (2 tending CNC->Conveyor, 1 end-of-line palletizer)
+        FactoryTwinBuilder.DxfPair(sb, 0, "INSERT");
+        FactoryTwinBuilder.DxfPair(sb, 8, "ROBOT");
+        FactoryTwinBuilder.DxfPair(sb, 2, "ROB_01");
+        FactoryTwinBuilder.DxfPair(sb, 10, "-4.1"); FactoryTwinBuilder.DxfPair(sb, 20, "5.4"); FactoryTwinBuilder.DxfPair(sb, 30, "0.0");
+        FactoryTwinBuilder.DxfPair(sb, 50, "55.0");
+
+        FactoryTwinBuilder.DxfPair(sb, 0, "INSERT");
+        FactoryTwinBuilder.DxfPair(sb, 8, "ROBOT");
+        FactoryTwinBuilder.DxfPair(sb, 2, "ROB_02");
+        FactoryTwinBuilder.DxfPair(sb, 10, "-4.1"); FactoryTwinBuilder.DxfPair(sb, 20, "-3.6"); FactoryTwinBuilder.DxfPair(sb, 30, "0.0");
+        FactoryTwinBuilder.DxfPair(sb, 50, "115.0");
+
+        FactoryTwinBuilder.DxfPair(sb, 0, "INSERT");
+        FactoryTwinBuilder.DxfPair(sb, 8, "ROBOT");
+        FactoryTwinBuilder.DxfPair(sb, 2, "ROB_03");
+        FactoryTwinBuilder.DxfPair(sb, 10, "0.1"); FactoryTwinBuilder.DxfPair(sb, 20, "-9.6"); FactoryTwinBuilder.DxfPair(sb, 30, "0.0");
+        FactoryTwinBuilder.DxfPair(sb, 50, "-35.0");
+
+        // 4. Connected L-Loop Motorized Roller Conveyor Line (straight Z_world -9.5..+7.65 -> 90° curve -> X_world -1.25..+4.2)
+        FactoryTwinBuilder.DxfPair(sb, 0, "LINE");
+        FactoryTwinBuilder.DxfPair(sb, 8, "CONVEYOR");
+        FactoryTwinBuilder.DxfPair(sb, 1, "CONV_01");
+        FactoryTwinBuilder.DxfPair(sb, 10, "-2.6"); FactoryTwinBuilder.DxfPair(sb, 20, "9.5");
+        FactoryTwinBuilder.DxfPair(sb, 11, "-2.6"); FactoryTwinBuilder.DxfPair(sb, 21, "0.8");
+
+        FactoryTwinBuilder.DxfPair(sb, 0, "LINE");
+        FactoryTwinBuilder.DxfPair(sb, 8, "CONVEYOR");
+        FactoryTwinBuilder.DxfPair(sb, 1, "CONV_02");
+        FactoryTwinBuilder.DxfPair(sb, 10, "-2.6"); FactoryTwinBuilder.DxfPair(sb, 20, "0.8");
+        FactoryTwinBuilder.DxfPair(sb, 11, "-2.6"); FactoryTwinBuilder.DxfPair(sb, 21, "-7.65");
+
+        // 90° curve from (-2.6, 7.65) turning east to (-1.25, 9.0): arcCenter=(-1.25, 7.65), R=1.35, startAngle=-180° -> -90° (or yaw 180->90)
+        // With AddCurvedRollerConveyor90 local points (R*cos a, h, R*sin a) for a in [0..90] rotated by yaw=90°:
+        // R_y(90)*(x, 0, z) = (z, 0, -x)? Wait: Quaternion.FromEulerDegrees(0, 180, 0) maps (R,0,0)->(-R,0,0) and (0,0,R)->(0,0,-R);
+        // Quaternion.FromEulerDegrees(0, -90, 0) maps (R,0,0)->(0,0,R) and (0,0,R)->(-R,0,0)!
+        // At arcCenter = (-1.25, 0, 7.65) (Y_cad = -7.65) with yaw = -90°:
+        //   a=0° -> (-1.25, 0, 7.65 + 1.35 = 9.0), a=90° -> (-1.25 - 1.35 = -2.6, 0, 7.65)! Exact tangent continuity!
+        FactoryTwinBuilder.DxfPair(sb, 0, "INSERT");
+        FactoryTwinBuilder.DxfPair(sb, 8, "CONV_CURVE");
+        FactoryTwinBuilder.DxfPair(sb, 2, "CONV_CURVE_01");
+        FactoryTwinBuilder.DxfPair(sb, 1, "CONV_CURVE_01");
+        FactoryTwinBuilder.DxfPair(sb, 10, "-1.25"); FactoryTwinBuilder.DxfPair(sb, 20, "-7.65"); FactoryTwinBuilder.DxfPair(sb, 30, "0.0");
+        FactoryTwinBuilder.DxfPair(sb, 40, "1.35");
+        FactoryTwinBuilder.DxfPair(sb, 50, "-90.0");
+
+        FactoryTwinBuilder.DxfPair(sb, 0, "LINE");
+        FactoryTwinBuilder.DxfPair(sb, 8, "CONVEYOR");
+        FactoryTwinBuilder.DxfPair(sb, 1, "CONV_03");
+        FactoryTwinBuilder.DxfPair(sb, 10, "-1.25"); FactoryTwinBuilder.DxfPair(sb, 20, "-9.0");
+        FactoryTwinBuilder.DxfPair(sb, 11,  "3.80"); FactoryTwinBuilder.DxfPair(sb, 21, "-9.0");
+
+        // 5. Safety Yellow Guardrails enclosing the Robotic & CNC Automation Cell
+        FactoryTwinBuilder.DxfPair(sb, 0, "LWPOLYLINE");
+        FactoryTwinBuilder.DxfPair(sb, 8, "GUARDRAIL");
+        FactoryTwinBuilder.DxfPair(sb, 1, "GUARD_CELL_01");
+        FactoryTwinBuilder.DxfPair(sb, 70, "0");
+        FactoryTwinBuilder.DxfPair(sb, 10, "-9.0"); FactoryTwinBuilder.DxfPair(sb, 20,  "9.8");
+        FactoryTwinBuilder.DxfPair(sb, 10, "-1.3"); FactoryTwinBuilder.DxfPair(sb, 20,  "9.8");
+        FactoryTwinBuilder.DxfPair(sb, 10, "-1.3"); FactoryTwinBuilder.DxfPair(sb, 20, "-6.4");
+
+        // 6. Two Laser-SLAM Lift AGVs operating in the central logistics aisle (X_world = +1.8m .. +3.2m)
+        FactoryTwinBuilder.DxfPair(sb, 0, "INSERT");
+        FactoryTwinBuilder.DxfPair(sb, 8, "AGV");
+        FactoryTwinBuilder.DxfPair(sb, 2, "AGV_01");
+        FactoryTwinBuilder.DxfPair(sb, 10, "1.8"); FactoryTwinBuilder.DxfPair(sb, 20, "2.8"); FactoryTwinBuilder.DxfPair(sb, 30, "0.0");
+        FactoryTwinBuilder.DxfPair(sb, 50, "0.0");
+
+        FactoryTwinBuilder.DxfPair(sb, 0, "INSERT");
+        FactoryTwinBuilder.DxfPair(sb, 8, "AGV");
+        FactoryTwinBuilder.DxfPair(sb, 2, "AGV_02");
+        FactoryTwinBuilder.DxfPair(sb, 10, "3.1"); FactoryTwinBuilder.DxfPair(sb, 20, "-5.8"); FactoryTwinBuilder.DxfPair(sb, 30, "0.0");
+        FactoryTwinBuilder.DxfPair(sb, 50, "180.0");
+
+        // 7. High-Bay AS/RS Selective Pallet Warehouse Racks along East Zone (X_world = +7.2m and +10.8m)
+        int rackBays = highDensityWarehouse ? 10 : 5;
+        int rackLevels = highDensityWarehouse ? 6 : 4;
+        FactoryTwinBuilder.DxfPair(sb, 0, "INSERT");
+        FactoryTwinBuilder.DxfPair(sb, 8, "RACK");
+        FactoryTwinBuilder.DxfPair(sb, 2, "RACK_01");
+        FactoryTwinBuilder.DxfPair(sb, 10, "7.4"); FactoryTwinBuilder.DxfPair(sb, 20, "2.5"); FactoryTwinBuilder.DxfPair(sb, 30, "0.0");
+        FactoryTwinBuilder.DxfPair(sb, 41, rackBays.ToString());
+        FactoryTwinBuilder.DxfPair(sb, 42, rackLevels.ToString());
+        FactoryTwinBuilder.DxfPair(sb, 43, "0.92");
+        FactoryTwinBuilder.DxfPair(sb, 50, "90.0");
+
+        FactoryTwinBuilder.DxfPair(sb, 0, "INSERT");
+        FactoryTwinBuilder.DxfPair(sb, 8, "RACK");
+        FactoryTwinBuilder.DxfPair(sb, 2, "RACK_02");
+        FactoryTwinBuilder.DxfPair(sb, 10, "11.0"); FactoryTwinBuilder.DxfPair(sb, 20, "2.5"); FactoryTwinBuilder.DxfPair(sb, 30, "0.0");
+        FactoryTwinBuilder.DxfPair(sb, 41, rackBays.ToString());
+        FactoryTwinBuilder.DxfPair(sb, 42, rackLevels.ToString());
+        FactoryTwinBuilder.DxfPair(sb, 43, "0.92");
+        FactoryTwinBuilder.DxfPair(sb, 50, "90.0");
+
+        FactoryTwinBuilder.DxfPair(sb, 0, "INSERT");
+        FactoryTwinBuilder.DxfPair(sb, 8, "RACK");
+        FactoryTwinBuilder.DxfPair(sb, 2, "RACK_RAW_01");
+        FactoryTwinBuilder.DxfPair(sb, 10, "-8.4"); FactoryTwinBuilder.DxfPair(sb, 20, "-15.4"); FactoryTwinBuilder.DxfPair(sb, 30, "0.0");
+        FactoryTwinBuilder.DxfPair(sb, 41, "3");
+        FactoryTwinBuilder.DxfPair(sb, 42, "3");
+        FactoryTwinBuilder.DxfPair(sb, 43, "0.95");
+        FactoryTwinBuilder.DxfPair(sb, 50, "0.0");
+
+        if (highDensityWarehouse) {
+            for (int extra = 0; extra < 14; extra = extra + 1) {
+                float rx = -10.5f + (float)(extra % 7) * 3.4f;
+                float ry = (extra < 7) ? 14.5f : -14.5f;
+                FactoryTwinBuilder.DxfPair(sb, 0, "INSERT");
+                FactoryTwinBuilder.DxfPair(sb, 8, "RACK");
+                FactoryTwinBuilder.DxfPair(sb, 2, "RACK_HD_" + (extra + 1).ToString());
+                FactoryTwinBuilder.DxfPair(sb, 10, rx.ToString());
+                FactoryTwinBuilder.DxfPair(sb, 20, ry.ToString());
+                FactoryTwinBuilder.DxfPair(sb, 30, "0.0");
+                FactoryTwinBuilder.DxfPair(sb, 41, "12");
+                FactoryTwinBuilder.DxfPair(sb, 42, "7");
+                FactoryTwinBuilder.DxfPair(sb, 43, "1.0");
+                FactoryTwinBuilder.DxfPair(sb, 50, "0.0");
+            }
+        }
+
+        // 8. Three-Medium ISO-14726 Overhead MEP Pipe Gallery & Galvanized Cable Tray
+        FactoryTwinBuilder.DxfPair(sb, 0, "LWPOLYLINE");
+        FactoryTwinBuilder.DxfPair(sb, 8, "PIPE_AIR");
+        FactoryTwinBuilder.DxfPair(sb, 1, "PIPE_AIR_01");
+        FactoryTwinBuilder.DxfPair(sb, 38, "6.35");
+        FactoryTwinBuilder.DxfPair(sb, 40, "0.072");
+        FactoryTwinBuilder.DxfPair(sb, 10, "-9.6"); FactoryTwinBuilder.DxfPair(sb, 20,  "15.5");
+        FactoryTwinBuilder.DxfPair(sb, 10, "-9.6"); FactoryTwinBuilder.DxfPair(sb, 20, "-14.0");
+        FactoryTwinBuilder.DxfPair(sb, 10,  "5.5"); FactoryTwinBuilder.DxfPair(sb, 20, "-14.0");
+
+        FactoryTwinBuilder.DxfPair(sb, 0, "LWPOLYLINE");
+        FactoryTwinBuilder.DxfPair(sb, 8, "PIPE_COOLANT");
+        FactoryTwinBuilder.DxfPair(sb, 1, "PIPE_COOLANT_01");
+        FactoryTwinBuilder.DxfPair(sb, 38, "6.05");
+        FactoryTwinBuilder.DxfPair(sb, 40, "0.068");
+        FactoryTwinBuilder.DxfPair(sb, 10, "-9.1"); FactoryTwinBuilder.DxfPair(sb, 20,  "15.5");
+        FactoryTwinBuilder.DxfPair(sb, 10, "-9.1"); FactoryTwinBuilder.DxfPair(sb, 20, "-13.5");
+        FactoryTwinBuilder.DxfPair(sb, 10,  "5.5"); FactoryTwinBuilder.DxfPair(sb, 20, "-13.5");
+
+        FactoryTwinBuilder.DxfPair(sb, 0, "LINE");
+        FactoryTwinBuilder.DxfPair(sb, 8, "PIPE_FIRE");
+        FactoryTwinBuilder.DxfPair(sb, 1, "PIPE_FIRE_01");
+        FactoryTwinBuilder.DxfPair(sb, 38, "6.65");
+        FactoryTwinBuilder.DxfPair(sb, 40, "0.062");
+        FactoryTwinBuilder.DxfPair(sb, 10, "-8.6"); FactoryTwinBuilder.DxfPair(sb, 20,  "15.5");
+        FactoryTwinBuilder.DxfPair(sb, 11, "-8.6"); FactoryTwinBuilder.DxfPair(sb, 21, "-14.5");
+
+        FactoryTwinBuilder.DxfPair(sb, 0, "LINE");
+        FactoryTwinBuilder.DxfPair(sb, 8, "CABLETRAY");
+        FactoryTwinBuilder.DxfPair(sb, 1, "TRAY_MAIN_01");
+        FactoryTwinBuilder.DxfPair(sb, 38, "5.65");
+        FactoryTwinBuilder.DxfPair(sb, 10, "-5.4"); FactoryTwinBuilder.DxfPair(sb, 20,  "15.0");
+        FactoryTwinBuilder.DxfPair(sb, 11, "-5.4"); FactoryTwinBuilder.DxfPair(sb, 21, "-13.0");
+
+        // 9. Two Safety-Helmeted CC0 Factory Engineers providing living human scale & field supervision
+        FactoryTwinBuilder.DxfPair(sb, 0, "INSERT");
+        FactoryTwinBuilder.DxfPair(sb, 8, "ENGINEER");
+        FactoryTwinBuilder.DxfPair(sb, 2, "ENG_01");
+        FactoryTwinBuilder.DxfPair(sb, 1, "male;inspect");
+        FactoryTwinBuilder.DxfPair(sb, 10, "-0.35"); FactoryTwinBuilder.DxfPair(sb, 20, "4.2"); FactoryTwinBuilder.DxfPair(sb, 30, "0.0");
+        FactoryTwinBuilder.DxfPair(sb, 50, "-65.0");
+
+        FactoryTwinBuilder.DxfPair(sb, 0, "INSERT");
+        FactoryTwinBuilder.DxfPair(sb, 8, "ENGINEER");
+        FactoryTwinBuilder.DxfPair(sb, 2, "ENG_02");
+        FactoryTwinBuilder.DxfPair(sb, 1, "female;welcome");
+        FactoryTwinBuilder.DxfPair(sb, 10, "0.65"); FactoryTwinBuilder.DxfPair(sb, 20, "-6.6"); FactoryTwinBuilder.DxfPair(sb, 30, "0.0");
+        FactoryTwinBuilder.DxfPair(sb, 50, "-30.0");
+
+        // 10. Live PLC / MES Telemetry Snapshot embedded as TELEMETRY layer TEXT entity
+        FactoryTwinBuilder.DxfPair(sb, 0, "TEXT");
+        FactoryTwinBuilder.DxfPair(sb, 8, "TELEMETRY");
+        FactoryTwinBuilder.DxfPair(sb, 1,
+            "ROB_01.J1=24;ROB_01.J2=-26;ROB_01.J3=34;ROB_01.J5=-42;ROB_01.GripperL=0.025;ROB_01.GripperR=0.025;"
+          + "ROB_02.J1=-28;ROB_02.J2=-20;ROB_02.J3=28;ROB_02.J5=-36;"
+          + "ROB_03.J1=42;ROB_03.J2=-32;ROB_03.J3=44;ROB_03.J5=-40;"
+          + "CNC_01.Door=0.48;CNC_01.SpindleZ=-0.16;CNC_02.Door=0.14;CNC_02.Andon=WARN;"
+          + "HALL_01_CRANE_01.BridgeZ=-2.2;HALL_01_CRANE_01.TrolleyX=-1.6;HALL_01_CRANE_01.HoistY=-1.8;"
+          + "AGV_01.Lift=0.095;HALL_01_DOOR_01.OpenY=2.65");
+        FactoryTwinBuilder.DxfPair(sb, 10, "0.0");
+        FactoryTwinBuilder.DxfPair(sb, 20, "0.0");
+
+        FactoryTwinBuilder.DxfPair(sb, 0, "ENDSEC");
+        FactoryTwinBuilder.DxfPair(sb, 0, "EOF");
+        return sb.ToString();
+    }
+
+    // Builds the full 3D Smart Manufacturing Digital Twin scene by round-tripping through `ExportSmartFactoryDxf()` -> `BuildFromDxf()`.
+    public static SceneBuilder BuildSmartFactoryDemo(bool highDensityWarehouse = false) {
+        string dxf = FactoryTwinBuilder.ExportSmartFactoryDxf(highDensityWarehouse);
+        return FactoryTwinBuilder.BuildFromDxf(dxf, 1.0f);
+    }
+}

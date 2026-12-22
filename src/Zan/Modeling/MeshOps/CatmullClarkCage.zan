@@ -1,0 +1,127 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+
+namespace Zan.Modeling.MeshOps;
+
+// Open- and closed-manifold Catmull-Clark quad subdivision control cage with DeRose semi-sharp per-edge
+// crease weights (0 = G2 smooth, >= levels = razor-sharp crease, fractional = smooth beveled fillet),
+// face-varying / vertex UV interpolation, and crease-aware smooth normal emission.
+public sealed class CatmullClarkCage {
+    private const int MaxUshortVertices = 65535;
+    private List<Vector3> points = new List<Vector3>();
+    private List<Vector2> pointUvs = new List<Vector2>();
+    private List<int> quads = new List<int>();
+    private List<Vector2> cornerUvs = new List<Vector2>();
+    private bool useFaceVaryingUv = false;
+    private Dictionary<long, float> edgeCreases = new Dictionary<long, float>();
+
+    public int VertexCount { get { return this.points.Count; } }
+    public int QuadCount { get { return this.quads.Count / 4; } }
+
+    public int AddVertex(float x, float y, float z, float u = 0.0f, float v = 0.0f) {
+        return this.AddPoint(new Vector3(x, y, z), new Vector2(u, v));
+    }
+
+    public int AddPoint(Vector3 pos, Vector2 uv) {
+        if (!float.IsFinite(pos.X) || !float.IsFinite(pos.Y) || !float.IsFinite(pos.Z)
+            || !float.IsFinite(uv.X) || !float.IsFinite(uv.Y)) {
+            throw new ArgumentException("Catmull-Clark control vertex position and UV must be finite.");
+        }
+        int idx = this.points.Count;
+        if (idx >= MaxUshortVertices) {
+            throw new InvalidOperationException("Catmull-Clark control cage exceeds 65535 vertices.");
+        }
+        this.points.Add(pos);
+        this.pointUvs.Add(uv);
+        return idx;
+    }
+
+    public void AddQuad(int a, int b, int c, int d) {
+        int n = this.points.Count;
+        if (a < 0 || a >= n || b < 0 || b >= n || c < 0 || c >= n || d < 0 || d >= n) {
+            throw new ArgumentOutOfRangeException("Quad vertex index out of range.");
+        }
+        if (a == b || b == c || c == d || d == a || a == c || b == d) {
+            throw new ArgumentException("Quad corners must be four distinct vertex indices.");
+        }
+        this.quads.Add(a);
+        this.quads.Add(b);
+        this.quads.Add(c);
+        this.quads.Add(d);
+        if (this.useFaceVaryingUv) {
+            this.cornerUvs.Add(this.pointUvs[a]);
+            this.cornerUvs.Add(this.pointUvs[b]);
+            this.cornerUvs.Add(this.pointUvs[c]);
+            this.cornerUvs.Add(this.pointUvs[d]);
+        }
+    }
+
+    public void AddQuadMapped(int a, int b, int c, int d,
+                              Vector2 uvA, Vector2 uvB, Vector2 uvC, Vector2 uvD) {
+        if (!this.useFaceVaryingUv && this.quads.Count > 0) {
+            for (int i = 0; i < this.quads.Count; i = i + 1) {
+                this.cornerUvs.Add(this.pointUvs[this.quads[i]]);
+            }
+        }
+        this.useFaceVaryingUv = true;
+        int n = this.points.Count;
+        if (a < 0 || a >= n || b < 0 || b >= n || c < 0 || c >= n || d < 0 || d >= n) {
+            throw new ArgumentOutOfRangeException("Quad vertex index out of range.");
+        }
+        if (a == b || b == c || c == d || d == a || a == c || b == d) {
+            throw new ArgumentException("Quad corners must be four distinct vertex indices.");
+        }
+        this.quads.Add(a);
+        this.quads.Add(b);
+        this.quads.Add(c);
+        this.quads.Add(d);
+        this.cornerUvs.Add(uvA);
+        this.cornerUvs.Add(uvB);
+        this.cornerUvs.Add(uvC);
+        this.cornerUvs.Add(uvD);
+    }
+
+    public void SetEdgeCrease(int a, int b, float sharpness) {
+        if (a == b || a < 0 || b < 0 || a >= this.points.Count || b >= this.points.Count) { return; }
+        if (!float.IsFinite(sharpness) || sharpness <= 0.0f) {
+            this.edgeCreases.Remove(CatmullClarkSubdivider.EdgeKey(a, b));
+            return;
+        }
+        this.edgeCreases[CatmullClarkSubdivider.EdgeKey(a, b)] = Math.Min(sharpness, 16.0f);
+    }
+
+    public void SetChainCrease(int[] chain, float sharpness, bool closedLoop = false) {
+        if (chain == null || chain.Length < 2) { return; }
+        for (int i = 0; i + 1 < chain.Length; i = i + 1) {
+            this.SetEdgeCrease(chain[i], chain[i + 1], sharpness);
+        }
+        if (closedLoop && chain.Length >= 3) {
+            this.SetEdgeCrease(chain[chain.Length - 1], chain[0], sharpness);
+        }
+    }
+
+    public Mesh3D Build(int levels = 2, float sharpNormalCreaseThreshold = 0.55f) {
+        return CatmullClarkSubdivider.Subdivide(this, levels, sharpNormalCreaseThreshold);
+    }
+
+    internal Vector3[] CopyPoints() { return this.points.ToArray(); }
+    internal int[] CopyQuads() { return this.quads.ToArray(); }
+    internal Vector2[] CopyFaceVaryingUvs() {
+        if (this.useFaceVaryingUv) { return this.cornerUvs.ToArray(); }
+        Vector2[] uvs = new Vector2[this.quads.Count];
+        for (int i = 0; i < this.quads.Count; i = i + 1) {
+            uvs[i] = this.pointUvs[this.quads[i]];
+        }
+        return uvs;
+    }
+    internal Dictionary<long, float> CloneCreases() {
+        Dictionary<long, float> copy = new Dictionary<long, float>();
+        foreach (long k in this.edgeCreases) {
+            float v = 0.0f;
+            if (this.edgeCreases.TryGetValue(k, out v)) { copy[k] = v; }
+        }
+        return copy;
+    }
+}

@@ -1,0 +1,155 @@
+using System;
+using Zan.Drawing.Imaging;
+using Zan.Drawing.Imaging.Codecs;
+
+namespace Zan.Modeling.Preview;
+
+// Compares a rendered model PNG against a reference PNG in normalized bounding-box space,
+// returning IoU, aspect ratio difference, 8-band horizontal width deltas (head -> feet),
+// and a visual diff overlay PNG (Green = matched, Red = model excess, Blue = missing reference).
+public static class SilhouetteDiff {
+    public static SilhouetteReport ComparePng(byte[] renderedPng, byte[] referencePng, out byte[] diffOverlayPng) {
+        diffOverlayPng = null;
+        if (renderedPng == null || referencePng == null) {
+            throw new ArgumentNullException("renderedPng and referencePng are required.");
+        }
+        DecodedImage ren = PngCodec.Decode(renderedPng);
+        DecodedImage refImg = PngCodec.Decode(referencePng);
+        if (ren == null || refImg == null) {
+            throw new ArgumentException("Could not decode PNG input for silhouette comparison.");
+        }
+
+        bool[] maskA = SilhouetteDiff.ExtractForegroundMask(ren.Pixels, ren.Width, ren.Height);
+        bool[] maskB = SilhouetteDiff.ExtractForegroundMask(refImg.Pixels, refImg.Width, refImg.Height);
+
+        int[] boxA = SilhouetteDiff.BoundingBox(maskA, ren.Width, ren.Height);
+        int[] boxB = SilhouetteDiff.BoundingBox(maskB, refImg.Width, refImg.Height);
+
+        SilhouetteReport rep = new SilhouetteReport();
+        if (boxA[2] <= 0 || boxA[3] <= 0 || boxB[2] <= 0 || boxB[3] <= 0) {
+            diffOverlayPng = Png.Encode(256, 256, new byte[256 * 256 * 4]);
+            return rep;
+        }
+
+        rep.AspectRatioRendered = (float)boxA[2] / (float)boxA[3];
+        rep.AspectRatioReference = (float)boxB[2] / (float)boxB[3];
+
+        // Normalize both silhouettes by height into a common 256x256 inspection canvas centered horizontally
+        int grid = 256;
+        int margin = 16;
+        int targetH = grid - margin * 2;
+        byte[] overlay = new byte[grid * grid * 4];
+
+        int inter = 0;
+        int uni = 0;
+        int[] sumWidthA = new int[8];
+        int[] sumWidthB = new int[8];
+        int[] bandRows = new int[8];
+
+        for (int gy = 0; gy < grid; gy = gy + 1) {
+            float vNorm = (float)(gy - margin) / (float)targetH;
+            int band = Math.Clamp((int)(vNorm * 8.0f), 0, 7);
+            bool inVertical = vNorm >= 0.0f && vNorm < 1.0f;
+            int rowA = 0;
+            int rowB = 0;
+
+            for (int gx = 0; gx < grid; gx = gx + 1) {
+                float uCentered = (float)(gx - grid / 2) / (float)targetH;
+                bool hitA = inVertical && SilhouetteDiff.SampleBoxMask(maskA, ren.Width, ren.Height, boxA, uCentered, vNorm);
+                bool hitB = inVertical && SilhouetteDiff.SampleBoxMask(maskB, refImg.Width, refImg.Height, boxB, uCentered, vNorm);
+
+                if (hitA) { rowA = rowA + 1; }
+                if (hitB) { rowB = rowB + 1; }
+                if (hitA && hitB) { inter = inter + 1; }
+                if (hitA || hitB) { uni = uni + 1; }
+
+                int off = (gy * grid + gx) * 4;
+                if (hitA && hitB) {
+                    overlay[off] = 56; overlay[off + 1] = 196; overlay[off + 2] = 112; overlay[off + 3] = 255;
+                } else if (hitA) {
+                    overlay[off] = 232; overlay[off + 1] = 74; overlay[off + 2] = 68; overlay[off + 3] = 255;
+                } else if (hitB) {
+                    overlay[off] = 66; overlay[off + 1] = 138; overlay[off + 2] = 245; overlay[off + 3] = 255;
+                } else {
+                    overlay[off] = 18; overlay[off + 1] = 22; overlay[off + 2] = 30; overlay[off + 3] = 255;
+                }
+            }
+
+            if (inVertical) {
+                sumWidthA[band] = sumWidthA[band] + rowA;
+                sumWidthB[band] = sumWidthB[band] + rowB;
+                bandRows[band] = bandRows[band] + 1;
+            }
+        }
+
+        rep.IntersectionPixels = inter;
+        rep.UnionPixels = uni;
+        rep.IoU = uni > 0 ? (float)inter / (float)uni : 0.0f;
+        for (int b = 0; b < 8; b = b + 1) {
+            float denom = (float)Math.Max(1, bandRows[b] * targetH);
+            rep.BandWidthDelta[b] = (float)(sumWidthA[b] - sumWidthB[b]) / denom;
+        }
+        diffOverlayPng = Png.Encode(grid, grid, overlay);
+        return rep;
+    }
+
+    private static bool SampleBoxMask(bool[] mask, int imgW, int imgH, int[] box, float uCentered, float vNorm) {
+        float cx = (float)box[0] + (float)box[2] * 0.5f;
+        int sx = (int)(cx + uCentered * (float)box[3] + 0.5f);
+        int sy = box[1] + (int)(vNorm * (float)box[3]);
+        if (sx < 0 || sx >= imgW || sy < 0 || sy >= imgH) { return false; }
+        return mask[sy * imgW + sx];
+    }
+
+    private static bool[] ExtractForegroundMask(byte[] rgba, int w, int h) {
+        bool[] mask = new bool[w * h];
+        // Check whether image uses alpha transparency
+        bool hasTransparency = false;
+        for (int i = 3; i < rgba.Length; i = i + 4) {
+            if ((rgba[i] & 255) < 245) {
+                hasTransparency = true;
+                break;
+            }
+        }
+        if (hasTransparency) {
+            for (int p = 0; p < w * h; p = p + 1) {
+                mask[p] = (rgba[p * 4 + 3] & 255) >= 64;
+            }
+            return mask;
+        }
+        // Otherwise estimate background color from the 4 corners
+        int c0 = 0;
+        int c1 = (w - 1) * 4;
+        int c2 = ((h - 1) * w) * 4;
+        int c3 = ((h - 1) * w + (w - 1)) * 4;
+        int bgR = ((rgba[c0] & 255) + (rgba[c1] & 255) + (rgba[c2] & 255) + (rgba[c3] & 255)) / 4;
+        int bgG = ((rgba[c0 + 1] & 255) + (rgba[c1 + 1] & 255) + (rgba[c2 + 1] & 255) + (rgba[c3 + 1] & 255)) / 4;
+        int bgB = ((rgba[c0 + 2] & 255) + (rgba[c1 + 2] & 255) + (rgba[c2 + 2] & 255) + (rgba[c3 + 2] & 255)) / 4;
+        for (int p = 0; p < w * h; p = p + 1) {
+            int dr = Math.Abs((rgba[p * 4] & 255) - bgR);
+            int dg = Math.Abs((rgba[p * 4 + 1] & 255) - bgG);
+            int db = Math.Abs((rgba[p * 4 + 2] & 255) - bgB);
+            mask[p] = (dr + dg + db) > 28;
+        }
+        return mask;
+    }
+
+    private static int[] BoundingBox(bool[] mask, int w, int h) {
+        int x0 = w;
+        int y0 = h;
+        int x1 = -1;
+        int y1 = -1;
+        for (int y = 0; y < h; y = y + 1) {
+            int row = y * w;
+            for (int x = 0; x < w; x = x + 1) {
+                if (!mask[row + x]) { continue; }
+                if (x < x0) { x0 = x; }
+                if (x > x1) { x1 = x; }
+                if (y < y0) { y0 = y; }
+                if (y > y1) { y1 = y; }
+            }
+        }
+        if (x1 < x0 || y1 < y0) { return new int[] { 0, 0, 0, 0 }; }
+        return new int[] { x0, y0, x1 - x0 + 1, y1 - y0 + 1 };
+    }
+}

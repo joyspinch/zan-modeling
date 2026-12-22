@@ -1,0 +1,33 @@
+using System.Numerics;
+
+namespace Zan.Modeling.Preview;
+
+public sealed class ModelViewOptions {
+    public int Width = 640;
+    public int Height = 640;
+    public float YawDeg = 32.0f;
+    public float PitchDeg = 14.0f;
+    public float FrameFill = 0.86f;
+    public bool Perspective = true;
+    public float FovDegrees = 26.0f;
+    public bool CastShadows = true;
+    public bool Specular = true;
+    public bool SkyGradient = false;
+    public bool ClayMode = false;
+    public bool ContactShadow = true;
+    public bool HasFocus = false;
+    public Vector3 FocusCenter = Vector3.Zero;
+    public float FocusRadius = 1.0f;
+    public bool HasClipPlane = false;
+    public int ClipAxis = 0; // 0 = X, 1 = Y, 2 = Z
+    public float ClipMax = 0.0f;
+    public int BackgroundArgb = unchecked((int)0xFFD6D4D8);
+    // Optional custom Radiance .hdr file path; when empty, automatically uses bundled Poly Haven CC0 studio HDRI if available ("none" forces procedural studio IBL).
+    public string EnvironmentHdrPath = "";
+    // Real-time interactive 1x viewport mode (skips 2x2 SSAA & 2048 shadow map during active orbit/slider drag, then refines to HQ 2x2 SSAA on rest).
+    public bool InteractiveFast = false;
+    // Deep midnight-slate digital-twin studio backdrop that blends seamlessly into dark desktop SCADA/cockpit UIs.
+    public bool DarkStudioBackdrop = false;
+    // Optional picked equipment SemanticId (e.g. "ROB_01", "CNC_01") to highlight with a digital-twin selection glow without mutating scene materials.
+    public string HighlightSemanticId = "";
+}

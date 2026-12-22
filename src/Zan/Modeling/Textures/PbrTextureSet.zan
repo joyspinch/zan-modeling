@@ -1,0 +1,126 @@
+using System;
+using Zan.Drawing.Imaging;
+using Zan.Drawing.Imaging.Codecs;
+
+namespace Zan.Modeling.Textures;
+
+// Cohesive RGBA8 PBR texture bundle (Albedo, Tangent-Space Normal, and glTF 2.0 packed ORM: R=AO, G=Roughness, B=Metallic)
+// supporting zero-decode `.glb` pre-encoded PNG pass-through and parallel on-demand RGBA8 decompression for GPU/CPU rendering.
+public sealed class PbrTextureSet {
+    public string Name = "TextureSet";
+    public int Width;
+    public int Height;
+    public byte[] AlbedoRgba;
+    public byte[] NormalRgba;
+    public byte[] OrmRgba;
+
+    private byte[] cachedAlbedoPng;
+    private byte[] cachedNormalPng;
+    private byte[] cachedOrmPng;
+
+    public PbrTextureSet(string name, int width, int height,
+                         byte[] albedoRgba, byte[] normalRgba, byte[] ormRgba) {
+        if (width < 1 || width > 4096 || height < 1 || height > 4096) {
+            throw new ArgumentOutOfRangeException("Texture dimensions must be in [1, 4096].");
+        }
+        int expected = width * height * 4;
+        if (albedoRgba != null && albedoRgba.Length != expected) {
+            throw new ArgumentException("AlbedoRgba byte length does not match Width * Height * 4.");
+        }
+        if (normalRgba != null && normalRgba.Length != expected) {
+            throw new ArgumentException("NormalRgba byte length does not match Width * Height * 4.");
+        }
+        if (ormRgba != null && ormRgba.Length != expected) {
+            throw new ArgumentException("OrmRgba byte length does not match Width * Height * 4.");
+        }
+        this.Name = (name != null && name != "") ? name : "TextureSet";
+        this.Width = width;
+        this.Height = height;
+        this.AlbedoRgba = albedoRgba;
+        this.NormalRgba = normalRgba;
+        this.OrmRgba = ormRgba;
+    }
+
+    public static PbrTextureSet FromEncodedPngs(string name, int width, int height,
+                                                byte[] albedoPng, byte[] normalPng, byte[] ormPng) {
+        PbrTextureSet ts = new PbrTextureSet(name, width, height, null, null, null);
+        ts.SetPreEncodedPngs(albedoPng, normalPng, ormPng);
+        return ts;
+    }
+
+    public bool HasAlbedo() {
+        return this.AlbedoRgba != null || (this.cachedAlbedoPng != null && this.cachedAlbedoPng.Length > 0);
+    }
+
+    public bool HasNormal() {
+        return this.NormalRgba != null || (this.cachedNormalPng != null && this.cachedNormalPng.Length > 0);
+    }
+
+    public bool HasOrm() {
+        return this.OrmRgba != null || (this.cachedOrmPng != null && this.cachedOrmPng.Length > 0);
+    }
+
+    public void DecodeChannel(int channel) {
+        if (channel == 0) {
+            if (this.AlbedoRgba == null && this.cachedAlbedoPng != null && this.cachedAlbedoPng.Length > 0) {
+                DecodedImage img = PngCodec.Decode(this.cachedAlbedoPng);
+                if (img != null && img.Pixels != null && img.Width == this.Width && img.Height == this.Height) {
+                    this.AlbedoRgba = img.Pixels;
+                }
+            }
+        } else if (channel == 1) {
+            if (this.NormalRgba == null && this.cachedNormalPng != null && this.cachedNormalPng.Length > 0) {
+                DecodedImage img = PngCodec.Decode(this.cachedNormalPng);
+                if (img != null && img.Pixels != null && img.Width == this.Width && img.Height == this.Height) {
+                    this.NormalRgba = img.Pixels;
+                }
+            }
+        } else if (channel == 2) {
+            if (this.OrmRgba == null && this.cachedOrmPng != null && this.cachedOrmPng.Length > 0) {
+                DecodedImage img = PngCodec.Decode(this.cachedOrmPng);
+                if (img != null && img.Pixels != null && img.Width == this.Width && img.Height == this.Height) {
+                    this.OrmRgba = img.Pixels;
+                }
+            }
+        }
+    }
+
+    public void EnsurePixelsDecoded() {
+        this.DecodeChannel(0);
+        this.DecodeChannel(1);
+        this.DecodeChannel(2);
+    }
+
+    public void SetPreEncodedPngs(byte[] albedoPng, byte[] normalPng, byte[] ormPng) {
+        this.cachedAlbedoPng = albedoPng;
+        this.cachedNormalPng = normalPng;
+        this.cachedOrmPng = ormPng;
+    }
+
+    public void InvalidatePngCache() {
+        this.cachedAlbedoPng = null;
+        this.cachedNormalPng = null;
+        this.cachedOrmPng = null;
+    }
+
+    public byte[] GetAlbedoPng() {
+        if (this.cachedAlbedoPng != null) { return this.cachedAlbedoPng; }
+        if (this.AlbedoRgba == null) { return null; }
+        this.cachedAlbedoPng = Png.Encode(this.Width, this.Height, this.AlbedoRgba);
+        return this.cachedAlbedoPng;
+    }
+
+    public byte[] GetNormalPng() {
+        if (this.cachedNormalPng != null) { return this.cachedNormalPng; }
+        if (this.NormalRgba == null) { return null; }
+        this.cachedNormalPng = Png.Encode(this.Width, this.Height, this.NormalRgba);
+        return this.cachedNormalPng;
+    }
+
+    public byte[] GetOrmPng() {
+        if (this.cachedOrmPng != null) { return this.cachedOrmPng; }
+        if (this.OrmRgba == null) { return null; }
+        this.cachedOrmPng = Png.Encode(this.Width, this.Height, this.OrmRgba);
+        return this.cachedOrmPng;
+    }
+}

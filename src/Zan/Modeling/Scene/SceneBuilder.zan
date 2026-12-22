@@ -1,0 +1,1127 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Animation;
+using Zan.Game.Render3D;
+using Zan.Modeling.Characters;
+using Zan.Modeling.Textures;
+
+namespace Zan.Modeling.Scene;
+
+// Assembles multi-object 3D environments (digital twin factories, industrial MEP, vehicles, terrain, and CC0 PBR characters)
+// into a hierarchical scene graph supporting shared-mesh instancing, 1-DOF revolute/prismatic joint kinematics,
+// PLC/MES Andon telemetry updates, exact local-AABB-accelerated 3D ray picking, GPU PBR rendering, and glTF 2.0 GLB export.
+public sealed class SceneBuilder {
+    private sealed class CachedMeshBounds {
+        public Mesh3D Mesh;
+        public Vector3 Min;
+        public Vector3 Max;
+    }
+
+    private sealed class AndonTriad {
+        public string SemanticId = "";
+        public int RedMatIndex = -1;
+        public int AmberMatIndex = -1;
+        public int GreenMatIndex = -1;
+    }
+
+    public string Name = "ZanScene";
+    public List<ScenePbrMaterial> Materials = new List<ScenePbrMaterial>();
+    public List<SceneEntry> Entries = new List<SceneEntry>();
+
+    // Lazily baked & shared micro-structure maps (AlbedoRgba = null so vertex chromophores remain 100% accurate,
+    // deduplicated automatically by GlbExporter and GpuPbrSceneRenderer across multiple characters in the same scene).
+    private PbrTextureSet sharedSkinMicro;
+    private PbrTextureSet sharedHairMicro;
+    private PbrTextureSet sharedHairCardTex;
+    private PbrTextureSet sharedTwillMicro;
+    private PbrTextureSet sharedSilkMicro;
+    private PbrTextureSet sharedLeatherMicro;
+    private Dictionary<int, PbrTextureSet> sharedEyeCache;
+
+    // Digital Twin O(1) lookup indices & lazy per-Mesh3D local AABB cache for zero-allocation ray picking & telemetry
+    private Dictionary<string, int> jointMap;
+    private Dictionary<string, int> semanticMap;
+    private Dictionary<string, AndonTriad> andonMap;
+    private List<CachedMeshBounds> meshBoundsCache;
+
+    public SceneBuilder(string name = "ZanScene") {
+        if (name != null && name != "") {
+            this.Name = name;
+        }
+    }
+
+    public int AddMaterial(ScenePbrMaterial material) {
+        if (material == null) { throw new ArgumentNullException("material"); }
+        this.Materials.Add(material);
+        return this.Materials.Count - 1;
+    }
+
+    public int AddSrgbMaterial(string name, int rgb, float roughness = 0.7f,
+                               float metallic = 0.0f, bool doubleSided = false) {
+        return this.AddMaterial(ScenePbrMaterial.FromSrgb(name, rgb, roughness, metallic, doubleSided));
+    }
+
+    public int AddEmissiveMaterial(string name, int baseRgb, float emissiveR, float emissiveG, float emissiveB,
+                                   float roughness = 0.22f) {
+        ScenePbrMaterial mat = ScenePbrMaterial.FromSrgb(name, baseRgb, roughness, 0.0f, false);
+        mat.Clearcoat = 0.75f;
+        mat.ClearcoatRoughness = 0.08f;
+        mat.EmissiveR = emissiveR;
+        mat.EmissiveG = emissiveG;
+        mat.EmissiveB = emissiveB;
+        return this.AddMaterial(mat);
+    }
+
+    public int AddEmptyNode(string name, Transform3D localTransform, int parentIndex = -1) {
+        if (parentIndex < -1 || parentIndex >= this.Entries.Count) {
+            throw new ArgumentOutOfRangeException("parentIndex");
+        }
+        SceneEntry entry = new SceneEntry();
+        entry.Name = name != null && name != "" ? name : ("Node_" + this.Entries.Count.ToString());
+        entry.ParentIndex = parentIndex;
+        entry.LocalTransform = localTransform;
+        entry.BaseLocalTransform = localTransform;
+        int idx = this.Entries.Count;
+        this.Entries.Add(entry);
+        if (parentIndex >= 0) {
+            this.Entries[parentIndex].Children.Add(idx);
+        }
+        return idx;
+    }
+
+    public int AddMesh(string name, Mesh3D mesh, Transform3D localTransform,
+                       int materialIndex = -1, int parentIndex = -1) {
+        if (mesh == null) { throw new ArgumentNullException("mesh"); }
+        if (materialIndex < -1 || materialIndex >= this.Materials.Count) {
+            throw new ArgumentOutOfRangeException("materialIndex");
+        }
+        int idx = this.AddEmptyNode(name, localTransform, parentIndex);
+        this.Entries[idx].Mesh = mesh;
+        this.Entries[idx].MaterialIndex = materialIndex;
+        return idx;
+    }
+
+    public int AddMeshAt(string name, Mesh3D mesh, Vector3 position, float yawDeg = 0.0f,
+                         float uniformScale = 1.0f, int materialIndex = -1, int parentIndex = -1) {
+        if (!float.IsFinite(uniformScale) || uniformScale <= 0.0f) {
+            throw new ArgumentException("uniformScale must be positive and finite.");
+        }
+        Transform3D tr = new Transform3D(
+            position,
+            Quaternion.FromEulerDegrees(0.0f, yawDeg, 0.0f),
+            new Vector3(uniformScale, uniformScale, uniformScale));
+        return this.AddMesh(name, mesh, tr, materialIndex, parentIndex);
+    }
+
+    // Attaches N shared-mesh hardware/multi-core instances under one SceneEntry (zero duplicate vertex/index buffers).
+    public int AddInstancedMesh(string name, Mesh3D mesh, List<Transform3D> instanceTransforms,
+                                int materialIndex = -1, int parentIndex = -1) {
+        if (mesh == null) { throw new ArgumentNullException("mesh"); }
+        if (instanceTransforms == null || instanceTransforms.Count == 0) {
+            throw new ArgumentException("instanceTransforms must contain at least one Transform3D.");
+        }
+        if (materialIndex < -1 || materialIndex >= this.Materials.Count) {
+            throw new ArgumentOutOfRangeException("materialIndex");
+        }
+        int idx = this.AddEmptyNode(name, Transform3D.Identity, parentIndex);
+        this.Entries[idx].Mesh = mesh;
+        this.Entries[idx].MaterialIndex = materialIndex;
+        this.Entries[idx].InstanceTransforms = instanceTransforms;
+        return idx;
+    }
+
+    // Tags a node with Digital Twin MES/CAD equipment identity (inherited automatically by all child meshes during PickRay).
+    public void TagEquipment(int entryIndex, string semanticId, string category = "", string statusText = "") {
+        if (entryIndex < 0 || entryIndex >= this.Entries.Count) {
+            throw new ArgumentOutOfRangeException("entryIndex");
+        }
+        SceneEntry e = this.Entries[entryIndex];
+        e.SemanticId = semanticId != null ? semanticId : "";
+        e.Category = category != null ? category : "";
+        e.StatusText = statusText != null ? statusText : "";
+        if (e.SemanticId != "") {
+            if (this.semanticMap == null) {
+                this.semanticMap = new Dictionary<string, int>();
+            }
+            this.semanticMap[e.SemanticId] = entryIndex;
+        }
+    }
+
+    public int FindEquipmentNode(string semanticId) {
+        if (semanticId == null || semanticId == "") { return -1; }
+        int idx = -1;
+        if (this.semanticMap != null && this.semanticMap.TryGetValue(semanticId, out idx)) {
+            if (idx >= 0 && idx < this.Entries.Count && this.Entries[idx].SemanticId == semanticId) {
+                return idx;
+            }
+        }
+        for (int i = 0; i < this.Entries.Count; i = i + 1) {
+            if (this.Entries[i].SemanticId == semanticId) {
+                if (this.semanticMap == null) { this.semanticMap = new Dictionary<string, int>(); }
+                this.semanticMap[semanticId] = i;
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    // Adds a 1-DOF Revolute kinematic joint node (angle in degrees around local `axis`, clamped to [minDeg, maxDeg]).
+    public int AddRevoluteJoint(string name, string jointId, Transform3D baseLocalTransform,
+                                Vector3 axis, float minDeg, float maxDeg, float initialDeg = 0.0f,
+                                int parentIndex = -1) {
+        if (axis.LengthSquared() < 1.0e-8f) {
+            throw new ArgumentException("Revolute joint axis must be non-zero.");
+        }
+        int idx = this.AddEmptyNode(name, baseLocalTransform, parentIndex);
+        SceneEntry e = this.Entries[idx];
+        e.JointKind = 1;
+        e.JointId = jointId != null ? jointId : "";
+        e.BaseLocalTransform = baseLocalTransform;
+        e.JointAxis = Vector3.Normalize(axis);
+        e.JointMin = Math.Min(minDeg, maxDeg);
+        e.JointMax = Math.Max(minDeg, maxDeg);
+        SceneBuilder.UpdateEntryJointTransform(e, initialDeg);
+        if (e.JointId != "") {
+            if (this.jointMap == null) { this.jointMap = new Dictionary<string, int>(); }
+            this.jointMap[e.JointId] = idx;
+        }
+        return idx;
+    }
+
+    // Adds a 1-DOF Prismatic linear rail/actuator joint node (travel in meters along local `axis`, clamped to [minMeters, maxMeters]).
+    public int AddPrismaticJoint(string name, string jointId, Transform3D baseLocalTransform,
+                                 Vector3 axis, float minMeters, float maxMeters, float initialMeters = 0.0f,
+                                 int parentIndex = -1) {
+        if (axis.LengthSquared() < 1.0e-8f) {
+            throw new ArgumentException("Prismatic joint axis must be non-zero.");
+        }
+        int idx = this.AddEmptyNode(name, baseLocalTransform, parentIndex);
+        SceneEntry e = this.Entries[idx];
+        e.JointKind = 2;
+        e.JointId = jointId != null ? jointId : "";
+        e.BaseLocalTransform = baseLocalTransform;
+        e.JointAxis = Vector3.Normalize(axis);
+        e.JointMin = Math.Min(minMeters, maxMeters);
+        e.JointMax = Math.Max(minMeters, maxMeters);
+        SceneBuilder.UpdateEntryJointTransform(e, initialMeters);
+        if (e.JointId != "") {
+            if (this.jointMap == null) { this.jointMap = new Dictionary<string, int>(); }
+            this.jointMap[e.JointId] = idx;
+        }
+        return idx;
+    }
+
+    public int FindJointNode(string jointId) {
+        if (jointId == null || jointId == "") { return -1; }
+        int idx = -1;
+        if (this.jointMap != null && this.jointMap.TryGetValue(jointId, out idx)) {
+            if (idx >= 0 && idx < this.Entries.Count && this.Entries[idx].JointId == jointId) {
+                return idx;
+            }
+        }
+        for (int i = 0; i < this.Entries.Count; i = i + 1) {
+            if (this.Entries[i].JointKind != 0 && this.Entries[i].JointId == jointId) {
+                if (this.jointMap == null) { this.jointMap = new Dictionary<string, int>(); }
+                this.jointMap[jointId] = i;
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    // Updates a kinematic joint in O(1) with zero mesh reallocation.
+    public bool SetJointValue(string jointId, float value) {
+        if (!float.IsFinite(value)) { return false; }
+        int idx = this.FindJointNode(jointId);
+        if (idx < 0) { return false; }
+        SceneBuilder.UpdateEntryJointTransform(this.Entries[idx], value);
+        return true;
+    }
+
+    public float GetJointValue(string jointId) {
+        int idx = this.FindJointNode(jointId);
+        return idx >= 0 ? this.Entries[idx].JointValue : 0.0f;
+    }
+
+    private static void UpdateEntryJointTransform(SceneEntry e, float rawValue) {
+        float clamped = Math.Clamp(rawValue, e.JointMin, e.JointMax);
+        e.JointValue = clamped;
+        if (e.JointKind == 1) {
+            Quaternion dq = Quaternion.FromAxisAngle(e.JointAxis, clamped * ((float)Math.PI / 180.0f));
+            e.LocalTransform = Transform3D.Compose(
+                e.BaseLocalTransform,
+                new Transform3D(Vector3.Zero, dq, Vector3.One));
+        } else if (e.JointKind == 2) {
+            Vector3 dp = Vector3.Multiply(e.JointAxis, clamped);
+            e.LocalTransform = Transform3D.Compose(
+                e.BaseLocalTransform,
+                new Transform3D(dp, Quaternion.Identity, Vector3.One));
+        }
+    }
+
+    // Binds a 3-color industrial Andon stack-light triad (Red / Amber / Green material slots) to an equipment SemanticId.
+    public void RegisterAndonTower(string semanticId, int redMatIdx, int amberMatIdx, int greenMatIdx) {
+        if (semanticId == null || semanticId == "") { return; }
+        if (this.andonMap == null) {
+            this.andonMap = new Dictionary<string, AndonTriad>();
+        }
+        AndonTriad t = new AndonTriad();
+        t.SemanticId = semanticId;
+        t.RedMatIndex = redMatIdx;
+        t.AmberMatIndex = amberMatIdx;
+        t.GreenMatIndex = greenMatIdx;
+        this.andonMap[semanticId] = t;
+    }
+
+    // Drives an equipment's 3-color Andon stack light & live status text ("run"/"ok", "warn"/"idle", "alarm"/"fault", "off").
+    public bool SetAndonStatus(string semanticId, string status) {
+        if (semanticId == null || semanticId == "" || status == null) { return false; }
+        string s = status.Trim().ToLower();
+        bool foundAny = false;
+
+        AndonTriad triad = null;
+        if (this.andonMap != null && this.andonMap.TryGetValue(semanticId, out triad)) {
+            foundAny = true;
+            this.SetMatEmissive(triad.RedMatIndex, 0.0f, 0.0f, 0.0f);
+            this.SetMatEmissive(triad.AmberMatIndex, 0.0f, 0.0f, 0.0f);
+            this.SetMatEmissive(triad.GreenMatIndex, 0.0f, 0.0f, 0.0f);
+            if (s == "ok" || s == "run" || s == "running" || s == "green") {
+                this.SetMatEmissive(triad.GreenMatIndex, 0.10f, 2.95f, 0.34f);
+            } else if (s == "warn" || s == "warning" || s == "idle" || s == "amber" || s == "yellow") {
+                this.SetMatEmissive(triad.AmberMatIndex, 3.20f, 1.85f, 0.06f);
+            } else if (s == "alarm" || s == "error" || s == "fault" || s == "stop" || s == "red") {
+                this.SetMatEmissive(triad.RedMatIndex, 3.50f, 0.12f, 0.06f);
+            }
+        }
+
+        int eqNode = this.FindEquipmentNode(semanticId);
+        if (eqNode >= 0) {
+            foundAny = true;
+            if (s == "ok" || s == "run" || s == "running" || s == "green") {
+                this.Entries[eqNode].StatusText = "RUNNING";
+            } else if (s == "warn" || s == "warning" || s == "idle" || s == "amber" || s == "yellow") {
+                this.Entries[eqNode].StatusText = "WARNING / IDLE";
+            } else if (s == "alarm" || s == "error" || s == "fault" || s == "stop" || s == "red") {
+                this.Entries[eqNode].StatusText = "ALARM / FAULT";
+            } else if (s == "off") {
+                this.Entries[eqNode].StatusText = "OFFLINE";
+            }
+        }
+        return foundAny;
+    }
+
+    private void SetMatEmissive(int matIdx, float er, float eg, float eb) {
+        if (matIdx >= 0 && matIdx < this.Materials.Count) {
+            ScenePbrMaterial m = this.Materials[matIdx];
+            m.EmissiveR = er;
+            m.EmissiveG = eg;
+            m.EmissiveB = eb;
+        }
+    }
+
+    // Applies semicolon/comma-separated PLC/MES telemetry key-value updates in O(1) with zero mesh allocation:
+    //   e.g. "ROB_01.J1=35;ROB_01.J2=-28;ROB_01.Gripper=0.035;CNC_01.Door=0.65;CNC_01.andon=warn;CNC_01.status=Tool Change"
+    public int ApplyTelemetry(string telemetrySpec) {
+        if (telemetrySpec == null || telemetrySpec == "") { return 0; }
+        int applied = 0;
+        List<string> tokens = telemetrySpec.Split(";");
+        for (int i = 0; i < tokens.Count; i = i + 1) {
+            string tok = tokens[i].Trim();
+            if (tok == "") { continue; }
+            int eq = tok.IndexOf("=");
+            if (eq <= 0 || eq + 1 >= tok.Length) { continue; }
+            string key = tok.Substring(0, eq).Trim();
+            string val = tok.Substring(eq + 1).Trim();
+            if (key == "" || val == "") { continue; }
+
+            int dot = key.LastIndexOf(".");
+            if (dot > 0 && dot + 1 < key.Length) {
+                string prefix = key.Substring(0, dot);
+                string prop = key.Substring(dot + 1);
+                string propLow = prop.ToLower();
+                if (propLow == "andon") {
+                    if (this.SetAndonStatus(prefix, val)) { applied = applied + 1; }
+                    continue;
+                }
+                if (propLow == "status") {
+                    int eqIdx = this.FindEquipmentNode(prefix);
+                    if (eqIdx >= 0) {
+                        this.Entries[eqIdx].StatusText = val;
+                        applied = applied + 1;
+                    }
+                    continue;
+                }
+                if (propLow == "gripper") {
+                    float gVal = 0.0f;
+                    if (SceneBuilder.TryParseFloatInvariant(val, out gVal)) {
+                        bool okL = this.SetJointValue(prefix + ".GripperL", gVal);
+                        bool okR = this.SetJointValue(prefix + ".GripperR", gVal);
+                        if (okL || okR) { applied = applied + 1; continue; }
+                    }
+                }
+            }
+
+            float fVal = 0.0f;
+            if (SceneBuilder.TryParseFloatInvariant(val, out fVal)) {
+                if (this.SetJointValue(key, fVal)) {
+                    applied = applied + 1;
+                }
+            }
+        }
+        return applied;
+    }
+
+    private static bool TryParseFloatInvariant(string text, out float value) {
+        value = 0.0f;
+        if (text == null || text == "") { return false; }
+        double dv = 0.0;
+        if (!double.TryParse(text, out dv)) {
+            return false;
+        }
+        if (!double.IsFinite(dv)) { return false; }
+        value = (float)dv;
+        return true;
+    }
+
+    public int AddSkinnedCharacter(string name, SkinnedMesh3D skinnedMesh, Skeleton rig,
+                                   Transform3D localTransform, int materialIndex = -1, int parentIndex = -1) {
+        if (skinnedMesh == null) { throw new ArgumentNullException("skinnedMesh"); }
+        if (rig == null || rig.Count() == 0) { throw new ArgumentException("rig must contain at least one bone."); }
+        if (materialIndex < -1 || materialIndex >= this.Materials.Count) {
+            throw new ArgumentOutOfRangeException("materialIndex");
+        }
+        int idx = this.AddEmptyNode(name, localTransform, parentIndex);
+        this.Entries[idx].SkinnedMesh = skinnedMesh;
+        this.Entries[idx].Rig = rig;
+        this.Entries[idx].MaterialIndex = materialIndex;
+        return idx;
+    }
+
+    // Places a full multi-material PBR HumanoidModel into the scene with physically differentiated human tissue
+    // and tailored fabric response (Dermal Pore SSS + Sebum Clearcoat, Dual-Layer Recessed Iris + Protruding Refractive Cornea,
+    // Dental Enamel, Solid + Alpha-Feathered Keratin Hair Cards, 2/2 Woven Twill Cloth Sheen, and Pebble Calfskin Leather).
+    public int AddHumanoid(HumanoidModel character, Vector3 position, float yawDeg = 0.0f,
+                           float scale = 1.0f, bool includeRiggedSkin = false) {
+        if (character == null) { throw new ArgumentNullException("character"); }
+        if (!float.IsFinite(scale) || scale <= 0.0f) {
+            throw new ArgumentException("scale must be positive and finite.");
+        }
+
+        Transform3D rootTr = new Transform3D(
+            position,
+            Quaternion.FromEulerDegrees(0.0f, yawDeg, 0.0f),
+            new Vector3(scale, scale, scale));
+        int rootIdx = this.AddEmptyNode(character.Name, rootTr, -1);
+
+        for (int i = 0; i < character.Parts.Count; i = i + 1) {
+            Mesh3D partMesh = character.Parts[i];
+            string partName = i < character.PartNames.Count ? character.PartNames[i] : ("Part_" + i.ToString());
+            int rgb = i < character.PartColors.Count ? character.PartColors[i] : 0xCCCCCC;
+            float rough = i < character.PartRoughness.Count ? character.PartRoughness[i] : 0.65f;
+            float metal = i < character.PartMetallic.Count ? character.PartMetallic[i] : 0.0f;
+            int matRgb = partMesh.Colored() ? 0xFFFFFF : rgb;
+
+            PbrTextureSet explicitTex = (character.PartTextures != null && i < character.PartTextures.Count)
+                ? character.PartTextures[i]
+                : null;
+            bool explicitAlpha = (character.PartAlphaBlend != null && i < character.PartAlphaBlend.Count)
+                && character.PartAlphaBlend[i];
+            bool explicitDouble = (character.PartDoubleSided != null && i < character.PartDoubleSided.Count)
+                && character.PartDoubleSided[i];
+
+            ScenePbrMaterial mat = this.CreateCharacterPartMaterial(
+                character.Name + "_" + partName + "_Mat", partName, matRgb, rgb, rough, metal,
+                partMesh.Colored(), explicitTex, explicitAlpha, explicitDouble);
+            int matIdx = this.AddMaterial(mat);
+            this.AddMesh(character.Name + "_" + partName, partMesh, Transform3D.Identity, matIdx, rootIdx);
+        }
+
+        if (includeRiggedSkin && character.SkinnedBody != null && character.Rig != null) {
+            ScenePbrMaterial rigSkinMat = ScenePbrMaterial.FromSubsurfaceSkin(
+                character.Name + "_SkinnedMat", 0xC69780, 0.50f, 0.84f, this.GetSkinMicro());
+            rigSkinMat.BaseColorR = ScenePbrMaterial.SrgbChannelToLinear(0xC6);
+            rigSkinMat.BaseColorG = ScenePbrMaterial.SrgbChannelToLinear(0x97);
+            rigSkinMat.BaseColorB = ScenePbrMaterial.SrgbChannelToLinear(0x80);
+            rigSkinMat.Clearcoat = 0.0f;
+            rigSkinMat.NormalScale = 0.42f;
+            rigSkinMat.ScaleOrmWithFactors = true;
+            int skinMat = this.AddMaterial(rigSkinMat);
+            this.AddSkinnedCharacter(character.Name + "_Rigged", character.SkinnedBody, character.Rig,
+                                     Transform3D.Identity, skinMat, rootIdx);
+        }
+        return rootIdx;
+    }
+
+    private PbrTextureSet GetSkinMicro() {
+        if (this.sharedSkinMicro == null) {
+            this.sharedSkinMicro = PbrTextureBaker.BakePoreSkin(512, 512, 0xFFFFFF);
+        }
+        return this.sharedSkinMicro;
+    }
+
+    private PbrTextureSet GetHairMicro() {
+        if (this.sharedHairMicro == null) {
+            this.sharedHairMicro = PbrTextureBaker.BakeKeratinHair(512, 512, -1, false);
+        }
+        return this.sharedHairMicro;
+    }
+
+    private PbrTextureSet GetHairCardTex() {
+        if (this.sharedHairCardTex == null) {
+            this.sharedHairCardTex = PbrTextureBaker.BakeFeatheredHairCard(512, 512, 0xFFFFFF);
+        }
+        return this.sharedHairCardTex;
+    }
+
+    private PbrTextureSet GetTwillMicro() {
+        if (this.sharedTwillMicro == null) {
+            this.sharedTwillMicro = PbrTextureBaker.BakeTwillFabric(512, 512, -1);
+        }
+        return this.sharedTwillMicro;
+    }
+
+    private PbrTextureSet GetSilkMicro() {
+        if (this.sharedSilkMicro == null) {
+            this.sharedSilkMicro = PbrTextureBaker.BakeSilkDamaskFabric(512, 512, -1);
+        }
+        return this.sharedSilkMicro;
+    }
+
+    private PbrTextureSet GetLeatherMicro() {
+        if (this.sharedLeatherMicro == null) {
+            this.sharedLeatherMicro = PbrTextureBaker.BakeCalfskinLeather(512, 512, -1, false);
+        }
+        return this.sharedLeatherMicro;
+    }
+
+    private PbrTextureSet GetProceduralEye(int irisRgb) {
+        if (this.sharedEyeCache == null) {
+            this.sharedEyeCache = new Dictionary<int, PbrTextureSet>();
+        }
+        PbrTextureSet eyeTex = null;
+        if (!this.sharedEyeCache.TryGetValue(irisRgb, out eyeTex)) {
+            eyeTex = PbrTextureBaker.BakeRealisticEye(512, irisRgb);
+            this.sharedEyeCache[irisRgb] = eyeTex;
+        }
+        return eyeTex;
+    }
+
+    private ScenePbrMaterial CreateCharacterPartMaterial(string matName, string partName,
+                                                         int matRgb, int rawPartRgb, float rough, float metal,
+                                                         bool meshColored, PbrTextureSet explicitTex,
+                                                         bool explicitAlpha, bool explicitDouble) {
+        string p = partName != null ? partName : "";
+
+        if (p == "LeftCornea" || p == "RightCornea") {
+            ScenePbrMaterial corneaMat = ScenePbrMaterial.FromSrgb(matName, 0xF8FCFF, 0.024f, 0.0f, false);
+            corneaMat.AlphaBlend = true;
+            corneaMat.BaseColorA = 0.018f;
+            corneaMat.Clearcoat = 1.0f;
+            corneaMat.ClearcoatRoughness = 0.026f;
+            return corneaMat;
+        }
+
+        if (p == "LeftEye" || p == "RightEye") {
+            ScenePbrMaterial eyeMat = ScenePbrMaterial.FromSrgb(matName, 0xFFFFFF, 0.046f, 0.0f, false);
+            eyeMat.Clearcoat = 0.44f;
+            eyeMat.ClearcoatRoughness = 0.028f;
+            eyeMat.Subsurface = 0.22f;
+            eyeMat.NormalScale = 0.22f;
+            if (explicitTex != null) {
+                eyeMat.Textures = explicitTex;
+                eyeMat.ScaleOrmWithFactors = !explicitTex.HasOrm();
+            } else if (rawPartRgb != 0xEAE2D8) {
+                eyeMat.Textures = this.GetProceduralEye(rawPartRgb);
+            }
+            return eyeMat;
+        }
+
+        if (p == "Teeth") {
+            ScenePbrMaterial teethMat = ScenePbrMaterial.FromSrgb(matName, matRgb, 0.16f, 0.0f, false);
+            teethMat.Subsurface = 0.42f;
+            teethMat.Clearcoat = 0.62f;
+            teethMat.ClearcoatRoughness = 0.09f;
+            return teethMat;
+        }
+
+        if (p == "Lips") {
+            ScenePbrMaterial lipMat = ScenePbrMaterial.FromSrgb(matName, matRgb, Math.Clamp(rough, 0.30f, 0.48f), 0.0f, false);
+            lipMat.Subsurface = 0.72f;
+            lipMat.Clearcoat = 0.0f;
+            lipMat.Sheen = 0.14f;
+            if (explicitTex != null) {
+                if (meshColored) {
+                    lipMat.BaseColorR = 1.08f;
+                    lipMat.BaseColorG = 1.08f;
+                    lipMat.BaseColorB = 1.08f;
+                }
+                lipMat.NormalScale = 0.38f;
+                lipMat.ScaleOrmWithFactors = !explicitTex.HasOrm();
+                lipMat.Textures = explicitTex;
+            } else {
+                lipMat.NormalScale = 0.34f;
+                lipMat.ScaleOrmWithFactors = true;
+                lipMat.Textures = this.GetSkinMicro();
+            }
+            return lipMat;
+        }
+
+        if (p == "HeadSkin" || p == "NeckSkin" || p == "Ears" || p.StartsWith("Eyelids") || p == "TorsoSkin"
+            || p.StartsWith("LimbSkin") || p.StartsWith("LegSkin") || p.StartsWith("Hands")) {
+            ScenePbrMaterial skinMat = ScenePbrMaterial.FromSrgb(matName, matRgb, Math.Clamp(rough, 0.44f, 0.58f), 0.0f, false);
+            skinMat.Subsurface = 0.84f;
+            skinMat.Clearcoat = 0.0f;
+            if (explicitTex != null) {
+                if (meshColored) {
+                    skinMat.BaseColorR = 1.08f;
+                    skinMat.BaseColorG = 1.08f;
+                    skinMat.BaseColorB = 1.08f;
+                }
+                skinMat.NormalScale = (p == "HeadSkin" || p.StartsWith("Eyelids")) ? 0.58f : 0.42f;
+                skinMat.ScaleOrmWithFactors = !explicitTex.HasOrm();
+                skinMat.Textures = explicitTex;
+            } else {
+                skinMat.NormalScale = (p == "HeadSkin" || p.StartsWith("Eyelids")) ? 0.64f : 0.42f;
+                skinMat.ScaleOrmWithFactors = true;
+                skinMat.Textures = this.GetSkinMicro();
+            }
+            return skinMat;
+        }
+
+        if (p.StartsWith("BrowLashCard_3DFiber")) {
+            ScenePbrMaterial fiberMat = ScenePbrMaterial.FromSrgb(matName, matRgb, 0.44f, 0.0f, true);
+            fiberMat.AlphaBlend = false;
+            fiberMat.Sheen = 0.54f;
+            fiberMat.Clearcoat = 0.0f;
+            return fiberMat;
+        }
+
+        if (p.StartsWith("HairCard") || p.StartsWith("BrowLashCard")) {
+            bool isBrowLash = p.StartsWith("BrowLashCard");
+            ScenePbrMaterial cardMat = ScenePbrMaterial.FromSrgb(matName, matRgb, isBrowLash ? 0.50f : 0.42f, 0.0f, true);
+            cardMat.Sheen = isBrowLash ? 0.52f : 0.64f;
+            cardMat.Clearcoat = 0.0f;
+            if (explicitTex != null) {
+                cardMat.AlphaBlend = explicitAlpha;
+                cardMat.BaseColorA = 1.0f;
+                cardMat.NormalScale = 0.48f;
+                cardMat.ScaleOrmWithFactors = !explicitTex.HasOrm();
+                cardMat.Textures = explicitTex;
+            } else {
+                cardMat.AlphaBlend = true;
+                cardMat.BaseColorA = isBrowLash ? 0.82f : 0.92f;
+                cardMat.NormalScale = 0.52f;
+                cardMat.ScaleOrmWithFactors = true;
+                cardMat.Textures = this.GetHairCardTex();
+            }
+            return cardMat;
+        }
+
+        if (p.StartsWith("Hair") || p.StartsWith("EyesAndBrows")) {
+            bool isOralOrSocket = p.StartsWith("EyesAndBrows");
+            bool isScalpCap = (p == "HairStrand_Scalp");
+            ScenePbrMaterial hairMat = ScenePbrMaterial.FromSrgb(matName, matRgb, isOralOrSocket ? 0.56f : (isScalpCap ? 0.56f : 0.43f), 0.0f, explicitDouble);
+            hairMat.Sheen = isOralOrSocket ? 0.20f : (isScalpCap ? 0.36f : 0.64f);
+            hairMat.Clearcoat = 0.0f;
+            if (explicitTex != null) {
+                hairMat.AlphaBlend = explicitAlpha;
+                hairMat.NormalScale = 0.52f;
+                hairMat.ScaleOrmWithFactors = !explicitTex.HasOrm();
+                hairMat.Textures = explicitTex;
+            } else if (!isOralOrSocket && !isScalpCap) {
+                hairMat.NormalScale = 0.56f;
+                hairMat.ScaleOrmWithFactors = true;
+                hairMat.Textures = this.GetHairMicro();
+            }
+            return hairMat;
+        }
+
+        // Safety Hard-Hat Helmet (high-density ABS industrial shell with subtle clearcoat gloss)
+        if (p.StartsWith("SafetyHelmet")) {
+            ScenePbrMaterial helmMat = ScenePbrMaterial.FromSrgb(matName, matRgb, 0.24f, 0.02f, false);
+            helmMat.Clearcoat = 0.58f;
+            helmMat.ClearcoatRoughness = 0.14f;
+            return helmMat;
+        }
+
+        if (p.StartsWith("Eyeglasses") || p == "BeltBuckle" || p.StartsWith("Ears_Jewelry")) {
+            ScenePbrMaterial metalMat = ScenePbrMaterial.FromSrgb(matName, matRgb, 0.20f, 0.88f, false);
+            metalMat.Clearcoat = 0.28f;
+            metalMat.ClearcoatRoughness = 0.10f;
+            return metalMat;
+        }
+
+        if (p.StartsWith("Footwear") || p == "Belt" || p.StartsWith("HandheldAccessory")) {
+            ScenePbrMaterial leatherMat = ScenePbrMaterial.FromSrgb(matName, matRgb, Math.Clamp(rough, 0.34f, 0.62f), 0.02f, explicitDouble);
+            leatherMat.Clearcoat = rough < 0.46f ? 0.16f : 0.04f;
+            leatherMat.ClearcoatRoughness = 0.30f;
+            if (explicitTex != null) {
+                leatherMat.AlphaBlend = explicitAlpha;
+                leatherMat.NormalScale = 0.52f;
+                leatherMat.ScaleOrmWithFactors = !explicitTex.HasOrm();
+                leatherMat.Textures = explicitTex;
+            } else {
+                leatherMat.NormalScale = 0.48f;
+                leatherMat.ScaleOrmWithFactors = true;
+                leatherMat.Textures = this.GetLeatherMicro();
+            }
+            return leatherMat;
+        }
+
+        if (p == "Necktie" || p.StartsWith("DressTrim") || p == "MandarinCollar"
+            || ((p.StartsWith("UpperGarment") || p == "SkirtPleats" || p.StartsWith("Sleeves")) && rough <= 0.48f)) {
+            bool isTrimOrTie = (p == "Necktie" || p.StartsWith("DressTrim"));
+            ScenePbrMaterial silkMat = ScenePbrMaterial.FromSrgb(
+                matName, matRgb, isTrimOrTie ? 0.50f : 0.66f, isTrimOrTie ? Math.Clamp(metal, 0.0f, 0.18f) : 0.0f,
+                explicitDouble || p == "MandarinCollar");
+            silkMat.Sheen = 0.42f;
+            silkMat.Clearcoat = 0.0f;
+            if (explicitTex != null) {
+                silkMat.AlphaBlend = explicitAlpha;
+                silkMat.NormalScale = 0.38f;
+                silkMat.ScaleOrmWithFactors = !explicitTex.HasOrm();
+                silkMat.Textures = explicitTex;
+            } else {
+                silkMat.NormalScale = isTrimOrTie ? 0.30f : 0.28f;
+                silkMat.ScaleOrmWithFactors = true;
+                silkMat.Textures = this.GetSilkMicro();
+            }
+            return silkMat;
+        }
+
+        ScenePbrMaterial clothMat = ScenePbrMaterial.FromSrgb(
+            matName, matRgb, Math.Clamp(rough, 0.62f, 0.86f), 0.0f,
+            explicitDouble || p == "ShirtCollar" || p.EndsWith("Lapel"));
+        clothMat.Sheen = 0.44f;
+        clothMat.Clearcoat = 0.0f;
+        if (explicitTex != null) {
+            clothMat.AlphaBlend = explicitAlpha;
+            clothMat.NormalScale = 0.48f;
+            clothMat.ScaleOrmWithFactors = !explicitTex.HasOrm();
+            clothMat.Textures = explicitTex;
+        } else {
+            clothMat.NormalScale = 0.34f;
+            clothMat.ScaleOrmWithFactors = true;
+            clothMat.Textures = this.GetTwillMicro();
+        }
+        return clothMat;
+    }
+
+    public Transform3D ComputeWorldTransform(int entryIndex) {
+        if (entryIndex < 0 || entryIndex >= this.Entries.Count) {
+            throw new ArgumentOutOfRangeException("entryIndex");
+        }
+        SceneEntry cur = this.Entries[entryIndex];
+        if (cur.ParentIndex < 0) { return cur.LocalTransform; }
+        Transform3D parentWorld = this.ComputeWorldTransform(cur.ParentIndex);
+        return Transform3D.Compose(parentWorld, cur.LocalTransform);
+    }
+
+    // Computes all world transforms in O(N) single-pass memoized order.
+    public List<Transform3D> ComputeAllWorldTransforms() {
+        int n = this.Entries.Count;
+        List<Transform3D> worlds = new List<Transform3D>(n);
+        for (int i = 0; i < n; i = i + 1) {
+            worlds.Add(Transform3D.Identity);
+        }
+        bool[] done = new bool[n];
+        for (int i = 0; i < n; i = i + 1) {
+            if (!done[i]) {
+                this.ResolveWorldMemo(i, worlds, done);
+            }
+        }
+        return worlds;
+    }
+
+    private Transform3D ResolveWorldMemo(int idx, List<Transform3D> worlds, bool[] done) {
+        if (done[idx]) { return worlds[idx]; }
+        SceneEntry cur = this.Entries[idx];
+        Transform3D w;
+        if (cur.ParentIndex < 0) {
+            w = cur.LocalTransform;
+        } else {
+            Transform3D pw = this.ResolveWorldMemo(cur.ParentIndex, worlds, done);
+            w = Transform3D.Compose(pw, cur.LocalTransform);
+        }
+        worlds[idx] = w;
+        done[idx] = true;
+        return w;
+    }
+
+    // Total active rendered instance count across the scene (counting non-instanced meshes as 1 and instanced meshes as InstanceTransforms.Count).
+    public int TotalMeshInstanceCount() {
+        int total = 0;
+        for (int i = 0; i < this.Entries.Count; i = i + 1) {
+            SceneEntry e = this.Entries[i];
+            if (e.Mesh == null || e.Mesh.IndexCount() < 3) { continue; }
+            if (e.InstanceTransforms != null && e.InstanceTransforms.Count > 0) {
+                total = total + e.InstanceTransforms.Count;
+            } else {
+                total = total + 1;
+            }
+        }
+        return total;
+    }
+
+    // Exact 3D ray-picking across hierarchical & 10,000+ instanced scene meshes using cached local-space AABB slab pruning
+    // + Möller–Trumbore ray-triangle intersection, automatically resolving owning equipment SemanticId/Category/StatusText.
+    public bool PickRay(Vector3 rayOrigin, Vector3 rayDirection, out SceneRayHit hit) {
+        SceneRayHit res = new SceneRayHit();
+        if (rayDirection.LengthSquared() < 1.0e-12f || this.Entries.Count == 0) {
+            hit = res;
+            return false;
+        }
+        Vector3 dir = Vector3.Normalize(rayDirection);
+        List<Transform3D> worlds = this.ComputeAllWorldTransforms();
+        float bestDist = float.MaxValue;
+
+        for (int i = 0; i < this.Entries.Count; i = i + 1) {
+            SceneEntry e = this.Entries[i];
+            if (e.Mesh == null || e.Mesh.IndexCount() < 3 || e.Mesh.VertexCount() < 3) { continue; }
+
+            CachedMeshBounds bounds = this.GetOrComputeMeshBounds(e.Mesh);
+            Vector3 minB = bounds.Min;
+            Vector3 maxB = bounds.Max;
+            Transform3D baseWorld = worlds[i];
+            bool hasInst = e.InstanceTransforms != null && e.InstanceTransforms.Count > 0;
+            int startK = hasInst ? 0 : -1;
+            int endK = hasInst ? e.InstanceTransforms.Count : 0;
+
+            float[] v = null;
+            ushort[] ix = null;
+            int step = e.Mesh.StrideFloats();
+
+            for (int k = startK; k < endK; k = k + 1) {
+                Transform3D worldTr = k >= 0 ? Transform3D.Compose(baseWorld, e.InstanceTransforms[k]) : baseWorld;
+                float sx = worldTr.Scale.X;
+                float sy = worldTr.Scale.Y;
+                float sz = worldTr.Scale.Z;
+                if (Math.Abs(sx) < 1.0e-7f || Math.Abs(sy) < 1.0e-7f || Math.Abs(sz) < 1.0e-7f) {
+                    continue;
+                }
+
+                Vector3 invS = new Vector3(1.0f / sx, 1.0f / sy, 1.0f / sz);
+                Quaternion invRot = Quaternion.Inverse(worldTr.Rotation);
+                Vector3 locOrig = Vector3.Multiply(invS, Quaternion.Rotate(Vector3.Subtract(rayOrigin, worldTr.Position), invRot));
+                Vector3 locDir = Vector3.Multiply(invS, Quaternion.Rotate(dir, invRot));
+
+                float tMin = 0.0f;
+                float tMax = bestDist;
+                if (Math.Abs(locDir.X) < 1.0e-8f) {
+                    if (locOrig.X < minB.X - 1.0e-4f || locOrig.X > maxB.X + 1.0e-4f) { continue; }
+                } else {
+                    float invDx = 1.0f / locDir.X;
+                    float tx0 = (minB.X - locOrig.X) * invDx;
+                    float tx1 = (maxB.X - locOrig.X) * invDx;
+                    if (tx0 > tx1) { float tmp = tx0; tx0 = tx1; tx1 = tmp; }
+                    if (tx0 > tMin) { tMin = tx0; }
+                    if (tx1 < tMax) { tMax = tx1; }
+                    if (tMin > tMax) { continue; }
+                }
+                if (Math.Abs(locDir.Y) < 1.0e-8f) {
+                    if (locOrig.Y < minB.Y - 1.0e-4f || locOrig.Y > maxB.Y + 1.0e-4f) { continue; }
+                } else {
+                    float invDy = 1.0f / locDir.Y;
+                    float ty0 = (minB.Y - locOrig.Y) * invDy;
+                    float ty1 = (maxB.Y - locOrig.Y) * invDy;
+                    if (ty0 > ty1) { float tmp = ty0; ty0 = ty1; ty1 = tmp; }
+                    if (ty0 > tMin) { tMin = ty0; }
+                    if (ty1 < tMax) { tMax = ty1; }
+                    if (tMin > tMax) { continue; }
+                }
+                if (Math.Abs(locDir.Z) < 1.0e-8f) {
+                    if (locOrig.Z < minB.Z - 1.0e-4f || locOrig.Z > maxB.Z + 1.0e-4f) { continue; }
+                } else {
+                    float invDz = 1.0f / locDir.Z;
+                    float tz0 = (minB.Z - locOrig.Z) * invDz;
+                    float tz1 = (maxB.Z - locOrig.Z) * invDz;
+                    if (tz0 > tz1) { float tmp = tz0; tz0 = tz1; tz1 = tmp; }
+                    if (tz0 > tMin) { tMin = tz0; }
+                    if (tz1 < tMax) { tMax = tz1; }
+                    if (tMin > tMax) { continue; }
+                }
+                if (tMax < 0.0f) { continue; }
+
+                if (v == null) {
+                    v = e.Mesh.VertexArray();
+                    ix = e.Mesh.IndexArray();
+                }
+
+                bool oddFlip = (sx * sy * sz) < 0.0f;
+                int bestTri = -1;
+                Vector3 bestLocNrm = Vector3.UnitY;
+                int triCount = ix.Length / 3;
+                for (int t = 0; t < triCount; t = t + 1) {
+                    int b3 = t * 3;
+                    int i0 = (int)ix[b3];
+                    int i1 = oddFlip ? (int)ix[b3 + 2] : (int)ix[b3 + 1];
+                    int i2 = oddFlip ? (int)ix[b3 + 1] : (int)ix[b3 + 2];
+                    int o0 = i0 * step;
+                    int o1 = i1 * step;
+                    int o2 = i2 * step;
+
+                    Vector3 p0 = new Vector3(v[o0], v[o0 + 1], v[o0 + 2]);
+                    Vector3 e1 = new Vector3(v[o1] - p0.X, v[o1 + 1] - p0.Y, v[o1 + 2] - p0.Z);
+                    Vector3 e2 = new Vector3(v[o2] - p0.X, v[o2 + 1] - p0.Y, v[o2 + 2] - p0.Z);
+
+                    Vector3 pvec = Vector3.Cross(locDir, e2);
+                    float det = Vector3.Dot(e1, pvec);
+                    if (Math.Abs(det) < 1.0e-9f) { continue; }
+                    float invDet = 1.0f / det;
+
+                    Vector3 tvec = Vector3.Subtract(locOrig, p0);
+                    float u = Vector3.Dot(tvec, pvec) * invDet;
+                    if (u < -1.0e-5f || u > 1.00001f) { continue; }
+
+                    Vector3 qvec = Vector3.Cross(tvec, e1);
+                    float w = Vector3.Dot(locDir, qvec) * invDet;
+                    if (w < -1.0e-5f || u + w > 1.00001f) { continue; }
+
+                    float tHit = Vector3.Dot(e2, qvec) * invDet;
+                    if (tHit > 1.0e-5f && tHit < bestDist) {
+                        bestDist = tHit;
+                        bestTri = t;
+                        bestLocNrm = Vector3.Cross(e1, e2);
+                    }
+                }
+
+                if (bestTri >= 0) {
+                    res.Hit = true;
+                    res.Distance = bestDist;
+                    res.Point = Vector3.Add(rayOrigin, Vector3.Multiply(dir, bestDist));
+                    Vector3 scaledN = new Vector3(bestLocNrm.X * invS.X, bestLocNrm.Y * invS.Y, bestLocNrm.Z * invS.Z);
+                    if (oddFlip) { scaledN = Vector3.Negate(scaledN); }
+                    Vector3 wn = Quaternion.Rotate(scaledN, worldTr.Rotation);
+                    res.Normal = wn.LengthSquared() > 1.0e-12f ? Vector3.Normalize(wn) : Vector3.UnitY;
+                    res.EntryIndex = i;
+                    res.InstanceIndex = k;
+                    res.TriangleIndex = bestTri;
+                }
+            }
+        }
+
+        if (res.Hit && res.EntryIndex >= 0) {
+            SceneEntry hitEntry = this.Entries[res.EntryIndex];
+            res.NodeName = hitEntry.Name;
+            int cur = res.EntryIndex;
+            while (cur >= 0 && cur < this.Entries.Count) {
+                SceneEntry anc = this.Entries[cur];
+                if (res.SemanticId == "" && anc.SemanticId != "") { res.SemanticId = anc.SemanticId; }
+                if (res.Category == "" && anc.Category != "")     { res.Category = anc.Category; }
+                if (res.StatusText == "" && anc.StatusText != "") { res.StatusText = anc.StatusText; }
+                if (res.SemanticId != "" && res.Category != "" && res.StatusText != "") { break; }
+                cur = anc.ParentIndex;
+            }
+        }
+        hit = res;
+        return res.Hit;
+    }
+
+    private CachedMeshBounds GetOrComputeMeshBounds(Mesh3D mesh) {
+        if (this.meshBoundsCache == null) {
+            this.meshBoundsCache = new List<CachedMeshBounds>(32);
+        }
+        for (int i = 0; i < this.meshBoundsCache.Count; i = i + 1) {
+            if ((object)this.meshBoundsCache[i].Mesh == (object)mesh) {
+                return this.meshBoundsCache[i];
+            }
+        }
+        float[] v = mesh.VertexArray();
+        int step = mesh.StrideFloats();
+        Vector3 minP = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 maxP = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+        for (int k = 0; k < v.Length; k = k + step) {
+            Vector3 p = new Vector3(v[k], v[k + 1], v[k + 2]);
+            minP = Vector3.Min(minP, p);
+            maxP = Vector3.Max(maxP, p);
+        }
+        CachedMeshBounds b = new CachedMeshBounds();
+        b.Mesh = mesh;
+        b.Min = minP;
+        b.Max = maxP;
+        this.meshBoundsCache.Add(b);
+        return b;
+    }
+
+    private static void TestMeshInstanceRay(Mesh3D mesh, CachedMeshBounds bounds,
+                                            ref Transform3D worldTr, Vector3 worldOrigin, Vector3 worldDirUnit,
+                                            int entryIndex, int instanceIndex, SceneRayHit hit) {
+        if (Math.Abs(worldTr.Scale.X) < 1.0e-7f
+            || Math.Abs(worldTr.Scale.Y) < 1.0e-7f
+            || Math.Abs(worldTr.Scale.Z) < 1.0e-7f) {
+            return;
+        }
+        Vector3 invS = new Vector3(1.0f / worldTr.Scale.X, 1.0f / worldTr.Scale.Y, 1.0f / worldTr.Scale.Z);
+        Quaternion invRot = Quaternion.Inverse(worldTr.Rotation);
+        Vector3 locOrig = Vector3.Multiply(invS, Quaternion.Rotate(Vector3.Subtract(worldOrigin, worldTr.Position), invRot));
+        Vector3 locDir = Vector3.Multiply(invS, Quaternion.Rotate(worldDirUnit, invRot));
+
+        float bestDist = hit.Distance;
+        if (!SceneBuilder.RayIntersectsAabb(locOrig, locDir, bounds, bestDist)) {
+            return;
+        }
+
+        float[] v = mesh.VertexArray();
+        ushort[] ix = mesh.IndexArray();
+        int step = mesh.StrideFloats();
+        bool oddFlip = (worldTr.Scale.X * worldTr.Scale.Y * worldTr.Scale.Z) < 0.0f;
+
+        int bestTri = -1;
+        Vector3 bestLocNrm = Vector3.UnitY;
+        int triCount = ix.Length / 3;
+        for (int t = 0; t < triCount; t = t + 1) {
+            int b3 = t * 3;
+            int i0 = (int)ix[b3];
+            int i1 = oddFlip ? (int)ix[b3 + 2] : (int)ix[b3 + 1];
+            int i2 = oddFlip ? (int)ix[b3 + 1] : (int)ix[b3 + 2];
+            int o0 = i0 * step;
+            int o1 = i1 * step;
+            int o2 = i2 * step;
+
+            Vector3 p0 = new Vector3(v[o0], v[o0 + 1], v[o0 + 2]);
+            Vector3 e1 = new Vector3(v[o1] - p0.X, v[o1 + 1] - p0.Y, v[o1 + 2] - p0.Z);
+            Vector3 e2 = new Vector3(v[o2] - p0.X, v[o2 + 1] - p0.Y, v[o2 + 2] - p0.Z);
+
+            Vector3 pvec = Vector3.Cross(locDir, e2);
+            float det = Vector3.Dot(e1, pvec);
+            if (Math.Abs(det) < 1.0e-9f) { continue; }
+            float invDet = 1.0f / det;
+
+            Vector3 tvec = Vector3.Subtract(locOrig, p0);
+            float u = Vector3.Dot(tvec, pvec) * invDet;
+            if (u < -1.0e-5f || u > 1.00001f) { continue; }
+
+            Vector3 qvec = Vector3.Cross(tvec, e1);
+            float w = Vector3.Dot(locDir, qvec) * invDet;
+            if (w < -1.0e-5f || u + w > 1.00001f) { continue; }
+
+            float tHit = Vector3.Dot(e2, qvec) * invDet;
+            if (tHit > 1.0e-5f && tHit < bestDist) {
+                bestDist = tHit;
+                bestTri = t;
+                bestLocNrm = Vector3.Cross(e1, e2);
+            }
+        }
+
+        if (bestTri >= 0) {
+            hit.Hit = true;
+            hit.Distance = bestDist;
+            hit.Point = Vector3.Add(worldOrigin, Vector3.Multiply(worldDirUnit, bestDist));
+            Vector3 scaledN = new Vector3(bestLocNrm.X * invS.X, bestLocNrm.Y * invS.Y, bestLocNrm.Z * invS.Z);
+            if (oddFlip) { scaledN = Vector3.Negate(scaledN); }
+            Vector3 wn = Quaternion.Rotate(scaledN, worldTr.Rotation);
+            hit.Normal = wn.LengthSquared() > 1.0e-12f ? Vector3.Normalize(wn) : Vector3.UnitY;
+            hit.EntryIndex = entryIndex;
+            hit.InstanceIndex = instanceIndex;
+            hit.TriangleIndex = bestTri;
+        }
+    }
+
+    private static bool RayIntersectsAabb(Vector3 orig, Vector3 dir, CachedMeshBounds bounds, float maxT) {
+        Vector3 minB = bounds.Min;
+        Vector3 maxB = bounds.Max;
+        float tMin = 0.0f;
+        float tMax = maxT;
+
+        if (Math.Abs(dir.X) < 1.0e-8f) {
+            if (orig.X < minB.X - 1.0e-4f || orig.X > maxB.X + 1.0e-4f) { return false; }
+        } else {
+            float invD = 1.0f / dir.X;
+            float t0 = (minB.X - orig.X) * invD;
+            float t1 = (maxB.X - orig.X) * invD;
+            if (t0 > t1) { float tmp = t0; t0 = t1; t1 = tmp; }
+            if (t0 > tMin) { tMin = t0; }
+            if (t1 < tMax) { tMax = t1; }
+            if (tMin > tMax) { return false; }
+        }
+
+        if (Math.Abs(dir.Y) < 1.0e-8f) {
+            if (orig.Y < minB.Y - 1.0e-4f || orig.Y > maxB.Y + 1.0e-4f) { return false; }
+        } else {
+            float invD = 1.0f / dir.Y;
+            float t0 = (minB.Y - orig.Y) * invD;
+            float t1 = (maxB.Y - orig.Y) * invD;
+            if (t0 > t1) { float tmp = t0; t0 = t1; t1 = tmp; }
+            if (t0 > tMin) { tMin = t0; }
+            if (t1 < tMax) { tMax = t1; }
+            if (tMin > tMax) { return false; }
+        }
+
+        if (Math.Abs(dir.Z) < 1.0e-8f) {
+            if (orig.Z < minB.Z - 1.0e-4f || orig.Z > maxB.Z + 1.0e-4f) { return false; }
+        } else {
+            float invD = 1.0f / dir.Z;
+            float t0 = (minB.Z - orig.Z) * invD;
+            float t1 = (maxB.Z - orig.Z) * invD;
+            if (t0 > tMin) { tMin = t0; }
+            if (t1 < tMax) { tMax = t1; }
+            if (tMin > tMax) { return false; }
+        }
+
+        return tMax >= 0.0f;
+    }
+
+    // Bakes all static & instanced scene meshes into world space with linear vertex colors for instant preview & inspection.
+    public List<Mesh3D> BakeWorldMeshes() {
+        List<Mesh3D> result = new List<Mesh3D>();
+        List<Transform3D> worlds = this.ComputeAllWorldTransforms();
+        for (int i = 0; i < this.Entries.Count; i = i + 1) {
+            SceneEntry e = this.Entries[i];
+            if (e.Mesh == null || e.Mesh.IndexCount() == 0) { continue; }
+            Transform3D world = worlds[i];
+            float mr = 0.82f;
+            float mg = 0.84f;
+            float mb = 0.88f;
+            if (e.MaterialIndex >= 0 && e.MaterialIndex < this.Materials.Count) {
+                ScenePbrMaterial mat = this.Materials[e.MaterialIndex];
+                mr = mat.BaseColorR;
+                mg = mat.BaseColorG;
+                mb = mat.BaseColorB;
+            }
+            if (e.InstanceTransforms != null && e.InstanceTransforms.Count > 0) {
+                for (int k = 0; k < e.InstanceTransforms.Count; k = k + 1) {
+                    Transform3D instWorld = Transform3D.Compose(world, e.InstanceTransforms[k]);
+                    result.Add(SceneBuilder.TransformAndColorMesh(e.Mesh, instWorld, mr, mg, mb));
+                }
+            } else {
+                result.Add(SceneBuilder.TransformAndColorMesh(e.Mesh, world, mr, mg, mb));
+            }
+        }
+        return result;
+    }
+
+    private static Mesh3D TransformAndColorMesh(Mesh3D src, Transform3D world, float mr, float mg, float mb) {
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        bool hasColor = src.Colored();
+        bool oddFlip = (world.Scale.X * world.Scale.Y * world.Scale.Z) < 0.0f;
+        Vector3 invScale = new Vector3(
+            Math.Abs(world.Scale.X) > 1.0e-7f ? 1.0f / world.Scale.X : 1.0f,
+            Math.Abs(world.Scale.Y) > 1.0e-7f ? 1.0f / world.Scale.Y : 1.0f,
+            Math.Abs(world.Scale.Z) > 1.0e-7f ? 1.0f / world.Scale.Z : 1.0f);
+
+        Mesh3D dst = new Mesh3D();
+        for (int k = 0; k < v.Length; k = k + step) {
+            Vector3 p = world.TransformPoint(new Vector3(v[k], v[k + 1], v[k + 2]));
+            Vector3 nScaled = new Vector3(v[k + 3] * invScale.X, v[k + 4] * invScale.Y, v[k + 5] * invScale.Z);
+            if (oddFlip) { nScaled = Vector3.Negate(nScaled); }
+            Vector3 n = Vector3.Normalize(Quaternion.Rotate(nScaled, world.Rotation));
+            if (n.LengthSquared() < 0.5f) { n = Vector3.UnitY; }
+            float cr = hasColor ? v[k + 8] * mr : mr;
+            float cg = hasColor ? v[k + 9] * mg : mg;
+            float cb = hasColor ? v[k + 10] * mb : mb;
+            float ca = hasColor ? v[k + 11] : 1.0f;
+            dst.VertexC(p.X, p.Y, p.Z, n.X, n.Y, n.Z, v[k + 6], v[k + 7], cr, cg, cb, ca);
+        }
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            if (oddFlip) {
+                dst.Triangle((int)ix[t], (int)ix[t + 2], (int)ix[t + 1]);
+            } else {
+                dst.Triangle((int)ix[t], (int)ix[t + 1], (int)ix[t + 2]);
+            }
+        }
+        return dst;
+    }
+}

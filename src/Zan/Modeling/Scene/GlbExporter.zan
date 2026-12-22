@@ -1,0 +1,810 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Numerics;
+using System.Text;
+using Zan.Game.Animation;
+using Zan.Game.Render3D;
+using Zan.Json;
+using Zan.Modeling.Textures;
+
+namespace Zan.Modeling.Scene;
+
+// Pure-Zan binary glTF 2.0 (.glb) exporter supporting multi-node scene hierarchies,
+// embedded PNG PBR textures (Albedo, Tangent-Space Normal + computed TANGENT VEC4, packed ORM),
+// KHR_materials_clearcoat, alphaMode BLEND glazing, vertex colors, and humanoid Skeleton + SkinnedMesh3D rigs.
+public static class GlbExporter {
+    private const uint GlbMagic = 0x46546C67u;
+    private const uint GlbVersion = 2u;
+    private const uint ChunkJson = 0x4E4F534Au;
+    private const uint ChunkBin = 0x004E4942u;
+
+    private const int CompUShort = 5123;
+    private const int CompFloat = 5126;
+    private const int TargetArrayBuffer = 34962;
+    private const int TargetElementArrayBuffer = 34963;
+
+    private sealed class EmbeddedTexSlots {
+        public int AlbedoTex = -1;
+        public int NormalTex = -1;
+        public int OrmTex = -1;
+    }
+
+    private sealed class BinWriter {
+        private byte[] buf = new byte[65536];
+        public int Length;
+
+        public void Align4() {
+            int rem = this.Length & 3;
+            if (rem == 0) { return; }
+            int pad = 4 - rem;
+            this.Ensure(pad);
+            for (int i = 0; i < pad; i = i + 1) {
+                this.buf[this.Length] = 0;
+                this.Length = this.Length + 1;
+            }
+        }
+
+        public void WriteBytes(byte[] src) {
+            if (src == null || src.Length == 0) { return; }
+            this.Ensure(src.Length);
+            NativeMemory.Copy((nint)this.buf + (nint)this.Length, (nint)src, src.Length);
+            this.Length = this.Length + src.Length;
+        }
+
+        public void WriteU16(ushort v) {
+            this.Ensure(2);
+            this.buf[this.Length] = (byte)(v & 255);
+            this.buf[this.Length + 1] = (byte)((v >> 8) & 255);
+            this.Length = this.Length + 2;
+        }
+
+        public void WriteU32(uint v) {
+            this.Ensure(4);
+            this.buf[this.Length] = (byte)(v & 255u);
+            this.buf[this.Length + 1] = (byte)((v >> 8) & 255u);
+            this.buf[this.Length + 2] = (byte)((v >> 16) & 255u);
+            this.buf[this.Length + 3] = (byte)((v >> 24) & 255u);
+            this.Length = this.Length + 4;
+        }
+
+        public void WriteF32(float v) {
+            uint bits = (uint)NativeMemory.AsI32(v);
+            this.WriteU32(bits);
+        }
+
+        public byte[] ToPaddedArray() {
+            this.Align4();
+            byte[] outBytes = new byte[this.Length];
+            if (this.Length > 0) {
+                NativeMemory.Copy((nint)outBytes, (nint)this.buf, this.Length);
+            }
+            return outBytes;
+        }
+
+        private void Ensure(int extra) {
+            int need = this.Length + extra;
+            if (need <= this.buf.Length) { return; }
+            int cap = this.buf.Length * 2;
+            if (cap < need) { cap = need; }
+            byte[] next = new byte[cap];
+            if (this.Length > 0) {
+                NativeMemory.Copy((nint)next, (nint)this.buf, this.Length);
+            }
+            this.buf = next;
+        }
+    }
+
+    public static void SaveFile(SceneBuilder scene, string path) {
+        if (path == null || path == "") { throw new ArgumentException("Output path is required."); }
+        byte[] glb = GlbExporter.Export(scene);
+        File.WriteAllBytes(path, glb);
+    }
+
+    public static byte[] ExportParts(List<Mesh3D> parts, List<int> srgbColors = null) {
+        if (parts == null || parts.Count == 0) {
+            throw new ArgumentException("At least one Mesh3D part is required.");
+        }
+        SceneBuilder scene = new SceneBuilder();
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            int rgb = (srgbColors != null && i < srgbColors.Count && srgbColors[i] != 0) ? srgbColors[i] : 0xFFFFFF;
+            int mat = scene.AddSrgbMaterial("PartMat_" + i.ToString(), parts[i].Colored() ? 0xFFFFFF : rgb, 0.68f, 0.04f, false);
+            scene.AddMesh("Part_" + i.ToString(), parts[i], Transform3D.Identity, mat, -1);
+        }
+        return GlbExporter.Export(scene);
+    }
+
+    public static byte[] Export(SceneBuilder scene) {
+        if (scene == null || scene.Entries.Count == 0) {
+            throw new ArgumentException("Scene must contain at least one entry.");
+        }
+
+        JsonValue root = JsonValue.NewObject();
+        JsonValue asset = JsonValue.NewObject();
+        asset.PutStr("version", "2.0");
+        asset.PutStr("generator", "Zan.Modeling");
+        root.Put("asset", asset);
+
+        JsonValue bufferViews = JsonValue.NewArray();
+        JsonValue accessors = JsonValue.NewArray();
+        JsonValue meshes = JsonValue.NewArray();
+        JsonValue materials = JsonValue.NewArray();
+        JsonValue images = JsonValue.NewArray();
+        JsonValue samplers = JsonValue.NewArray();
+        JsonValue textures = JsonValue.NewArray();
+        JsonValue nodes = JsonValue.NewArray();
+        JsonValue skins = JsonValue.NewArray();
+        BinWriter bin = new BinWriter();
+
+        bool usesClearcoat = false;
+        List<PbrTextureSet> seenSets = new List<PbrTextureSet>();
+        List<EmbeddedTexSlots> seenSlots = new List<EmbeddedTexSlots>();
+
+        int matCount = scene.Materials.Count;
+        bool[] matNeedsTangents = new bool[Math.Max(1, matCount)];
+        for (int i = 0; i < matCount; i = i + 1) {
+            ScenePbrMaterial sm = scene.Materials[i];
+            if (sm.Clearcoat > 0.001f) { usesClearcoat = true; }
+            EmbeddedTexSlots slots = null;
+            if (sm.Textures != null) {
+                slots = GlbExporter.GetOrEmbedTextureSet(sm.Textures, seenSets, seenSlots,
+                                                         bin, bufferViews, images, samplers, textures);
+                if (slots.NormalTex >= 0) { matNeedsTangents[i] = true; }
+            }
+            materials.Append(GlbExporter.BuildMaterialJson(sm, slots));
+        }
+        if (matCount == 0) {
+            materials.Append(GlbExporter.BuildMaterialJson(new ScenePbrMaterial(), null));
+        }
+
+        if (usesClearcoat) {
+            JsonValue extUsed = JsonValue.NewArray();
+            extUsed.AppendStr("KHR_materials_clearcoat");
+            root.Put("extensionsUsed", extUsed);
+        }
+
+        int entryCount = scene.Entries.Count;
+        JsonValue[] nodeObjs = new JsonValue[entryCount];
+        List<JsonValue> extraJointNodes = new List<JsonValue>();
+        JsonValue rootNodes = JsonValue.NewArray();
+
+        // Deduplicate shared Mesh3D + MaterialIndex pairs so instanced factory assemblies emit a single glTF mesh bufferView!
+        List<Mesh3D> emittedMeshes = new List<Mesh3D>();
+        List<int> emittedMeshMats = new List<int>();
+        List<int> emittedMeshIds = new List<int>();
+
+        for (int i = 0; i < entryCount; i = i + 1) {
+            SceneEntry e = scene.Entries[i];
+            JsonValue nObj = JsonValue.NewObject();
+            nObj.PutStr("name", e.Name);
+            GlbExporter.WriteTrs(nObj, e.LocalTransform);
+
+            List<int> childIds = new List<int>(e.Children.Count);
+            for (int c = 0; c < e.Children.Count; c = c + 1) {
+                childIds.Add(e.Children[c]);
+            }
+            if (e.ParentIndex < 0) {
+                rootNodes.AppendInt(i);
+            }
+
+            int matIdx = (e.MaterialIndex >= 0 && e.MaterialIndex < Math.Max(1, matCount)) ? e.MaterialIndex : 0;
+            bool emitTan = matIdx < matNeedsTangents.Length && matNeedsTangents[matIdx];
+            if (e.Mesh != null && e.Mesh.VertexCount() >= 3 && e.Mesh.IndexCount() >= 3) {
+                int sharedMeshIdx = -1;
+                for (int m = 0; m < emittedMeshes.Count; m = m + 1) {
+                    if ((object)emittedMeshes[m] == (object)e.Mesh && emittedMeshMats[m] == matIdx) {
+                        sharedMeshIdx = emittedMeshIds[m];
+                        break;
+                    }
+                }
+                if (sharedMeshIdx < 0) {
+                    sharedMeshIdx = meshes.Count();
+                    meshes.Append(GlbExporter.EmitStaticMesh(e.Name, e.Mesh, matIdx, emitTan, bin, bufferViews, accessors));
+                    emittedMeshes.Add(e.Mesh);
+                    emittedMeshMats.Add(matIdx);
+                    emittedMeshIds.Add(sharedMeshIdx);
+                }
+
+                if (e.InstanceTransforms != null && e.InstanceTransforms.Count > 0) {
+                    for (int inst = 0; inst < e.InstanceTransforms.Count; inst = inst + 1) {
+                        int instNodeId = entryCount + extraJointNodes.Count;
+                        JsonValue instNode = JsonValue.NewObject();
+                        instNode.PutStr("name", e.Name + "_Inst_" + inst.ToString());
+                        GlbExporter.WriteTrs(instNode, e.InstanceTransforms[inst]);
+                        instNode.PutInt("mesh", sharedMeshIdx);
+                        extraJointNodes.Add(instNode);
+                        childIds.Add(instNodeId);
+                    }
+                } else {
+                    nObj.PutInt("mesh", sharedMeshIdx);
+                }
+            } else if (e.SkinnedMesh != null && e.Rig != null && e.SkinnedMesh.VertexCount() >= 3) {
+                int jointBaseNode = entryCount + extraJointNodes.Count;
+                int skinIdx = skins.Count();
+                skins.Append(GlbExporter.EmitSkeletonSkin(e.Name, e.Rig, jointBaseNode, extraJointNodes, rootNodes,
+                                                          bin, bufferViews, accessors));
+                int meshIdx = meshes.Count();
+                meshes.Append(GlbExporter.EmitSkinnedMesh(e.Name, e.SkinnedMesh, matIdx, bin, bufferViews, accessors));
+                nObj.PutInt("mesh", meshIdx);
+                nObj.PutInt("skin", skinIdx);
+            }
+
+            if (childIds.Count > 0) {
+                JsonValue chArr = JsonValue.NewArray();
+                for (int c = 0; c < childIds.Count; c = c + 1) {
+                    chArr.AppendInt(childIds[c]);
+                }
+                nObj.Put("children", chArr);
+            }
+            nodeObjs[i] = nObj;
+        }
+
+        for (int i = 0; i < entryCount; i = i + 1) { nodes.Append(nodeObjs[i]); }
+        for (int i = 0; i < extraJointNodes.Count; i = i + 1) { nodes.Append(extraJointNodes[i]); }
+
+        byte[] binPadded = bin.ToPaddedArray();
+        JsonValue buffers = JsonValue.NewArray();
+        JsonValue buf0 = JsonValue.NewObject();
+        buf0.PutInt("byteLength", binPadded.Length);
+        buffers.Append(buf0);
+
+        JsonValue sceneObj = JsonValue.NewObject();
+        sceneObj.PutStr("name", scene.Name != null && scene.Name != "" ? scene.Name : "Scene");
+        sceneObj.Put("nodes", rootNodes);
+        JsonValue scenes = JsonValue.NewArray();
+        scenes.Append(sceneObj);
+
+        root.PutInt("scene", 0);
+        root.Put("scenes", scenes);
+        root.Put("nodes", nodes);
+        if (meshes.Count() > 0) { root.Put("meshes", meshes); }
+        if (materials.Count() > 0) { root.Put("materials", materials); }
+        if (textures.Count() > 0) { root.Put("textures", textures); }
+        if (samplers.Count() > 0) { root.Put("samplers", samplers); }
+        if (images.Count() > 0) { root.Put("images", images); }
+        if (skins.Count() > 0) { root.Put("skins", skins); }
+        if (accessors.Count() > 0) { root.Put("accessors", accessors); }
+        if (bufferViews.Count() > 0) { root.Put("bufferViews", bufferViews); }
+        if (binPadded.Length > 0) { root.Put("buffers", buffers); }
+
+        byte[] jsonRaw = Encoding.UTF8.GetBytes(root.ToJson());
+        int jsonPad = (4 - (jsonRaw.Length & 3)) & 3;
+        int jsonChunkLen = jsonRaw.Length + jsonPad;
+        bool hasBin = binPadded.Length > 0;
+        int totalLen = 12 + 8 + jsonChunkLen + (hasBin ? (8 + binPadded.Length) : 0);
+
+        byte[] glb = new byte[totalLen];
+        GlbExporter.PutU32(glb, 0, GlbMagic);
+        GlbExporter.PutU32(glb, 4, GlbVersion);
+        GlbExporter.PutU32(glb, 8, (uint)totalLen);
+
+        GlbExporter.PutU32(glb, 12, (uint)jsonChunkLen);
+        GlbExporter.PutU32(glb, 16, ChunkJson);
+        if (jsonRaw.Length > 0) {
+            NativeMemory.Copy((nint)glb + (nint)20, (nint)jsonRaw, jsonRaw.Length);
+        }
+        for (int p = 0; p < jsonPad; p = p + 1) {
+            glb[20 + jsonRaw.Length + p] = 32;
+        }
+
+        if (hasBin) {
+            int binHeaderOff = 20 + jsonChunkLen;
+            GlbExporter.PutU32(glb, binHeaderOff, (uint)binPadded.Length);
+            GlbExporter.PutU32(glb, binHeaderOff + 4, ChunkBin);
+            NativeMemory.Copy((nint)glb + (nint)(binHeaderOff + 8), (nint)binPadded, binPadded.Length);
+        }
+        return glb;
+    }
+
+    private static EmbeddedTexSlots GetOrEmbedTextureSet(PbrTextureSet set,
+                                                         List<PbrTextureSet> seenSets,
+                                                         List<EmbeddedTexSlots> seenSlots,
+                                                         BinWriter bin, JsonValue bufferViews,
+                                                         JsonValue images, JsonValue samplers,
+                                                         JsonValue textures) {
+        for (int i = 0; i < seenSets.Count; i = i + 1) {
+            if ((object)seenSets[i] == (object)set) { return seenSlots[i]; }
+        }
+        if (samplers.Count() == 0) {
+            JsonValue samp = JsonValue.NewObject();
+            samp.PutInt("magFilter", 9729); // LINEAR
+            samp.PutInt("minFilter", 9987); // LINEAR_MIPMAP_LINEAR
+            samp.PutInt("wrapS", 10497);    // REPEAT
+            samp.PutInt("wrapT", 10497);    // REPEAT
+            samplers.Append(samp);
+        }
+
+        EmbeddedTexSlots slots = new EmbeddedTexSlots();
+        byte[] albPng = set.GetAlbedoPng();
+        if (albPng != null && albPng.Length > 0) {
+            slots.AlbedoTex = GlbExporter.EmbedPngTexture(set.Name + "_Albedo", albPng, bin, bufferViews, images, textures);
+        }
+        byte[] nrmPng = set.GetNormalPng();
+        if (nrmPng != null && nrmPng.Length > 0) {
+            slots.NormalTex = GlbExporter.EmbedPngTexture(set.Name + "_Normal", nrmPng, bin, bufferViews, images, textures);
+        }
+        byte[] ormPng = set.GetOrmPng();
+        if (ormPng != null && ormPng.Length > 0) {
+            slots.OrmTex = GlbExporter.EmbedPngTexture(set.Name + "_ORM", ormPng, bin, bufferViews, images, textures);
+        }
+
+        seenSets.Add(set);
+        seenSlots.Add(slots);
+        return slots;
+    }
+
+    private static int EmbedPngTexture(string imgName, byte[] pngBytes, BinWriter bin,
+                                       JsonValue bufferViews, JsonValue images, JsonValue textures) {
+        bin.Align4();
+        int off = bin.Length;
+        bin.WriteBytes(pngBytes);
+
+        int bvIdx = bufferViews.Count();
+        JsonValue bv = JsonValue.NewObject();
+        bv.PutInt("buffer", 0);
+        bv.PutInt("byteOffset", off);
+        bv.PutInt("byteLength", pngBytes.Length);
+        bufferViews.Append(bv);
+
+        int imgIdx = images.Count();
+        JsonValue img = JsonValue.NewObject();
+        img.PutStr("name", imgName);
+        img.PutInt("bufferView", bvIdx);
+        img.PutStr("mimeType", "image/png");
+        images.Append(img);
+
+        int texIdx = textures.Count();
+        JsonValue tex = JsonValue.NewObject();
+        tex.PutInt("sampler", 0);
+        tex.PutInt("source", imgIdx);
+        textures.Append(tex);
+        return texIdx;
+    }
+
+    private static JsonValue BuildMaterialJson(ScenePbrMaterial m, EmbeddedTexSlots slots) {
+        JsonValue obj = JsonValue.NewObject();
+        obj.PutStr("name", m.Name != null && m.Name != "" ? m.Name : "Material");
+        obj.PutBool("doubleSided", m.DoubleSided);
+        if (m.AlphaBlend) {
+            obj.PutStr("alphaMode", "BLEND");
+        }
+
+        JsonValue pbr = JsonValue.NewObject();
+        JsonValue bc = JsonValue.NewArray();
+        bc.AppendDouble((double)m.BaseColorR);
+        bc.AppendDouble((double)m.BaseColorG);
+        bc.AppendDouble((double)m.BaseColorB);
+        bc.AppendDouble((double)m.BaseColorA);
+        pbr.Put("baseColorFactor", bc);
+
+        if (slots != null && slots.AlbedoTex >= 0) {
+            JsonValue bct = JsonValue.NewObject();
+            bct.PutInt("index", slots.AlbedoTex);
+            pbr.Put("baseColorTexture", bct);
+        }
+        if (slots != null && slots.OrmTex >= 0) {
+            // Shared micro-surface ORM maps multiply Roughness/Metallic factors; full-atlas ORM maps use 1.0 factors
+            pbr.PutDouble("metallicFactor", m.ScaleOrmWithFactors ? (double)m.Metallic : 1.0);
+            pbr.PutDouble("roughnessFactor", m.ScaleOrmWithFactors ? (double)m.Roughness : 1.0);
+            JsonValue mrt = JsonValue.NewObject();
+            mrt.PutInt("index", slots.OrmTex);
+            pbr.Put("metallicRoughnessTexture", mrt);
+        } else {
+            pbr.PutDouble("metallicFactor", (double)m.Metallic);
+            pbr.PutDouble("roughnessFactor", (double)m.Roughness);
+        }
+        obj.Put("pbrMetallicRoughness", pbr);
+
+        if (slots != null && slots.NormalTex >= 0) {
+            JsonValue nt = JsonValue.NewObject();
+            nt.PutInt("index", slots.NormalTex);
+            nt.PutDouble("scale", (double)m.NormalScale);
+            obj.Put("normalTexture", nt);
+        }
+        if (slots != null && slots.OrmTex >= 0) {
+            JsonValue ot = JsonValue.NewObject();
+            ot.PutInt("index", slots.OrmTex);
+            ot.PutDouble("strength", 1.0);
+            obj.Put("occlusionTexture", ot);
+        }
+
+        if (m.EmissiveR > 0.0f || m.EmissiveG > 0.0f || m.EmissiveB > 0.0f) {
+            JsonValue em = JsonValue.NewArray();
+            em.AppendDouble((double)m.EmissiveR);
+            em.AppendDouble((double)m.EmissiveG);
+            em.AppendDouble((double)m.EmissiveB);
+            obj.Put("emissiveFactor", em);
+        }
+
+        if (m.Clearcoat > 0.001f) {
+            JsonValue cc = JsonValue.NewObject();
+            cc.PutDouble("clearcoatFactor", (double)Math.Clamp(m.Clearcoat, 0.0f, 1.0f));
+            cc.PutDouble("clearcoatRoughnessFactor", (double)Math.Clamp(m.ClearcoatRoughness, 0.0f, 1.0f));
+            JsonValue exts = JsonValue.NewObject();
+            exts.Put("KHR_materials_clearcoat", cc);
+            obj.Put("extensions", exts);
+        }
+        return obj;
+    }
+
+    // Computes smooth Gram-Schmidt orthogonalized MikkTSpace-compatible vertex tangents (Tx, Ty, Tz, Handedness).
+    public static Vector4[] ComputeMeshTangents(float[] v, int step, int vCount, ushort[] ix) {
+        Vector3[] tan1 = new Vector3[vCount];
+        Vector3[] tan2 = new Vector3[vCount];
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            int i0 = (int)ix[t];
+            int i1 = (int)ix[t + 1];
+            int i2 = (int)ix[t + 2];
+            int o0 = i0 * step;
+            int o1 = i1 * step;
+            int o2 = i2 * step;
+
+            float x1 = v[o1] - v[o0]; float y1 = v[o1 + 1] - v[o0 + 1]; float z1 = v[o1 + 2] - v[o0 + 2];
+            float x2 = v[o2] - v[o0]; float y2 = v[o2 + 1] - v[o0 + 1]; float z2 = v[o2 + 2] - v[o0 + 2];
+            float s1 = v[o1 + 6] - v[o0 + 6]; float t1 = v[o1 + 7] - v[o0 + 7];
+            float s2 = v[o2 + 6] - v[o0 + 6]; float t2 = v[o2 + 7] - v[o0 + 7];
+
+            float denom = s1 * t2 - s2 * t1;
+            if (Math.Abs(denom) > 1.0e-8f) {
+                float r = 1.0f / denom;
+                Vector3 sdir = new Vector3((t2 * x1 - t1 * x2) * r, (t2 * y1 - t1 * y2) * r, (t2 * z1 - t1 * z2) * r);
+                Vector3 tdir = new Vector3((s1 * x2 - s2 * x1) * r, (s1 * y2 - s2 * y1) * r, (s1 * z2 - s2 * z1) * r);
+                tan1[i0] = Vector3.Add(tan1[i0], sdir); tan1[i1] = Vector3.Add(tan1[i1], sdir); tan1[i2] = Vector3.Add(tan1[i2], sdir);
+                tan2[i0] = Vector3.Add(tan2[i0], tdir); tan2[i1] = Vector3.Add(tan2[i1], tdir); tan2[i2] = Vector3.Add(tan2[i2], tdir);
+            }
+        }
+
+        Vector4[] outTan = new Vector4[vCount];
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            Vector3 n = new Vector3(v[o + 3], v[o + 4], v[o + 5]);
+            if (n.LengthSquared() < 1.0e-8f) { n = Vector3.UnitY; } else { n = Vector3.Normalize(n); }
+            Vector3 tVec = tan1[i];
+            Vector3 ortho = Vector3.Subtract(tVec, Vector3.Multiply(n, Vector3.Dot(n, tVec)));
+            float hand = 1.0f;
+            if (ortho.LengthSquared() > 1.0e-8f) {
+                ortho = Vector3.Normalize(ortho);
+                hand = Vector3.Dot(Vector3.Cross(n, ortho), tan2[i]) < 0.0f ? -1.0f : 1.0f;
+            } else {
+                Vector3 upRef = Math.Abs(n.Y) < 0.92f ? Vector3.UnitY : Vector3.UnitX;
+                ortho = Vector3.Normalize(Vector3.Cross(upRef, n));
+            }
+            outTan[i] = new Vector4(ortho.X, ortho.Y, ortho.Z, hand);
+        }
+        return outTan;
+    }
+
+    private static void WriteTrs(JsonValue node, Transform3D t) {
+        if (Math.Abs(t.Position.X) > 1.0e-7f || Math.Abs(t.Position.Y) > 1.0e-7f || Math.Abs(t.Position.Z) > 1.0e-7f) {
+            JsonValue tr = JsonValue.NewArray();
+            tr.AppendDouble((double)t.Position.X);
+            tr.AppendDouble((double)t.Position.Y);
+            tr.AppendDouble((double)t.Position.Z);
+            node.Put("translation", tr);
+        }
+        Quaternion q = Quaternion.Normalize(t.Rotation);
+        if (Math.Abs(q.X) > 1.0e-7f || Math.Abs(q.Y) > 1.0e-7f || Math.Abs(q.Z) > 1.0e-7f || Math.Abs(q.W - 1.0f) > 1.0e-7f) {
+            JsonValue rot = JsonValue.NewArray();
+            rot.AppendDouble((double)q.X);
+            rot.AppendDouble((double)q.Y);
+            rot.AppendDouble((double)q.Z);
+            rot.AppendDouble((double)q.W);
+            node.Put("rotation", rot);
+        }
+        if (Math.Abs(t.Scale.X - 1.0f) > 1.0e-7f || Math.Abs(t.Scale.Y - 1.0f) > 1.0e-7f || Math.Abs(t.Scale.Z - 1.0f) > 1.0e-7f) {
+            JsonValue sc = JsonValue.NewArray();
+            sc.AppendDouble((double)t.Scale.X);
+            sc.AppendDouble((double)t.Scale.Y);
+            sc.AppendDouble((double)t.Scale.Z);
+            node.Put("scale", sc);
+        }
+    }
+
+    private static JsonValue EmitStaticMesh(string name, Mesh3D mesh, int matIdx, bool emitTangents,
+                                            BinWriter bin, JsonValue bufferViews, JsonValue accessors) {
+        float[] v = mesh.VertexArray();
+        ushort[] ix = mesh.IndexArray();
+        int vCount = mesh.VertexCount();
+        int step = mesh.StrideFloats();
+        bool colored = mesh.Colored();
+
+        Vector3 minP = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 maxP = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+
+        bin.Align4();
+        int posOff = bin.Length;
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            Vector3 p = new Vector3(v[o], v[o + 1], v[o + 2]);
+            minP = Vector3.Min(minP, p);
+            maxP = Vector3.Max(maxP, p);
+            bin.WriteF32(p.X);
+            bin.WriteF32(p.Y);
+            bin.WriteF32(p.Z);
+        }
+        int posAcc = GlbExporter.AddAccessorWithBounds(bufferViews, accessors, posOff, vCount * 12, TargetArrayBuffer,
+                                                       CompFloat, vCount, "VEC3", minP, maxP);
+
+        bin.Align4();
+        int nrmOff = bin.Length;
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            bin.WriteF32(v[o + 3]);
+            bin.WriteF32(v[o + 4]);
+            bin.WriteF32(v[o + 5]);
+        }
+        int nrmAcc = GlbExporter.AddAccessor(bufferViews, accessors, nrmOff, vCount * 12, TargetArrayBuffer,
+                                             CompFloat, vCount, "VEC3");
+
+        bin.Align4();
+        int uvOff = bin.Length;
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            bin.WriteF32(v[o + 6]);
+            bin.WriteF32(v[o + 7]);
+        }
+        int uvAcc = GlbExporter.AddAccessor(bufferViews, accessors, uvOff, vCount * 8, TargetArrayBuffer,
+                                            CompFloat, vCount, "VEC2");
+
+        int tanAcc = -1;
+        if (emitTangents) {
+            Vector4[] tans = GlbExporter.ComputeMeshTangents(v, step, vCount, ix);
+            bin.Align4();
+            int tanOff = bin.Length;
+            for (int i = 0; i < vCount; i = i + 1) {
+                Vector4 tg = tans[i];
+                bin.WriteF32(tg.X);
+                bin.WriteF32(tg.Y);
+                bin.WriteF32(tg.Z);
+                bin.WriteF32(tg.W);
+            }
+            tanAcc = GlbExporter.AddAccessor(bufferViews, accessors, tanOff, vCount * 16, TargetArrayBuffer,
+                                             CompFloat, vCount, "VEC4");
+        }
+
+        int colAcc = -1;
+        if (colored) {
+            bin.Align4();
+            int colOff = bin.Length;
+            for (int i = 0; i < vCount; i = i + 1) {
+                int o = i * step;
+                bin.WriteF32(Math.Clamp(v[o + 8], 0.0f, 1.0f));
+                bin.WriteF32(Math.Clamp(v[o + 9], 0.0f, 1.0f));
+                bin.WriteF32(Math.Clamp(v[o + 10], 0.0f, 1.0f));
+                bin.WriteF32(Math.Clamp(v[o + 11], 0.0f, 1.0f));
+            }
+            colAcc = GlbExporter.AddAccessor(bufferViews, accessors, colOff, vCount * 16, TargetArrayBuffer,
+                                             CompFloat, vCount, "VEC4");
+        }
+
+        bin.Align4();
+        int idxOff = bin.Length;
+        for (int i = 0; i < ix.Length; i = i + 1) {
+            bin.WriteU16(ix[i]);
+        }
+        int idxAcc = GlbExporter.AddAccessor(bufferViews, accessors, idxOff, ix.Length * 2, TargetElementArrayBuffer,
+                                             CompUShort, ix.Length, "SCALAR");
+
+        JsonValue attrs = JsonValue.NewObject();
+        attrs.PutInt("POSITION", posAcc);
+        attrs.PutInt("NORMAL", nrmAcc);
+        attrs.PutInt("TEXCOORD_0", uvAcc);
+        if (tanAcc >= 0) { attrs.PutInt("TANGENT", tanAcc); }
+        if (colAcc >= 0) { attrs.PutInt("COLOR_0", colAcc); }
+
+        JsonValue prim = JsonValue.NewObject();
+        prim.Put("attributes", attrs);
+        prim.PutInt("indices", idxAcc);
+        prim.PutInt("material", matIdx);
+
+        JsonValue prims = JsonValue.NewArray();
+        prims.Append(prim);
+        JsonValue meshObj = JsonValue.NewObject();
+        meshObj.PutStr("name", name);
+        meshObj.Put("primitives", prims);
+        return meshObj;
+    }
+
+    private static JsonValue EmitSkinnedMesh(string name, SkinnedMesh3D mesh, int matIdx,
+                                             BinWriter bin, JsonValue bufferViews, JsonValue accessors) {
+        float[] v = mesh.VertexArray();
+        ushort[] ix = mesh.IndexArray();
+        int vCount = mesh.VertexCount();
+
+        Vector3 minP = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 maxP = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+
+        bin.Align4();
+        int posOff = bin.Length;
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * 16;
+            Vector3 p = new Vector3(v[o], v[o + 1], v[o + 2]);
+            minP = Vector3.Min(minP, p);
+            maxP = Vector3.Max(maxP, p);
+            bin.WriteF32(p.X);
+            bin.WriteF32(p.Y);
+            bin.WriteF32(p.Z);
+        }
+        int posAcc = GlbExporter.AddAccessorWithBounds(bufferViews, accessors, posOff, vCount * 12, TargetArrayBuffer,
+                                                       CompFloat, vCount, "VEC3", minP, maxP);
+
+        bin.Align4();
+        int nrmOff = bin.Length;
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * 16;
+            bin.WriteF32(v[o + 3]);
+            bin.WriteF32(v[o + 4]);
+            bin.WriteF32(v[o + 5]);
+        }
+        int nrmAcc = GlbExporter.AddAccessor(bufferViews, accessors, nrmOff, vCount * 12, TargetArrayBuffer,
+                                             CompFloat, vCount, "VEC3");
+
+        bin.Align4();
+        int uvOff = bin.Length;
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * 16;
+            bin.WriteF32(v[o + 6]);
+            bin.WriteF32(v[o + 7]);
+        }
+        int uvAcc = GlbExporter.AddAccessor(bufferViews, accessors, uvOff, vCount * 8, TargetArrayBuffer,
+                                            CompFloat, vCount, "VEC2");
+
+        bin.Align4();
+        int jntOff = bin.Length;
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * 16;
+            bin.WriteU16((ushort)Math.Max(0, (int)v[o + 8]));
+            bin.WriteU16((ushort)Math.Max(0, (int)v[o + 9]));
+            bin.WriteU16((ushort)Math.Max(0, (int)v[o + 10]));
+            bin.WriteU16((ushort)Math.Max(0, (int)v[o + 11]));
+        }
+        int jntAcc = GlbExporter.AddAccessor(bufferViews, accessors, jntOff, vCount * 8, TargetArrayBuffer,
+                                             CompUShort, vCount, "VEC4");
+
+        bin.Align4();
+        int wgtOff = bin.Length;
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * 16;
+            bin.WriteF32(v[o + 12]);
+            bin.WriteF32(v[o + 13]);
+            bin.WriteF32(v[o + 14]);
+            bin.WriteF32(v[o + 15]);
+        }
+        int wgtAcc = GlbExporter.AddAccessor(bufferViews, accessors, wgtOff, vCount * 16, TargetArrayBuffer,
+                                             CompFloat, vCount, "VEC4");
+
+        bin.Align4();
+        int idxOff = bin.Length;
+        for (int i = 0; i < ix.Length; i = i + 1) {
+            bin.WriteU16(ix[i]);
+        }
+        int idxAcc = GlbExporter.AddAccessor(bufferViews, accessors, idxOff, ix.Length * 2, TargetElementArrayBuffer,
+                                             CompUShort, ix.Length, "SCALAR");
+
+        JsonValue attrs = JsonValue.NewObject();
+        attrs.PutInt("POSITION", posAcc);
+        attrs.PutInt("NORMAL", nrmAcc);
+        attrs.PutInt("TEXCOORD_0", uvAcc);
+        attrs.PutInt("JOINTS_0", jntAcc);
+        attrs.PutInt("WEIGHTS_0", wgtAcc);
+
+        JsonValue prim = JsonValue.NewObject();
+        prim.Put("attributes", attrs);
+        prim.PutInt("indices", idxAcc);
+        prim.PutInt("material", matIdx);
+
+        JsonValue prims = JsonValue.NewArray();
+        prims.Append(prim);
+        JsonValue meshObj = JsonValue.NewObject();
+        meshObj.PutStr("name", name);
+        meshObj.Put("primitives", prims);
+        return meshObj;
+    }
+
+    private static JsonValue EmitSkeletonSkin(string name, Skeleton rig, int jointBaseNode,
+                                              List<JsonValue> extraJointNodes, JsonValue rootNodes,
+                                              BinWriter bin, JsonValue bufferViews, JsonValue accessors) {
+        rig.RefreshBind();
+        int bCount = rig.Count();
+        List<int>[] childLists = new List<int>[bCount];
+        for (int i = 0; i < bCount; i = i + 1) { childLists[i] = new List<int>(); }
+        for (int i = 0; i < bCount; i = i + 1) {
+            Bone b = rig.At(i);
+            if (b.ParentIndex >= 0 && b.ParentIndex < bCount) {
+                childLists[b.ParentIndex].Add(jointBaseNode + i);
+            }
+        }
+
+        JsonValue jointsArr = JsonValue.NewArray();
+        for (int i = 0; i < bCount; i = i + 1) {
+            Bone b = rig.At(i);
+            int nodeIdx = jointBaseNode + i;
+            jointsArr.AppendInt(nodeIdx);
+
+            JsonValue jNode = JsonValue.NewObject();
+            jNode.PutStr("name", b.Name);
+            GlbExporter.WriteTrs(jNode, b.BindPose);
+            if (childLists[i].Count > 0) {
+                JsonValue ch = JsonValue.NewArray();
+                for (int c = 0; c < childLists[i].Count; c = c + 1) {
+                    ch.AppendInt(childLists[i][c]);
+                }
+                jNode.Put("children", ch);
+            }
+            if (b.ParentIndex < 0) {
+                rootNodes.AppendInt(nodeIdx);
+            }
+            extraJointNodes.Add(jNode);
+        }
+
+        bin.Align4();
+        int ibmOff = bin.Length;
+        float[] mat16 = new float[16];
+        for (int i = 0; i < bCount; i = i + 1) {
+            SkinnedMesh3D.WriteTransformColumnMajor(rig.BindInverse(i), mat16, 0);
+            for (int k = 0; k < 16; k = k + 1) {
+                bin.WriteF32(mat16[k]);
+            }
+        }
+        int ibmAcc = GlbExporter.AddAccessor(bufferViews, accessors, ibmOff, bCount * 64, 0,
+                                             CompFloat, bCount, "MAT4");
+
+        JsonValue skinObj = JsonValue.NewObject();
+        skinObj.PutStr("name", name + "_Skin");
+        skinObj.Put("joints", jointsArr);
+        skinObj.PutInt("inverseBindMatrices", ibmAcc);
+        if (bCount > 0) {
+            skinObj.PutInt("skeleton", jointBaseNode);
+        }
+        return skinObj;
+    }
+
+    private static int AddAccessor(JsonValue bufferViews, JsonValue accessors,
+                                   int byteOffset, int byteLength, int target,
+                                   int componentType, int count, string accType) {
+        int bvIdx = bufferViews.Count();
+        JsonValue bv = JsonValue.NewObject();
+        bv.PutInt("buffer", 0);
+        bv.PutInt("byteOffset", byteOffset);
+        bv.PutInt("byteLength", byteLength);
+        if (target > 0) { bv.PutInt("target", target); }
+        bufferViews.Append(bv);
+
+        int accIdx = accessors.Count();
+        JsonValue acc = JsonValue.NewObject();
+        acc.PutInt("bufferView", bvIdx);
+        acc.PutInt("byteOffset", 0);
+        acc.PutInt("componentType", componentType);
+        acc.PutInt("count", count);
+        acc.PutStr("type", accType);
+        accessors.Append(acc);
+        return accIdx;
+    }
+
+    private static int AddAccessorWithBounds(JsonValue bufferViews, JsonValue accessors,
+                                             int byteOffset, int byteLength, int target,
+                                             int componentType, int count, string accType,
+                                             Vector3 minP, Vector3 maxP) {
+        int accIdx = GlbExporter.AddAccessor(bufferViews, accessors, byteOffset, byteLength, target,
+                                             componentType, count, accType);
+        JsonValue acc = accessors.At(accIdx);
+        JsonValue minArr = JsonValue.NewArray();
+        minArr.AppendDouble((double)minP.X);
+        minArr.AppendDouble((double)minP.Y);
+        minArr.AppendDouble((double)minP.Z);
+        JsonValue maxArr = JsonValue.NewArray();
+        maxArr.AppendDouble((double)maxP.X);
+        maxArr.AppendDouble((double)maxP.Y);
+        maxArr.AppendDouble((double)maxP.Z);
+        acc.Put("min", minArr);
+        acc.Put("max", maxArr);
+        return accIdx;
+    }
+
+    private static void PutU32(byte[] dst, int offset, uint val) {
+        dst[offset] = (byte)(val & 255u);
+        dst[offset + 1] = (byte)((val >> 8) & 255u);
+        dst[offset + 2] = (byte)((val >> 16) & 255u);
+        dst[offset + 3] = (byte)((val >> 24) & 255u);
+    }
+}

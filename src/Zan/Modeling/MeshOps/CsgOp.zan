@@ -1,0 +1,7 @@
+namespace Zan.Modeling.MeshOps;
+
+public enum CsgOp {
+    Union = 0,
+    Subtract = 1,
+    Intersect = 2
+}

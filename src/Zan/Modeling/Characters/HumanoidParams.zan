@@ -1,0 +1,545 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Modeling.Characters;
+
+// General-purpose parametric anatomical, FACS facial expression, conjugate eye gaze, hand articulation,
+// strand-hair, wardrobe, and full-body pose controls for high-precision non-plastic PBR 3D human characters.
+// Units are meters (+Y up, +Z forward, soles planted on Y=0). Supports arbitrary key=value script/CLI overrides.
+public sealed class HumanoidParams {
+    public string Name = "Character";
+    public float Height = 1.74f;
+    public float HeadScale = 1.0f;
+    public float ShoulderWidth = 1.0f;
+    public float ChestScale = 1.0f;
+    public float ChestCurve = 0.25f;
+    public float WaistScale = 0.90f;
+    public float HipWidth = 0.98f;
+    public float MuscleBuild = 1.0f;
+    public float LegRatio = 0.485f;
+    public float ArmScale = 1.0f;
+
+    // Demographic & CC0 anatomical morph space controls
+    public float Age = 0.28f;            // [0.0..1.0]: 0.0=child, 0.28=young adult, 0.60=middle-aged, 1.0=elder
+    public float BodyWeight = 0.48f;     // [0.0..1.0]: 0.0=lean, 0.50=average, 1.0=heavy
+    public float AsianBlend = 0.82f;     // Trilinear ethnicity blend weights (auto-normalized)
+    public float CaucasianBlend = 0.18f;
+    public float AfricanBlend = 0.0f;
+    public bool UseAnatomicalBase = true;
+    public Dictionary<string, float> CustomMorphs = null;
+    public List<string> CustomMhcloPaths = null;
+
+    // Craniofacial osteology & proportion controls
+    public float JawWidth = 1.0f;
+    public float ChinProminence = 1.0f;
+    public float NoseProminence = 1.0f;
+    public float BrowRidge = 1.0f;
+    public float EyeScale = 1.0f;
+
+    // Continuous FACS facial expression & conjugate gaze controls
+    public float Smile = 0.14f;        // [-0.8..1.0]: <0 stern/frown, >0 Duchenne smile + cheek lift + lower-lid squint
+    public float MouthOpen = 0.0f;     // [0.0..1.0]: parts vermilion lips revealing 3D dental arch & oral cavity
+    public float BrowLift = 0.0f;      // [-1.0..1.0]: <0 furrowed brow, >0 surprised/friendly raised arch
+    public float EyeBlink = 0.0f;      // [0.0..1.0]: continuous palpebral closure
+    public float GazeYawDeg = 0.0f;    // [-28..28]: conjugate horizontal eye gaze (+ = look toward character's left/+X)
+    public float GazePitchDeg = 0.0f;  // [-18..18]: conjugate vertical eye gaze (+ = look up, - = look down)
+
+    // Styling & palette (0xRRGGBB sRGB calibrated to cross-polarized living human skin reflectance)
+    public HumanoidHairStyle HairStyle = HumanoidHairStyle.ShortCrop;
+    public HumanoidOutfitStyle OutfitStyle = HumanoidOutfitStyle.CasualTeeAndPants;
+    public int SkinRgb = 0xCBA08B;
+    public int LipRgb = 0xAD625D;
+    public int HairRgb = 0x22181A;
+    public int IrisRgb = 0x724B32;
+    public int TopRgb = 0x355C8C;
+    public int InnerTopRgb = 0xF2F4F7;
+    public int BottomRgb = 0x2B303A;
+    public int ShoeRgb = 0x22252C;
+    public int BeltRgb = 0x261F1D;
+    public int AccentRgb = 0xD8AF62;
+
+    // Articulated standing/action pose & finger controls
+    public float HeadYawDeg = 0.0f;
+    public float HeadPitchDeg = 0.0f;
+    public float HeadRollDeg = 0.0f;
+    public float ArmSpreadDeg = 9.5f;
+    public float LeftArmSpreadAddDeg = 0.0f;
+    public float RightArmSpreadAddDeg = 0.0f;
+    public float LeftArmPitchDeg = 3.0f;
+    public float RightArmPitchDeg = -3.0f;
+    public float LeftElbowBendDeg = 12.0f;
+    public float RightElbowBendDeg = 15.0f;
+    public float LeftForearmInwardDeg = 4.0f;
+    public float RightForearmInwardDeg = 5.0f;
+    public float LeftWristRollDeg = 0.0f;
+    public float RightWristRollDeg = 0.0f;
+    public float FingerCurl = 0.34f;
+    public float StrideDeg = 0.0f;
+
+    // High-precision micro-anatomy, tailored surface & handheld accessory toggles
+    public bool ArticulatedFingers = true;
+    public bool StrandHair = true;
+    public bool GarmentMicroDetails = true;
+    public bool AccessoryGlasses = false;
+    public bool CarryAccessory = false;
+    public bool ClayMode = false;
+
+    // Detail resolution multiplier (1.0 = balanced high-precision asset, 1.5..2.5 = hero closeup)
+    public float Detail = 1.0f;
+
+    public static HumanoidParams AdultMale() {
+        HumanoidParams p = new HumanoidParams();
+        p.Name = "AdultMale";
+        p.Height = 1.78f;
+        p.Age = 0.30f;
+        p.BodyWeight = 0.48f;
+        p.ShoulderWidth = 1.06f;
+        p.ChestScale = 1.03f;
+        p.ChestCurve = 0.12f;
+        p.WaistScale = 0.90f;
+        p.HipWidth = 0.94f;
+        p.MuscleBuild = 1.04f;
+        p.JawWidth = 1.09f;
+        p.ChinProminence = 1.08f;
+        p.NoseProminence = 1.06f;
+        p.BrowRidge = 1.22f;
+        p.EyeScale = 0.96f;
+        p.Smile = 0.12f;
+        p.SkinRgb = 0xC4957D;
+        p.LipRgb = 0x9E645C;
+        p.HairStyle = HumanoidHairStyle.SidePart;
+        p.OutfitStyle = HumanoidOutfitStyle.JacketAndJeans;
+        p.TopRgb = 0x2B3D54;
+        p.InnerTopRgb = 0xF2F4F8;
+        p.BottomRgb = 0x232934;
+        p.ArmSpreadDeg = 8.5f;
+        p.LeftElbowBendDeg = 13.0f;
+        p.RightElbowBendDeg = 17.0f;
+        return p;
+    }
+
+    public static HumanoidParams AdultFemale() {
+        HumanoidParams p = new HumanoidParams();
+        p.Name = "AdultFemale";
+        p.Height = 1.66f;
+        p.Age = 0.25f;
+        p.BodyWeight = 0.44f;
+        p.HeadScale = 1.01f;
+        p.ShoulderWidth = 0.88f;
+        p.ChestScale = 0.95f;
+        p.ChestCurve = 0.85f;
+        p.WaistScale = 0.76f;
+        p.HipWidth = 1.04f;
+        p.MuscleBuild = 0.86f;
+        p.LegRatio = 0.495f;
+        p.JawWidth = 0.88f;
+        p.ChinProminence = 0.95f;
+        p.BrowRidge = 0.78f;
+        p.EyeScale = 1.04f;
+        p.Smile = 0.36f;
+        p.SkinRgb = 0xCFA28D;
+        p.LipRgb = 0xBF5C59;
+        p.HairRgb = 0x221619;
+        p.HairStyle = HumanoidHairStyle.LongFlowing;
+        p.OutfitStyle = HumanoidOutfitStyle.FittedDress;
+        p.TopRgb = 0x82AB9A;
+        p.BottomRgb = 0x82AB9A;
+        p.ShoeRgb = 0x987D66;
+        p.AccentRgb = 0xDBAF69;
+        p.ArmSpreadDeg = 7.5f;
+        p.LeftElbowBendDeg = 15.0f;
+        p.RightElbowBendDeg = 19.0f;
+        p.LeftForearmInwardDeg = 7.0f;
+        p.RightForearmInwardDeg = 9.0f;
+        return p;
+    }
+
+    public static HumanoidParams Athletic() {
+        HumanoidParams p = HumanoidParams.AdultMale();
+        p.Name = "Athletic";
+        p.Height = 1.84f;
+        p.Age = 0.27f;
+        p.BodyWeight = 0.42f;
+        p.ShoulderWidth = 1.14f;
+        p.ChestScale = 1.10f;
+        p.WaistScale = 0.84f;
+        p.MuscleBuild = 1.24f;
+        p.Smile = 0.28f;
+        p.SkinRgb = 0xBF8F76;
+        p.HairStyle = HumanoidHairStyle.ShortCrop;
+        p.OutfitStyle = HumanoidOutfitStyle.AthleticWear;
+        p.TopRgb = 0xB83835;
+        p.BottomRgb = 0x1F232B;
+        p.ShoeRgb = 0xD6DAE0;
+        return p;
+    }
+
+    public static HumanoidParams Child() {
+        HumanoidParams p = new HumanoidParams();
+        p.Name = "Child";
+        p.Height = 1.22f;
+        p.Age = 0.02f;
+        p.BodyWeight = 0.48f;
+        p.HeadScale = 1.22f;
+        p.ShoulderWidth = 0.86f;
+        p.ChestCurve = 0.08f;
+        p.WaistScale = 0.92f;
+        p.HipWidth = 0.92f;
+        p.MuscleBuild = 0.84f;
+        p.LegRatio = 0.44f;
+        p.JawWidth = 0.94f;
+        p.NoseProminence = 0.84f;
+        p.EyeScale = 1.10f;
+        p.Smile = 0.62f;
+        p.MouthOpen = 0.22f;
+        p.BrowLift = 0.20f;
+        p.SkinRgb = 0xCCA18C;
+        p.LipRgb = 0xC06B65;
+        p.HairRgb = 0x3A271E;
+        p.HairStyle = HumanoidHairStyle.BobCut;
+        p.OutfitStyle = HumanoidOutfitStyle.CasualTeeAndPants;
+        p.TopRgb = 0xD99038;
+        p.BottomRgb = 0x38587A;
+        p.ShoeRgb = 0xC84E49;
+        return p;
+    }
+
+    public static HumanoidParams Elder() {
+        HumanoidParams p = HumanoidParams.AdultMale();
+        p.Name = "Elder";
+        p.Height = 1.69f;
+        p.Age = 0.90f;
+        p.BodyWeight = 0.52f;
+        p.ShoulderWidth = 0.98f;
+        p.WaistScale = 1.00f;
+        p.MuscleBuild = 0.92f;
+        p.JawWidth = 1.11f;
+        p.NoseProminence = 1.12f;
+        p.BrowRidge = 1.28f;
+        p.EyeScale = 0.94f;
+        p.HeadPitchDeg = 3.5f;
+        p.Smile = 0.24f;
+        p.SkinRgb = 0xBE927C;
+        p.LipRgb = 0x95625B;
+        p.HairRgb = 0x727882;
+        p.HairStyle = HumanoidHairStyle.SidePart;
+        p.OutfitStyle = HumanoidOutfitStyle.FormalSuit;
+        p.TopRgb = 0x46413C;
+        p.InnerTopRgb = 0xF2EFE9;
+        p.BottomRgb = 0x383430;
+        p.AccentRgb = 0xC69D4B;
+        p.AccessoryGlasses = true;
+        return p;
+    }
+
+    public static HumanoidParams TrainCaptain() {
+        HumanoidParams p = HumanoidParams.AdultMale();
+        p.Name = "TrainCaptain";
+        p.Height = 1.80f;
+        p.Age = 0.34f;
+        p.BodyWeight = 0.48f;
+        p.ShoulderWidth = 1.08f;
+        p.WaistScale = 0.88f;
+        p.HairStyle = HumanoidHairStyle.SidePart;
+        p.OutfitStyle = HumanoidOutfitStyle.FormalSuit;
+        p.TopRgb = 0x162238;
+        p.InnerTopRgb = 0xF6F8FC;
+        p.BottomRgb = 0x141E30;
+        p.ShoeRgb = 0x181A20;
+        p.BeltRgb = 0x1C1A19;
+        p.AccentRgb = 0xB81D24;
+        p.Smile = 0.26f;
+        p.BrowLift = 0.08f;
+        return p;
+    }
+
+    public static HumanoidParams TrainAttendant() {
+        HumanoidParams p = HumanoidParams.AdultFemale();
+        p.Name = "TrainAttendant";
+        p.Height = 1.68f;
+        p.Age = 0.24f;
+        p.BodyWeight = 0.43f;
+        p.HairStyle = HumanoidHairStyle.HighBun;
+        p.OutfitStyle = HumanoidOutfitStyle.QipaoDress;
+        p.TopRgb = 0x1E355E;
+        p.BottomRgb = 0x1E355E;
+        p.ShoeRgb = 0x1D222D;
+        p.AccentRgb = 0xD94148;
+        p.Smile = 0.68f;
+        p.MouthOpen = 0.24f;
+        p.BrowLift = 0.22f;
+        return p;
+    }
+
+    public static HumanoidParams FromPreset(string preset) {
+        string key = (preset != null ? preset.Trim().ToLower() : "male");
+        if (key.StartsWith("\"") && key.EndsWith("\"") && key.Length >= 2) {
+            key = key.Substring(1, key.Length - 2);
+        }
+        if (key == "female" || key == "woman") { return HumanoidParams.AdultFemale(); }
+        if (key == "athletic" || key == "sport") { return HumanoidParams.Athletic(); }
+        if (key == "child" || key == "kid") { return HumanoidParams.Child(); }
+        if (key == "elder" || key == "senior") { return HumanoidParams.Elder(); }
+        if (key == "captain" || key == "pilot" || key == "driver") { return HumanoidParams.TrainCaptain(); }
+        if (key == "attendant" || key == "stewardess" || key == "hostess") { return HumanoidParams.TrainAttendant(); }
+        if (key == "male" || key == "man") { return HumanoidParams.AdultMale(); }
+        throw new ArgumentException("Unknown character preset '" + preset + "' (expected male|female|athletic|child|elder|captain|attendant)");
+    }
+
+    public HumanoidParams SetMorph(string targetNameOrPath, float weight) {
+        if (targetNameOrPath == null || targetNameOrPath.Trim() == "") { return this; }
+        if (!float.IsFinite(weight)) { return this; }
+        if (this.CustomMorphs == null) {
+            this.CustomMorphs = new Dictionary<string, float>();
+        }
+        this.CustomMorphs[targetNameOrPath.Trim()] = weight;
+        return this;
+    }
+
+    public HumanoidParams AddCloth(string mhcloPath) {
+        if (mhcloPath == null || mhcloPath.Trim() == "") { return this; }
+        if (this.CustomMhcloPaths == null) {
+            this.CustomMhcloPaths = new List<string>();
+        }
+        this.CustomMhcloPaths.Add(mhcloPath.Trim());
+        return this;
+    }
+
+    public HumanoidParams SetEthnicity(string ethnicity) {
+        string e = ethnicity != null ? ethnicity.Trim().ToLower() : "";
+        if (e == "asian" || e == "east_asian") {
+            this.AsianBlend = 1.0f; this.CaucasianBlend = 0.0f; this.AfricanBlend = 0.0f;
+        } else if (e == "caucasian" || e == "european" || e == "western") {
+            this.AsianBlend = 0.0f; this.CaucasianBlend = 1.0f; this.AfricanBlend = 0.0f;
+        } else if (e == "african") {
+            this.AsianBlend = 0.0f; this.CaucasianBlend = 0.0f; this.AfricanBlend = 1.0f;
+        } else if (e == "eurasian" || e == "mixed") {
+            this.AsianBlend = 0.50f; this.CaucasianBlend = 0.50f; this.AfricanBlend = 0.0f;
+        }
+        return this;
+    }
+
+    public HumanoidParams ApplyExpression(float smile, float mouthOpen = 0.0f, float browLift = 0.0f,
+                                          float gazeYawDeg = 0.0f, float gazePitchDeg = 0.0f, float blink = 0.0f) {
+        this.Smile = Math.Clamp(smile, -0.8f, 1.0f);
+        this.MouthOpen = Math.Clamp(mouthOpen, 0.0f, 1.0f);
+        this.BrowLift = Math.Clamp(browLift, -1.0f, 1.0f);
+        this.GazeYawDeg = Math.Clamp(gazeYawDeg, -28.0f, 28.0f);
+        this.GazePitchDeg = Math.Clamp(gazePitchDeg, -18.0f, 18.0f);
+        this.EyeBlink = Math.Clamp(blink, 0.0f, 1.0f);
+        return this;
+    }
+
+    // Applies general reusable articulated body poses ("idle", "walk", "welcome", "wave", "salute", "inspect", "contrapposto").
+    public HumanoidParams ApplyPose(string poseName, float weight = 1.0f) {
+        if (poseName == null || poseName == "") { return this; }
+        float w = Math.Clamp(weight, 0.0f, 1.5f);
+        string k = poseName.Trim().ToLower();
+        if (k == "walk" || k == "stride") {
+            this.StrideDeg = 18.0f * w;
+            this.LeftArmPitchDeg = 16.0f * w;
+            this.RightArmPitchDeg = -18.0f * w;
+            this.LeftElbowBendDeg = 18.0f + 10.0f * w;
+            this.RightElbowBendDeg = 20.0f + 14.0f * w;
+        } else if (k == "welcome" || k == "guide") {
+            this.RightArmSpreadAddDeg = 12.0f * w;
+            this.RightArmPitchDeg = -34.0f * w;
+            this.RightElbowBendDeg = 52.0f * w;
+            this.RightForearmInwardDeg = -10.0f * w;
+            this.RightWristRollDeg = 28.0f * w;
+            this.FingerCurl = 0.16f;
+            this.HeadRollDeg = 3.5f * w;
+            this.HeadYawDeg = -6.0f * w;
+        } else if (k == "wave" || k == "greet") {
+            this.RightArmSpreadAddDeg = 26.0f * w;
+            this.RightArmPitchDeg = -46.0f * w;
+            this.RightElbowBendDeg = 88.0f * w;
+            this.RightForearmInwardDeg = 6.0f * w;
+            this.FingerCurl = 0.12f;
+            this.HeadYawDeg = -5.0f * w;
+        } else if (k == "salute" || k == "respect") {
+            this.RightArmSpreadAddDeg = 51.5f * w;
+            this.RightArmPitchDeg = -32.0f * w;
+            this.RightElbowBendDeg = 124.0f * w;
+            this.RightForearmInwardDeg = -100.0f * w;
+            this.RightWristRollDeg = 22.0f * w;
+            this.FingerCurl = 0.06f;
+            this.LeftElbowBendDeg = 10.0f;
+            this.ArmSpreadDeg = 6.5f;
+        } else if (k == "inspect" || k == "read") {
+            this.CarryAccessory = true;
+            this.RightArmPitchDeg = -26.0f * w;
+            this.RightElbowBendDeg = 64.0f * w;
+            this.RightForearmInwardDeg = 18.0f * w;
+            this.HeadPitchDeg = 10.0f * w;
+            this.GazePitchDeg = -8.0f * w;
+        } else if (k == "contrapposto" || k == "relaxed") {
+            this.StrideDeg = 6.5f * w;
+            this.HeadYawDeg = 8.0f * w;
+            this.HeadRollDeg = -3.0f * w;
+            this.LeftElbowBendDeg = 22.0f * w;
+            this.RightElbowBendDeg = 14.0f;
+        } else {
+            this.StrideDeg = 0.0f;
+            this.LeftArmPitchDeg = 3.0f;
+            this.RightArmPitchDeg = -3.0f;
+            this.LeftElbowBendDeg = 13.0f;
+            this.RightElbowBendDeg = 16.0f;
+        }
+        return this;
+    }
+
+    // General-purpose key=value override parser for .pipe scripts, CLI, and MCP tools:
+    // Example: "name=Lin;height=1.70;age=0.25;ethnicity=asian;smile=0.72;mouth_open=0.25;hair=high_bun;outfit=qipao;top=#8B1E2B;pose=welcome"
+    public HumanoidParams ApplyOverrides(string spec) {
+        if (spec == null || spec.Trim() == "") { return this; }
+        string clean = spec.Trim();
+        if (clean.StartsWith("\"") && clean.EndsWith("\"") && clean.Length >= 2) {
+            clean = clean.Substring(1, clean.Length - 2);
+        }
+        List<string> pairs = clean.Split(';');
+        for (int i = 0; i < pairs.Count; i = i + 1) {
+            string item = pairs[i].Trim();
+            if (item == "") { continue; }
+            int eq = item.IndexOf("=");
+            if (eq <= 0) { continue; }
+            string rawKey = item.Substring(0, eq).Trim();
+            string k = rawKey.ToLower();
+            string v = item.Substring(eq + 1).Trim();
+            if (v == "") { continue; }
+
+            if (k.StartsWith("morph:")) {
+                string mName = rawKey.Substring(6).Trim();
+                this.SetMorph(mName, HumanoidParams.ParseFloat(v, 0.0f));
+                continue;
+            }
+            if (k == "cloth" || k == "mhclo" || k.StartsWith("cloth:")) {
+                this.AddCloth(v);
+                continue;
+            }
+            if (k == "name") { this.Name = v; }
+            else if (k == "height") { this.Height = HumanoidParams.ParseFloat(v, this.Height); }
+            else if (k == "age") { this.Age = Math.Clamp(HumanoidParams.ParseFloat(v, this.Age), 0.0f, 1.0f); }
+            else if (k == "weight" || k == "body_weight") { this.BodyWeight = Math.Clamp(HumanoidParams.ParseFloat(v, this.BodyWeight), 0.0f, 1.0f); }
+            else if (k == "asian") { this.AsianBlend = Math.Max(0.0f, HumanoidParams.ParseFloat(v, this.AsianBlend)); }
+            else if (k == "caucasian") { this.CaucasianBlend = Math.Max(0.0f, HumanoidParams.ParseFloat(v, this.CaucasianBlend)); }
+            else if (k == "african") { this.AfricanBlend = Math.Max(0.0f, HumanoidParams.ParseFloat(v, this.AfricanBlend)); }
+            else if (k == "ethnicity") { this.SetEthnicity(v); }
+            else if (k == "anatomical") { this.UseAnatomicalBase = HumanoidParams.ParseBool(v); }
+            else if (k == "head_scale") { this.HeadScale = HumanoidParams.ParseFloat(v, this.HeadScale); }
+            else if (k == "shoulder") { this.ShoulderWidth = HumanoidParams.ParseFloat(v, this.ShoulderWidth); }
+            else if (k == "chest") { this.ChestScale = HumanoidParams.ParseFloat(v, this.ChestScale); }
+            else if (k == "chest_curve" || k == "femininity") { this.ChestCurve = HumanoidParams.ParseFloat(v, this.ChestCurve); }
+            else if (k == "waist") { this.WaistScale = HumanoidParams.ParseFloat(v, this.WaistScale); }
+            else if (k == "hip") { this.HipWidth = HumanoidParams.ParseFloat(v, this.HipWidth); }
+            else if (k == "muscle") { this.MuscleBuild = HumanoidParams.ParseFloat(v, this.MuscleBuild); }
+            else if (k == "leg_ratio") { this.LegRatio = HumanoidParams.ParseFloat(v, this.LegRatio); }
+            else if (k == "jaw") { this.JawWidth = HumanoidParams.ParseFloat(v, this.JawWidth); }
+            else if (k == "chin") { this.ChinProminence = HumanoidParams.ParseFloat(v, this.ChinProminence); }
+            else if (k == "nose") { this.NoseProminence = HumanoidParams.ParseFloat(v, this.NoseProminence); }
+            else if (k == "brow_ridge") { this.BrowRidge = HumanoidParams.ParseFloat(v, this.BrowRidge); }
+            else if (k == "eye_scale") { this.EyeScale = HumanoidParams.ParseFloat(v, this.EyeScale); }
+            else if (k == "smile") { this.Smile = Math.Clamp(HumanoidParams.ParseFloat(v, this.Smile), -0.8f, 1.0f); }
+            else if (k == "mouth_open" || k == "mouth") { this.MouthOpen = Math.Clamp(HumanoidParams.ParseFloat(v, this.MouthOpen), 0.0f, 1.0f); }
+            else if (k == "brow" || k == "brow_lift") { this.BrowLift = Math.Clamp(HumanoidParams.ParseFloat(v, this.BrowLift), -1.0f, 1.0f); }
+            else if (k == "blink") { this.EyeBlink = Math.Clamp(HumanoidParams.ParseFloat(v, this.EyeBlink), 0.0f, 1.0f); }
+            else if (k == "gaze_yaw") { this.GazeYawDeg = Math.Clamp(HumanoidParams.ParseFloat(v, this.GazeYawDeg), -28.0f, 28.0f); }
+            else if (k == "gaze_pitch") { this.GazePitchDeg = Math.Clamp(HumanoidParams.ParseFloat(v, this.GazePitchDeg), -18.0f, 18.0f); }
+            else if (k == "head_yaw") { this.HeadYawDeg = HumanoidParams.ParseFloat(v, this.HeadYawDeg); }
+            else if (k == "head_pitch") { this.HeadPitchDeg = HumanoidParams.ParseFloat(v, this.HeadPitchDeg); }
+            else if (k == "head_roll") { this.HeadRollDeg = HumanoidParams.ParseFloat(v, this.HeadRollDeg); }
+            else if (k == "stride") { this.StrideDeg = HumanoidParams.ParseFloat(v, this.StrideDeg); }
+            else if (k == "arm_spread") { this.ArmSpreadDeg = HumanoidParams.ParseFloat(v, this.ArmSpreadDeg); }
+            else if (k == "l_pitch") { this.LeftArmPitchDeg = HumanoidParams.ParseFloat(v, this.LeftArmPitchDeg); }
+            else if (k == "r_pitch") { this.RightArmPitchDeg = HumanoidParams.ParseFloat(v, this.RightArmPitchDeg); }
+            else if (k == "l_elbow") { this.LeftElbowBendDeg = HumanoidParams.ParseFloat(v, this.LeftElbowBendDeg); }
+            else if (k == "r_elbow") { this.RightElbowBendDeg = HumanoidParams.ParseFloat(v, this.RightElbowBendDeg); }
+            else if (k == "finger_curl") { this.FingerCurl = HumanoidParams.ParseFloat(v, this.FingerCurl); }
+            else if (k == "detail") { this.Detail = HumanoidParams.ParseFloat(v, this.Detail); }
+            else if (k == "glasses") { this.AccessoryGlasses = HumanoidParams.ParseBool(v); }
+            else if (k == "carry") { this.CarryAccessory = HumanoidParams.ParseBool(v); }
+            else if (k == "clay") { this.ClayMode = HumanoidParams.ParseBool(v); }
+            else if (k == "skin") { this.SkinRgb = HumanoidParams.ParseHexRgb(v, this.SkinRgb); }
+            else if (k == "lip") { this.LipRgb = HumanoidParams.ParseHexRgb(v, this.LipRgb); }
+            else if (k == "hair_rgb" || k == "hair_color") { this.HairRgb = HumanoidParams.ParseHexRgb(v, this.HairRgb); }
+            else if (k == "iris") { this.IrisRgb = HumanoidParams.ParseHexRgb(v, this.IrisRgb); }
+            else if (k == "top") { this.TopRgb = HumanoidParams.ParseHexRgb(v, this.TopRgb); }
+            else if (k == "inner_top") { this.InnerTopRgb = HumanoidParams.ParseHexRgb(v, this.InnerTopRgb); }
+            else if (k == "bottom") { this.BottomRgb = HumanoidParams.ParseHexRgb(v, this.BottomRgb); }
+            else if (k == "shoe") { this.ShoeRgb = HumanoidParams.ParseHexRgb(v, this.ShoeRgb); }
+            else if (k == "belt") { this.BeltRgb = HumanoidParams.ParseHexRgb(v, this.BeltRgb); }
+            else if (k == "accent") { this.AccentRgb = HumanoidParams.ParseHexRgb(v, this.AccentRgb); }
+            else if (k == "pose") { this.ApplyPose(v, 1.0f); }
+            else if (k == "hair") { this.HairStyle = HumanoidParams.ParseHairStyle(v, this.HairStyle); }
+            else if (k == "outfit") { this.OutfitStyle = HumanoidParams.ParseOutfitStyle(v, this.OutfitStyle); }
+        }
+        return this;
+    }
+
+    public void Validate() {
+        if (!float.IsFinite(this.Height) || this.Height < 0.5f || this.Height > 2.8f) {
+            throw new ArgumentException("Humanoid Height must be within [0.5, 2.8] meters.");
+        }
+        if (!float.IsFinite(this.HeadScale) || this.HeadScale < 0.6f || this.HeadScale > 1.8f) {
+            throw new ArgumentException("Humanoid HeadScale must be within [0.6, 1.8].");
+        }
+        if (!float.IsFinite(this.ShoulderWidth) || this.ShoulderWidth < 0.6f || this.ShoulderWidth > 1.6f
+            || !float.IsFinite(this.MuscleBuild) || this.MuscleBuild < 0.5f || this.MuscleBuild > 1.8f
+            || !float.IsFinite(this.LegRatio) || this.LegRatio < 0.35f || this.LegRatio > 0.60f
+            || !float.IsFinite(this.Detail) || this.Detail < 0.5f || this.Detail > 3.0f
+            || !float.IsFinite(this.FingerCurl) || this.FingerCurl < 0.0f || this.FingerCurl > 1.2f) {
+            throw new ArgumentException("Humanoid body proportions, FingerCurl, or Detail are out of valid bounds.");
+        }
+    }
+
+    private static float ParseFloat(string s, float fallback) {
+        double d = 0.0;
+        return double.TryParse(s, out d) && double.IsFinite(d) ? (float)d : fallback;
+    }
+
+    private static bool ParseBool(string s) {
+        string k = s.Trim().ToLower();
+        return k == "1" || k == "true" || k == "yes" || k == "on";
+    }
+
+    public static int ParseHexRgb(string s, int fallback) {
+        string h = s.Trim();
+        if (h.StartsWith("#")) { h = h.Substring(1); }
+        else if (h.StartsWith("0x") || h.StartsWith("0X")) { h = h.Substring(2); }
+        if (h.Length != 6) { return fallback; }
+        int val = 0;
+        for (int i = 0; i < 6; i = i + 1) {
+            int c = h[i] & 255;
+            int nib = -1;
+            if (c >= 48 && c <= 57) { nib = c - 48; }
+            else if (c >= 65 && c <= 70) { nib = c - 55; }
+            else if (c >= 97 && c <= 102) { nib = c - 87; }
+            if (nib < 0) { return fallback; }
+            val = (val << 4) | nib;
+        }
+        return val;
+    }
+
+    private static HumanoidHairStyle ParseHairStyle(string s, HumanoidHairStyle fallback) {
+        string k = s.Trim().ToLower();
+        if (k == "bald" || k == "none") { return HumanoidHairStyle.Bald; }
+        if (k == "short" || k == "short_crop" || k == "crop") { return HumanoidHairStyle.ShortCrop; }
+        if (k == "side_part" || k == "sidepart" || k == "parted") { return HumanoidHairStyle.SidePart; }
+        if (k == "bob" || k == "bob_cut") { return HumanoidHairStyle.BobCut; }
+        if (k == "ponytail" || k == "tail") { return HumanoidHairStyle.Ponytail; }
+        if (k == "long" || k == "long_flowing" || k == "flowing") { return HumanoidHairStyle.LongFlowing; }
+        if (k == "bun" || k == "high_bun" || k == "updo") { return HumanoidHairStyle.HighBun; }
+        return fallback;
+    }
+
+    private static HumanoidOutfitStyle ParseOutfitStyle(string s, HumanoidOutfitStyle fallback) {
+        string k = s.Trim().ToLower();
+        if (k == "casual" || k == "tee") { return HumanoidOutfitStyle.CasualTeeAndPants; }
+        if (k == "jacket" || k == "blazer") { return HumanoidOutfitStyle.JacketAndJeans; }
+        if (k == "suit" || k == "formal" || k == "uniform") { return HumanoidOutfitStyle.FormalSuit; }
+        if (k == "dress" || k == "fitted_dress") { return HumanoidOutfitStyle.FittedDress; }
+        if (k == "qipao" || k == "cheongsam") { return HumanoidOutfitStyle.QipaoDress; }
+        if (k == "athletic" || k == "sport") { return HumanoidOutfitStyle.AthleticWear; }
+        return fallback;
+    }
+}

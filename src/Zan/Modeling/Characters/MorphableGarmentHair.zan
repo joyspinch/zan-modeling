@@ -1,0 +1,1612 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Game.Render3D.Modeling;
+using Zan.Modeling.MeshOps;
+
+namespace Zan.Modeling.Characters;
+
+// Cranial-conformal multi-tone hairstyles, analytical edge-clipped bespoke garments on posed CC0 helper shells,
+// XPBD ClothDraper relaxation, tailored collars/lapels/Windsor ties/Qipao embroidery, contoured footwear & accessories.
+internal static class MorphableGarmentHair {
+    private const double Pi = 3.141592653589793;
+
+    // Posed 2D cylindrical surface field sampled directly from posed CC0 HelperTights / HelperSkirt
+    // so collars, lapels, ties, belts, plackets, pockets & embroidery conform 100% flush to any morph & spine pose!
+    private sealed class PosedTorsoField {
+        public int Rows;
+        public int Cols;
+        public float MinS;
+        public float MaxS;
+        public Vector3[] GridPos;
+        public Vector3[] GridNrm;
+
+        public Vector3 Point(double sNorm, double thetaRad, double liftMeters) {
+            float fs = Math.Clamp(((float)sNorm - this.MinS) / Math.Max(1.0e-4f, this.MaxS - this.MinS), 0.0f, 1.0f) * (float)(this.Rows - 1);
+            int r0 = Math.Clamp((int)fs, 0, this.Rows - 1);
+            int r1 = Math.Min(this.Rows - 1, r0 + 1);
+            float tr = fs - (float)r0;
+
+            double wrapped = thetaRad;
+            while (wrapped < -Math.PI) { wrapped = wrapped + 2.0 * Math.PI; }
+            while (wrapped >= Math.PI) { wrapped = wrapped - 2.0 * Math.PI; }
+            float fc = (float)((wrapped + Math.PI) / (2.0 * Math.PI)) * (float)this.Cols;
+            int c0 = ((int)Math.Floor((double)fc)) % this.Cols;
+            if (c0 < 0) { c0 = c0 + this.Cols; }
+            int c1 = (c0 + 1) % this.Cols;
+            float tc = fc - (float)Math.Floor((double)fc);
+
+            Vector3 p00 = this.GridPos[r0 * this.Cols + c0];
+            Vector3 p01 = this.GridPos[r0 * this.Cols + c1];
+            Vector3 p10 = this.GridPos[r1 * this.Cols + c0];
+            Vector3 p11 = this.GridPos[r1 * this.Cols + c1];
+            Vector3 pos = Vector3.Lerp(Vector3.Lerp(p00, p01, tc), Vector3.Lerp(p10, p11, tc), tr);
+
+            Vector3 n00 = this.GridNrm[r0 * this.Cols + c0];
+            Vector3 n01 = this.GridNrm[r0 * this.Cols + c1];
+            Vector3 n10 = this.GridNrm[r1 * this.Cols + c0];
+            Vector3 n11 = this.GridNrm[r1 * this.Cols + c1];
+            Vector3 nrm = MorphableHuman.SafeDir(Vector3.Lerp(Vector3.Lerp(n00, n01, tc), Vector3.Lerp(n10, n11, tc), tr), Vector3.UnitZ);
+            return Vector3.Add(pos, Vector3.Multiply(nrm, (float)liftMeters));
+        }
+    }
+
+    public static void BuildHairAndWardrobe(HumanoidModel model, MorphableContext ctx,
+                                            HumanoidParams p, bool lowPolyBind) {
+        if (!lowPolyBind && ctx.Wardrobe != null) {
+            Mesh3D scalpCap = p.HairStyle != HumanoidHairStyle.Bald
+                ? MorphableGarmentHair.BuildConformalScalpOnly(ctx, p)
+                : null;
+            MorphableWardrobe.EmitHairAndWardrobeFromBundle(
+                model, ctx.Wardrobe, ctx, p, ctx.HairKey, ctx.GarmentKeys, ctx.ShoeKey, scalpCap);
+
+            if (p.OutfitStyle == HumanoidOutfitStyle.QipaoDress) {
+                MorphableGarmentHair.BuildTailoredWardrobe(model, ctx, p, lowPolyBind);
+            }
+            if (p.CarryAccessory) {
+                MorphableGarmentHair.BuildHandheldAccessory(model, ctx, p);
+            }
+            return;
+        }
+
+        // Fallback procedural path (used for low-poly bind pose or if cc0_wardrobe.zhw is absent)
+        MorphableGarmentHair.BuildConformalHair(model, ctx, p, lowPolyBind);
+        MorphableGarmentHair.BuildTailoredWardrobe(model, ctx, p, lowPolyBind);
+        MorphableGarmentHair.BuildContouredFootwear(model, ctx, p, lowPolyBind);
+
+        if (!lowPolyBind && p.CarryAccessory) {
+            MorphableGarmentHair.BuildHandheldAccessory(model, ctx, p);
+        }
+    }
+
+    internal static Mesh3D BuildConformalScalpOnly(MorphableContext ctx, HumanoidParams p) {
+        Quaternion headRot = ctx.BoneRot[MorphableHuman.BoneHead];
+        Quaternion invHeadRot = Quaternion.Conjugate(headRot);
+        Vector3 headPivot = ctx.BoneHead[MorphableHuman.BoneHead];
+
+        Vector3 chinLocal = Quaternion.Rotate(Vector3.Subtract(ctx.PosedPos[(int)ctx.HeadAnchorVerts[1]], headPivot), invHeadRot);
+        Vector3 crownLocal = Quaternion.Rotate(Vector3.Subtract(ctx.PosedPos[(int)ctx.HeadAnchorVerts[0]], headPivot), invHeadRot);
+        float minChinY = chinLocal.Y;
+        float maxCrownY = crownLocal.Y;
+        float eyeLevelLocalY = minChinY + (maxCrownY - minChinY) * 0.50f;
+        float maxFrontZ = 0.095f * ctx.FinalScale;
+
+        ushort[] headTris = ctx.GroupTris[MorphableHuman.GrpHeadSkin];
+        for (int i = 0; i < headTris.Length; i = i + 2) {
+            int vi = (int)headTris[i];
+            int sub = ctx.MetaBytes[vi * 8 + 1] & 255;
+            if (sub == 2) { continue; }
+            Vector3 loc = Quaternion.Rotate(Vector3.Subtract(ctx.PosedPos[vi], headPivot), invHeadRot);
+            if (loc.Y >= eyeLevelLocalY - 0.015f * ctx.FinalScale && loc.Z > maxFrontZ) {
+                maxFrontZ = loc.Z;
+            }
+        }
+        int scalpRgb = HumanoidDetailBuilder.ShiftSrgb(p.HairRgb, 0.72f);
+        return MorphableGarmentHair.BuildOffsetScalpCap(
+            ctx, scalpRgb, p.SkinRgb, p.ClayMode, 0.0007f * ctx.FinalScale,
+            headPivot, invHeadRot, minChinY, maxCrownY, maxFrontZ);
+    }
+
+    // Builds conformal scalp cap from real CC0 `CranialScalp` + 3D skull-cage-warped ribbon locks & feathered hairline cards!
+    private static void BuildConformalHair(HumanoidModel model, MorphableContext ctx,
+                                           HumanoidParams p, bool lowPolyBind) {
+        if (p.HairStyle == HumanoidHairStyle.Bald) { return; }
+
+        Quaternion headRot = ctx.BoneRot[MorphableHuman.BoneHead];
+        Quaternion invHeadRot = Quaternion.Conjugate(headRot);
+        Vector3 headPivot = ctx.BoneHead[MorphableHuman.BoneHead];
+
+        // Measure actual morphed CC0 skull cage in head-local frame (excluding protruding ear cartilage sub==2!)
+        float maxSkullX = 0.068f;
+        float maxCrownY = 0.14f;
+        float minChinY = -0.07f;
+        float maxFrontZ = 0.095f;
+        float minBackZ = -0.095f;
+
+        Vector3 chinLocal = Quaternion.Rotate(Vector3.Subtract(ctx.PosedPos[(int)ctx.HeadAnchorVerts[1]], headPivot), invHeadRot);
+        Vector3 crownLocal = Quaternion.Rotate(Vector3.Subtract(ctx.PosedPos[(int)ctx.HeadAnchorVerts[0]], headPivot), invHeadRot);
+        minChinY = chinLocal.Y;
+        maxCrownY = crownLocal.Y;
+        float eyeLevelLocalY = minChinY + (maxCrownY - minChinY) * 0.50f;
+
+        ushort[] headTris = ctx.GroupTris[MorphableHuman.GrpHeadSkin];
+        for (int i = 0; i < headTris.Length; i = i + 2) {
+            int vi = (int)headTris[i];
+            int sub = ctx.MetaBytes[vi * 8 + 1] & 255;
+            if (sub == 2) { continue; } // Skip ear pinna so hair hugs temporal skull bone tightly!
+            Vector3 loc = Quaternion.Rotate(Vector3.Subtract(ctx.PosedPos[vi], headPivot), invHeadRot);
+            if (loc.Y > minChinY + (maxCrownY - minChinY) * 0.35f) {
+                float ax = Math.Abs(loc.X);
+                if (ax > maxSkullX) { maxSkullX = ax; }
+                if (loc.Z < minBackZ) { minBackZ = loc.Z; }
+            }
+            if (loc.Y > eyeLevelLocalY + (maxCrownY - minChinY) * 0.10f && loc.Z > maxFrontZ) {
+                maxFrontZ = loc.Z;
+            }
+        }
+
+        // Generate canonical hair parts via HumanoidDetailBuilder in identity space (neckPivot=Zero, headH=CanonicalHeadSpan => unitScale=1.0),
+        // then warp every vertex cleanly onto the exact morphed CC0 skull cage and rotate by posed headRot!
+        HumanoidModel tempHair = new HumanoidModel();
+        HumanoidDetailBuilder.BuildHair(tempHair, p, Vector3.Zero, HumanoidHeadBuilder.CanonicalHeadSpan, Quaternion.Identity, lowPolyBind);
+
+        // Build conformal CC0 CranialScalp base (blending center part & anterior hairline smoothly to natural scalp skin!)
+        int scalpRgb = HumanoidDetailBuilder.ShiftSrgb(p.HairRgb, 0.66f);
+        Mesh3D cc0Scalp = MorphableGarmentHair.BuildOffsetScalpCap(
+            ctx, scalpRgb, p.SkinRgb, p.ClayMode, 0.0008f * ctx.FinalScale, headPivot, invHeadRot, minChinY, maxCrownY, maxFrontZ);
+        Vector3 headCenter = Vector3.Add(headPivot, Quaternion.Rotate(new Vector3(0.0f, (minChinY + maxCrownY) * 0.5f, 0.0f), headRot));
+        float skullH = maxCrownY - minChinY;
+        List<Mesh3D> partCards = new List<Mesh3D>();
+        if (!lowPolyBind && !p.ClayMode) {
+            for (int sgn = -1; sgn <= 1; sgn = sgn + 2) {
+                Vector3[] partWisp = new Vector3[6];
+                for (int b = 0; b < 6; b = b + 1) {
+                    float tb = (float)b / 5.0f;
+                    float bx = ((float)sgn * (0.0015f + 0.012f * tb) - 0.0012f) * ctx.FinalScale;
+                    float by = minChinY + skullH * (0.996f - 0.212f * tb * tb);
+                    float bz = maxFrontZ * (0.34f + 0.67f * (float)Math.Sin((double)tb * Pi * 0.5));
+                    partWisp[b] = Vector3.Add(headPivot, Quaternion.Rotate(new Vector3(bx, by, bz), headRot));
+                }
+                partCards.Add(HumanoidDetailBuilder.ShadeHairCanonical(
+                    MorphableHuman.BuildWorldHairCardOrRibbon(partWisp, headCenter, 0.011f * ctx.FinalScale, 0.005f * ctx.FinalScale, false),
+                    p.HairRgb, false));
+            }
+        }
+
+        bool emittedScalp = false;
+        for (int i = 0; i < tempHair.Parts.Count; i = i + 1) {
+            string pn = tempHair.PartNames[i];
+            Mesh3D warped = MorphableGarmentHair.WarpCanonicalHairToSkull(
+                tempHair.Parts[i], headPivot, headRot, maxSkullX, minChinY, maxCrownY, maxFrontZ, minBackZ);
+            if (pn.StartsWith("HairBase") && !emittedScalp && cc0Scalp.IndexCount() > 0) {
+                Mesh3D mergedBase = new Mesh3D();
+                mergedBase.AppendFrom(cc0Scalp);
+                mergedBase.AppendFrom(warped);
+                warped = mergedBase;
+                emittedScalp = true;
+            } else if (pn.StartsWith("HairCard") && partCards.Count > 0) {
+                for (int pc = 0; pc < partCards.Count; pc = pc + 1) { warped.AppendFrom(partCards[pc]); }
+                partCards.Clear();
+            }
+            HumanoidHeadBuilder.EmitPart(model, pn, warped, tempHair.PartColors[i], tempHair.PartRoughness[i], tempHair.PartMetallic[i]);
+        }
+        if (!emittedScalp && cc0Scalp.IndexCount() > 0) {
+            HumanoidHeadBuilder.EmitPart(model, "HairBase", cc0Scalp, scalpRgb, 0.56f, 0.04f);
+        }
+    }
+
+    private static Mesh3D BuildOffsetScalpCap(MorphableContext ctx, int srgb, int skinSrgb, bool clay, float liftMeters,
+                                              Vector3 headPivot, Quaternion invHeadRot, float minChinY, float maxCrownY, float maxFrontZ) {
+        ushort[] tris = ctx.GroupTris[MorphableHuman.GrpCranialScalp];
+        int rgb = clay ? 0xEAE2D8 : srgb;
+        float r = HumanoidHeadBuilder.LinearChannel(rgb >> 16);
+        float g = HumanoidHeadBuilder.LinearChannel(rgb >> 8);
+        float b = HumanoidHeadBuilder.LinearChannel(rgb);
+        float sr = HumanoidHeadBuilder.LinearChannel(skinSrgb >> 16) * 0.84f;
+        float sg = HumanoidHeadBuilder.LinearChannel(skinSrgb >> 8) * 0.82f;
+        float sb = HumanoidHeadBuilder.LinearChannel(skinSrgb) * 0.80f;
+        float skullH = Math.Max(0.12f, maxCrownY - minChinY);
+
+        Mesh3D dst = new Mesh3D();
+        Dictionary<int, int> vmap = new Dictionary<int, int>();
+        for (int t = 0; t + 5 < tris.Length; t = t + 6) {
+            int p0 = (int)tris[t]; int t0 = (int)tris[t + 1];
+            int p1 = (int)tris[t + 2]; int t1 = (int)tris[t + 3];
+            int p2 = (int)tris[t + 4]; int t2 = (int)tris[t + 5];
+
+            Vector3 l0 = Quaternion.Rotate(Vector3.Subtract(ctx.PosedPos[p0], headPivot), invHeadRot);
+            Vector3 l1 = Quaternion.Rotate(Vector3.Subtract(ctx.PosedPos[p1], headPivot), invHeadRot);
+            Vector3 l2 = Quaternion.Rotate(Vector3.Subtract(ctx.PosedPos[p2], headPivot), invHeadRot);
+            float avgZ = (l0.Z + l1.Z + l2.Z) * 0.3333f;
+            float avgY = (l0.Y + l1.Y + l2.Y) * 0.3333f;
+            // Trim low center-forehead scalp peak so no dark triangle pokes below parted bangs!
+            if (avgZ > maxFrontZ * 0.62f && avgY < minChinY + skullH * 0.78f && Math.Abs((l0.X + l1.X + l2.X) * 0.3333f) < 0.022f * ctx.FinalScale) {
+                continue;
+            }
+
+            Vector3 v0 = Vector3.Add(ctx.PosedPos[p0], Vector3.Multiply(ctx.BodyNormals[p0], liftMeters));
+            Vector3 v1 = Vector3.Add(ctx.PosedPos[p1], Vector3.Multiply(ctx.BodyNormals[p1], liftMeters));
+            Vector3 v2 = Vector3.Add(ctx.PosedPos[p2], Vector3.Multiply(ctx.BodyNormals[p2], liftMeters));
+
+            Vector3 e1 = Vector3.Subtract(v1, v0);
+            Vector3 e2 = Vector3.Subtract(v2, v0);
+            Vector3 fc = Vector3.Cross(e1, e2);
+            double scale = (double)e1.LengthSquared() * (double)e2.LengthSquared();
+            double fc2 = (double)fc.X * fc.X + (double)fc.Y * fc.Y + (double)fc.Z * fc.Z;
+            if (fc2 <= scale * 1.0e-14 || fc2 <= 1.0e-22) { continue; }
+            Vector3 fn = Vector3.Divide(fc, (float)Math.Sqrt(fc2));
+
+            Vector3 n0 = ctx.BodyNormals[p0];
+            Vector3 n1 = ctx.BodyNormals[p1];
+            Vector3 n2 = ctx.BodyNormals[p2];
+            bool split = Vector3.Dot(fc, Vector3.Add(Vector3.Add(n0, n1), n2)) <= 1.0e-7f;
+
+            int i0 = MorphableGarmentHair.EmitScalpVert(dst, vmap, p0, v0, split ? MorphableHuman.SafeNormalBlend(n0, fn) : n0, ctx.Uvs[t0], l0, minChinY, skullH, maxFrontZ, ctx.FinalScale, clay, r, g, b, sr, sg, sb, split);
+            int i1 = MorphableGarmentHair.EmitScalpVert(dst, vmap, p1, v1, split ? MorphableHuman.SafeNormalBlend(n1, fn) : n1, ctx.Uvs[t1], l1, minChinY, skullH, maxFrontZ, ctx.FinalScale, clay, r, g, b, sr, sg, sb, split);
+            int i2 = MorphableGarmentHair.EmitScalpVert(dst, vmap, p2, v2, split ? MorphableHuman.SafeNormalBlend(n2, fn) : n2, ctx.Uvs[t2], l2, minChinY, skullH, maxFrontZ, ctx.FinalScale, clay, r, g, b, sr, sg, sb, split);
+            dst.Triangle(i0, i1, i2);
+        }
+        return dst;
+    }
+
+    private static int EmitScalpVert(Mesh3D dst, Dictionary<int, int> vmap, int pIdx,
+                                     Vector3 pt, Vector3 nrm, Vector2 uv, Vector3 loc,
+                                     float minChinY, float skullH, float maxFrontZ, float sc, bool clay,
+                                     float r, float g, float b, float sr, float sg, float sb, bool split) {
+        int ex = 0;
+        if (!split && vmap.TryGetValue(pIdx, out ex)) { return ex; }
+        float cr = r; float cg = g; float cb = b;
+        if (!clay) {
+            float partLine = (float)Math.Exp(-Math.Pow((double)loc.X / (0.011 * (double)sc), 2.0)) * Math.Clamp((loc.Z + maxFrontZ * 0.1f) / Math.Max(0.02f, maxFrontZ), 0.0f, 1.0f);
+            float frontMargin = Math.Clamp((loc.Z - maxFrontZ * 0.52f) / Math.Max(0.02f, maxFrontZ * 0.42f), 0.0f, 1.0f)
+                              * Math.Clamp(1.0f - ((loc.Y - minChinY) / skullH - 0.72f) / 0.14f, 0.0f, 1.0f);
+            float skinMix = Math.Clamp(Math.Max(partLine * 0.90f, frontMargin * 0.85f), 0.0f, 0.92f);
+            cr = r * (1.0f - skinMix) + sr * skinMix;
+            cg = g * (1.0f - skinMix) + sg * skinMix;
+            cb = b * (1.0f - skinMix) + sb * skinMix;
+        }
+        int id = dst.VertexC(pt.X, pt.Y, pt.Z, nrm.X, nrm.Y, nrm.Z, uv.X * 6.0f, uv.Y * 6.0f, cr, cg, cb, 1.0f);
+        if (!split) { vmap[pIdx] = id; }
+        return id;
+    }
+
+    // Maps canonical skull coordinates (cx in [-23..23], cy = yCan-473 in [4.8..69.0], cz in [-25..24.2])
+    // smoothly onto the exact morphed CC0 skull dimensions, keeping long hair tresses flowing naturally below the chin!
+    private static Mesh3D WarpCanonicalHairToSkull(Mesh3D src, Vector3 headPivot, Quaternion headRot,
+                                                   float maxSkullX, float minChinY, float maxCrownY,
+                                                   float maxFrontZ, float minBackZ) {
+        float[] a = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        bool colored = src.Colored();
+
+        // Canonical reference dimensions of HumanoidDetailBuilder skull
+        float sx = (maxSkullX * 1.030f) / 22.8f;
+        float skullSpanY = Math.Max(0.14f, maxCrownY - minChinY);
+        float sy = skullSpanY / 64.6f;
+        float szFront = (maxFrontZ * 1.028f) / 24.4f;
+        float szBack = (Math.Abs(minBackZ) * 1.025f) / 25.0f;
+
+        Mesh3D dst = new Mesh3D();
+        Vector3[] wPos = new Vector3[src.VertexCount()];
+        Vector3[] wNrm = new Vector3[src.VertexCount()];
+
+        for (int vi = 0; vi < wPos.Length; vi = vi + 1) {
+            int k = vi * step;
+            float cx = a[k];
+            float cy = a[k + 1]; // Already relative to neckPivotWorld=0 -> cy = a_can_y - 473.0
+            float cz = a[k + 2];
+
+            float lx = cx * sx;
+            float ly = minChinY + (cy - 5.2f) * sy;
+            float lz = cz >= 0.0f ? (cz * szFront) : (cz * szBack);
+
+            wPos[vi] = Vector3.Add(headPivot, Quaternion.Rotate(new Vector3(lx, ly, lz), headRot));
+
+            float invSx = 1.0f / Math.Max(1.0e-4f, sx);
+            float invSy = 1.0f / Math.Max(1.0e-4f, sy);
+            float invSz = 1.0f / Math.Max(1.0e-4f, cz >= 0.0f ? szFront : szBack);
+            Vector3 ln = MorphableHuman.SafeDir(new Vector3(a[k + 3] * invSx, a[k + 4] * invSy, a[k + 5] * invSz), Vector3.UnitY);
+            wNrm[vi] = MorphableHuman.SafeDir(Quaternion.Rotate(ln, headRot), Vector3.UnitY);
+        }
+
+        for (int vi = 0; vi < wPos.Length; vi = vi + 1) {
+            int k = vi * step;
+            Vector3 p = wPos[vi];
+            Vector3 n = wNrm[vi];
+            if (colored) {
+                dst.VertexC(p.X, p.Y, p.Z, n.X, n.Y, n.Z, a[k + 6], a[k + 7], a[k + 8], a[k + 9], a[k + 10], a[k + 11]);
+            } else {
+                dst.Vertex(p.X, p.Y, p.Z, n.X, n.Y, n.Z, a[k + 6], a[k + 7]);
+            }
+        }
+
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            int i0 = (int)ix[t];
+            int i1 = (int)ix[t + 1];
+            int i2 = (int)ix[t + 2];
+            Vector3 e1 = Vector3.Subtract(wPos[i1], wPos[i0]);
+            Vector3 e2 = Vector3.Subtract(wPos[i2], wPos[i0]);
+            Vector3 fc = Vector3.Cross(e1, e2);
+            double scale = (double)e1.LengthSquared() * (double)e2.LengthSquared();
+            double fc2 = (double)fc.X * fc.X + (double)fc.Y * fc.Y + (double)fc.Z * fc.Z;
+            if (fc2 <= scale * 1.0e-14 || fc2 <= 1.0e-22) { continue; }
+
+            Vector3 nSum = Vector3.Add(Vector3.Add(wNrm[i0], wNrm[i1]), wNrm[i2]);
+            if (Vector3.Dot(fc, nSum) > 1.0e-7f) {
+                dst.Triangle(i0, i1, i2);
+            } else if (dst.VertexCount() < 65000) {
+                Vector3 fn = Vector3.Divide(fc, (float)Math.Sqrt(fc2));
+                int k0 = i0 * step; int k1 = i1 * step; int k2 = i2 * step;
+                Vector3 sn0 = MorphableHuman.SafeNormalBlend(wNrm[i0], fn);
+                Vector3 sn1 = MorphableHuman.SafeNormalBlend(wNrm[i1], fn);
+                Vector3 sn2 = MorphableHuman.SafeNormalBlend(wNrm[i2], fn);
+                int n0 = colored
+                    ? dst.VertexC(wPos[i0].X, wPos[i0].Y, wPos[i0].Z, sn0.X, sn0.Y, sn0.Z, a[k0 + 6], a[k0 + 7], a[k0 + 8], a[k0 + 9], a[k0 + 10], a[k0 + 11])
+                    : dst.Vertex(wPos[i0].X, wPos[i0].Y, wPos[i0].Z, sn0.X, sn0.Y, sn0.Z, a[k0 + 6], a[k0 + 7]);
+                int n1 = colored
+                    ? dst.VertexC(wPos[i1].X, wPos[i1].Y, wPos[i1].Z, sn1.X, sn1.Y, sn1.Z, a[k1 + 6], a[k1 + 7], a[k1 + 8], a[k1 + 9], a[k1 + 10], a[k1 + 11])
+                    : dst.Vertex(wPos[i1].X, wPos[i1].Y, wPos[i1].Z, sn1.X, sn1.Y, sn1.Z, a[k1 + 6], a[k1 + 7]);
+                int n2 = colored
+                    ? dst.VertexC(wPos[i2].X, wPos[i2].Y, wPos[i2].Z, sn2.X, sn2.Y, sn2.Z, a[k2 + 6], a[k2 + 7], a[k2 + 8], a[k2 + 9], a[k2 + 10], a[k2 + 11])
+                    : dst.Vertex(wPos[i2].X, wPos[i2].Y, wPos[i2].Z, sn2.X, sn2.Y, sn2.Z, a[k2 + 6], a[k2 + 7]);
+                dst.Triangle(n0, n1, n2);
+            }
+        }
+        return dst;
+    }
+
+    // Builds bespoke tailored outfits directly on the posed CC0 HelperTights (5,300 tris) & HelperSkirt (1,368 tris)!
+    private static void BuildTailoredWardrobe(HumanoidModel model, MorphableContext ctx,
+                                              HumanoidParams p, bool lowPolyBind) {
+        float h = p.Height;
+        float sc = ctx.FinalScale;
+        bool isSuit = p.OutfitStyle == HumanoidOutfitStyle.FormalSuit;
+        bool isJacket = p.OutfitStyle == HumanoidOutfitStyle.JacketAndJeans;
+        bool isLayeredCoat = isSuit || isJacket;
+        bool isQipao = p.OutfitStyle == HumanoidOutfitStyle.QipaoDress;
+        bool isFittedDress = p.OutfitStyle == HumanoidOutfitStyle.FittedDress;
+        bool isDress = isQipao || isFittedDress;
+        bool isAthletic = p.OutfitStyle == HumanoidOutfitStyle.AthleticWear;
+
+        // Compute smooth area-weighted normals on HelperTights (15328..18001) & HelperSkirt (18002..18721)
+        Vector3[] helperNormals = new Vector3[ctx.VertexCount];
+        MorphableGarmentHair.AccumulateGroupNormals(ctx, MorphableHuman.GrpHelperTights, helperNormals);
+        MorphableGarmentHair.AccumulateGroupNormals(ctx, MorphableHuman.GrpHelperSkirt, helperNormals);
+        for (int vi = 15328; vi <= 18721 && vi < ctx.VertexCount; vi = vi + 1) {
+            helperNormals[vi] = MorphableHuman.UnitNormal(helperNormals[vi], Vector3.UnitZ);
+        }
+
+        // Fit posed 2D cylindrical torso field for flush collars, lapels, Windsor ties, belts & Qipao trim!
+        PosedTorsoField torsoField = MorphableGarmentHair.BuildPosedTorsoField(ctx, helperNormals, h);
+
+        // Collision capsules extracted from posed skeletal limbs & torso for XPBD ClothDraper relaxation
+        float[] bodyCaps = lowPolyBind ? null : MorphableGarmentHair.BuildBodyColliderCapsules(ctx, h);
+
+        if (isDress) {
+            // 1) Upper Bodice + Sleeves cut from posed HelperTights (+2.4mm normal ease)
+            float sleeveMaxArm = isQipao ? 5950.0f : 2050.0f;
+            float[] bodiceVal = new float[ctx.VertexCount];
+            Vector3[] bodicePos = new Vector3[ctx.VertexCount];
+            for (int vi = 15328; vi <= 18001; vi = vi + 1) {
+                int off = vi * 8;
+                float pS = (float)(short)(ctx.MetaBytes[off + 2] | (ctx.MetaBytes[off + 3] << 8));
+                float th = (float)(short)(ctx.MetaBytes[off + 4] | (ctx.MetaBytes[off + 5] << 8)) / 10000.0f * (float)Pi;
+                float pArm = (float)(ctx.MetaBytes[off + 6] | (ctx.MetaBytes[off + 7] << 8));
+
+                // Tailored silk/wool bodice suspension across sternum cleavage & under-bust crease (no shrink-wrapped balloon breasts!)
+                float sternumBridge = (float)(0.0135 * Math.Exp(-Math.Pow(((double)pS - 6650.0) / 1350.0, 2.0)) * Math.Exp(-Math.Pow((double)th / 0.36, 2.0)));
+                float underBustDrape = (float)(0.0105 * Math.Exp(-Math.Pow(((double)pS - 5150.0) / 1250.0, 2.0)) * Math.Exp(-Math.Pow((double)th / 1.02, 2.0)));
+                bodicePos[vi] = Vector3.Add(ctx.PosedPos[vi], Vector3.Multiply(helperNormals[vi], (0.0026f + sternumBridge + underBustDrape) * sc));
+
+                float neckScoop = isFittedDress
+                    ? (9450.0f - 1650.0f * (float)Math.Exp(-Math.Pow(th / 0.62, 2.0)) - 650.0f * (float)Math.Exp(-Math.Pow((Pi - Math.Abs(th)) / 0.70, 2.0)))
+                    : 9980.0f;
+                float topField = (pArm > 450.0f) ? 5000.0f : (neckScoop - pS);
+                float botField = pS - 2350.0f; // Overlaps skirt top cleanly at waist!
+                float armField = sleeveMaxArm - pArm;
+                bodiceVal[vi] = Math.Min(Math.Min(topField, botField), armField);
+            }
+            Mesh3D bodiceRaw = MorphableGarmentHair.AddGarmentBorderThickness(
+                MorphableGarmentHair.ClipGarmentShell(ctx, MorphableHuman.GrpHelperTights, bodicePos, helperNormals, bodiceVal),
+                0.0020f * sc);
+
+            // 2) Lower Skirt cut from posed HelperSkirt (with Qipao lateral high side-slits or FittedDress A-line flare + XPBD drape!)
+            float[] skirtVal = new float[ctx.VertexCount];
+            Vector3[] skirtPos = new Vector3[ctx.VertexCount];
+            float waistY = ctx.BoneHead[MorphableHuman.BoneSpine03].Y;
+            for (int vi = 18002; vi <= 18721; vi = vi + 1) {
+                int off = vi * 8;
+                float sSkirt = (float)(short)(ctx.MetaBytes[off + 2] | (ctx.MetaBytes[off + 3] << 8));
+                float th = (float)(short)(ctx.MetaBytes[off + 4] | (ctx.MetaBytes[off + 5] << 8)) / 10000.0f * (float)Pi;
+                float downFrac = Math.Clamp((9200.0f - sSkirt) / 6500.0f, 0.0f, 1.0f);
+
+                Vector3 pt = ctx.PosedPos[vi];
+                Vector3 nrm = helperNormals[vi];
+                if (isFittedDress) {
+                    float pleat = 0.0028f * h * downFrac * (float)Math.Sin((double)th * 14.0);
+                    float flare = 0.0025f * sc + 0.042f * h * downFrac * downFrac + pleat;
+                    skirtPos[vi] = Vector3.Add(pt, Vector3.Multiply(new Vector3(nrm.X, 0.0f, nrm.Z), flare));
+                    skirtVal[vi] = sSkirt - 4350.0f;
+                } else {
+                    skirtPos[vi] = Vector3.Add(pt, Vector3.Multiply(nrm, 0.0025f * sc));
+                    float hemField = sSkirt - 2350.0f;
+                    float sideDist = Math.Abs(Math.Abs(th) - (float)(Pi * 0.50));
+                    float slitOpen = Math.Clamp((5100.0f - sSkirt) / 2750.0f, 0.0f, 1.0f);
+                    float slitHalfW = 0.02f + 0.14f * slitOpen;
+                    float slitField = sSkirt >= 5100.0f ? 5000.0f : ((sideDist - slitHalfW) * 4500.0f);
+                    skirtVal[vi] = Math.Min(hemField, slitField);
+                }
+            }
+            Mesh3D skirtRaw = MorphableGarmentHair.ClipGarmentShell(ctx, MorphableHuman.GrpHelperSkirt, skirtPos, helperNormals, skirtVal);
+            if (!lowPolyBind && bodyCaps != null && skirtRaw.VertexCount() > 12) {
+                skirtRaw = ClothDraper.DrapeMesh(
+                    skirtRaw, bodyCaps, isFittedDress ? 16 : 12,
+                    h * (isFittedDress ? 0.0095f : 0.0045f),
+                    isFittedDress ? 0.16f : 0.35f,
+                    isFittedDress ? 1.012f : 1.005f, 0.48f);
+            }
+            skirtRaw = MorphableGarmentHair.AddGarmentBorderThickness(skirtRaw, 0.0021f * sc);
+
+            HumanoidHeadBuilder.EmitPart(model, "UpperGarment",
+                HumanoidDetailBuilder.ColorizeWorldMesh(bodiceRaw, p.TopRgb, p.ClayMode, waistY - h * 0.10f, h * 0.35f),
+                p.TopRgb, isQipao ? 0.42f : 0.64f, 0.02f);
+
+            string skirtPartName = isFittedDress ? "SkirtPleats" : "UpperGarment_Skirt";
+            HumanoidHeadBuilder.EmitPart(model, skirtPartName,
+                HumanoidDetailBuilder.ColorizeWorldMesh(skirtRaw, p.TopRgb, p.ClayMode, h * 0.20f, h * 0.42f),
+                p.TopRgb, isQipao ? 0.42f : 0.64f, 0.02f);
+
+            if (!lowPolyBind && p.GarmentMicroDetails) {
+                MorphableGarmentHair.EmitDressCraftDetails(model, ctx, torsoField, p, h, sc, isQipao, helperNormals);
+            }
+            return;
+        }
+
+        // Non-Dress Outfits: FormalSuit, JacketAndJeans, CasualTeeAndPants, AthleticWear
+        if (isLayeredCoat) {
+            // 1) Crisp Long-Sleeve Poplin Dress Shirt (`InnerShirt`) covering shoulders cleanly without collapsing into trapezius!
+            float[] shirtVal = new float[ctx.VertexCount];
+            Vector3[] shirtPos = new Vector3[ctx.VertexCount];
+            for (int vi = 15328; vi <= 18001; vi = vi + 1) {
+                int off = vi * 8;
+                float pS = (float)(short)(ctx.MetaBytes[off + 2] | (ctx.MetaBytes[off + 3] << 8));
+                float th = (float)(short)(ctx.MetaBytes[off + 4] | (ctx.MetaBytes[off + 5] << 8)) / 10000.0f * (float)Pi;
+                float pArm = (float)(ctx.MetaBytes[off + 6] | (ctx.MetaBytes[off + 7] << 8));
+                float chestEase = (float)(0.0020 * Math.Exp(-Math.Pow(((double)pS - 5600.0) / 3200.0, 2.0)) * Math.Exp(-Math.Pow((double)th / 0.70, 2.0)));
+                shirtPos[vi] = Vector3.Add(ctx.PosedPos[vi], Vector3.Multiply(helperNormals[vi], (0.0024f + chestEase) * sc));
+                // Confine upper shirt bib inside the front V-zone & trim throat rim at pS=9150 where ShirtCollar & TieKnot take over!
+                float upperBibField = (pArm > 480.0f || pS < 7600.0f)
+                    ? 5000.0f
+                    : (((isSuit ? 0.36f : 0.46f) - Math.Abs(th)) * 4500.0f);
+                float neckRim = pArm > 360.0f ? 5000.0f : ((9160.0f + 420.0f * Math.Min(1.0f, Math.Abs(th) / 0.55f)) - pS);
+                shirtVal[vi] = Math.Min(Math.Min(Math.Min(pS - 500.0f, 9620.0f - pArm), upperBibField), neckRim);
+            }
+            Mesh3D shirtRaw = MorphableGarmentHair.AddGarmentBorderThickness(
+                MorphableGarmentHair.ClipGarmentShell(ctx, MorphableHuman.GrpHelperTights, shirtPos, helperNormals, shirtVal),
+                0.0014f * sc);
+            HumanoidHeadBuilder.EmitPart(model, "InnerShirt",
+                HumanoidDetailBuilder.ColorizeWorldMesh(shirtRaw, p.InnerTopRgb, p.ClayMode, h * 0.48f, h * 0.30f),
+                p.InnerTopRgb, 0.74f, 0.0f);
+
+            // 2) One-Piece Seamless Savile Row Tailored Suit Coat (`UpperGarment` full shoulders + torso + sleeves, zero shoulder holes!)
+            float[] coatVal = new float[ctx.VertexCount];
+            Vector3[] coatPos = new Vector3[ctx.VertexCount];
+            for (int vi = 15328; vi <= 18001; vi = vi + 1) {
+                int off = vi * 8;
+                float pS = (float)(short)(ctx.MetaBytes[off + 2] | (ctx.MetaBytes[off + 3] << 8));
+                float th = (float)(short)(ctx.MetaBytes[off + 4] | (ctx.MetaBytes[off + 5] << 8)) / 10000.0f * (float)Pi;
+                float pArm = (float)(ctx.MetaBytes[off + 6] | (ctx.MetaBytes[off + 7] << 8));
+
+                float skirtFlare = Math.Clamp((4400.0f - pS) / 5600.0f, 0.0f, 1.0f);
+                float canvasChest = pArm < 500.0f
+                    ? (float)(0.0030 * Math.Exp(-Math.Pow(((double)pS - 5600.0) / 3400.0, 2.0)) * Math.Exp(-Math.Pow((double)th / 0.95, 2.0)))
+                    : 0.0f;
+                float lift = (0.0062f + canvasChest + 0.0075f * skirtFlare * skirtFlare) * sc;
+                if (pArm > 600.0f) {
+                    lift = 0.0058f * sc;
+                }
+                coatPos[vi] = Vector3.Add(ctx.PosedPos[vi], Vector3.Multiply(helperNormals[vi], lift));
+
+                float vCoat = Math.Clamp((pS - (-1150.0f)) / 10950.0f, 0.0f, 1.0f);
+                float vGorge = Math.Max(0.0f, (vCoat - 0.42f) / 0.58f);
+                float vCutaway = Math.Max(0.0f, (0.40f - vCoat) / 0.40f);
+                float openHalfAngle = isSuit
+                    ? (0.040f + 0.34f * (float)Math.Pow((double)vGorge, 1.12) + 0.34f * vCutaway * vCutaway)
+                    : (0.162f + 0.34f * (float)Math.Pow((double)vGorge, 1.04) + 0.28f * vCutaway * vCutaway);
+
+                float frontField = (pArm > 480.0f) ? 5000.0f : ((Math.Abs(th) - openHalfAngle) * 4500.0f);
+                float coatNeckTrim = (pArm > 320.0f) ? 5000.0f : (9740.0f - pS);
+                float hemField = pS - (-1150.0f);
+                coatVal[vi] = Math.Min(Math.Min(Math.Min(hemField, frontField), coatNeckTrim), 9220.0f - pArm);
+            }
+
+            Mesh3D coatMesh = MorphableGarmentHair.AddGarmentBorderThickness(
+                MorphableGarmentHair.ClipGarmentShell(ctx, MorphableHuman.GrpHelperTights, coatPos, helperNormals, coatVal),
+                0.0024f * sc);
+            HumanoidHeadBuilder.EmitPart(model, "UpperGarment",
+                HumanoidDetailBuilder.ColorizeWorldMesh(coatMesh, p.TopRgb, p.ClayMode, h * 0.44f, h * 0.36f),
+                p.TopRgb, isSuit ? 0.76f : 0.80f, 0.0f);
+
+            if (!lowPolyBind && p.GarmentMicroDetails) {
+                MorphableGarmentHair.EmitSuitCraftDetails(model, torsoField, p, h, sc, isSuit);
+            }
+        } else if (isAthletic) {
+            // Fitted Athletic Jersey Singlet with smooth chest/linea-alba fabric bridging & clean neckline/armhole curves
+            float[] tankVal = new float[ctx.VertexCount];
+            Vector3[] tankPos = new Vector3[ctx.VertexCount];
+            for (int vi = 15328; vi <= 18001; vi = vi + 1) {
+                int off = vi * 8;
+                float pS = (float)(short)(ctx.MetaBytes[off + 2] | (ctx.MetaBytes[off + 3] << 8));
+                float th = (float)(short)(ctx.MetaBytes[off + 4] | (ctx.MetaBytes[off + 5] << 8)) / 10000.0f * (float)Pi;
+                float pArm = (float)(ctx.MetaBytes[off + 6] | (ctx.MetaBytes[off + 7] << 8));
+                float clothBridge = (float)(0.0062 * Math.Exp(-Math.Pow(((double)pS - 5200.0) / 3400.0, 2.0)) * Math.Exp(-Math.Pow((double)th / 0.65, 2.0)));
+                tankPos[vi] = Vector3.Add(ctx.PosedPos[vi], Vector3.Multiply(helperNormals[vi], (0.0028f + clothBridge) * sc));
+
+                double frontScoop = 1850.0 * Math.Exp(-Math.Pow((double)th / 0.56, 2.0));
+                double backScoop = 1450.0 * Math.Exp(-Math.Pow((Pi - Math.Abs((double)th)) / 0.58, 2.0));
+                double armScoop = 1550.0 * Math.Exp(-Math.Pow((Math.Abs((double)th) - Pi * 0.50) / 0.48, 2.0));
+                float topCut = 9750.0f - (float)(frontScoop + backScoop + armScoop);
+                tankVal[vi] = Math.Min(Math.Min(pS - 450.0f, topCut - pS), 280.0f - pArm);
+            }
+            Mesh3D tankMesh = MorphableGarmentHair.AddGarmentBorderThickness(
+                MorphableGarmentHair.ClipGarmentShell(ctx, MorphableHuman.GrpHelperTights, tankPos, helperNormals, tankVal),
+                0.0018f * sc);
+            HumanoidHeadBuilder.EmitPart(model, "UpperGarment",
+                HumanoidDetailBuilder.ColorizeWorldMesh(tankMesh, p.TopRgb, p.ClayMode, h * 0.48f, h * 0.28f),
+                p.TopRgb, 0.76f, 0.0f);
+        } else {
+            // Casual Short-Sleeve Crew-Neck Cotton Tee (`CasualTeeAndPants`) with natural torso drape ease & rolled hems
+            float[] teeVal = new float[ctx.VertexCount];
+            Vector3[] teePos = new Vector3[ctx.VertexCount];
+            for (int vi = 15328; vi <= 18001; vi = vi + 1) {
+                int off = vi * 8;
+                float pS = (float)(short)(ctx.MetaBytes[off + 2] | (ctx.MetaBytes[off + 3] << 8));
+                float th = (float)(short)(ctx.MetaBytes[off + 4] | (ctx.MetaBytes[off + 5] << 8)) / 10000.0f * (float)Pi;
+                float pArm = (float)(ctx.MetaBytes[off + 6] | (ctx.MetaBytes[off + 7] << 8));
+                float cottonDrape = (float)(0.0042 * Math.Exp(-Math.Pow(((double)pS - 4600.0) / 3600.0, 2.0)) * Math.Exp(-Math.Pow((double)th / 0.65, 2.0)));
+                float sleeveEase = pArm > 1200.0f ? 0.0052f : (0.0036f + cottonDrape);
+                teePos[vi] = Vector3.Add(ctx.PosedPos[vi], Vector3.Multiply(helperNormals[vi], sleeveEase * sc));
+
+                float crewTop = 9650.0f - 850.0f * (float)Math.Exp(-Math.Pow((double)th / 0.58, 2.0));
+                float topField = pArm > 450.0f ? 5000.0f : (crewTop - pS);
+                teeVal[vi] = Math.Min(Math.Min(pS - 150.0f, topField), 3550.0f - pArm);
+            }
+            Mesh3D teeMesh = MorphableGarmentHair.AddGarmentBorderThickness(
+                MorphableGarmentHair.ClipGarmentShell(ctx, MorphableHuman.GrpHelperTights, teePos, helperNormals, teeVal),
+                0.0021f * sc);
+            HumanoidHeadBuilder.EmitPart(model, "UpperGarment",
+                HumanoidDetailBuilder.ColorizeWorldMesh(teeMesh, p.TopRgb, p.ClayMode, h * 0.46f, h * 0.30f),
+                p.TopRgb, 0.78f, 0.0f);
+
+            if (!lowPolyBind && p.GarmentMicroDetails) {
+                Vector3[] collarRing = new Vector3[49];
+                for (int i = 0; i < 49; i = i + 1) {
+                    double a = ((double)i / 48.0 * 2.0 - 1.0) * Pi;
+                    double sCol = 0.965 - 0.085 * Math.Exp(-Math.Pow(a / 0.58, 2.0));
+                    collarRing[i] = torsoField.Point(sCol, a, 0.0038 * sc);
+                }
+                HumanoidHeadBuilder.EmitPart(model, "CollarTrim",
+                    HumanoidDetailBuilder.ColorizeWorldMesh(
+                        HumanoidDetailBuilder.BuildWorldStrand(collarRing, h * 0.0028f, h * 0.0028f, Vector3.UnitY, 8),
+                        HumanoidDetailBuilder.ShiftSrgb(p.TopRgb, 0.86f), p.ClayMode),
+                    p.TopRgb, 0.78f, 0.0f);
+            }
+        }
+
+        // Tailored Trousers / Straight Jeans / Athletic Shorts (`LowerGarment`)
+        bool isShorts = isAthletic;
+        float[] pantVal = new float[ctx.VertexCount];
+        Vector3[] pantPos = new Vector3[ctx.VertexCount];
+
+        Vector3 hipL = ctx.BoneHead[MorphableHuman.BoneUpperLegL];
+        Vector3 kneeL = ctx.BoneHead[MorphableHuman.BoneLowerLegL];
+        Vector3 ankL = ctx.BoneHead[MorphableHuman.BoneFootL];
+        Vector3 hipR = ctx.BoneHead[MorphableHuman.BoneUpperLegR];
+        Vector3 kneeR = ctx.BoneHead[MorphableHuman.BoneLowerLegR];
+        Vector3 ankR = ctx.BoneHead[MorphableHuman.BoneFootR];
+
+        float minPantRadius = h * (isShorts ? 0.044f : (isSuit ? 0.0365f : 0.0350f));
+        float ankleCutY = Math.Min(ankL.Y, ankR.Y) - h * 0.006f;
+
+        for (int vi = 15328; vi <= 18001; vi = vi + 1) {
+            int off = vi * 8;
+            int sub = ctx.MetaBytes[off + 1] & 255;
+            float pS = (float)(short)(ctx.MetaBytes[off + 2] | (ctx.MetaBytes[off + 3] << 8));
+            float pArm = (float)(ctx.MetaBytes[off + 6] | (ctx.MetaBytes[off + 7] << 8));
+
+            Vector3 pt = ctx.PosedPos[vi];
+            Vector3 nrm = helperNormals[vi];
+            Vector3 outPt = Vector3.Add(pt, Vector3.Multiply(nrm, 0.0038f * sc));
+
+            // Expand lower-leg slack silhouette around posed thigh/calf bone axis so trousers hang straight like bespoke tailoring!
+            if (pS < 400.0f && pArm == 0.0f) {
+                bool leftSide = (sub == 3) || (sub != 4 && pt.X >= 0.0f);
+                Vector3 axisPt = MorphableGarmentHair.ClosestLegAxisPoint(
+                    pt, leftSide ? hipL : hipR, leftSide ? kneeL : kneeR, leftSide ? ankL : ankR);
+                Vector3 radial = new Vector3(outPt.X - axisPt.X, 0.0f, outPt.Z - axisPt.Z);
+                float rLen = radial.Length();
+                float legProgress = Math.Clamp((-pS) / 9500.0f, 0.0f, 1.0f);
+                float targetMinR = minPantRadius * (1.16f - 0.16f * legProgress);
+                if (rLen > 1.0e-4f && rLen < targetMinR) {
+                    float boost = targetMinR + (rLen - targetMinR) * 0.28f;
+                    Vector3 rUnit = Vector3.Divide(radial, rLen);
+                    // Subtle shoe-vamp forward trouser break crease near ankle!
+                    float ankleBreak = (!isShorts && legProgress > 0.80f)
+                        ? (0.0038f * h * (float)Math.Sin((double)(legProgress - 0.80f) / 0.20 * Pi * 2.0) * Math.Max(0.0f, rUnit.Z))
+                        : 0.0f;
+                    outPt = new Vector3(
+                        axisPt.X + rUnit.X * boost,
+                        outPt.Y,
+                        axisPt.Z + rUnit.Z * (boost + ankleBreak));
+                }
+            }
+            pantPos[vi] = outPt;
+
+            float waistTopField = 1050.0f - pS;
+            float noArmField = 100.0f - pArm;
+            float botCutField = isShorts
+                ? (pS - (-2950.0f))
+                : Math.Min(pS - (-9480.0f), (outPt.Y - ankleCutY) * 18000.0f);
+            if (!isShorts && sub == 5 && pS < -9520.0f) {
+                botCutField = Math.Min(botCutField, pS - (-9480.0f));
+            }
+            pantVal[vi] = Math.Min(Math.Min(waistTopField, botCutField), noArmField);
+        }
+
+        Mesh3D pantMesh = MorphableGarmentHair.AddGarmentBorderThickness(
+            MorphableGarmentHair.ClipGarmentShell(ctx, MorphableHuman.GrpHelperTights, pantPos, helperNormals, pantVal),
+            0.0022f * sc);
+        HumanoidHeadBuilder.EmitPart(model, "LowerGarment",
+            HumanoidDetailBuilder.ColorizeWorldMesh(pantMesh, p.BottomRgb, p.ClayMode, ankleCutY, h * 0.45f),
+            p.BottomRgb, 0.78f, 0.0f);
+
+        // Leather Belt & Buckle (tucked naturally inside coat front cutaway under FormalSuit/Blazer, full wrap on CasualTee!)
+        if (!lowPolyBind && p.GarmentMicroDetails && !isAthletic) {
+            int beltPts = isLayeredCoat ? 19 : 57;
+            double maxBeltA = isLayeredCoat ? 0.32 : Pi;
+            double beltLift = (isLayeredCoat ? 0.0046 : 0.0052) * (double)sc;
+            Vector3[] beltPath = new Vector3[beltPts];
+            for (int i = 0; i < beltPts; i = i + 1) {
+                double a = ((double)i / (double)(beltPts - 1) * 2.0 - 1.0) * maxBeltA;
+                beltPath[i] = torsoField.Point(0.105, a, beltLift);
+            }
+            HumanoidHeadBuilder.EmitPart(model, "Belt",
+                HumanoidDetailBuilder.ColorizeWorldMesh(
+                    HumanoidDetailBuilder.BuildWorldStrand(beltPath, h * 0.0055f, h * 0.0055f, Vector3.UnitY, 10),
+                    p.BeltRgb, p.ClayMode),
+                p.BeltRgb, 0.42f, 0.08f);
+
+            Vector3 bucklePos = torsoField.Point(0.105, 0.0, beltLift + 0.0038 * (double)sc);
+            HumanoidHeadBuilder.EmitPart(model, "BeltBuckle",
+                HumanoidDetailBuilder.ColorizeWorldMesh(
+                    HumanoidHeadBuilder.BuildCanonicalOval(bucklePos, h * 0.0105, h * 0.0076, h * 0.0036, 0.0, 16),
+                    p.AccentRgb, p.ClayMode),
+                p.AccentRgb, 0.22f, 0.86f);
+        }
+    }
+
+    private static void EmitSuitCraftDetails(HumanoidModel model, PosedTorsoField tf,
+                                             HumanoidParams p, float h, float sc, bool isSuit) {
+        // 1) Turned-Down Spread Dress-Shirt Collar seated strictly on the cervical neck ring (`lift = 1.8..3.4mm * sc < UpperGarment`!)
+        List<Mesh3D> shirtDetails = new List<Mesh3D>();
+        List<int> shirtCols = new List<int>();
+        int collarShade = HumanoidDetailBuilder.ShiftSrgb(p.InnerTopRgb, 0.94f);
+
+        for (int side = 0; side < 2; side = side + 1) {
+            double sgn = side == 0 ? 1.0 : -1.0;
+            int wCols = 17;
+            int wRows = 5;
+            Vector3[] wingNet = new Vector3[wCols * (wRows + 1)];
+            double startA = isSuit ? 0.17 : 0.14;
+            for (int i = 0; i < wCols; i = i + 1) {
+                double u = (double)i / (double)(wCols - 1);
+                double a = sgn * (startA + (Pi - startA) * u);
+                double tipProfile = Math.Max(0.0, 1.0 - Math.Abs(u - 0.08) / 0.085);
+                double frontDip = 0.016 * Math.Exp(-20.0 * u * u);
+                double topS = 1.024 - frontDip;
+                double botS = 0.962 - 0.046 * tipProfile;
+                for (int j = 0; j <= wRows; j = j + 1) {
+                    double v = (double)j / (double)wRows;
+                    double sVal = botS + (topS - botS) * v;
+                    double lift = (double)sc * (0.0016 + (0.0012 + 0.0014 * tipProfile) * (1.0 - v));
+                    wingNet[j * wCols + i] = tf.Point(sVal, a, lift);
+                }
+            }
+            shirtDetails.Add(MorphableGarmentHair.EnsureOutwardPatch(HumanoidDetailBuilder.BuildWorldPatch(wCols, wingNet, 2), tf, 0.99, sgn * 0.5));
+            shirtCols.Add(side == 0 ? p.InnerTopRgb : collarShade);
+        }
+        HumanoidHeadBuilder.EmitPart(model, "ShirtCollar",
+            MorphableHuman.PackColoredMeshes(shirtDetails, shirtCols, p.ClayMode), p.InnerTopRgb, 0.72f, 0.0f);
+
+        // 2) Wide Folded Savile Row Notched Suit/Blazer Lapels sitting crisply ON TOP OF UpperGarment (`lift = 10.0..11.4mm * sc`)!
+        int topLum = (((p.TopRgb >> 16) & 255) * 77 + ((p.TopRgb >> 8) & 255) * 150 + (p.TopRgb & 255) * 29) >> 8;
+        int lapelRgb = HumanoidDetailBuilder.ShiftSrgb(p.TopRgb, topLum < 95 ? 1.09f : 0.92f);
+        for (int side = 0; side < 2; side = side + 1) {
+            double sgn = side == 0 ? 1.0 : -1.0;
+            int lCols = 7;
+            int lRows = 16;
+            Vector3[] lapNet = new Vector3[lCols * (lRows + 1)];
+            for (int j = 0; j <= lRows; j = j + 1) {
+                double v = (double)j / (double)lRows;
+                double sVal = 0.36 + 0.535 * v;
+                double vCoat = (sVal - (-0.115)) / 1.095;
+                double vGorge = Math.Max(0.0, (vCoat - 0.42) / 0.58);
+                double innerA = sgn * (isSuit
+                    ? (0.036 + 0.33 * Math.Pow(vGorge, 1.12))
+                    : (0.156 + 0.33 * Math.Pow(vGorge, 1.04)));
+                double notch = 1.0 - 0.46 * Math.Exp(-Math.Pow((v - 0.79) / 0.048, 2.0));
+                double widthA = (0.17 + 0.17 * Math.Sin(v * Pi * 0.86)) * notch;
+                for (int i = 0; i < lCols; i = i + 1) {
+                    double u = (double)i / (double)(lCols - 1);
+                    double a0 = sgn < 0.0 ? (innerA - widthA) : innerA;
+                    double a1 = sgn < 0.0 ? innerA : (innerA + widthA);
+                    double a = a0 + (a1 - a0) * u;
+                    double foldLift = (double)sc * (0.0118 + 0.0016 * (1.0 - Math.Abs(2.0 * u - 1.0)));
+                    lapNet[j * lCols + i] = tf.Point(sVal, a, foldLift);
+                }
+            }
+            Mesh3D lapMesh = MorphableGarmentHair.EnsureOutwardPatch(
+                HumanoidDetailBuilder.BuildWorldPatch(lCols, lapNet, 2), tf, 0.66, sgn * 0.36);
+            HumanoidHeadBuilder.EmitPart(model, side == 0 ? "LeftLapel" : "RightLapel",
+                HumanoidDetailBuilder.ColorizeWorldMesh(lapMesh, lapelRgb, p.ClayMode),
+                lapelRgb, 0.74f, 0.0f);
+        }
+
+        // 3) Back Collar Stand, Hip Welt Pockets, Natural Horn Front Buttons & Breast Pocket Square (`CoatDetails`)
+        List<Mesh3D> coatCraft = new List<Mesh3D>();
+        List<int> coatCols = new List<int>();
+        int bCols = 23;
+        Vector3[] backBand = new Vector3[bCols * 4];
+        for (int i = 0; i < bCols; i = i + 1) {
+            double a = 0.42 + (2.0 * Pi - 0.84) * ((double)i / (double)(bCols - 1));
+            for (int j = 0; j < 4; j = j + 1) {
+                double v = (double)j / 3.0;
+                backBand[j * bCols + i] = tf.Point(0.955 + 0.048 * v, a, (double)sc * (0.0062 - 0.0010 * v));
+            }
+        }
+        coatCraft.Add(MorphableGarmentHair.EnsureOutwardPatch(HumanoidDetailBuilder.BuildWorldPatch(bCols, backBand, 2), tf, 0.98, Pi));
+        coatCols.Add(lapelRgb);
+
+        for (int side = -1; side <= 1; side = side + 2) {
+            int pCols = 8;
+            Vector3[] flap = new Vector3[pCols * 3];
+            for (int j = 0; j < 3; j = j + 1) {
+                double sVal = 0.06 + 0.065 * ((double)j / 2.0);
+                for (int i = 0; i < pCols; i = i + 1) {
+                    double a = (double)side * (0.40 + 0.34 * ((double)i / (double)(pCols - 1)));
+                    flap[j * pCols + i] = tf.Point(sVal, a, (double)sc * 0.0110);
+                }
+            }
+            coatCraft.Add(MorphableGarmentHair.EnsureOutwardPatch(HumanoidDetailBuilder.BuildWorldPatch(pCols, flap, 2), tf, 0.09, (double)side * 0.55));
+            coatCols.Add(lapelRgb);
+        }
+
+        int btnRgb = HumanoidDetailBuilder.ShiftSrgb(p.TopRgb, topLum < 95 ? 0.65f : 0.45f);
+        for (int b = 0; b < 2; b = b + 1) {
+            Vector3 btnP = tf.Point(0.35 - 0.14 * (double)b, isSuit ? -0.065 : -0.19, (double)sc * 0.0106);
+            coatCraft.Add(HumanoidHeadBuilder.BuildCanonicalOval(btnP, h * 0.0044, h * 0.0044, h * 0.0020, 0.0, 12));
+            coatCols.Add(btnRgb);
+        }
+
+        if (isSuit) {
+            int wCols = 7;
+            Vector3[] sqNet = new Vector3[wCols * 3];
+            for (int i = 0; i < wCols; i = i + 1) {
+                double u = (double)i / (double)(wCols - 1);
+                double a = 0.50 + 0.22 * u; // Left chest breast pocket (+X)
+                for (int j = 0; j < 3; j = j + 1) {
+                    double peak = 0.015 + 0.042 * Math.Sin(u * Pi);
+                    sqNet[j * wCols + i] = tf.Point(0.68 + peak * ((double)j / 2.0), a, (double)sc * 0.0104);
+                }
+            }
+            coatCraft.Add(MorphableGarmentHair.EnsureOutwardPatch(HumanoidDetailBuilder.BuildWorldPatch(wCols, sqNet, 2), tf, 0.70, 0.58));
+            coatCols.Add(p.InnerTopRgb);
+        }
+        HumanoidHeadBuilder.EmitPart(model, "CoatDetails",
+            MorphableHuman.PackColoredMeshes(coatCraft, coatCols, p.ClayMode), lapelRgb, 0.66f, 0.06f);
+
+        // 4) 3D Trapezoidal Dimpled Windsor Silk Necktie (`Necktie` seated cleanly below chin inside ShirtCollar!)
+        if (isSuit) {
+            int tCols = 7;
+            int tRows = 16;
+            Vector3[] tieNet = new Vector3[tCols * (tRows + 1)];
+            for (int j = 0; j <= tRows; j = j + 1) {
+                double v = (double)j / (double)tRows;
+                double sVal = 0.35 + 0.565 * v;
+                double halfA = v < 0.14 ? (0.015 + 0.175 * (v / 0.14)) : (0.190 - 0.078 * ((v - 0.14) / 0.86));
+                double dimpleZone = Math.Exp(-Math.Pow((1.0 - v) / 0.14, 2.0));
+                for (int i = 0; i < tCols; i = i + 1) {
+                    double u = (double)i / (double)(tCols - 1) * 2.0 - 1.0;
+                    double dimple = dimpleZone * Math.Exp(-u * u * 7.0) * (double)sc * 0.0012;
+                    double crown = (1.0 - u * u) * (double)sc * 0.0024 - dimple;
+                    tieNet[j * tCols + i] = tf.Point(sVal, u * halfA, (double)sc * 0.0076 + crown);
+                }
+            }
+            int kCols = 7;
+            int kRows = 6;
+            Vector3[] knotNet = new Vector3[kCols * (kRows + 1)];
+            for (int j = 0; j <= kRows; j = j + 1) {
+                double v = (double)j / (double)kRows;
+                double sVal = 0.905 + 0.088 * v;
+                double halfA = 0.115 + 0.110 * Math.Pow(v, 0.85);
+                for (int i = 0; i < kCols; i = i + 1) {
+                    double u = (double)i / (double)(kCols - 1) * 2.0 - 1.0;
+                    double pillow = (1.0 - 0.45 * u * u) * (0.68 + 0.32 * Math.Sin(v * Pi)) * (double)sc * 0.0032;
+                    knotNet[j * kCols + i] = tf.Point(sVal, u * halfA, (double)sc * 0.0068 + pillow);
+                }
+            }
+            List<Mesh3D> tieParts = new List<Mesh3D>() {
+                MorphableGarmentHair.EnsureOutwardPatch(HumanoidDetailBuilder.BuildWorldPatch(tCols, tieNet, 2), tf, 0.64, 0.0),
+                MorphableGarmentHair.EnsureOutwardPatch(HumanoidDetailBuilder.BuildWorldPatch(kCols, knotNet, 2), tf, 0.95, 0.0)
+            };
+            List<int> tieCols = new List<int>() { p.AccentRgb, HumanoidDetailBuilder.ShiftSrgb(p.AccentRgb, 0.88f) };
+            HumanoidHeadBuilder.EmitPart(model, "Necktie",
+                MorphableHuman.PackColoredMeshes(tieParts, tieCols, p.ClayMode), p.AccentRgb, 0.46f, 0.04f);
+        }
+    }
+
+    private static void EmitDressCraftDetails(HumanoidModel model, MorphableContext ctx, PosedTorsoField tf,
+                                              HumanoidParams p, float h, float sc, bool isQipao, Vector3[] helperNormals) {
+        List<Mesh3D> trims = new List<Mesh3D>();
+        List<int> trimCols = new List<int>();
+
+        if (isQipao) {
+            // Standing Mandarin Collar wrapping snugly around posed cervical neck ring
+            int cCols = 57;
+            int cRows = 5;
+            Vector3[] colNet = new Vector3[cCols * (cRows + 1)];
+            Vector3[] colPiping = new Vector3[cCols];
+            for (int i = 0; i < cCols; i = i + 1) {
+                double a = ((double)i / (double)(cCols - 1) * 2.0 - 1.0) * Pi;
+                double frontNotch = 0.036 * Math.Exp(-10.0 * Math.Abs(Math.Sin(a * 0.5)));
+                double topS = 1.00 + Math.Max(0.015, 0.062 - frontNotch);
+                for (int j = 0; j <= cRows; j = j + 1) {
+                    double v = (double)j / (double)cRows;
+                    double sVal = 0.945 + (topS - 0.945) * v;
+                    colNet[j * cCols + i] = tf.Point(sVal, a, (0.0022 - 0.0004 * v) * (double)sc);
+                }
+                colPiping[i] = tf.Point(topS, a, 0.0023 * (double)sc);
+            }
+            Mesh3D colMesh = MorphableGarmentHair.EnsureOutwardPatch(HumanoidDetailBuilder.BuildWorldPatch(cCols, colNet, 2), tf, 1.02, 0.0);
+            HumanoidHeadBuilder.EmitPart(model, "MandarinCollar",
+                HumanoidDetailBuilder.ColorizeWorldMesh(colMesh, p.TopRgb, p.ClayMode), p.TopRgb, 0.48f, 0.02f);
+
+            trims.Add(HumanoidDetailBuilder.BuildWorldStrand(colPiping, h * 0.0012f, h * 0.0012f, Vector3.UnitY, 8));
+            trimCols.Add(p.AccentRgb);
+
+            // Traditional Upper-Chest Curved S-Placket (`琵琶大襟`) + 3 Delicate Silk Frog Buttons (`盘扣`)
+            Vector3[] placket = new Vector3[33];
+            for (int i = 0; i < 33; i = i + 1) {
+                double t = (double)i / 32.0;
+                double sCurve = 0.955 - 0.22 * (0.25 * t + 0.75 * t * t);
+                double aCurve = -1.16 * Math.Sin(t * Pi * 0.5);
+                placket[i] = tf.Point(sCurve, aCurve, 0.0033 * (double)sc);
+            }
+            trims.Add(HumanoidDetailBuilder.BuildWorldStrand(placket, h * 0.0013f, h * 0.0011f, Vector3.UnitY, 8));
+            trimCols.Add(p.AccentRgb);
+
+            double[] knotTs = new double[] { 0.06, 0.44, 0.80 };
+            for (int b = 0; b < 3; b = b + 1) {
+                double kt = knotTs[b];
+                double ks = 0.955 - 0.22 * (0.25 * kt + 0.75 * kt * kt);
+                double ka = -1.16 * Math.Sin(kt * Pi * 0.5);
+                Vector3 kL = tf.Point(ks + 0.004, ka + 0.045, 0.0038 * (double)sc);
+                Vector3 kM = tf.Point(ks, ka, 0.0044 * (double)sc);
+                Vector3 kR = tf.Point(ks - 0.004, ka - 0.045, 0.0038 * (double)sc);
+                trims.Add(HumanoidDetailBuilder.BuildWorldStrand(new Vector3[] { kL, kM, kR }, h * 0.0013f, h * 0.0013f, Vector3.UnitY, 6));
+                trimCols.Add(p.AccentRgb);
+                trims.Add(HumanoidHeadBuilder.BuildCanonicalOval(kM, h * 0.0024, h * 0.0022, h * 0.0020, 0.0, 10));
+                trimCols.Add(p.AccentRgb);
+            }
+
+            // Delicate gold-thread plum-blossom shoulder brooch motif at upper left chest (`s = 0.83, a = +0.40`)
+            int goldSilk = HumanoidDetailBuilder.ShiftSrgb(p.AccentRgb, 1.12f);
+            double flS0 = 0.835;
+            double flA0 = 0.38;
+            for (int k = 0; k < 5; k = k + 1) {
+                double ang = 2.0 * Pi * (double)k / 5.0;
+                Vector3 pPos = tf.Point(flS0 + 0.016 * Math.Cos(ang), flA0 + 0.042 * Math.Sin(ang), 0.0036 * (double)sc);
+                trims.Add(HumanoidHeadBuilder.BuildCanonicalOval(pPos, h * 0.0024, h * 0.0030, h * 0.0012, ang, 10));
+                trimCols.Add(0xFAF3E6);
+            }
+            trims.Add(HumanoidHeadBuilder.BuildCanonicalOval(tf.Point(flS0, flA0, 0.0040 * (double)sc), h * 0.0018, h * 0.0018, h * 0.0014, 0.0, 10));
+            trimCols.Add(goldSilk);
+
+            // Jade/Crimson Qipao Sleeve Cuff Piping Rings fitted directly to actual posed sleeve hem (armT ~ 5950, zero air gap!)
+            for (int side = 0; side < 2; side = side + 1) {
+                bool leftArm = side == 0;
+                Vector3 el = ctx.BoneHead[leftArm ? MorphableHuman.BoneLowerArmL : MorphableHuman.BoneLowerArmR];
+                Vector3 wr = ctx.BoneHead[leftArm ? MorphableHuman.BoneWristL : MorphableHuman.BoneWristR];
+                Vector3 otherEl = ctx.BoneHead[leftArm ? MorphableHuman.BoneLowerArmR : MorphableHuman.BoneLowerArmL];
+                Vector3 fAxis = MorphableHuman.SafeDir(Vector3.Subtract(wr, el), Vector3.UnitY);
+                Vector3 u1 = MorphableHuman.SafeDir(Vector3.Cross(fAxis, Vector3.UnitZ), Vector3.UnitX);
+                Vector3 u2 = MorphableHuman.SafeDir(Vector3.Cross(fAxis, u1), Vector3.UnitZ);
+                Vector3 sumC = Vector3.Zero;
+                int cntC = 0;
+                for (int vi = 15328; vi <= 18001; vi = vi + 1) {
+                    int off = vi * 8;
+                    int pArm = ctx.MetaBytes[off + 6] | (ctx.MetaBytes[off + 7] << 8);
+                    if (pArm < 5720 || pArm > 6180) { continue; }
+                    Vector3 vp = ctx.PosedPos[vi];
+                    if (Vector3.DistanceSquared(vp, el) > Vector3.DistanceSquared(vp, otherEl)) { continue; }
+                    sumC = Vector3.Add(sumC, vp);
+                    cntC = cntC + 1;
+                }
+                Vector3 cuffC = cntC > 3 ? Vector3.Divide(sumC, (float)cntC) : Vector3.Lerp(el, wr, 0.16f);
+                float[] binR = new float[24];
+                float[] binW = new float[24];
+                if (cntC > 3) {
+                    for (int vi = 15328; vi <= 18001; vi = vi + 1) {
+                        int off = vi * 8;
+                        int pArm = ctx.MetaBytes[off + 6] | (ctx.MetaBytes[off + 7] << 8);
+                        if (pArm < 5600 || pArm > 6300) { continue; }
+                        Vector3 vp = ctx.PosedPos[vi];
+                        if (Vector3.DistanceSquared(vp, el) > Vector3.DistanceSquared(vp, otherEl)) { continue; }
+                        Vector3 rel = Vector3.Subtract(vp, cuffC);
+                        float rx = Vector3.Dot(rel, u1);
+                        float ry = Vector3.Dot(rel, u2);
+                        float rDist = (float)Math.Sqrt((double)(rx * rx + ry * ry));
+                        double ang = Math.Atan2((double)ry, (double)rx);
+                        if (ang < 0.0) { ang = ang + 2.0 * Pi; }
+                        float armW = (float)Math.Exp(-Math.Pow(((double)pArm - 5950.0) / 220.0, 2.0));
+                        for (int b = 0; b < 24; b = b + 1) {
+                            double bAng = 2.0 * Pi * (double)b / 24.0;
+                            double da = ang - bAng;
+                            while (da > Pi) { da = da - 2.0 * Pi; }
+                            while (da < -Pi) { da = da + 2.0 * Pi; }
+                            float w = armW * (float)Math.Exp(-(da * da) / 0.16);
+                            binR[b] = binR[b] + rDist * w;
+                            binW[b] = binW[b] + w;
+                        }
+                    }
+                }
+                Vector3[] cuffRing = new Vector3[25];
+                for (int i = 0; i < 25; i = i + 1) {
+                    int bIdx = i % 24;
+                    double ang = 2.0 * Pi * (double)bIdx / 24.0;
+                    float rFit = (binW[bIdx] > 1.0e-4f ? (binR[bIdx] / binW[bIdx]) : (h * 0.022f)) + 0.0029f * sc;
+                    cuffRing[i] = Vector3.Add(cuffC, Vector3.Add(
+                        Vector3.Multiply(u1, (float)Math.Cos(ang) * rFit),
+                        Vector3.Multiply(u2, (float)Math.Sin(ang) * rFit)));
+                }
+                trims.Add(HumanoidDetailBuilder.BuildWorldStrand(cuffRing, h * 0.0014f, h * 0.0014f, fAxis, 8));
+                trimCols.Add(p.AccentRgb);
+            }
+        } else {
+            // Waist belt & golden buckle on FittedDress
+            Vector3[] beltRing = new Vector3[57];
+            for (int i = 0; i < 57; i = i + 1) {
+                double a = ((double)i / 56.0 * 2.0 - 1.0) * Pi;
+                beltRing[i] = tf.Point(0.34, a, 0.0042 * (double)sc);
+            }
+            HumanoidHeadBuilder.EmitPart(model, "Belt",
+                HumanoidDetailBuilder.ColorizeWorldMesh(
+                    HumanoidDetailBuilder.BuildWorldStrand(beltRing, h * 0.0058f, h * 0.0058f, Vector3.UnitY, 10),
+                    p.BeltRgb, p.ClayMode),
+                p.BeltRgb, 0.42f, 0.08f);
+            HumanoidHeadBuilder.EmitPart(model, "BeltBuckle",
+                HumanoidDetailBuilder.ColorizeWorldMesh(
+                    HumanoidHeadBuilder.BuildCanonicalOval(tf.Point(0.34, 0.0, 0.0080 * (double)sc), h * 0.0105, h * 0.0078, h * 0.0038, 0.0, 16),
+                    p.AccentRgb, p.ClayMode),
+                p.AccentRgb, 0.22f, 0.85f);
+        }
+
+        if (trims.Count > 0) {
+            HumanoidHeadBuilder.EmitPart(model, "DressTrim",
+                MorphableHuman.PackColoredMeshes(trims, trimCols, p.ClayMode), p.AccentRgb, 0.34f, 0.26f);
+        }
+        if (helperNormals == null) { return; }
+    }
+
+    // Contoured Oxford dress shoes, contrast-sole athletic sneakers & Qipao/dress pumps fitted directly to posed CC0 feet!
+    private static void BuildContouredFootwear(HumanoidModel model, MorphableContext ctx,
+                                               HumanoidParams p, bool lowPolyBind) {
+        float h = p.Height;
+        bool isDress = p.OutfitStyle == HumanoidOutfitStyle.QipaoDress || p.OutfitStyle == HumanoidOutfitStyle.FittedDress;
+        bool isAthletic = p.OutfitStyle == HumanoidOutfitStyle.AthleticWear;
+        int soleRgb = isAthletic ? 0xDCE0E6 : HumanoidDetailBuilder.ShiftSrgb(p.ShoeRgb, 0.54f);
+        int weltRgb = isAthletic ? HumanoidDetailBuilder.ShiftSrgb(p.TopRgb, 0.95f) : HumanoidDetailBuilder.ShiftSrgb(p.ShoeRgb, 0.74f);
+        int shoeSeg = lowPolyBind ? 16 : 32;
+
+        // Measure actual posed Left (+X) & Right (-X) CC0 foot bounding boxes!
+        ushort[] feetTris = ctx.GroupTris[MorphableHuman.GrpFeet];
+        List<Mesh3D> shoeList = new List<Mesh3D>();
+        List<int> shoeCols = new List<int>();
+
+        for (int side = 0; side < 2; side = side + 1) {
+            bool isLeft = side == 0;
+            Vector3 ank = ctx.BoneHead[isLeft ? MorphableHuman.BoneFootL : MorphableHuman.BoneFootR];
+            Vector3 minF = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+            Vector3 maxF = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+            for (int i = 0; i < feetTris.Length; i = i + 2) {
+                int vi = (int)feetTris[i];
+                int sub = ctx.MetaBytes[vi * 8 + 1] & 255;
+                if ((isLeft && sub == 0) || (!isLeft && sub == 1)) {
+                    Vector3 pt = ctx.PosedPos[vi];
+                    minF = Vector3.Min(minF, pt);
+                    maxF = Vector3.Max(maxF, pt);
+                }
+            }
+
+            double ax = 0.5 * ((double)minF.X + (double)maxF.X);
+            double footHalfW = Math.Max((double)h * 0.025, 0.5 * ((double)maxF.X - (double)minF.X) * (isDress ? 1.03 : 1.08));
+            double toeZ = (double)maxF.Z + (double)h * (isDress ? 0.008 : 0.014);
+            double heelZ = (double)minF.Z - (double)h * 0.004;
+            double ankleY = (double)ank.Y;
+            double collarY = isDress ? (ankleY * 0.72) : (ankleY + (double)h * 0.006);
+            double soleTopY = (double)Math.Max(0.006f, minF.Y * 0.92f);
+            double ankleRx = footHalfW * (isDress ? 0.68 : 0.76);
+            double ankleFrontZ = (double)ank.Z + (double)h * (isDress ? 0.022 : 0.042);
+            double ankleBackZ = Math.Min(heelZ + (double)h * 0.005, (double)ank.Z - (double)h * 0.028);
+
+            double midY1 = soleTopY + (collarY - soleTopY) * 0.42;
+            double midY2 = soleTopY + (collarY - soleTopY) * 0.76;
+            double[] shoeKnots = new double[] {
+                soleTopY, footHalfW * 1.02, toeZ,                        heelZ + (isDress ? h * 0.014 : 0.0), ax,
+                midY1,    footHalfW * 0.98, toeZ - (double)h * 0.005,    heelZ - (double)h * 0.002,           ax,
+                midY2,    footHalfW * 0.88, (isDress ? ankleFrontZ + h * 0.012 : ankleFrontZ + h * 0.024), heelZ, ax,
+                collarY,  ankleRx,          ankleFrontZ,                 ankleBackZ,                          ax
+            };
+            shoeList.Add(SurfaceCheck3D.SplitLoftCaps(new LoftProfile(shoeKnots).Build(lowPolyBind ? 8 : 16, shoeSeg), shoeSeg));
+            shoeCols.Add(p.ShoeRgb);
+
+            double[] soleKnots = new double[] {
+                0.0,              footHalfW * 1.05, toeZ + (double)h * 0.002, isDress ? ((double)ank.Z + h * 0.012) : (heelZ - h * 0.002), ax,
+                soleTopY + 0.001, footHalfW * 1.04, toeZ + (double)h * 0.001, isDress ? ((double)ank.Z + h * 0.010) : (heelZ - h * 0.001), ax
+            };
+            shoeList.Add(SurfaceCheck3D.SplitLoftCaps(new LoftProfile(soleKnots).Build(4, shoeSeg), shoeSeg));
+            shoeCols.Add(soleRgb);
+
+            if (!isDress && !lowPolyBind) {
+                double[] heelBlock = new double[] {
+                    0.0,             footHalfW * 0.90, (double)ank.Z + (double)h * 0.012, heelZ - (double)h * 0.002, ax,
+                    soleTopY * 1.32, footHalfW * 0.90, (double)ank.Z + (double)h * 0.010, heelZ - (double)h * 0.001, ax
+                };
+                shoeList.Add(SurfaceCheck3D.SplitLoftCaps(new LoftProfile(heelBlock).Build(4, 20), 20));
+                shoeCols.Add(soleRgb);
+
+                for (int lc = 0; lc < 3; lc = lc + 1) {
+                    double lt = (double)lc / 2.0;
+                    double ly = midY1 + (midY2 - midY1) * (0.25 + 0.75 * lt) + (double)h * 0.003;
+                    double lz = ankleFrontZ + (double)h * (0.032 - 0.016 * lt);
+                    Vector3 lA = new Vector3((float)(ax - footHalfW * 0.42), (float)ly, (float)lz);
+                    Vector3 lM = new Vector3((float)ax, (float)(ly + (double)h * 0.003), (float)(lz + (double)h * 0.003));
+                    Vector3 lB = new Vector3((float)(ax + footHalfW * 0.42), (float)ly, (float)lz);
+                    shoeList.Add(MorphableHuman.ScaleMeshMeters(
+                        new SweepProfile(Vector3.Multiply(lA, 1000.0f), Vector3.Multiply(lM, 1000.0f), Vector3.Multiply(lB, 1000.0f),
+                                         h * 1.5, h * 1.7, h * 1.5, 1.0).Build(7, 6), 0.001f));
+                    shoeCols.Add(weltRgb);
+                }
+            } else if (isDress) {
+                double[] pumpHeel = new double[] {
+                    0.0,         footHalfW * 0.56, (double)ank.Z + (double)h * 0.004, heelZ + (double)h * 0.003, ax,
+                    midY1 * 1.1, footHalfW * 0.64, (double)ank.Z + (double)h * 0.006, heelZ,                     ax
+                };
+                shoeList.Add(SurfaceCheck3D.SplitLoftCaps(new LoftProfile(pumpHeel).Build(5, 20), 20));
+                shoeCols.Add(soleRgb);
+            }
+        }
+        HumanoidHeadBuilder.EmitPart(model, "Footwear",
+            MorphableHuman.PackColoredMeshes(shoeList, shoeCols, p.ClayMode), p.ShoeRgb, 0.38f, 0.06f);
+    }
+
+    private static void BuildHandheldAccessory(HumanoidModel model, MorphableContext ctx, HumanoidParams p) {
+        float h = p.Height;
+        Vector3 wristR = ctx.BoneHead[MorphableHuman.BoneWristR];
+        Vector3 midTipR = ctx.BoneTail[MorphableHuman.BoneFingerBaseR + 8];
+        Vector3 handVec = Vector3.Subtract(midTipR, wristR);
+        float handLen = Math.Max(0.05f, handVec.Length());
+        Vector3 along = Vector3.Divide(handVec, handLen);
+
+        bool isDress = p.OutfitStyle == HumanoidOutfitStyle.QipaoDress || p.OutfitStyle == HumanoidOutfitStyle.FittedDress;
+        List<Mesh3D> propParts = new List<Mesh3D>();
+        List<int> propCols = new List<int>();
+
+        if (isDress) {
+            Vector3 gripTop = Vector3.Lerp(wristR, midTipR, 0.72f);
+            Vector3 bagCenter = Vector3.Add(gripTop, new Vector3(0.0f, -h * 0.088f, 0.0f));
+            propParts.Add(HumanoidHeadBuilder.BuildCanonicalOval(bagCenter, h * 0.018, h * 0.048, h * 0.068, 0.0, 22));
+            propCols.Add(HumanoidDetailBuilder.ShiftSrgb(p.TopRgb, 0.82f));
+
+            Vector3 frameA = Vector3.Add(bagCenter, new Vector3(0.0f, h * 0.044f, -h * 0.048f));
+            Vector3 archApex = Vector3.Add(gripTop, new Vector3(0.0f, h * 0.020f, 0.0f));
+            Vector3 frameB = Vector3.Add(bagCenter, new Vector3(0.0f, h * 0.044f, h * 0.048f));
+            propParts.Add(MorphableHuman.ScaleMeshMeters(
+                new SweepProfile(Vector3.Multiply(frameA, 1000.0f), Vector3.Multiply(archApex, 1000.0f), Vector3.Multiply(frameB, 1000.0f),
+                                 h * 2.0, h * 2.2, h * 2.0, 1.0).Build(18, 8), 0.001f));
+            propCols.Add(p.AccentRgb);
+        } else {
+            Vector3 gripPos = Vector3.Lerp(wristR, midTipR, 0.56f);
+            Vector3 radial = MorphableHuman.SafeDir(Vector3.Cross(along, Vector3.UnitY), Vector3.UnitZ);
+            Vector3 palmar = MorphableHuman.SafeDir(Vector3.Cross(radial, along), Vector3.UnitX);
+            Vector3 bookCenter = Vector3.Add(gripPos, Vector3.Add(Vector3.Multiply(palmar, h * 0.022f), Vector3.Multiply(along, h * 0.024f)));
+            propParts.Add(HumanoidHandBuilder.BuildOrientedEllipsoid(bookCenter, palmar, along, radial, h * 0.014f, h * 0.072f, h * 0.054f, 18));
+            propCols.Add(0x4A2E22);
+            propParts.Add(HumanoidHandBuilder.BuildOrientedEllipsoid(
+                Vector3.Add(bookCenter, Vector3.Multiply(radial, h * 0.004f)), palmar, along, radial, h * 0.011f, h * 0.068f, h * 0.051f, 16));
+            propCols.Add(0xF3EDE0);
+        }
+        HumanoidHeadBuilder.EmitPart(model, "HandheldAccessory",
+            MorphableHuman.PackColoredMeshes(propParts, propCols, p.ClayMode), p.AccentRgb, 0.35f, 0.35f);
+    }
+
+    // Analytical Edge-Interpolated Iso-Contour Garment Clipper:
+    // Cuts smooth sub-triangle garment silhouettes (`val[vi] >= 0`) out of posed CC0 HelperTights / HelperSkirt
+    // with zero jagged quad steps, zero degenerate faces, and 100% outward-oriented unit normals!
+    private static Mesh3D ClipGarmentShell(MorphableContext ctx, int grpIdx,
+                                           Vector3[] customPos, Vector3[] customNrm, float[] val) {
+        ushort[] tris = ctx.GroupTris[grpIdx];
+        Mesh3D dst = new Mesh3D();
+        Dictionary<long, int> insideMap = new Dictionary<long, int>();
+        Dictionary<long, int> edgeCutMap = new Dictionary<long, int>();
+
+        Vector3[] triP = new Vector3[4];
+        Vector3[] triN = new Vector3[4];
+        Vector2[] triU = new Vector2[4];
+        int[] triExisting = new int[4];
+
+        for (int t = 0; t + 5 < tris.Length; t = t + 6) {
+            int p0 = (int)tris[t]; int t0 = (int)tris[t + 1];
+            int p1 = (int)tris[t + 2]; int t1 = (int)tris[t + 3];
+            int p2 = (int)tris[t + 4]; int t2 = (int)tris[t + 5];
+
+            float f0 = val[p0];
+            float f1 = val[p1];
+            float f2 = val[p2];
+            if (f0 < 0.0f && f1 < 0.0f && f2 < 0.0f) { continue; }
+
+            int[] ps = new int[] { p0, p1, p2 };
+            int[] ts = new int[] { t0, t1, t2 };
+            float[] fs = new float[] { f0, f1, f2 };
+
+            if (f0 >= 0.0f && f1 >= 0.0f && f2 >= 0.0f) {
+                MorphableGarmentHair.EmitSafeClippedTri(
+                    dst, insideMap,
+                    customPos[p0], customNrm[p0], ctx.Uvs[t0], (((long)p0) << 20) | (long)t0,
+                    customPos[p1], customNrm[p1], ctx.Uvs[t1], (((long)p1) << 20) | (long)t1,
+                    customPos[p2], customNrm[p2], ctx.Uvs[t2], (((long)p2) << 20) | (long)t2);
+                continue;
+            }
+
+            // Sutherland-Hodgman polygon clip of triangle against half-space f >= 0 -> 3 or 4 vertices in CCW order!
+            int outCnt = 0;
+            for (int e = 0; e < 3; e = e + 1) {
+                int ne = (e + 1) % 3;
+                int pa = ps[e]; int ta = ts[e]; float fa = fs[e];
+                int pb = ps[ne]; int tb = ts[ne]; float fb = fs[ne];
+
+                if (fa >= 0.0f) {
+                    triP[outCnt] = customPos[pa];
+                    triN[outCnt] = customNrm[pa];
+                    triU[outCnt] = ctx.Uvs[ta];
+                    triExisting[outCnt] = MorphableGarmentHair.GetOrAddVert(dst, insideMap, (((long)pa) << 20) | (long)ta, customPos[pa], customNrm[pa], ctx.Uvs[ta]);
+                    outCnt = outCnt + 1;
+                }
+                if ((fa >= 0.0f && fb < 0.0f) || (fa < 0.0f && fb >= 0.0f)) {
+                    int loP = pa < pb ? pa : pb;
+                    int hiP = pa < pb ? pb : pa;
+                    int loT = pa < pb ? ta : tb;
+                    int hiT = pa < pb ? tb : ta;
+                    float fLo = pa < pb ? fa : fb;
+                    float fHi = pa < pb ? fb : fa;
+                    float denom = fLo - fHi;
+                    float alpha = Math.Abs(denom) > 1.0e-7f ? Math.Clamp(fLo / denom, 0.015f, 0.985f) : 0.5f;
+                    Vector3 ip = Vector3.Lerp(customPos[loP], customPos[hiP], alpha);
+                    Vector3 inrm = MorphableHuman.SafeDir(Vector3.Lerp(customNrm[loP], customNrm[hiP], alpha), customNrm[loP]);
+                    Vector2 iuv = Vector2.Lerp(ctx.Uvs[loT], ctx.Uvs[hiT], alpha);
+                    long eKey = (((long)loP) << 20) | (long)hiP;
+                    triP[outCnt] = ip;
+                    triN[outCnt] = inrm;
+                    triU[outCnt] = iuv;
+                    triExisting[outCnt] = MorphableGarmentHair.GetOrAddVert(dst, edgeCutMap, eKey, ip, inrm, iuv);
+                    outCnt = outCnt + 1;
+                }
+            }
+
+            if (outCnt >= 3) {
+                MorphableGarmentHair.EmitPreIndexedSafeTri(dst, triP[0], triN[0], triU[0], triExisting[0],
+                                                           triP[1], triN[1], triU[1], triExisting[1],
+                                                           triP[2], triN[2], triU[2], triExisting[2]);
+            }
+            if (outCnt == 4) {
+                MorphableGarmentHair.EmitPreIndexedSafeTri(dst, triP[0], triN[0], triU[0], triExisting[0],
+                                                           triP[2], triN[2], triU[2], triExisting[2],
+                                                           triP[3], triN[3], triU[3], triExisting[3]);
+            }
+        }
+        return dst;
+    }
+
+    // Extrudes a realistic 45-deg beveled inward-rolled woven fabric lip along all open clipped garment borders
+    // (collars, lapels, cuffs, side-slits, hems) so clothes exhibit tangible 2mm cloth thickness rather than 0mm paper shells!
+    private static Mesh3D AddGarmentBorderThickness(Mesh3D shell, float thicknessMeters) {
+        if (shell == null || shell.IndexCount() < 3 || thicknessMeters <= 1.0e-5f) { return shell; }
+        int vCount = shell.VertexCount();
+        if (vCount > 52000) { return shell; }
+
+        float[] v = shell.VertexArray();
+        ushort[] ix = shell.IndexArray();
+        int step = shell.StrideFloats();
+
+        HashSet<long> halfEdges = new HashSet<long>();
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            int i0 = (int)ix[t];
+            int i1 = (int)ix[t + 1];
+            int i2 = (int)ix[t + 2];
+            halfEdges.Add((((long)i0) << 20) | (long)i1);
+            halfEdges.Add((((long)i1) << 20) | (long)i2);
+            halfEdges.Add((((long)i2) << 20) | (long)i0);
+        }
+
+        List<int> bndA = new List<int>();
+        List<int> bndB = new List<int>();
+        Dictionary<int, Vector3> bndOutAcc = new Dictionary<int, Vector3>();
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            int[] tv = new int[] { (int)ix[t], (int)ix[t + 1], (int)ix[t + 2] };
+            for (int e = 0; e < 3; e = e + 1) {
+                int a = tv[e];
+                int b = tv[(e + 1) % 3];
+                long opp = (((long)b) << 20) | (long)a;
+                if (!halfEdges.Contains(opp)) {
+                    bndA.Add(a);
+                    bndB.Add(b);
+                    int oa = a * step;
+                    int ob = b * step;
+                    Vector3 pa = new Vector3(v[oa], v[oa + 1], v[oa + 2]);
+                    Vector3 pb = new Vector3(v[ob], v[ob + 1], v[ob + 2]);
+                    Vector3 na = new Vector3(v[oa + 3], v[oa + 4], v[oa + 5]);
+                    Vector3 nb = new Vector3(v[ob + 3], v[ob + 4], v[ob + 5]);
+                    Vector3 edgeOut = Vector3.Cross(Vector3.Subtract(pb, pa), Vector3.Add(na, nb));
+                    Vector3 prevA = Vector3.Zero;
+                    if (bndOutAcc.TryGetValue(a, out prevA)) { bndOutAcc[a] = Vector3.Add(prevA, edgeOut); } else { bndOutAcc[a] = edgeOut; }
+                    Vector3 prevB = Vector3.Zero;
+                    if (bndOutAcc.TryGetValue(b, out prevB)) { bndOutAcc[b] = Vector3.Add(prevB, edgeOut); } else { bndOutAcc[b] = edgeOut; }
+                }
+            }
+        }
+        if (bndA.Count == 0) { return shell; }
+
+        Mesh3D dst = new Mesh3D();
+        dst.AppendFrom(shell);
+        Dictionary<int, int> outerVertMap = new Dictionary<int, int>();
+        Dictionary<int, int> innerVertMap = new Dictionary<int, int>();
+        Vector3[] innerPos = new Vector3[vCount];
+        Vector3[] innerNrm = new Vector3[vCount];
+
+        for (int i = 0; i < bndA.Count; i = i + 1) {
+            int[] endpoints = new int[] { bndA[i], bndB[i] };
+            for (int k = 0; k < 2; k = k + 1) {
+                int vi = endpoints[k];
+                int ex = 0;
+                if (innerVertMap.TryGetValue(vi, out ex)) { continue; }
+                if (dst.VertexCount() > 63500) { break; }
+                int o = vi * step;
+                Vector3 p0 = new Vector3(v[o], v[o + 1], v[o + 2]);
+                Vector3 n0 = MorphableHuman.UnitNormal(new Vector3(v[o + 3], v[o + 4], v[o + 5]), Vector3.UnitY);
+                Vector3 accOut = Vector3.Zero;
+                bndOutAcc.TryGetValue(vi, out accOut);
+                Vector3 outTan = MorphableHuman.UnitNormal(accOut, n0);
+                Vector3 pIn = Vector3.Add(Vector3.Subtract(p0, Vector3.Multiply(n0, thicknessMeters)),
+                                          Vector3.Multiply(outTan, thicknessMeters * 0.04f));
+                Vector3 bevelN = MorphableHuman.UnitNormal(Vector3.Add(outTan, Vector3.Multiply(n0, 0.04f)), outTan);
+                innerPos[vi] = pIn;
+                innerNrm[vi] = bevelN;
+                int outId = dst.Vertex(p0.X, p0.Y, p0.Z, bevelN.X, bevelN.Y, bevelN.Z, v[o + 6], v[o + 7]);
+                int inId = dst.Vertex(pIn.X, pIn.Y, pIn.Z, bevelN.X, bevelN.Y, bevelN.Z, v[o + 6], v[o + 7]);
+                outerVertMap[vi] = outId;
+                innerVertMap[vi] = inId;
+            }
+        }
+
+        for (int i = 0; i < bndA.Count; i = i + 1) {
+            int a = bndA[i];
+            int b = bndB[i];
+            int aOut = 0;
+            int bOut = 0;
+            int aIn = 0;
+            int bIn = 0;
+            if (!outerVertMap.TryGetValue(a, out aOut) || !outerVertMap.TryGetValue(b, out bOut)
+                || !innerVertMap.TryGetValue(a, out aIn) || !innerVertMap.TryGetValue(b, out bIn)) { continue; }
+            int oa = a * step;
+            int ob = b * step;
+            Vector3 pa = new Vector3(v[oa], v[oa + 1], v[oa + 2]);
+            Vector3 pb = new Vector3(v[ob], v[ob + 1], v[ob + 2]);
+            Vector2 ua = new Vector2(v[oa + 6] / 14.0f, v[oa + 7] / 14.0f);
+            Vector2 ub = new Vector2(v[ob + 6] / 14.0f, v[ob + 7] / 14.0f);
+            Vector3 lipNa = innerNrm[a];
+            Vector3 lipNb = innerNrm[b];
+            // Winding (bOut, aOut, aIn) & (bOut, aIn, bIn) faces strictly outward across the rolled cloth edge!
+            MorphableGarmentHair.EmitPreIndexedSafeTri(dst, pb, lipNb, ub, bOut, pa, lipNa, ua, aOut, innerPos[a], lipNa, ua, aIn);
+            MorphableGarmentHair.EmitPreIndexedSafeTri(dst, pb, lipNb, ub, bOut, innerPos[a], lipNa, ua, aIn, innerPos[b], lipNb, ub, bIn);
+        }
+        return dst;
+    }
+
+    private static int GetOrAddVert(Mesh3D dst, Dictionary<long, int> map, long key, Vector3 p, Vector3 n, Vector2 uv) {
+        int ex = 0;
+        if (map.TryGetValue(key, out ex)) { return ex; }
+        Vector3 un = MorphableHuman.SafeDir(n, Vector3.UnitY);
+        int id = dst.Vertex(p.X, p.Y, p.Z, un.X, un.Y, un.Z, uv.X * 14.0f, uv.Y * 14.0f);
+        map[key] = id;
+        return id;
+    }
+
+    private static void EmitSafeClippedTri(Mesh3D dst, Dictionary<long, int> map,
+                                           Vector3 p0, Vector3 n0, Vector2 u0, long k0,
+                                           Vector3 p1, Vector3 n1, Vector2 u1, long k1,
+                                           Vector3 p2, Vector3 n2, Vector2 u2, long k2) {
+        int i0 = MorphableGarmentHair.GetOrAddVert(dst, map, k0, p0, n0, u0);
+        int i1 = MorphableGarmentHair.GetOrAddVert(dst, map, k1, p1, n1, u1);
+        int i2 = MorphableGarmentHair.GetOrAddVert(dst, map, k2, p2, n2, u2);
+        MorphableGarmentHair.EmitPreIndexedSafeTri(dst, p0, n0, u0, i0, p1, n1, u1, i1, p2, n2, u2, i2);
+    }
+
+    private static void EmitPreIndexedSafeTri(Mesh3D dst,
+                                              Vector3 p0, Vector3 n0, Vector2 u0, int i0,
+                                              Vector3 p1, Vector3 n1, Vector2 u1, int i1,
+                                              Vector3 p2, Vector3 n2, Vector2 u2, int i2) {
+        if (i0 == i1 || i1 == i2 || i0 == i2 || dst.VertexCount() > 64800) { return; }
+        double ux = (double)p1.X - (double)p0.X;
+        double uy = (double)p1.Y - (double)p0.Y;
+        double uz = (double)p1.Z - (double)p0.Z;
+        double vx = (double)p2.X - (double)p0.X;
+        double vy = (double)p2.Y - (double)p0.Y;
+        double vz = (double)p2.Z - (double)p0.Z;
+        double cx = uy * vz - uz * vy;
+        double cy = uz * vx - ux * vz;
+        double cz = ux * vy - uy * vx;
+        double scale = (ux * ux + uy * uy + uz * uz) * (vx * vx + vy * vy + vz * vz);
+        double fc2 = cx * cx + cy * cy + cz * cz;
+        if (fc2 <= scale * 1.0e-13 || fc2 <= 1.0e-22) { return; }
+
+        Vector3 un0 = MorphableHuman.SafeDir(n0, Vector3.UnitY);
+        Vector3 un1 = MorphableHuman.SafeDir(n1, Vector3.UnitY);
+        Vector3 un2 = MorphableHuman.SafeDir(n2, Vector3.UnitY);
+        double invFc = 1.0 / Math.Sqrt(fc2);
+        Vector3 fn = new Vector3((float)(cx * invFc), (float)(cy * invFc), (float)(cz * invFc));
+        double dot = cx * ((double)un0.X + (double)un1.X + (double)un2.X)
+                   + cy * ((double)un0.Y + (double)un1.Y + (double)un2.Y)
+                   + cz * ((double)un0.Z + (double)un1.Z + (double)un2.Z);
+        if (dot > Math.Sqrt(fc2) * 0.05) {
+            dst.Triangle(i0, i1, i2);
+        } else {
+            Vector3 sn0 = MorphableHuman.SafeNormalBlend(un0, fn);
+            Vector3 sn1 = MorphableHuman.SafeNormalBlend(un1, fn);
+            Vector3 sn2 = MorphableHuman.SafeNormalBlend(un2, fn);
+            double sDot = cx * ((double)sn0.X + (double)sn1.X + (double)sn2.X)
+                        + cy * ((double)sn0.Y + (double)sn1.Y + (double)sn2.Y)
+                        + cz * ((double)sn0.Z + (double)sn1.Z + (double)sn2.Z);
+            if (sDot <= 0.0) { sn0 = fn; sn1 = fn; sn2 = fn; }
+            int s0 = dst.Vertex(p0.X, p0.Y, p0.Z, sn0.X, sn0.Y, sn0.Z, u0.X * 14.0f, u0.Y * 14.0f);
+            int s1 = dst.Vertex(p1.X, p1.Y, p1.Z, sn1.X, sn1.Y, sn1.Z, u1.X * 14.0f, u1.Y * 14.0f);
+            int s2 = dst.Vertex(p2.X, p2.Y, p2.Z, sn2.X, sn2.Y, sn2.Z, u2.X * 14.0f, u2.Y * 14.0f);
+            dst.Triangle(s0, s1, s2);
+        }
+    }
+
+    private static Mesh3D EnsureOutwardPatch(Mesh3D patch, PosedTorsoField tf, double sSample, double aSample) {
+        if (patch == null || patch.IndexCount() < 3) { return patch; }
+        float[] v = patch.VertexArray();
+        ushort[] ix = patch.IndexArray();
+        int step = patch.StrideFloats();
+        Vector3 pBase = tf.Point(sSample, aSample, 0.0);
+        Vector3 pOut = tf.Point(sSample, aSample, 0.02);
+        Vector3 outDir = MorphableHuman.SafeDir(Vector3.Subtract(pOut, pBase), Vector3.UnitZ);
+
+        Vector3 avgN = Vector3.Zero;
+        for (int k = 0; k < v.Length; k = k + step) {
+            avgN = Vector3.Add(avgN, new Vector3(v[k + 3], v[k + 4], v[k + 5]));
+        }
+        if (Vector3.Dot(avgN, outDir) >= 0.0f) {
+            return patch;
+        }
+        Mesh3D flipped = new Mesh3D();
+        bool colored = patch.Colored();
+        for (int k = 0; k < v.Length; k = k + step) {
+            if (colored) {
+                flipped.VertexC(v[k], v[k + 1], v[k + 2], -v[k + 3], -v[k + 4], -v[k + 5], v[k + 6], v[k + 7], v[k + 8], v[k + 9], v[k + 10], v[k + 11]);
+            } else {
+                flipped.Vertex(v[k], v[k + 1], v[k + 2], -v[k + 3], -v[k + 4], -v[k + 5], v[k + 6], v[k + 7]);
+            }
+        }
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            flipped.Triangle((int)ix[t], (int)ix[t + 2], (int)ix[t + 1]);
+        }
+        return flipped;
+    }
+
+    // Builds a smooth 28x48 cylindrical harmonic surface grid directly from posed HelperTights torso vertices (s in [-0.20..1.10])
+    private static PosedTorsoField BuildPosedTorsoField(MorphableContext ctx, Vector3[] helperNormals, float h) {
+        const int rows = 28;
+        const int cols = 48;
+        const float minS = -0.20f;
+        const float maxS = 1.10f;
+
+        Vector3[] sumP = new Vector3[rows * cols];
+        Vector3[] sumN = new Vector3[rows * cols];
+        float[] sumW = new float[rows * cols];
+
+        // Accumulate posed HelperTights torso/hip vertices (15328..18001, pArm <= 320) with smooth Gaussian kernel in (s, theta)
+        for (int vi = 15328; vi <= 18001; vi = vi + 1) {
+            int off = vi * 8;
+            int pArm = ctx.MetaBytes[off + 6] | (ctx.MetaBytes[off + 7] << 8);
+            if (pArm > 350) { continue; }
+            float sNorm = (float)(short)(ctx.MetaBytes[off + 2] | (ctx.MetaBytes[off + 3] << 8)) / 10000.0f;
+            if (sNorm < minS - 0.12f || sNorm > 1.02f) { continue; }
+            float th = (float)(short)(ctx.MetaBytes[off + 4] | (ctx.MetaBytes[off + 5] << 8)) / 10000.0f * (float)Pi;
+
+            Vector3 pt = ctx.PosedPos[vi];
+            Vector3 nrm = helperNormals[vi];
+
+            float fr = ((sNorm - minS) / (maxS - minS)) * (float)(rows - 1);
+            int rCenter = Math.Clamp((int)Math.Round((double)fr), 0, rows - 1);
+            float fc = (float)(((double)th + Pi) / (2.0 * Pi)) * (float)cols;
+            int cCenter = (int)Math.Round((double)fc);
+
+            for (int dr = -2; dr <= 2; dr = dr + 1) {
+                int r = rCenter + dr;
+                if (r < 0 || r >= rows) { continue; }
+                float rowS = minS + (maxS - minS) * ((float)r / (float)(rows - 1));
+                // Do not extrapolate neck ring upward prematurely before rowS = 1.00; neck extension is added analytically below!
+                if (rowS > 1.005f) { continue; }
+                float ds = (sNorm - rowS) / 0.065f;
+                for (int dc = -3; dc <= 3; dc = dc + 1) {
+                    int c = (cCenter + dc) % cols;
+                    if (c < 0) { c = c + cols; }
+                    double cellTh = -Pi + 2.0 * Pi * ((double)c / (double)cols);
+                    double dTh = (double)th - cellTh;
+                    while (dTh > Pi) { dTh = dTh - 2.0 * Pi; }
+                    while (dTh < -Pi) { dTh = dTh + 2.0 * Pi; }
+                    float dt = (float)(dTh / 0.22);
+                    float w = (float)Math.Exp((double)(-0.5f * (ds * ds + dt * dt)));
+                    int idx = r * cols + c;
+                    sumP[idx] = Vector3.Add(sumP[idx], Vector3.Multiply(pt, w));
+                    sumN[idx] = Vector3.Add(sumN[idx], Vector3.Multiply(nrm, w));
+                    sumW[idx] = sumW[idx] + w;
+                }
+            }
+        }
+
+        Vector3[] gridP = new Vector3[rows * cols];
+        Vector3[] gridN = new Vector3[rows * cols];
+        int topValidRow = 0;
+        for (int r = 0; r < rows; r = r + 1) {
+            float rowS = minS + (maxS - minS) * ((float)r / (float)(rows - 1));
+            if (rowS <= 1.005f) { topValidRow = r; }
+            for (int c = 0; c < cols; c = c + 1) {
+                int idx = r * cols + c;
+                if (sumW[idx] > 1.0e-5f) {
+                    gridP[idx] = Vector3.Divide(sumP[idx], sumW[idx]);
+                    gridN[idx] = MorphableHuman.SafeDir(sumN[idx], Vector3.UnitZ);
+                }
+            }
+        }
+
+        // Converge upper collar rows (rowS >= 0.89) smoothly onto the ACTUAL posed CC0 cervical neck skin cylinder!
+        // (HelperTights top opening sits wide across the shoulders, so sampling real cervical skin prevents wide collar bowls!)
+        Vector3 neckBase = ctx.BoneHead[MorphableHuman.BoneNeck01];
+        Vector3 neckTop = Vector3.Lerp(neckBase, ctx.BoneHead[MorphableHuman.BoneHead], 0.86f);
+        Vector3 neckVec = Vector3.Subtract(neckTop, neckBase);
+        float neckSpan = Math.Max(0.04f, neckVec.Length());
+        Vector3 neckAxis = Vector3.Divide(neckVec, neckSpan);
+        Quaternion neckRot = ctx.BoneRot[MorphableHuman.BoneNeck02];
+        Vector3 neckRight = Quaternion.Rotate(Vector3.UnitX, neckRot);
+        Vector3 neckFwd = Quaternion.Rotate(Vector3.UnitZ, neckRot);
+
+        // Measure real morphed neck radius profile per angular bin around posed cervical spine!
+        float[] neckRadSum = new float[cols];
+        float[] neckRadW = new float[cols];
+        float maxNeckSearchR = 0.082f * ctx.FinalScale;
+        for (int vi = 0; vi < 13380; vi = vi + 1) {
+            int sub = ctx.MetaBytes[vi * 8 + 1] & 255;
+            if (sub == 2) { continue; }
+            Vector3 rel = Vector3.Subtract(ctx.PosedPos[vi], neckBase);
+            float hProj = Vector3.Dot(rel, neckAxis);
+            if (hProj < -0.015f * ctx.FinalScale || hProj > neckSpan * 0.92f) { continue; }
+            Vector3 radial = Vector3.Subtract(rel, Vector3.Multiply(neckAxis, hProj));
+            float rDist = radial.Length();
+            if (rDist < 0.025f * ctx.FinalScale || rDist > maxNeckSearchR) { continue; }
+            float lx = Vector3.Dot(radial, neckRight);
+            float lz = Vector3.Dot(radial, neckFwd);
+            double th = Math.Atan2((double)lx, (double)lz);
+            float fc = (float)((th + Pi) / (2.0 * Pi)) * (float)cols;
+            int cCenter = (int)Math.Round((double)fc);
+            for (int dc = -4; dc <= 4; dc = dc + 1) {
+                int c = (cCenter + dc) % cols;
+                if (c < 0) { c = c + cols; }
+                float w = (float)Math.Exp((double)(-0.25f * (float)(dc * dc)));
+                neckRadSum[c] = neckRadSum[c] + rDist * w;
+                neckRadW[c] = neckRadW[c] + w;
+            }
+        }
+        float fallbackNeckR = h * 0.032f;
+        for (int r = 0; r < rows; r = r + 1) {
+            float rowS = minS + (maxS - minS) * ((float)r / (float)(rows - 1));
+            if (rowS < 0.915f) { continue; }
+            float blend = Math.Clamp((rowS - 0.915f) / 0.075f, 0.0f, 1.0f);
+            blend = blend * blend * (3.0f - 2.0f * blend);
+            float tNeck = Math.Clamp((rowS - 0.965f) / 0.130f, -0.15f, 1.05f);
+            Vector3 ringCenter = Vector3.Add(neckBase, Vector3.Multiply(neckAxis, tNeck * neckSpan));
+            float taper = 1.0f - 0.06f * Math.Clamp(tNeck, 0.0f, 1.0f);
+            for (int c = 0; c < cols; c = c + 1) {
+                double cellTh = -Pi + 2.0 * Pi * ((double)c / (double)cols);
+                float sTh = (float)Math.Sin(cellTh);
+                float cTh = (float)Math.Cos(cellTh);
+                Vector3 outDir = MorphableHuman.SafeDir(
+                    Vector3.Add(Vector3.Multiply(neckRight, sTh), Vector3.Multiply(neckFwd, cTh)), Vector3.UnitZ);
+                float nr = (neckRadW[c] > 1.0e-4f ? (neckRadSum[c] / neckRadW[c]) : fallbackNeckR) * taper;
+                Vector3 neckPt = Vector3.Add(ringCenter, Vector3.Multiply(outDir, nr));
+                int idx = r * cols + c;
+                if (r > topValidRow || sumW[idx] <= 1.0e-5f) {
+                    gridP[idx] = neckPt;
+                    gridN[idx] = outDir;
+                } else {
+                    gridP[idx] = Vector3.Lerp(gridP[idx], neckPt, blend);
+                    gridN[idx] = MorphableHuman.SafeDir(Vector3.Lerp(gridN[idx], outDir, blend), outDir);
+                }
+            }
+        }
+
+        PosedTorsoField field = new PosedTorsoField();
+        field.Rows = rows;
+        field.Cols = cols;
+        field.MinS = minS;
+        field.MaxS = maxS;
+        field.GridPos = gridP;
+        field.GridNrm = gridN;
+        return field;
+    }
+
+    private static float[] BuildBodyColliderCapsules(MorphableContext ctx, float h) {
+        List<float> caps = new List<float>(48);
+        Vector3 pelvis = ctx.BoneHead[MorphableHuman.BoneRoot];
+        Vector3 waist = ctx.BoneHead[MorphableHuman.BoneSpine03];
+        Vector3 chest = ctx.BoneHead[MorphableHuman.BoneSpine02];
+        Vector3 neck = ctx.BoneHead[MorphableHuman.BoneNeck01];
+
+        // Estimate torso & thigh radii directly from posed shoulder/hip joint spans!
+        float hipHalf = Math.Max(h * 0.045f, 0.5f * Vector3.Distance(ctx.BoneHead[MorphableHuman.BoneUpperLegL], ctx.BoneHead[MorphableHuman.BoneUpperLegR]));
+        float shHalf = Math.Max(h * 0.080f, 0.5f * Vector3.Distance(ctx.BoneHead[MorphableHuman.BoneUpperArmL], ctx.BoneHead[MorphableHuman.BoneUpperArmR]));
+
+        ClothDraper.AddCapsule(caps, neck, chest, shHalf * 0.56f, shHalf * 0.64f);
+        ClothDraper.AddCapsule(caps, chest, waist, shHalf * 0.64f, hipHalf * 1.12f);
+        ClothDraper.AddCapsule(caps, waist, pelvis, hipHalf * 1.12f, hipHalf * 1.24f);
+
+        float thighR = hipHalf * 0.62f;
+        float kneeR = hipHalf * 0.44f;
+        float calfR = hipHalf * 0.38f;
+        ClothDraper.AddCapsule(caps, ctx.BoneHead[MorphableHuman.BoneUpperLegL], ctx.BoneHead[MorphableHuman.BoneLowerLegL], thighR, kneeR);
+        ClothDraper.AddCapsule(caps, ctx.BoneHead[MorphableHuman.BoneLowerLegL], ctx.BoneHead[MorphableHuman.BoneFootL], kneeR, calfR);
+        ClothDraper.AddCapsule(caps, ctx.BoneHead[MorphableHuman.BoneUpperLegR], ctx.BoneHead[MorphableHuman.BoneLowerLegR], thighR, kneeR);
+        ClothDraper.AddCapsule(caps, ctx.BoneHead[MorphableHuman.BoneLowerLegR], ctx.BoneHead[MorphableHuman.BoneFootR], kneeR, calfR);
+        return caps.ToArray();
+    }
+
+    private static Vector3 ClosestLegAxisPoint(Vector3 pt, Vector3 hip, Vector3 knee, Vector3 ankle) {
+        if (pt.Y >= knee.Y) {
+            float dy = Math.Max(1.0e-4f, hip.Y - knee.Y);
+            float t = Math.Clamp((hip.Y - pt.Y) / dy, 0.0f, 1.0f);
+            return Vector3.Lerp(hip, knee, t);
+        }
+        float dy2 = Math.Max(1.0e-4f, knee.Y - ankle.Y);
+        float t2 = Math.Clamp((knee.Y - pt.Y) / dy2, 0.0f, 1.0f);
+        return Vector3.Lerp(knee, ankle, t2);
+    }
+
+    private static void AccumulateGroupNormals(MorphableContext ctx, int grpIdx, Vector3[] outNormals) {
+        ushort[] tris = ctx.GroupTris[grpIdx];
+        for (int t = 0; t + 5 < tris.Length; t = t + 6) {
+            int i0 = (int)tris[t];
+            int i1 = (int)tris[t + 2];
+            int i2 = (int)tris[t + 4];
+            Vector3 fc = Vector3.Cross(
+                Vector3.Subtract(ctx.PosedPos[i1], ctx.PosedPos[i0]),
+                Vector3.Subtract(ctx.PosedPos[i2], ctx.PosedPos[i0]));
+            outNormals[i0] = Vector3.Add(outNormals[i0], fc);
+            outNormals[i1] = Vector3.Add(outNormals[i1], fc);
+            outNormals[i2] = Vector3.Add(outNormals[i2], fc);
+        }
+    }
+}

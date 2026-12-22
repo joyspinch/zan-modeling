@@ -1,0 +1,336 @@
+using System;
+using System.Numerics;
+using Zan.Game.Animation;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.Scene;
+
+namespace Zan.Modeling.Factory;
+
+// Industrial 6-Axis Articulated Robot Manipulator (J1..J6 Revolute Joints + Parallel Pneumatic GripperL/GripperR Prismatic Jaws).
+// Single-source kinematic hierarchy: ApplyTelemetry("ROB_01.J1=35;ROB_01.J2=-24;ROB_01.J3=48;ROB_01.Gripper=0.04")
+// updates forward kinematics in O(1) with zero mesh reallocation.
+public static class RoboticArm6Axis {
+    public static Mesh3D BuildPedestalMesh() {
+        Mesh3D m = new Mesh3D();
+        // Heavy floor flange + harmonic reducer pedestal cylinder
+        Mesh3D body = Shapes.Revolve(new Vector2[] {
+            new Vector2(0.0f,  0.000f),
+            new Vector2(0.34f, 0.002f),
+            new Vector2(0.34f, 0.042f),
+            new Vector2(0.26f, 0.046f),
+            new Vector2(0.24f, 0.240f),
+            new Vector2(0.25f, 0.244f),
+            new Vector2(0.25f, 0.288f),
+            new Vector2(0.0f,  0.290f)
+        }, 28, true);
+        FactoryBuilding.AppendAt(m, body, Vector3.Zero);
+
+        // 8 anchor bolts around base flange + rear servo junction box
+        Mesh3D bolt = Shapes.Revolve(new Vector2[] {
+            new Vector2(0.0f,   0.000f),
+            new Vector2(0.018f, 0.001f),
+            new Vector2(0.018f, 0.024f),
+            new Vector2(0.0f,   0.025f)
+        }, 8, true);
+        for (int i = 0; i < 8; i = i + 1) {
+            double ang = (double)i * Math.PI * 0.25;
+            FactoryBuilding.AppendAt(
+                m, bolt,
+                new Vector3(0.295f * (float)Math.Cos(ang), 0.042f, 0.295f * (float)Math.Sin(ang)));
+        }
+        FactoryBuilding.AppendAt(
+            m, FactoryBuilding.SafeBox(0.16f, 0.14f, 0.14f, 0.008f),
+            new Vector3(-0.24f, 0.13f, 0.0f));
+        return m;
+    }
+
+    public static Mesh3D BuildTurretLink1Mesh() {
+        Mesh3D m = new Mesh3D();
+        // Rotating waist casting + shoulder clevis ears (shoulder J2 axis sits at local (0.12, 0.24, 0) along UnitZ)
+        Mesh3D waist = Shapes.Revolve(new Vector2[] {
+            new Vector2(0.0f,  0.000f),
+            new Vector2(0.23f, 0.002f),
+            new Vector2(0.23f, 0.110f),
+            new Vector2(0.19f, 0.180f),
+            new Vector2(0.0f,  0.184f)
+        }, 24, true);
+        FactoryBuilding.AppendAt(m, waist, Vector3.Zero);
+
+        // Forward-leaning clevis cheeks supporting J2 shoulder shaft
+        Mesh3D cheek = FactoryBuilding.SafeBox(0.28f, 0.26f, 0.068f, 0.012f);
+        FactoryBuilding.AppendAt(m, cheek, new Vector3(0.06f, 0.18f, -0.135f));
+        FactoryBuilding.AppendAt(m, cheek, new Vector3(0.06f, 0.18f,  0.135f));
+
+        // Rear counterbalance drum
+        FactoryBuilding.AppendAt(
+            m, FactoryBuilding.SafeBox(0.22f, 0.17f, 0.24f, 0.014f),
+            new Vector3(-0.15f, 0.15f, 0.0f));
+        return m;
+    }
+
+    public static Mesh3D BuildServoMotorPackMesh(float radius = 0.092f, float length = 0.24f) {
+        float r = Math.Max(0.04f, radius);
+        float len = Math.Max(0.10f, length);
+        Mesh3D m = new Mesh3D();
+        Mesh3D can = Shapes.Revolve(new Vector2[] {
+            new Vector2(0.0f,      0.000f),
+            new Vector2(r * 1.08f, 0.002f),
+            new Vector2(r * 1.08f, 0.026f),
+            new Vector2(r,         0.028f),
+            new Vector2(r,         len - 0.030f),
+            new Vector2(r * 0.86f, len - 0.003f),
+            new Vector2(0.0f,      len)
+        }, 20, true);
+        FactoryBuilding.AppendAt(m, can, Vector3.Zero);
+
+        // Cooling fins around motor barrel
+        int fins = 5;
+        for (int i = 0; i < fins; i = i + 1) {
+            float fy = 0.055f + (len - 0.11f) * ((float)i / (float)Math.Max(1, fins - 1));
+            Mesh3D fin = HardSurfaceOps.RevolveAnnulus(new Vector2[] {
+                new Vector2(r * 0.96f, fy - 0.005f),
+                new Vector2(r * 1.13f, fy - 0.005f),
+                new Vector2(r * 1.13f, fy + 0.005f),
+                new Vector2(r * 0.96f, fy + 0.005f)
+            }, 20);
+            FactoryBuilding.AppendAt(m, fin, Vector3.Zero);
+        }
+        return m;
+    }
+
+    public static Mesh3D BuildUpperArmLink2Mesh(float armLength = 0.84f) {
+        float len = Math.Max(0.40f, armLength);
+        Mesh3D m = new Mesh3D();
+
+        // Shoulder & elbow cylindrical bearing bosses oriented along UnitZ
+        Quaternion alongZ = Quaternion.FromAxisAngle(Vector3.UnitX, (float)Math.PI * 0.5f);
+        Mesh3D bossLower = Shapes.Revolve(new Vector2[] {
+            new Vector2(0.0f,   -0.115f),
+            new Vector2(0.125f, -0.113f),
+            new Vector2(0.125f,  0.113f),
+            new Vector2(0.0f,    0.115f)
+        }, 24, true);
+        Mesh3D bossUpper = Shapes.Revolve(new Vector2[] {
+            new Vector2(0.0f,   -0.100f),
+            new Vector2(0.105f, -0.098f),
+            new Vector2(0.105f,  0.098f),
+            new Vector2(0.0f,    0.100f)
+        }, 24, true);
+        FactoryBuilding.AppendPart(m, bossLower, Vector3.Zero, alongZ, Vector3.One);
+        FactoryBuilding.AppendPart(m, bossUpper, new Vector3(0.0f, len, 0.0f), alongZ, Vector3.One);
+
+        // Twin-spar sculpted industrial upper arm beam + recessed stiffness web
+        FactoryBuilding.AppendAt(
+            m, FactoryBuilding.SafeBox(0.185f, len, 0.165f, 0.016f),
+            new Vector3(0.0f, len * 0.5f, 0.0f));
+        FactoryBuilding.AppendAt(
+            m, FactoryBuilding.SafeBox(0.095f, len * 0.72f, 0.195f, 0.008f),
+            new Vector3(0.0f, len * 0.5f, 0.0f));
+        return m;
+    }
+
+    public static Mesh3D BuildElbowLink3Mesh() {
+        Mesh3D m = new Mesh3D();
+        Quaternion alongZ = Quaternion.FromAxisAngle(Vector3.UnitX, (float)Math.PI * 0.5f);
+        Mesh3D hub = Shapes.Revolve(new Vector2[] {
+            new Vector2(0.0f,   -0.108f),
+            new Vector2(0.108f, -0.106f),
+            new Vector2(0.108f,  0.106f),
+            new Vector2(0.0f,    0.108f)
+        }, 22, true);
+        FactoryBuilding.AppendPart(m, hub, Vector3.Zero, alongZ, Vector3.One);
+
+        // Offset elbow riser housing feeding inline J4 forearm axis at Y = +0.16, X = +0.18
+        FactoryBuilding.AppendAt(
+            m, FactoryBuilding.SafeBox(0.32f, 0.22f, 0.18f, 0.016f),
+            new Vector3(0.04f, 0.10f, 0.0f));
+        return m;
+    }
+
+    public static Mesh3D BuildForearmLink4Mesh(float forearmLength = 0.70f) {
+        float len = Math.Max(0.32f, forearmLength);
+        Mesh3D m = new Mesh3D();
+        // Inline roll forearm barrel oriented along +X
+        Quaternion alongX = Quaternion.FromAxisAngle(Vector3.UnitZ, -(float)Math.PI * 0.5f);
+        Mesh3D tube = Shapes.Revolve(new Vector2[] {
+            new Vector2(0.0f,   0.000f),
+            new Vector2(0.088f, 0.002f),
+            new Vector2(0.088f, len * 0.35f),
+            new Vector2(0.072f, len * 0.78f),
+            new Vector2(0.072f, len - 0.04f),
+            new Vector2(0.0f,   len - 0.038f)
+        }, 22, true);
+        FactoryBuilding.AppendPart(m, tube, Vector3.Zero, alongX, Vector3.One);
+
+        // Wrist clevis fork for J5 at X = len
+        Mesh3D fork = FactoryBuilding.SafeBox(0.13f, 0.12f, 0.036f, 0.006f);
+        FactoryBuilding.AppendAt(m, fork, new Vector3(len - 0.03f, 0.0f, -0.064f));
+        FactoryBuilding.AppendAt(m, fork, new Vector3(len - 0.03f, 0.0f,  0.064f));
+        return m;
+    }
+
+    public static Mesh3D BuildWristLink5Mesh() {
+        Mesh3D m = new Mesh3D();
+        Quaternion alongZ = Quaternion.FromAxisAngle(Vector3.UnitX, (float)Math.PI * 0.5f);
+        Mesh3D pivot = Shapes.Revolve(new Vector2[] {
+            new Vector2(0.0f,   -0.046f),
+            new Vector2(0.056f, -0.044f),
+            new Vector2(0.056f,  0.044f),
+            new Vector2(0.0f,    0.046f)
+        }, 20, true);
+        FactoryBuilding.AppendPart(m, pivot, Vector3.Zero, alongZ, Vector3.One);
+
+        Quaternion alongX = Quaternion.FromAxisAngle(Vector3.UnitZ, -(float)Math.PI * 0.5f);
+        Mesh3D nose = Shapes.Revolve(new Vector2[] {
+            new Vector2(0.0f,   0.000f),
+            new Vector2(0.054f, 0.002f),
+            new Vector2(0.050f, 0.128f),
+            new Vector2(0.0f,   0.130f)
+        }, 20, true);
+        FactoryBuilding.AppendPart(m, nose, Vector3.Zero, alongX, Vector3.One);
+        return m;
+    }
+
+    public static Mesh3D BuildGripperHousingMesh() {
+        Mesh3D m = new Mesh3D();
+        Quaternion alongX = Quaternion.FromAxisAngle(Vector3.UnitZ, -(float)Math.PI * 0.5f);
+        Mesh3D isoFlange = Shapes.Revolve(new Vector2[] {
+            new Vector2(0.0f,   0.000f),
+            new Vector2(0.058f, 0.002f),
+            new Vector2(0.058f, 0.022f),
+            new Vector2(0.042f, 0.024f),
+            new Vector2(0.042f, 0.044f),
+            new Vector2(0.0f,   0.046f)
+        }, 20, true);
+        FactoryBuilding.AppendPart(m, isoFlange, Vector3.Zero, alongX, Vector3.One);
+
+        // Pneumatic parallel-jaw actuator rail block along Z
+        FactoryBuilding.AppendAt(
+            m, FactoryBuilding.SafeBox(0.072f, 0.084f, 0.175f, 0.006f),
+            new Vector3(0.080f, 0.0f, 0.0f));
+        return m;
+    }
+
+    public static Mesh3D BuildGripperJawMesh() {
+        Mesh3D m = new Mesh3D();
+        FactoryBuilding.AppendAt(
+            m, FactoryBuilding.SafeBox(0.095f, 0.036f, 0.020f, 0.003f),
+            new Vector3(0.048f, 0.0f, 0.0f));
+        FactoryBuilding.AppendAt(
+            m, FactoryBuilding.SafeBox(0.032f, 0.042f, 0.026f, 0.003f),
+            new Vector3(0.082f, 0.0f, 0.0f));
+        return m;
+    }
+
+    // Mounts a full 6-DOF articulated industrial robotic arm + parallel gripper into the scene.
+    public static int AddRobot(SceneBuilder scene, string robotId, Vector3 position,
+                               float yawDeg = 0.0f, float scale = 1.0f, int paintRgb = 0xEA580C) {
+        if (scene == null) { throw new ArgumentNullException("scene"); }
+        string id = (robotId != null && robotId != "") ? robotId : "ROB_01";
+        float s = Math.Max(0.1f, scale);
+
+        Transform3D rootTr = new Transform3D(
+            position,
+            Quaternion.FromEulerDegrees(0.0f, yawDeg, 0.0f),
+            new Vector3(s, s, s));
+        int root = scene.AddEmptyNode(id, rootTr, -1);
+        scene.TagEquipment(root, id, "RoboticArm6Axis", "RUNNING");
+
+        ScenePbrMaterial bodyPaint = ScenePbrMaterial.FromClearcoat(id + "_OrangeCoat", paintRgb, 0.30f, 0.14f, 0.72f, 0.09f, null);
+        int matPaint = scene.AddMaterial(bodyPaint);
+        int matGraphite = scene.AddSrgbMaterial(id + "_CastGraphite", 0x1E242B, 0.44f, 0.58f, false);
+        int matSteel = scene.AddSrgbMaterial(id + "_MachinedSteel", 0xCBD5E1, 0.24f, 0.88f, false);
+        int matConduit = scene.AddSrgbMaterial(id + "_DressConduit", 0x111827, 0.68f, 0.08f, false);
+
+        // Base pedestal (fixed)
+        scene.AddMesh(id + "_Pedestal", RoboticArm6Axis.BuildPedestalMesh(), Transform3D.Identity, matGraphite, root);
+
+        // J1: Waist Yaw around +Y at Y = 0.29m
+        int j1 = scene.AddRevoluteJoint(
+            id + "_J1_Waist", id + ".J1",
+            new Transform3D(new Vector3(0.0f, 0.29f, 0.0f), Quaternion.Identity, Vector3.One),
+            Vector3.UnitY, -180.0f, 180.0f, 0.0f, root);
+        scene.AddMesh(id + "_Link1_Turret", RoboticArm6Axis.BuildTurretLink1Mesh(), Transform3D.Identity, matPaint, j1);
+
+        Mesh3D motorPack = RoboticArm6Axis.BuildServoMotorPackMesh(0.088f, 0.22f);
+        scene.AddMesh(
+            id + "_J2_Servo", motorPack,
+            new Transform3D(new Vector3(0.12f, 0.24f, 0.17f), Quaternion.FromAxisAngle(Vector3.UnitX, (float)Math.PI * 0.5f), Vector3.One),
+            matGraphite, j1);
+
+        // J2: Shoulder Pitch around +Z at local (0.12, 0.24, 0)
+        float upperArmLen = 0.84f;
+        int j2 = scene.AddRevoluteJoint(
+            id + "_J2_Shoulder", id + ".J2",
+            new Transform3D(new Vector3(0.12f, 0.24f, 0.0f), Quaternion.Identity, Vector3.One),
+            Vector3.UnitZ, -110.0f, 110.0f, -18.0f, j1);
+        scene.AddMesh(id + "_Link2_UpperArm", RoboticArm6Axis.BuildUpperArmLink2Mesh(upperArmLen),
+                      Transform3D.Identity, matPaint, j2);
+
+        // Flexible dress-pack cable conduit running along Link2
+        Mesh3D cableLoop = Shapes.SweepTube(new Vector3[] {
+            new Vector3(-0.14f, 0.06f, -0.06f),
+            new Vector3(-0.18f, upperArmLen * 0.38f, -0.07f),
+            new Vector3(-0.16f, upperArmLen * 0.78f, -0.06f),
+            new Vector3(-0.10f, upperArmLen + 0.04f, -0.04f)
+        }, 0.024f, 10, true);
+        scene.AddMesh(id + "_DressPack", cableLoop, Transform3D.Identity, matConduit, j2);
+
+        // J3: Elbow Pitch around +Z at top of upper arm (0, upperArmLen, 0)
+        int j3 = scene.AddRevoluteJoint(
+            id + "_J3_Elbow", id + ".J3",
+            new Transform3D(new Vector3(0.0f, upperArmLen, 0.0f), Quaternion.Identity, Vector3.One),
+            Vector3.UnitZ, -135.0f, 135.0f, 40.0f, j2);
+        scene.AddMesh(id + "_Link3_Elbow", RoboticArm6Axis.BuildElbowLink3Mesh(), Transform3D.Identity, matPaint, j3);
+        scene.AddMesh(
+            id + "_J3_Servo", RoboticArm6Axis.BuildServoMotorPackMesh(0.076f, 0.20f),
+            new Transform3D(new Vector3(-0.12f, 0.14f, 0.0f), Quaternion.FromAxisAngle(Vector3.UnitZ, (float)Math.PI * 0.5f), Vector3.One),
+            matGraphite, j3);
+
+        // J4: Forearm Inline Roll around +X at (0.18, 0.16, 0)
+        float forearmLen = 0.70f;
+        int j4 = scene.AddRevoluteJoint(
+            id + "_J4_ForearmRoll", id + ".J4",
+            new Transform3D(new Vector3(0.18f, 0.16f, 0.0f), Quaternion.Identity, Vector3.One),
+            Vector3.UnitX, -180.0f, 180.0f, 0.0f, j3);
+        scene.AddMesh(id + "_Link4_Forearm", RoboticArm6Axis.BuildForearmLink4Mesh(forearmLen),
+                      Transform3D.Identity, matPaint, j4);
+
+        // J5: Wrist Pitch around +Z at (forearmLen, 0, 0)
+        int j5 = scene.AddRevoluteJoint(
+            id + "_J5_WristPitch", id + ".J5",
+            new Transform3D(new Vector3(forearmLen, 0.0f, 0.0f), Quaternion.Identity, Vector3.One),
+            Vector3.UnitZ, -125.0f, 125.0f, -52.0f, j4);
+        scene.AddMesh(id + "_Link5_Wrist", RoboticArm6Axis.BuildWristLink5Mesh(), Transform3D.Identity, matGraphite, j5);
+
+        // J6: Tool Flange Roll around +X at (0.13, 0, 0)
+        int j6 = scene.AddRevoluteJoint(
+            id + "_J6_ToolFlange", id + ".J6",
+            new Transform3D(new Vector3(0.13f, 0.0f, 0.0f), Quaternion.Identity, Vector3.One),
+            Vector3.UnitX, -360.0f, 360.0f, 0.0f, j5);
+        scene.AddMesh(id + "_GripperBase", RoboticArm6Axis.BuildGripperHousingMesh(), Transform3D.Identity, matGraphite, j6);
+
+        // Parallel Gripper Jaws (Prismatic along +Z and -Z)
+        Mesh3D jawMesh = RoboticArm6Axis.BuildGripperJawMesh();
+        int gripL = scene.AddPrismaticJoint(
+            id + "_GripperL", id + ".GripperL",
+            new Transform3D(new Vector3(0.116f, 0.0f, 0.018f), Quaternion.Identity, Vector3.One),
+            Vector3.UnitZ, 0.0f, 0.055f, 0.032f, j6);
+        scene.AddMesh(id + "_JawLeft", jawMesh, Transform3D.Identity, matSteel, gripL);
+
+        int gripR = scene.AddPrismaticJoint(
+            id + "_GripperR", id + ".GripperR",
+            new Transform3D(new Vector3(0.116f, 0.0f, -0.018f), Quaternion.Identity, Vector3.One),
+            new Vector3(0.0f, 0.0f, -1.0f), 0.0f, 0.055f, 0.032f, j6);
+        scene.AddMesh(id + "_JawRight", jawMesh, Transform3D.Identity, matSteel, gripR);
+
+        return root;
+    }
+
+    public static int GetToolTipNode(SceneBuilder scene, string robotId) {
+        if (scene == null || robotId == null) { return -1; }
+        return scene.FindJointNode(robotId + ".J6");
+    }
+}

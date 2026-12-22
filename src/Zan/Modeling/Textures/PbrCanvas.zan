@@ -1,0 +1,390 @@
+using System;
+using System.Numerics;
+
+namespace Zan.Modeling.Textures;
+
+// General-purpose 2D/UV multi-layer procedural PBR texture & decal canvas.
+// Composes arbitrary base coats, feathered UV color/material zones, smooth Catmull-Rom/polyline livery ribbons,
+// recessed 3D height-field panel seams/hatches/rivets (with coupled AO darkening & roughness shift),
+// vector badges, alphanumeric stencils, and directional weathering into a PbrTextureSet (Albedo + Sobel Normal + ORM).
+public sealed class PbrCanvas {
+    public readonly int Width;
+    public readonly int Height;
+    private readonly byte[] albedo;
+    private readonly byte[] orm;
+    private readonly float[] heightField;
+
+    public PbrCanvas(int width = 1024, int height = 1024,
+                     int baseSrgb = 0xE2E6EC, float baseRoughness = 0.28f,
+                     float baseMetallic = 0.25f, float microFlakeStrength = 0.014f) {
+        if (width < 16 || width > 4096 || height < 16 || height > 4096) {
+            throw new ArgumentOutOfRangeException("PbrCanvas dimensions must be within [16, 4096].");
+        }
+        this.Width = width;
+        this.Height = height;
+        int n = width * height;
+        this.albedo = new byte[n * 4];
+        this.orm = new byte[n * 4];
+        this.heightField = new float[n];
+
+        float br = ((baseSrgb >> 16) & 255) / 255.0f;
+        float bg = ((baseSrgb >> 8) & 255) / 255.0f;
+        float bb = (baseSrgb & 255) / 255.0f;
+        float rClamped = Math.Clamp(baseRoughness, 0.03f, 0.99f);
+        float mClamped = Math.Clamp(baseMetallic, 0.0f, 1.0f);
+        float flakeAmp = Math.Clamp(microFlakeStrength, 0.0f, 0.15f);
+
+        for (int y = 0; y < height; y = y + 1) {
+            int row = y * width;
+            for (int x = 0; x < width; x = x + 1) {
+                int idx = row + x;
+                int p = idx * 4;
+                float flake = (PbrCanvas.Hash01(x, y) - 0.5f) * 2.0f * flakeAmp;
+                this.albedo[p + 0] = PbrCanvas.ToByte(br + flake);
+                this.albedo[p + 1] = PbrCanvas.ToByte(bg + flake);
+                this.albedo[p + 2] = PbrCanvas.ToByte(bb + flake);
+                this.albedo[p + 3] = 255;
+
+                this.orm[p + 0] = 255;
+                this.orm[p + 1] = PbrCanvas.ToByte(rClamped + Math.Abs(flake) * 0.85f);
+                this.orm[p + 2] = PbrCanvas.ToByte(mClamped);
+                this.orm[p + 3] = 255;
+                this.heightField[idx] = flake * 0.08f;
+            }
+        }
+    }
+
+    // Fills a feathered UV rectangle [u0..u1] x [v0..v1] (V=0 bottom, V=1 top in glTF UV convention -> 1-y/H).
+    public PbrCanvas FillRectUv(float u0, float v0, float u1, float v1,
+                                int srgb, float roughness, float metallic,
+                                float featherUv = 0.004f, float heightDelta = 0.0f, float opacity = 1.0f) {
+        float cr = ((srgb >> 16) & 255) / 255.0f;
+        float cg = ((srgb >> 8) & 255) / 255.0f;
+        float cb = (srgb & 255) / 255.0f;
+        float feather = Math.Max(0.5f / (float)Math.Max(this.Width, this.Height), featherUv);
+        float alpha = Math.Clamp(opacity, 0.0f, 1.0f);
+        if (alpha <= 0.0f) { return this; }
+
+        float invW = 1.0f / (float)this.Width;
+        float invH = 1.0f / (float)this.Height;
+        int xMin = Math.Clamp((int)Math.Floor((double)((u0 - feather * 2.0f) * (float)this.Width)), 0, this.Width - 1);
+        int xMax = Math.Clamp((int)Math.Ceiling((double)((u1 + feather * 2.0f) * (float)this.Width)), 0, this.Width - 1);
+        int yMin = Math.Clamp((int)Math.Floor((double)((1.0f - v1 - feather * 2.0f) * (float)this.Height)), 0, this.Height - 1);
+        int yMax = Math.Clamp((int)Math.Ceiling((double)((1.0f - v0 + feather * 2.0f) * (float)this.Height)), 0, this.Height - 1);
+
+        for (int y = yMin; y <= yMax; y = y + 1) {
+            float v = 1.0f - ((float)y + 0.5f) * invH;
+            float mv = PbrCanvas.SmoothStep(v0 - feather, v0 + feather, v)
+                     * PbrCanvas.SmoothStep(v1 + feather, v1 - feather, v);
+            if (mv <= 0.0f) { continue; }
+            int row = y * this.Width;
+            for (int x = xMin; x <= xMax; x = x + 1) {
+                float u = ((float)x + 0.5f) * invW;
+                float mu = PbrCanvas.SmoothStep(u0 - feather, u0 + feather, u)
+                         * PbrCanvas.SmoothStep(u1 + feather, u1 - feather, u);
+                float w = mu * mv * alpha;
+                if (w > 0.0f) {
+                    this.BlendPixel(row + x, cr, cg, cb, roughness, metallic, heightDelta, w);
+                }
+            }
+        }
+        return this;
+    }
+
+    // Paints a smooth polyline / ribbon across UV space with interpolated half-width from start to end.
+    // uvPoints holds [u0, v0, u1, v1, ..., uN, vN] with N >= 2 points.
+    public PbrCanvas PaintSplineRibbon(float[] uvPoints, float halfWidthStart, float halfWidthEnd,
+                                       int srgb, float roughness = 0.20f, float metallic = 0.30f,
+                                       float featherUv = 0.0022f) {
+        if (uvPoints == null || uvPoints.Length < 4 || (uvPoints.Length & 1) != 0) {
+            throw new ArgumentException("uvPoints must contain [u0, v0, u1, v1, ...] pairs.");
+        }
+        int ptCount = uvPoints.Length / 2;
+        int denseCount = (ptCount - 1) * 12 + 1;
+        Vector2[] poly = new Vector2[denseCount];
+        float[] cumLen = new float[denseCount];
+        float totalLen = 0.0f;
+
+        for (int s = 0; s < ptCount - 1; s = s + 1) {
+            Vector2 p0 = PbrCanvas.GetUvPt(uvPoints, Math.Max(0, s - 1));
+            Vector2 p1 = PbrCanvas.GetUvPt(uvPoints, s);
+            Vector2 p2 = PbrCanvas.GetUvPt(uvPoints, s + 1);
+            Vector2 p3 = PbrCanvas.GetUvPt(uvPoints, Math.Min(ptCount - 1, s + 2));
+            int steps = (s == ptCount - 2) ? 12 : 11;
+            for (int k = 0; k <= steps; k = k + 1) {
+                int idx = s * 12 + k;
+                float t = (float)k / 12.0f;
+                poly[idx] = PbrCanvas.CatmullRom(p0, p1, p2, p3, t);
+                if (idx > 0) {
+                    totalLen = totalLen + Vector2.Distance(poly[idx], poly[idx - 1]);
+                    cumLen[idx] = totalLen;
+                }
+            }
+        }
+        if (totalLen < 1.0e-6f) { return this; }
+
+        float cr = ((srgb >> 16) & 255) / 255.0f;
+        float cg = ((srgb >> 8) & 255) / 255.0f;
+        float cb = (srgb & 255) / 255.0f;
+        float px = 1.25f / (float)Math.Max(this.Width, this.Height);
+        float feather = Math.Max(px, featherUv);
+        float maxW = Math.Max(halfWidthStart, halfWidthEnd) + feather * 2.5f;
+
+        float minU = 1.0f; float maxU = 0.0f; float minV = 1.0f; float maxV = 0.0f;
+        for (int i = 0; i < denseCount; i = i + 1) {
+            if (poly[i].X < minU) { minU = poly[i].X; }
+            if (poly[i].X > maxU) { maxU = poly[i].X; }
+            if (poly[i].Y < minV) { minV = poly[i].Y; }
+            if (poly[i].Y > maxV) { maxV = poly[i].Y; }
+        }
+
+        int x0 = Math.Clamp((int)Math.Floor((double)((minU - maxW) * (float)this.Width)), 0, this.Width - 1);
+        int x1 = Math.Clamp((int)Math.Ceiling((double)((maxU + maxW) * (float)this.Width)), 0, this.Width - 1);
+        int y0 = Math.Clamp((int)Math.Floor((double)((1.0f - maxV - maxW) * (float)this.Height)), 0, this.Height - 1);
+        int y1 = Math.Clamp((int)Math.Ceiling((double)((1.0f - minV + maxW) * (float)this.Height)), 0, this.Height - 1);
+        float invW = 1.0f / (float)this.Width;
+        float invH = 1.0f / (float)this.Height;
+
+        for (int y = y0; y <= y1; y = y + 1) {
+            float v = 1.0f - ((float)y + 0.5f) * invH;
+            int row = y * this.Width;
+            for (int x = x0; x <= x1; x = x + 1) {
+                float u = ((float)x + 0.5f) * invW;
+                Vector2 q = new Vector2(u, v);
+                float bestD2 = 1.0e9f;
+                float bestAlong = 0.0f;
+                for (int i = 0; i + 1 < denseCount; i = i + 1) {
+                    Vector2 a = poly[i];
+                    Vector2 b = poly[i + 1];
+                    Vector2 ab = Vector2.Subtract(b, a);
+                    float ab2 = ab.LengthSquared();
+                    float t = ab2 > 1.0e-10f ? Math.Clamp(Vector2.Dot(Vector2.Subtract(q, a), ab) / ab2, 0.0f, 1.0f) : 0.0f;
+                    Vector2 c = Vector2.Add(a, Vector2.Multiply(ab, t));
+                    float d2 = Vector2.Subtract(q, c).LengthSquared();
+                    if (d2 < bestD2) {
+                        bestD2 = d2;
+                        bestAlong = (cumLen[i] + t * (cumLen[i + 1] - cumLen[i])) / totalLen;
+                    }
+                }
+                float hw = halfWidthStart + (halfWidthEnd - halfWidthStart) * bestAlong;
+                float dist = (float)Math.Sqrt((double)bestD2);
+                float mask = PbrCanvas.SmoothStep(hw + feather, hw - feather, dist);
+                if (mask > 0.0f) {
+                    this.BlendPixel(row + x, cr, cg, cb, roughness, metallic, 0.008f, mask);
+                }
+            }
+        }
+        return this;
+    }
+
+    // Carves a recessed physical panel seam line between (u0, v0) and (u1, v1), updating height, AO, roughness & crease shadow.
+    public PbrCanvas CarveSeamLine(float u0, float v0, float u1, float v1,
+                                   float halfWidthUv = 0.0014f, float depth = 0.80f) {
+        Vector2 a = new Vector2(u0, v0);
+        Vector2 b = new Vector2(u1, v1);
+        Vector2 ab = Vector2.Subtract(b, a);
+        float ab2 = ab.LengthSquared();
+        float hw = Math.Max(0.8f / (float)Math.Max(this.Width, this.Height), halfWidthUv);
+        int x0 = Math.Clamp((int)Math.Floor((double)((Math.Min(u0, u1) - hw * 2.5f) * (float)this.Width)), 0, this.Width - 1);
+        int x1 = Math.Clamp((int)Math.Ceiling((double)((Math.Max(u0, u1) + hw * 2.5f) * (float)this.Width)), 0, this.Width - 1);
+        int y0 = Math.Clamp((int)Math.Floor((double)((1.0f - Math.Max(v0, v1) - hw * 2.5f) * (float)this.Height)), 0, this.Height - 1);
+        int y1 = Math.Clamp((int)Math.Ceiling((double)((1.0f - Math.Min(v0, v1) + hw * 2.5f) * (float)this.Height)), 0, this.Height - 1);
+        float invW = 1.0f / (float)this.Width;
+        float invH = 1.0f / (float)this.Height;
+
+        for (int y = y0; y <= y1; y = y + 1) {
+            float v = 1.0f - ((float)y + 0.5f) * invH;
+            int row = y * this.Width;
+            for (int x = x0; x <= x1; x = x + 1) {
+                float u = ((float)x + 0.5f) * invW;
+                Vector2 q = new Vector2(u, v);
+                float t = ab2 > 1.0e-10f ? Math.Clamp(Vector2.Dot(Vector2.Subtract(q, a), ab) / ab2, 0.0f, 1.0f) : 0.0f;
+                float dist = Vector2.Distance(q, Vector2.Add(a, Vector2.Multiply(ab, t)));
+                float groove = PbrCanvas.SmoothStep(hw, 0.0f, dist) * Math.Clamp(depth, 0.05f, 1.5f);
+                if (groove > 0.0f) {
+                    this.CarveGrooveAt(row + x, groove);
+                }
+            }
+        }
+        return this;
+    }
+
+    public PbrCanvas CarvePanelRect(float u0, float v0, float u1, float v1,
+                                    float halfWidthUv = 0.0014f, float depth = 0.80f) {
+        this.CarveSeamLine(u0, v0, u1, v0, halfWidthUv, depth);
+        this.CarveSeamLine(u1, v0, u1, v1, halfWidthUv, depth);
+        this.CarveSeamLine(u1, v1, u0, v1, halfWidthUv, depth);
+        this.CarveSeamLine(u0, v1, u0, v0, halfWidthUv, depth);
+        return this;
+    }
+
+    // Stamps a row of raised 3D domed rivets/fasteners along (u0, v0) -> (u1, v1).
+    public PbrCanvas StampRivets(float u0, float v0, float u1, float v1, int count,
+                                 float radiusUv = 0.0022f, float bumpHeight = 0.45f) {
+        int n = Math.Clamp(count, 1, 512);
+        float rad = Math.Max(1.0f / (float)Math.Max(this.Width, this.Height), radiusUv);
+        float invW = 1.0f / (float)this.Width;
+        float invH = 1.0f / (float)this.Height;
+
+        for (int i = 0; i < n; i = i + 1) {
+            float t = n == 1 ? 0.5f : (float)i / (float)(n - 1);
+            float cu = u0 + (u1 - u0) * t;
+            float cv = v0 + (v1 - v0) * t;
+            int x0 = Math.Clamp((int)Math.Floor((double)((cu - rad * 1.6f) * (float)this.Width)), 0, this.Width - 1);
+            int x1 = Math.Clamp((int)Math.Ceiling((double)((cu + rad * 1.6f) * (float)this.Width)), 0, this.Width - 1);
+            int y0 = Math.Clamp((int)Math.Floor((double)((1.0f - cv - rad * 1.6f) * (float)this.Height)), 0, this.Height - 1);
+            int y1 = Math.Clamp((int)Math.Ceiling((double)((1.0f - cv + rad * 1.6f) * (float)this.Height)), 0, this.Height - 1);
+
+            for (int y = y0; y <= y1; y = y + 1) {
+                float v = 1.0f - ((float)y + 0.5f) * invH;
+                int row = y * this.Width;
+                for (int x = x0; x <= x1; x = x + 1) {
+                    float u = ((float)x + 0.5f) * invW;
+                    float d = (float)Math.Sqrt((double)((u - cu) * (u - cu) + (v - cv) * (v - cv)));
+                    if (d < rad) {
+                        float dome = (float)Math.Sqrt((double)Math.Max(0.0f, 1.0f - (d / rad) * (d / rad)));
+                        int idx = row + x;
+                        this.heightField[idx] = this.heightField[idx] + dome * bumpHeight;
+                    } else if (d < rad * 1.35f) {
+                        int p = (row + x) * 4;
+                        this.orm[p + 0] = (byte)Math.Max(80, (int)this.orm[p + 0] - 28);
+                    }
+                }
+            }
+        }
+        return this;
+    }
+
+    // Stamps a clean circular ring + center motif vector badge at (centerU, centerV).
+    public PbrCanvas StampBadgeEmblem(float centerU, float centerV, float radiusUv, int srgb, float roughness = 0.20f) {
+        int cx = (int)(centerU * (float)this.Width);
+        int cy = (int)((1.0f - centerV) * (float)this.Height);
+        int rad = Math.Max(4, (int)(radiusUv * (float)this.Height));
+        byte cr = (byte)((srgb >> 16) & 255);
+        byte cg = (byte)((srgb >> 8) & 255);
+        byte cb = (byte)(srgb & 255);
+        byte rByte = PbrCanvas.ToByte(roughness);
+
+        int x0 = Math.Max(0, cx - rad - 2);
+        int x1 = Math.Min(this.Width - 1, cx + rad + 2);
+        int y0 = Math.Max(0, cy - rad - 2);
+        int y1 = Math.Min(this.Height - 1, cy + rad + 2);
+        float rF = (float)rad;
+
+        for (int y = y0; y <= y1; y = y + 1) {
+            for (int x = x0; x <= x1; x = x + 1) {
+                float dx = ((float)(x - cx)) / rF;
+                float dy = ((float)(y - cy)) / rF;
+                float dist = (float)Math.Sqrt((double)(dx * dx + dy * dy));
+                bool outerRing = dist >= 0.72f && dist <= 0.98f && dy < 0.68f;
+                bool topCap = Math.Abs(dx) <= 0.36f && dy >= -0.34f && dy <= -0.14f;
+                bool stem = Math.Abs(dx) <= 0.13f && dy >= -0.14f && dy <= 0.52f;
+                bool baseBar = Math.Abs(dx) <= 0.62f && dy >= 0.52f && dy <= 0.74f;
+                if (outerRing || topCap || stem || baseBar) {
+                    int p = (y * this.Width + x) * 4;
+                    this.albedo[p + 0] = cr;
+                    this.albedo[p + 1] = cg;
+                    this.albedo[p + 2] = cb;
+                    this.orm[p + 1] = rByte;
+                }
+            }
+        }
+        return this;
+    }
+
+    // Stamps crisp 5x7 vector stencil text at normalized UV position (uLeft, vTop).
+    public PbrCanvas StampText(string text, float uLeft, float vTop, int pixelScale, int srgb, float roughness = 0.24f) {
+        int sx = (int)(uLeft * (float)this.Width);
+        int sy = (int)((1.0f - vTop) * (float)this.Height);
+        PbrTextureBaker.DrawStencilText(this.albedo, this.orm, this.Width, this.Height,
+                                        text, sx, sy, Math.Max(1, pixelScale), srgb, roughness);
+        return this;
+    }
+
+    // Applies vertical gradient dirt/weathering (e.g., lower skirt road/track dust or architectural ground splash).
+    public PbrCanvas ApplyVerticalWeathering(float vStart, float vEnd, int dirtSrgb = 0x5E5B56,
+                                             float maxOpacity = 0.24f, float roughnessBoost = 0.35f) {
+        float dr = ((dirtSrgb >> 16) & 255) / 255.0f;
+        float dg = ((dirtSrgb >> 8) & 255) / 255.0f;
+        float db = (dirtSrgb & 255) / 255.0f;
+        float invH = 1.0f / (float)this.Height;
+        float maxOp = Math.Clamp(maxOpacity, 0.0f, 1.0f);
+
+        for (int y = 0; y < this.Height; y = y + 1) {
+            float v = 1.0f - ((float)y + 0.5f) * invH;
+            float baseMask = PbrCanvas.SmoothStep(vStart, vEnd, v) * maxOp;
+            if (baseMask <= 0.001f) { continue; }
+            int row = y * this.Width;
+            for (int x = 0; x < this.Width; x = x + 1) {
+                float streak = 0.78f + 0.44f * PbrCanvas.Hash01(x / 3, y / 6);
+                float w = Math.Clamp(baseMask * streak, 0.0f, 1.0f);
+                int p = (row + x) * 4;
+                this.albedo[p + 0] = PbrCanvas.ToByte(((float)this.albedo[p + 0] / 255.0f) * (1.0f - w) + dr * w);
+                this.albedo[p + 1] = PbrCanvas.ToByte(((float)this.albedo[p + 1] / 255.0f) * (1.0f - w) + dg * w);
+                this.albedo[p + 2] = PbrCanvas.ToByte(((float)this.albedo[p + 2] / 255.0f) * (1.0f - w) + db * w);
+                float curR = (float)this.orm[p + 1] / 255.0f;
+                this.orm[p + 1] = PbrCanvas.ToByte(Math.Clamp(curR + w * roughnessBoost, 0.03f, 0.98f));
+            }
+        }
+        return this;
+    }
+
+    public PbrTextureSet Build(string name = "Custom_PbrCanvas", float normalStrength = 2.2f) {
+        byte[] normal = PbrTextureBaker.BakeNormalFromHeight(this.heightField, this.Width, this.Height, normalStrength);
+        return new PbrTextureSet(name != null && name != "" ? name : "Custom_PbrCanvas",
+                                 this.Width, this.Height, this.albedo, normal, this.orm);
+    }
+
+    private void BlendPixel(int idx, float r, float g, float b, float rough, float metal, float hDelta, float w) {
+        int p = idx * 4;
+        float inv = 1.0f - w;
+        this.albedo[p + 0] = PbrCanvas.ToByte(((float)this.albedo[p + 0] / 255.0f) * inv + r * w);
+        this.albedo[p + 1] = PbrCanvas.ToByte(((float)this.albedo[p + 1] / 255.0f) * inv + g * w);
+        this.albedo[p + 2] = PbrCanvas.ToByte(((float)this.albedo[p + 2] / 255.0f) * inv + b * w);
+        this.orm[p + 1] = PbrCanvas.ToByte(((float)this.orm[p + 1] / 255.0f) * inv + rough * w);
+        this.orm[p + 2] = PbrCanvas.ToByte(((float)this.orm[p + 2] / 255.0f) * inv + metal * w);
+        this.heightField[idx] = this.heightField[idx] + hDelta * w;
+    }
+
+    private void CarveGrooveAt(int idx, float groove) {
+        int p = idx * 4;
+        this.heightField[idx] = this.heightField[idx] - groove * 0.85f;
+        float shade = 1.0f - Math.Min(0.65f, groove * 0.52f);
+        this.albedo[p + 0] = PbrCanvas.ToByte(((float)this.albedo[p + 0] / 255.0f) * shade);
+        this.albedo[p + 1] = PbrCanvas.ToByte(((float)this.albedo[p + 1] / 255.0f) * shade);
+        this.albedo[p + 2] = PbrCanvas.ToByte(((float)this.albedo[p + 2] / 255.0f) * shade);
+        float ao = ((float)this.orm[p + 0] / 255.0f) * (1.0f - Math.Min(0.70f, groove * 0.58f));
+        float rough = ((float)this.orm[p + 1] / 255.0f) + groove * 0.35f;
+        this.orm[p + 0] = PbrCanvas.ToByte(ao);
+        this.orm[p + 1] = PbrCanvas.ToByte(Math.Clamp(rough, 0.04f, 0.96f));
+    }
+
+    private static Vector2 GetUvPt(float[] pts, int idx) {
+        return new Vector2(pts[idx * 2], pts[idx * 2 + 1]);
+    }
+
+    private static Vector2 CatmullRom(Vector2 p0, Vector2 p1, Vector2 p2, Vector2 p3, float t) {
+        float t2 = t * t;
+        float t3 = t2 * t;
+        return new Vector2(
+            0.5f * ((2.0f * p1.X) + (-p0.X + p2.X) * t + (2.0f * p0.X - 5.0f * p1.X + 4.0f * p2.X - p3.X) * t2 + (-p0.X + 3.0f * p1.X - 3.0f * p2.X + p3.X) * t3),
+            0.5f * ((2.0f * p1.Y) + (-p0.Y + p2.Y) * t + (2.0f * p0.Y - 5.0f * p1.Y + 4.0f * p2.Y - p3.Y) * t2 + (-p0.Y + 3.0f * p1.Y - 3.0f * p2.Y + p3.Y) * t3));
+    }
+
+    private static float SmoothStep(float e0, float e1, float x) {
+        if (Math.Abs(e1 - e0) < 1.0e-7f) { return x >= e1 ? 1.0f : 0.0f; }
+        float t = Math.Clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    }
+
+    private static float Hash01(int x, int y) {
+        uint h = (uint)(x * 374761393 + y * 668265263);
+        h = (h ^ (h >> 13)) * 1274126177u;
+        h = h ^ (h >> 16);
+        return (float)(h & 0xFFFFu) / 65535.0f;
+    }
+
+    private static byte ToByte(float v) {
+        return (byte)Math.Clamp((int)(v * 255.0f + 0.5f), 0, 255);
+    }
+}

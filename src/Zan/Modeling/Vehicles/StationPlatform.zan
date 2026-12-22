@@ -1,0 +1,317 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.Scene;
+using Zan.Modeling.Textures;
+
+namespace Zan.Modeling.Vehicles;
+
+// General-purpose modular railway & transit station platform builder:
+//   - Configurable span [zStart..zEnd], trackside clearance offset, platform width, deck height (default Y = 1.250 m,
+//     flush with high-speed saloon floors), canopy bay count, placement side (+X or -X), and station signage text.
+//   - Metric-UV honed sesame-granite stone paving, fair-faced precast concrete safety refuge undercroft with recessed
+//     inspection alcoves, brushed stainless coping, raised yellow tactile safety strip, half-height tempered glass
+//     platform safety balustrade with boarding portals, brushed dark-titanium Y-branch canopy columns, airfoil soffit
+//     wings with laminated glass skylights, warm LED soffit lighting, suspended PID displays, and teak waiting benches.
+public static class StationPlatform {
+    public static void BuildPlatformScene(SceneBuilder scene,
+                                          float zStart = -4.0f,
+                                          float zEnd = 28.0f,
+                                          float platformEdgeX = 1.76f,
+                                          float platformWidth = 5.40f,
+                                          float deckHeight = 1.25f,
+                                          int canopyBays = 4,
+                                          int sideSign = 1,
+                                          string stationName = "ZAN CENTRAL") {
+        if (scene == null) { throw new ArgumentNullException("scene"); }
+        if (zEnd <= zStart + 2.0f) { throw new ArgumentException("zEnd must exceed zStart by at least 2.0 m."); }
+
+        float sgn = sideSign >= 0 ? 1.0f : -1.0f;
+        float span = zEnd - zStart;
+        float zMid = (zStart + zEnd) * 0.5f;
+        float width = Math.Clamp(platformWidth, 2.40f, 16.0f);
+        float edgeAbs = Math.Max(1.68f, Math.Abs(platformEdgeX));
+        float deckTopY = Math.Clamp(deckHeight, 0.35f, 1.55f);
+        float groundY = -0.56f;
+
+        PbrTextureSet graniteTex = PbrTextureBaker.BakeArchitecturalStone(1024, 1024, 0xACA79E, 6, 3);
+        PbrTextureSet concreteTex = PbrTextureBaker.BakeWeatheredConcrete(1024, 1024, 0x6C7179, 2, 2);
+        PbrTextureSet steelBrushTex = PbrTextureBaker.BakeBrushedMetal(512, 512, 0xD2DAE2, false);
+        PbrTextureSet titaniumBrushTex = PbrTextureBaker.BakeBrushedMetal(512, 512, 0x353E4B, false);
+
+        PbrCanvas pidCanvas = new PbrCanvas(512, 128, 0x09101C, 0.14f, 0.08f, 0.002f);
+        pidCanvas.FillRectUv(0.02f, 0.68f, 0.98f, 0.95f, 0x13386E, 0.16f, 0.10f, 0.006f, 0.0f);
+        string stLabel = (stationName != null && stationName != "") ? stationName : "ZAN CENTRAL";
+        pidCanvas.StampText(stLabel, 0.06f, 0.88f, 3, 0xF8FAFC, 0.14f);
+        pidCanvas.StampText("G1  350KM/H  ON TIME", 0.06f, 0.46f, 3, 0xFBBF24, 0.14f);
+        PbrTextureSet pidTex = pidCanvas.Build("Station_PID_Display", 0.3f);
+
+        int matGranite = scene.AddMaterial(new ScenePbrMaterial {
+            Name = "Platform_HonedGranite",
+            BaseColorR = 1.0f, BaseColorG = 1.0f, BaseColorB = 1.0f, BaseColorA = 1.0f,
+            Roughness = 0.42f, Metallic = 0.02f, Clearcoat = 0.20f, ClearcoatRoughness = 0.26f,
+            NormalScale = 0.85f, Textures = graniteTex
+        });
+        int matSubConcrete = scene.AddMaterial(new ScenePbrMaterial {
+            Name = "Platform_PrecastRefugeConcrete",
+            BaseColorR = 1.0f, BaseColorG = 1.0f, BaseColorB = 1.0f, BaseColorA = 1.0f,
+            Roughness = 0.80f, Metallic = 0.02f, NormalScale = 0.95f, Textures = concreteTex
+        });
+        int matAlcoveShadow = scene.AddSrgbMaterial("Platform_RefugeAlcoveRecess", 0x23272E, 0.90f, 0.02f, false);
+        int matTactileYellow = scene.AddMaterial(ScenePbrMaterial.FromClearcoat(
+            "Platform_TactileSafetyStrip", 0xDF9E14, 0.40f, 0.04f, 0.28f, 0.32f, null));
+        int matCopingSteel = scene.AddMaterial(new ScenePbrMaterial {
+            Name = "Platform_EdgeCopingSteel",
+            BaseColorR = 0.88f, BaseColorG = 0.90f, BaseColorB = 0.93f, BaseColorA = 1.0f,
+            Roughness = 0.22f, Metallic = 0.93f, Clearcoat = 0.25f, ClearcoatRoughness = 0.14f,
+            NormalScale = 0.50f, Textures = steelBrushTex
+        });
+        int matCanopySteel = scene.AddMaterial(new ScenePbrMaterial {
+            Name = "Canopy_DarkTitaniumSteel",
+            BaseColorR = 1.0f, BaseColorG = 1.0f, BaseColorB = 1.0f, BaseColorA = 1.0f,
+            Roughness = 0.28f, Metallic = 0.82f, Clearcoat = 0.42f, ClearcoatRoughness = 0.16f,
+            NormalScale = 0.45f, Textures = titaniumBrushTex
+        });
+        int matCanopySoffit = scene.AddMaterial(ScenePbrMaterial.FromClearcoat(
+            "Canopy_AlumSoffit", 0xDCE1E9, 0.26f, 0.48f, 0.55f, 0.12f, null));
+        int matSkylightGlass = scene.AddMaterial(ScenePbrMaterial.FromGlazing(
+            "Canopy_LaminatedSkylight", 0x82B2CC, 0.34f, 0.025f, null));
+        int matSafetyGlass = scene.AddMaterial(ScenePbrMaterial.FromGlazing(
+            "Platform_TemperedSafetyGateGlass", 0x9AC4D8, 0.28f, 0.02f, null));
+        int matBenchWood = scene.AddMaterial(ScenePbrMaterial.FromClearcoat(
+            "Platform_TeakBenchSlats", 0x8A512C, 0.36f, 0.02f, 0.50f, 0.18f, null));
+
+        ScenePbrMaterial soffitLed = ScenePbrMaterial.FromSrgb("Canopy_LinearLed", 0xFFF6E5, 0.20f, 0.0f, false);
+        soffitLed.EmissiveR = 2.2f; soffitLed.EmissiveG = 2.05f; soffitLed.EmissiveB = 1.78f;
+        int matWarmLed = scene.AddMaterial(soffitLed);
+
+        ScenePbrMaterial pidMat = ScenePbrMaterial.FromSrgb("Platform_PidScreen", 0xFFFFFF, 0.14f, 0.05f, false);
+        pidMat.Textures = pidTex;
+        pidMat.EmissiveR = 0.04f; pidMat.EmissiveG = 0.06f; pidMat.EmissiveB = 0.10f;
+        int matPidScreen = scene.AddMaterial(pidMat);
+
+        int root = scene.AddEmptyNode("Transit_StationPlatform", Transform3D.Identity, -1);
+
+        // 1. Metric-UV Overhanging Honed Granite Deck Slab + Precast Concrete Refuge Wall with Recessed Bays
+        float slabThick = 0.24f;
+        float deckCenterX = sgn * (edgeAbs + width * 0.5f);
+        Mesh3D deckMesh = HardSurfaceOps.ApplyMetricBoxUvs(
+            Shapes.BeveledBox(width, slabThick, span, 0.014f), 2.10f);
+        scene.AddMeshAt("Platform_GraniteDeck", deckMesh,
+                        new Vector3(deckCenterX, deckTopY - slabThick * 0.5f, zMid), 0.0f, 1.0f, matGranite, root);
+
+        float refugeRecess = 0.48f;
+        float baseWidth = Math.Max(1.2f, width - refugeRecess);
+        float baseH = (deckTopY - slabThick) - groundY;
+        float baseCenterX = sgn * (edgeAbs + refugeRecess + baseWidth * 0.5f);
+        Mesh3D subWallMesh = HardSurfaceOps.ApplyMetricBoxUvs(
+            Shapes.BeveledBox(baseWidth, baseH, span, 0.016f), 2.40f);
+        scene.AddMeshAt("Platform_RefugeSubWall", subWallMesh,
+                        new Vector3(baseCenterX, groundY + baseH * 0.5f, zMid), 0.0f, 1.0f, matSubConcrete, root);
+
+        // Recessed under-platform safety refuge bays & structural pilasters every 4.0 m along trackside face
+        int underBays = Math.Max(2, (int)Math.Floor((double)(span / 4.0f)));
+        float underPitch = span / (float)underBays;
+        float trackFaceX = sgn * (edgeAbs + refugeRecess);
+        Mesh3D alcoveBox = Shapes.BeveledBox(0.14f, baseH * 0.72f, underPitch * 0.68f, 0.010f);
+        Mesh3D pilasterBox = HardSurfaceOps.ApplyMetricBoxUvs(
+            Shapes.BeveledBox(0.16f, baseH * 0.96f, 0.34f, 0.012f), 1.60f);
+        for (int ub = 0; ub < underBays; ub = ub + 1) {
+            float uz = zStart + ((float)ub + 0.5f) * underPitch;
+            scene.AddMeshAt("RefugeAlcove_" + ub.ToString(), alcoveBox,
+                            new Vector3(trackFaceX + sgn * 0.04f, groundY + baseH * 0.44f, uz),
+                            0.0f, 1.0f, matAlcoveShadow, root);
+            if (ub > 0) {
+                float pz = zStart + (float)ub * underPitch;
+                scene.AddMeshAt("RefugePilaster_" + ub.ToString(), pilasterBox,
+                                new Vector3(trackFaceX - sgn * 0.05f, groundY + baseH * 0.48f, pz),
+                                0.0f, 1.0f, matSubConcrete, root);
+            }
+        }
+
+        // 2. Brushed Stainless Edge Coping + Raised Tactile Safety Strip + Half-Height Glass Platform Safety Gates
+        float copingX = sgn * (edgeAbs + 0.11f);
+        Mesh3D copingMesh = HardSurfaceOps.ApplyMetricBoxUvs(
+            Shapes.BeveledBox(0.22f, 0.026f, span, 0.005f), 1.00f);
+        scene.AddMeshAt("Platform_EdgeCoping", copingMesh,
+                        new Vector3(copingX, deckTopY + 0.005f, zMid), 0.0f, 1.0f, matCopingSteel, root);
+
+        float tactileX = sgn * (edgeAbs + 0.76f);
+        scene.AddMeshAt("Platform_TactileSafetyStrip",
+                        HardSurfaceOps.ApplyMetricBoxUvs(Shapes.BeveledBox(0.30f, 0.014f, span - 0.30f, 0.003f), 0.60f),
+                        new Vector3(tactileX, deckTopY + 0.005f, zMid), 0.0f, 1.0f, matTactileYellow, root);
+
+        // Tempered glass half-height platform screen balustrade (leaving open boarding portals every 4th module)
+        int gateMods = Math.Max(3, (int)Math.Floor((double)((span - 1.2f) / 3.2f)));
+        float gatePitch = (span - 1.2f) / (float)gateMods;
+        float gateX = sgn * (edgeAbs + 0.26f);
+        float gateH = 1.18f;
+        Mesh3D gatePostMesh = HardSurfaceOps.ApplyMetricBoxUvs(Shapes.BeveledBox(0.085f, gateH, 0.11f, 0.010f), 0.80f);
+        Mesh3D gateGlassMesh = Shapes.BeveledBox(0.024f, gateH - 0.20f, gatePitch - 0.16f, 0.004f);
+        Mesh3D gateRailMesh = HardSurfaceOps.ApplyMetricBoxUvs(Shapes.BeveledBox(0.095f, 0.055f, gatePitch - 0.08f, 0.010f), 0.80f);
+
+        for (int gm = 0; gm < gateMods; gm = gm + 1) {
+            // Leave realistic open passenger boarding doorways every 3rd module (~10 m vestibule spacing)
+            if ((gm % 3) == 1) { continue; }
+            float gz0 = zStart + 0.6f + (float)gm * gatePitch;
+            float gzMid = gz0 + gatePitch * 0.5f;
+            float gz1 = gz0 + gatePitch;
+            scene.AddMeshAt("SafetyGatePostA_" + gm.ToString(), gatePostMesh,
+                            new Vector3(gateX, deckTopY + gateH * 0.5f, gz0 + 0.06f), 0.0f, 1.0f, matCanopySteel, root);
+            scene.AddMeshAt("SafetyGatePostB_" + gm.ToString(), gatePostMesh,
+                            new Vector3(gateX, deckTopY + gateH * 0.5f, gz1 - 0.06f), 0.0f, 1.0f, matCanopySteel, root);
+            scene.AddMeshAt("SafetyGateGlass_" + gm.ToString(), gateGlassMesh,
+                            new Vector3(gateX, deckTopY + gateH * 0.50f, gzMid), 0.0f, 1.0f, matSafetyGlass, root);
+            scene.AddMeshAt("SafetyGateTopRail_" + gm.ToString(), gateRailMesh,
+                            new Vector3(gateX, deckTopY + gateH - 0.025f, gzMid), 0.0f, 1.0f, matCopingSteel, root);
+        }
+
+        // 3. Modular Brushed Dark-Titanium Y-Column Canopy + Airfoil Roof Wing + Laminated Glass Skylights
+        int bays = Math.Clamp(canopyBays, 0, 24);
+        if (bays >= 1) {
+            int colCount = bays + 1;
+            float margin = Math.Min(3.2f, span * 0.12f);
+            float zFirst = zStart + margin;
+            float zLast = zEnd - margin;
+            float bayPitch = colCount > 1 ? (zLast - zFirst) / (float)(colCount - 1) : 0.0f;
+
+            float colX = sgn * (edgeAbs + Math.Min(width * 0.62f, 3.35f));
+            float canopyInnerX = sgn * (edgeAbs - 0.38f);
+            float canopyOuterX = sgn * (edgeAbs + width + 0.35f);
+            float canopyMinX = Math.Min(canopyInnerX, canopyOuterX);
+            float canopyMaxX = Math.Max(canopyInnerX, canopyOuterX);
+            float canopyW = canopyMaxX - canopyMinX;
+            float canopyY = deckTopY + 4.45f;
+
+            Mesh3D plinthMesh = HardSurfaceOps.ApplyMetricBoxUvs(Shapes.BeveledBox(0.54f, 0.12f, 0.54f, 0.018f), 0.60f);
+            for (int i = 0; i < colCount; i = i + 1) {
+                float cz = zFirst + (float)i * bayPitch;
+                int cNode = scene.AddEmptyNode("CanopyColumn_" + i.ToString(), new Transform3D(
+                    new Vector3(0.0f, 0.0f, cz), Quaternion.Identity, Vector3.One), root);
+
+                scene.AddMeshAt("ColPlinth", plinthMesh,
+                                new Vector3(colX, deckTopY + 0.06f, 0.0f), 0.0f, 1.0f, matCopingSteel, cNode);
+
+                float forkY = deckTopY + 2.85f;
+                scene.AddMesh("ColTrunk", Shapes.SweepTube(new Vector3[] {
+                    new Vector3(colX, deckTopY + 0.10f, 0.0f),
+                    new Vector3(colX, forkY, 0.0f)
+                }, 0.135f, 16, true), Transform3D.Identity, matCanopySteel, cNode);
+
+                Vector3 armTrackTip = new Vector3(sgn * (edgeAbs + 0.85f), canopyY - 0.12f, 0.0f);
+                Vector3 armRearTip = new Vector3(sgn * (edgeAbs + Math.Min(width * 0.92f, 4.85f)), canopyY + 0.10f, 0.0f);
+                scene.AddMesh("YArm_Trackside", Shapes.SweepTube(new Vector3[] {
+                    new Vector3(colX, forkY - 0.05f, 0.0f),
+                    armTrackTip
+                }, 0.092f, 14, true), Transform3D.Identity, matCanopySteel, cNode);
+                scene.AddMesh("YArm_Concourse", Shapes.SweepTube(new Vector3[] {
+                    new Vector3(colX, forkY - 0.05f, 0.0f),
+                    armRearTip
+                }, 0.092f, 14, true), Transform3D.Identity, matCanopySteel, cNode);
+
+                scene.AddMesh("TransverseRib", Shapes.SweepTube(new Vector3[] {
+                    new Vector3(canopyInnerX + sgn * 0.12f, canopyY - 0.18f, 0.0f),
+                    new Vector3(colX, canopyY + 0.02f, 0.0f),
+                    new Vector3(canopyOuterX - sgn * 0.12f, canopyY + 0.18f, 0.0f)
+                }, 0.075f, 12, true), Transform3D.Identity, matCanopySteel, cNode);
+            }
+
+            float trackWingW = canopyW * 0.36f;
+            float rearWingW = canopyW * 0.34f;
+            float skylightW = canopyW - trackWingW - rearWingW + 0.08f;
+
+            float trackWingX = sgn > 0 ? (canopyMinX + trackWingW * 0.5f) : (canopyMaxX - trackWingW * 0.5f);
+            float rearWingX = sgn > 0 ? (canopyMaxX - rearWingW * 0.5f) : (canopyMinX + rearWingW * 0.5f);
+            float skylightX = (trackWingX + rearWingX) * 0.5f;
+
+            scene.AddMesh("Canopy_TracksideWing",
+                          HardSurfaceOps.ApplyMetricBoxUvs(Shapes.BeveledBox(trackWingW, 0.13f, span - 0.20f, 0.035f), 2.0f),
+                          new Transform3D(new Vector3(trackWingX, canopyY - 0.06f, zMid),
+                                          Quaternion.FromEulerDegrees(0.0f, 0.0f, sgn * 3.2f), Vector3.One),
+                          matCanopySoffit, root);
+            scene.AddMesh("Canopy_ConcourseWing",
+                          HardSurfaceOps.ApplyMetricBoxUvs(Shapes.BeveledBox(rearWingW, 0.13f, span - 0.20f, 0.035f), 2.0f),
+                          new Transform3D(new Vector3(rearWingX, canopyY + 0.14f, zMid),
+                                          Quaternion.FromEulerDegrees(0.0f, 0.0f, sgn * 3.2f), Vector3.One),
+                          matCanopySoffit, root);
+            scene.AddMesh("Canopy_GlassSkylight", Shapes.BeveledBox(skylightW, 0.035f, span - 0.30f, 0.006f),
+                          new Transform3D(new Vector3(skylightX, canopyY + 0.06f, zMid),
+                                          Quaternion.FromEulerDegrees(0.0f, 0.0f, sgn * 3.2f), Vector3.One),
+                          matSkylightGlass, root);
+
+            scene.AddMeshAt("Canopy_SoffitLed_Track", Shapes.BeveledBox(0.11f, 0.025f, span - 0.80f, 0.004f),
+                            new Vector3(trackWingX, canopyY - 0.13f, zMid), 0.0f, 1.0f, matWarmLed, root);
+
+            // 4. Suspended Passenger Departure Displays (PIDs) & Waiting Benches in alternating bays
+            for (int b = 0; b < bays; b = b + 1) {
+                float bz = zFirst + ((float)b + 0.5f) * bayPitch;
+
+                if ((b & 1) == 0) {
+                    float pidX = sgn * (edgeAbs + 1.55f);
+                    float pidY = deckTopY + 3.05f;
+                    for (int hSide = -1; hSide <= 1; hSide = hSide + 2) {
+                        scene.AddMesh("PID_Hanger_" + b.ToString() + "_" + hSide.ToString(),
+                                      Shapes.SweepTube(new Vector3[] {
+                                          new Vector3(pidX + (float)hSide * 0.55f, pidY + 0.20f, bz),
+                                          new Vector3(pidX + (float)hSide * 0.55f, canopyY - 0.10f, bz)
+                                      }, 0.018f, 8, true), Transform3D.Identity, matCopingSteel, root);
+                    }
+                    scene.AddMeshAt("PID_Housing_" + b.ToString(),
+                                    HardSurfaceOps.ApplyMetricBoxUvs(Shapes.BeveledBox(1.56f, 0.44f, 0.14f, 0.016f), 0.80f),
+                                    new Vector3(pidX, pidY, bz), 0.0f, 1.0f, matCanopySteel, root);
+                    scene.AddMeshAt("PID_Screen_" + b.ToString(), Shapes.BeveledBox(1.48f, 0.36f, 0.155f, 0.004f),
+                                    new Vector3(pidX, pidY, bz), 0.0f, 1.0f, matPidScreen, root);
+                }
+
+                float benchX = sgn * (edgeAbs + Math.Min(width * 0.56f, 3.00f));
+                StationPlatform.AddWaitingBench(scene, root, new Vector3(benchX, deckTopY, bz), sgn, b,
+                                                matBenchWood, matCanopySteel, matSkylightGlass, matCopingSteel);
+            }
+        }
+    }
+
+    public static List<Mesh3D> BuildPlatformMeshes(float length = 26.0f, int canopyBays = 3, float platformWidth = 5.20f) {
+        SceneBuilder sb = new SceneBuilder();
+        float half = Math.Max(3.0f, length * 0.5f);
+        StationPlatform.BuildPlatformScene(sb, -half, half, 1.76f, platformWidth, 1.25f, canopyBays, 1, "ZAN CENTRAL");
+        return sb.BakeWorldMeshes();
+    }
+
+    private static void AddWaitingBench(SceneBuilder scene, int parent, Vector3 origin, float sgn, int idx,
+                                        int matWood, int matSteel, int matGlass, int matChrome) {
+        int bNode = scene.AddEmptyNode("PlatformBench_" + idx.ToString(), new Transform3D(
+            origin, Quaternion.Identity, Vector3.One), parent);
+
+        for (int leg = -1; leg <= 1; leg = leg + 2) {
+            float lz = (float)leg * 0.78f;
+            scene.AddMeshAt("BenchLeg_" + leg.ToString(), Shapes.BeveledBox(0.46f, 0.42f, 0.06f, 0.010f),
+                            new Vector3(0.0f, 0.21f, lz), 0.0f, 1.0f, matSteel, bNode);
+            scene.AddMeshAt("Armrest_" + leg.ToString(), Shapes.BeveledBox(0.48f, 0.04f, 0.05f, 0.008f),
+                            new Vector3(0.0f, 0.60f, (float)leg * 0.96f), 0.0f, 1.0f, matChrome, bNode);
+        }
+
+        for (int s = 0; s < 4; s = s + 1) {
+            float sx = -0.18f + (float)s * 0.12f;
+            scene.AddMeshAt("SeatSlat_" + s.ToString(), Shapes.BeveledBox(0.095f, 0.036f, 1.98f, 0.008f),
+                            new Vector3(sx, 0.44f, 0.0f), 0.0f, 1.0f, matWood, bNode);
+        }
+        for (int b = 0; b < 3; b = b + 1) {
+            float by = 0.58f + (float)b * 0.11f;
+            scene.AddMeshAt("BackSlat_" + b.ToString(), Shapes.BeveledBox(0.036f, 0.090f, 1.96f, 0.008f),
+                            new Vector3(sgn * 0.21f, by, 0.0f), 0.0f, 1.0f, matWood, bNode);
+        }
+
+        float screenX = sgn * 0.36f;
+        for (int pSide = -1; pSide <= 1; pSide = pSide + 2) {
+            scene.AddMesh("WindbreakPost_" + pSide.ToString(), Shapes.SweepTube(new Vector3[] {
+                new Vector3(screenX, 0.0f, (float)pSide * 1.06f),
+                new Vector3(screenX, 1.72f, (float)pSide * 1.06f)
+            }, 0.028f, 10, true), Transform3D.Identity, matChrome, bNode);
+        }
+        scene.AddMeshAt("WindbreakGlass", Shapes.BeveledBox(0.020f, 1.36f, 2.08f, 0.004f),
+                        new Vector3(screenX, 0.98f, 0.0f), 0.0f, 1.0f, matGlass, bNode);
+    }
+}

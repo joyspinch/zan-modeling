@@ -1,0 +1,122 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Assets;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.Characters;
+using Zan.Modeling.Inspection;
+using Zan.Modeling.Preview;
+using Zan.Modeling.Scene;
+using Zan.Modeling.Sdf;
+
+class Program {
+    static int Main() {
+        // 1. SDF smooth union + boolean carving produces watertight valid mesh with zero reversed faces
+        SdfVolume archVol = new SdfVolume();
+        archVol.AddRoundedBox(new Vector3(0.0f, 1.4f, 0.0f), new Vector3(1.6f, 1.4f, 0.45f), 0.08f,
+                              Quaternion.Identity, 0.0f, 0xD8CFC2);
+        archVol.SubtractCapsule(new Vector3(0.0f, 0.0f, -0.6f), new Vector3(0.0f, 0.0f, 0.6f),
+                                0.85f, 0.85f, 0.04f);
+        archVol.SubtractRoundedBox(new Vector3(0.0f, 0.55f, 0.0f), new Vector3(0.85f, 0.60f, 0.60f),
+                                   0.04f, Quaternion.Identity, 0.03f);
+        Mesh3D arch = archVol.BuildMesh(0.08f, true, 1.0f);
+        List<Mesh3D> archParts = new List<Mesh3D>();
+        archParts.Add(arch);
+        MeshReport archRep = MeshInspector.Check(archParts);
+        if (!archRep.Valid() || archRep.ReversedFaces != 0 || archRep.NonUnitNormals != 0) {
+            return 1;
+        }
+
+        // 2. Parametric diverse human characters + 23-bone Skeleton + SkinnedMesh3D
+        HumanoidParams maleParams = HumanoidParams.AdultMale();
+        maleParams.StrideDeg = 16.0f;
+        maleParams.HeadYawDeg = -12.0f;
+        HumanoidModel male = HumanoidBuilder.Build(maleParams, true);
+
+        HumanoidParams femaleParams = HumanoidParams.AdultFemale();
+        femaleParams.RightArmPitchDeg = -32.0f;
+        femaleParams.RightElbowBendDeg = 42.0f;
+        HumanoidModel female = HumanoidBuilder.Build(femaleParams, false);
+
+        HumanoidModel child = HumanoidBuilder.Build(HumanoidParams.Child(), false);
+
+        MeshReport maleRep = MeshInspector.Check(male.Parts);
+        MeshReport femaleRep = MeshInspector.Check(female.Parts);
+        MeshReport childRep = MeshInspector.Check(child.Parts);
+        if (!maleRep.Valid() || maleRep.ReversedFaces != 0 || male.Rig == null || male.Rig.Count() != 23) {
+            return 2;
+        }
+        if (!femaleRep.Valid() || femaleRep.ReversedFaces != 0 || !childRep.Valid() || childRep.ReversedFaces != 0) {
+            return 3;
+        }
+        if ((maleRep.Max[1] - maleRep.Min[1]) <= (femaleRep.Max[1] - femaleRep.Min[1])
+            || (femaleRep.Max[1] - femaleRep.Min[1]) <= (childRep.Max[1] - childRep.Min[1])) {
+            return 4;
+        }
+
+        // 3. Multi-node realistic scene assembly + glTF 2.0 binary GLB export + GltfLoader round-trip
+        SceneBuilder scene = new SceneBuilder();
+        scene.Name = "PlazaScene";
+        int groundMat = scene.AddSrgbMaterial("StoneGround", 0x6F757E, 0.88f, 0.02f, false);
+        int archMat = scene.AddSrgbMaterial("SandstoneArch", 0xFFFFFF, 0.78f, 0.0f, false);
+        Mesh3D ground = Primitives3D.CreateCube(8.0f, 0.16f, 8.0f);
+        scene.AddMeshAt("PlazaFloor", ground, new Vector3(0.0f, -0.08f, 0.0f), 0.0f, 1.0f, groundMat, -1);
+        scene.AddMeshAt("Archway", arch, new Vector3(0.0f, 0.0f, -1.8f), 0.0f, 1.0f, archMat, -1);
+        scene.AddHumanoid(male, new Vector3(-0.9f, 0.0f, 0.6f), 18.0f, 1.0f, true);
+        scene.AddHumanoid(female, new Vector3(0.85f, 0.0f, 0.4f), -22.0f, 1.0f, false);
+        scene.AddHumanoid(child, new Vector3(0.05f, 0.0f, 1.25f), 5.0f, 1.0f, false);
+
+        List<Mesh3D> worldMeshes = scene.BakeWorldMeshes();
+        MeshReport worldRep = MeshInspector.Check(worldMeshes);
+        if (!worldRep.Valid() || worldRep.ReversedFaces != 0) {
+            return 5;
+        }
+
+        byte[] glb = GlbExporter.Export(scene);
+        if (glb == null || glb.Length < 1024) {
+            return 6;
+        }
+        GltfModel loaded = GltfLoader.LoadGlb(glb);
+        if (loaded == null || loaded.Primitives.Count < 16 || loaded.Materials.Count < 16) {
+            return 7;
+        }
+        if (loaded.Skeleton == null || loaded.Skeleton.Count() != 23) {
+            return 8;
+        }
+        bool foundSkinned = false;
+        for (int i = 0; i < loaded.Primitives.Count; i = i + 1) {
+            if (loaded.Primitives[i].IsSkinned && loaded.Primitives[i].SkinnedMesh != null
+                && loaded.Primitives[i].SkinnedMesh.VertexCount() == male.SkinnedBody.VertexCount()) {
+                foundSkinned = true;
+                break;
+            }
+        }
+        if (!foundSkinned) {
+            return 9;
+        }
+
+        // 4. Camera closeup, cross-section preview, and silhouette IoU diff verification
+        ModelViewOptions cam = new ModelViewOptions();
+        cam.Width = 256;
+        cam.Height = 256;
+        cam.YawDeg = 0.0f;
+        cam.PitchDeg = 6.0f;
+        byte[] frontMale = ModelCameraPreview.Render(male.Parts, cam);
+        byte[] frontChild = ModelCameraPreview.Render(child.Parts, cam);
+        if (frontMale == null || frontMale.Length < 200 || frontChild == null || frontChild.Length < 200) {
+            return 10;
+        }
+
+        byte[] selfDiffPng = null;
+        SilhouetteReport selfDiff = SilhouetteDiff.ComparePng(frontMale, frontMale, out selfDiffPng);
+        byte[] crossDiffPng = null;
+        SilhouetteReport crossDiff = SilhouetteDiff.ComparePng(frontMale, frontChild, out crossDiffPng);
+        if (selfDiff.IoU < 0.98f || crossDiff.IoU >= selfDiff.IoU || selfDiffPng == null || crossDiffPng == null) {
+            return 11;
+        }
+
+        Console.WriteLine("PASS SDF booleans, diverse rigged humanoids, GLB scene round-trip and silhouette diff");
+        return 0;
+    }
+}

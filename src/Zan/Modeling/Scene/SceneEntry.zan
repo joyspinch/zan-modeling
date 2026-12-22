@@ -1,0 +1,34 @@
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Animation;
+using Zan.Game.Render3D;
+
+namespace Zan.Modeling.Scene;
+
+public sealed class SceneEntry {
+    public string Name = "Node";
+    public int ParentIndex = -1;
+    public List<int> Children = new List<int>();
+    public Transform3D LocalTransform = Transform3D.Identity;
+    public int MaterialIndex = -1;
+    public Mesh3D Mesh;
+    public SkinnedMesh3D SkinnedMesh;
+    public Skeleton Rig;
+
+    // Hardware / multi-core instancing: when non-null and Count > 0, Mesh is instanced at Compose(WorldTransform, InstanceTransforms[k]).
+    public List<Transform3D> InstanceTransforms;
+
+    // Digital Twin semantic equipment identity & live MES/PLC status summary
+    public string SemanticId = "";
+    public string Category = "";
+    public string StatusText = "";
+
+    // 1-DOF rigid kinematic joint constraint (0 = Fixed, 1 = Revolute degrees around JointAxis, 2 = Prismatic meters along JointAxis)
+    public int JointKind = 0;
+    public string JointId = "";
+    public Transform3D BaseLocalTransform = Transform3D.Identity;
+    public Vector3 JointAxis = Vector3.UnitY;
+    public float JointMin = 0.0f;
+    public float JointMax = 0.0f;
+    public float JointValue = 0.0f;
+}

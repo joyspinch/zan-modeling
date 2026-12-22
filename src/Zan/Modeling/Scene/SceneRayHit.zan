@@ -1,0 +1,18 @@
+using System.Numerics;
+
+namespace Zan.Modeling.Scene;
+
+// Exact 3D ray-picking hit record for Digital Twin Factory equipment inspection, CAD snapping & PLC status queries.
+public sealed class SceneRayHit {
+    public bool Hit;
+    public float Distance;
+    public Vector3 Point;
+    public Vector3 Normal;
+    public int EntryIndex = -1;
+    public int InstanceIndex = -1;
+    public int TriangleIndex = -1;
+    public string NodeName = "";
+    public string SemanticId = "";
+    public string Category = "";
+    public string StatusText = "";
+}

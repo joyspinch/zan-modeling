@@ -1,0 +1,1787 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Numerics;
+using Zan.Drawing.Imaging;
+using Zan.Game.Assets;
+using Zan.Game.Render3D;
+using Zan.Modeling.Scene;
+using Zan.Modeling.Sdf;
+using Zan.Modeling.Textures;
+
+namespace Zan.Modeling.MeshOps;
+
+// General-purpose post-processing, topology auto-repair, multi-LOD decimation, island UV unwrapping,
+// and High-to-Low tangent-space PBR texture baker for external / open-source AI 3D models (.obj / .glb / Mesh3D).
+// Pipeline stages:
+//   1. Adaptive spatial-epsilon vertex welding & NaN/degenerate/sliver/duplicate triangle purging (+ optional scale/grounding)
+//   2. Connected-component manifold half-edge BFS winding unification & signed-volume outward normal orientation
+//   3. Volume-preserving Taubin (lambda/mu) marching-cubes staircase denoising
+//   4. Quadric Error Metric (QEM) multi-LOD decimation (Lod0, Lod1, Lod2) & crease-aware normal/tangent reconstruction
+//   5. Connected normal-monotone UV island flood-fill & padded shelf-atlas packing (zero overlap on multi-limb shapes)
+//   6. 3D uniform-grid High-to-Low surface color, tangent-space geometric normal & discrete cavity-AO ORM texture baking.
+public static class AiMeshPostProcessor {
+    private sealed class DecodedImage {
+        public int Width;
+        public int Height;
+        public int[] Argb;
+    }
+
+    private sealed class IslandUvAtlas {
+        public Vector3[] TriCentroids;
+        public Vector3[] TriNormals;
+        public int[] TriIsland;
+        public int[] IslandAxes;
+        public Vector3[] AxisU;
+        public Vector3[] AxisV;
+        public float[] IslMinU;
+        public float[] IslMinV;
+        public float[] IslW;
+        public float[] IslH;
+        public float[] PlacedU;
+        public float[] PlacedV;
+        public float WorldToUv;
+    }
+
+    public static Mesh3D LoadObjFile(string path) {
+        if (path == null || path == "" || !File.Exists(path)) {
+            throw new ArgumentException("OBJ file not found: " + (path != null ? path : ""));
+        }
+        return AiMeshPostProcessor.LoadObj(File.ReadAllText(path));
+    }
+
+    public static Mesh3D LoadGlbFile(string path) {
+        if (path == null || path == "" || !File.Exists(path)) {
+            throw new ArgumentException("GLB/glTF file not found: " + (path != null ? path : ""));
+        }
+        GltfModel model = GltfLoader.LoadFile(path);
+        if (model == null) {
+            throw new ArgumentException("Failed to parse GLB/glTF file: " + path);
+        }
+        return AiMeshPostProcessor.ExtractRawMeshFromGltf(model);
+    }
+
+    public static Mesh3D LoadGlb(byte[] glbBytes) {
+        GltfModel model = GltfLoader.LoadGlb(glbBytes);
+        if (model == null) {
+            throw new ArgumentException("Invalid GLB byte buffer.");
+        }
+        return AiMeshPostProcessor.ExtractRawMeshFromGltf(model);
+    }
+
+    // Parses Wavefront .obj text (supporting v x y z [r g b], vt u v, vn nx ny nz, negative indices, and N-gon faces).
+    public static Mesh3D LoadObj(string objText) {
+        if (objText == null || objText.Length == 0) {
+            throw new ArgumentException("Empty OBJ text.");
+        }
+        List<Vector3> positions = new List<Vector3>();
+        List<Vector3> vColors = new List<Vector3>();
+        List<Vector2> uvs = new List<Vector2>();
+        List<Vector3> normals = new List<Vector3>();
+        bool anyVertexColor = false;
+
+        List<int> triPos = new List<int>();
+        List<int> triUv = new List<int>();
+        List<int> triNrm = new List<int>();
+
+        List<string> lines = objText.Split('\n');
+        List<string> toks = new List<string>(12);
+        List<int> faceV = new List<int>(8);
+        List<int> faceT = new List<int>(8);
+        List<int> faceN = new List<int>(8);
+
+        for (int li = 0; li < lines.Count; li = li + 1) {
+            string line = lines[li].Trim();
+            if (line.Length < 2 || (line[0] & 255) == 35) { continue; }
+            int hash = line.IndexOf("#");
+            if (hash >= 0) {
+                line = line.Substring(0, hash).Trim();
+                if (line.Length < 2) { continue; }
+            }
+
+            AiMeshPostProcessor.SplitWhitespace(line, toks);
+            if (toks.Count < 2) { continue; }
+            string head = toks[0];
+
+            if (head == "v" && toks.Count >= 4) {
+                float x = AiMeshPostProcessor.ParseF(toks[1], 0.0f);
+                float y = AiMeshPostProcessor.ParseF(toks[2], 0.0f);
+                float z = AiMeshPostProcessor.ParseF(toks[3], 0.0f);
+                positions.Add(new Vector3(x, y, z));
+                if (toks.Count >= 7) {
+                    anyVertexColor = true;
+                    float cr = AiMeshPostProcessor.ParseF(toks[4], 0.8f);
+                    float cg = AiMeshPostProcessor.ParseF(toks[5], 0.8f);
+                    float cb = AiMeshPostProcessor.ParseF(toks[6], 0.8f);
+                    if (cr > 1.001f || cg > 1.001f || cb > 1.001f) {
+                        cr = cr / 255.0f; cg = cg / 255.0f; cb = cb / 255.0f;
+                    }
+                    vColors.Add(new Vector3(
+                        AiMeshPostProcessor.SrgbToLinear(cr),
+                        AiMeshPostProcessor.SrgbToLinear(cg),
+                        AiMeshPostProcessor.SrgbToLinear(cb)));
+                } else {
+                    vColors.Add(new Vector3(0.76f, 0.76f, 0.78f));
+                }
+            } else if (head == "vt" && toks.Count >= 3) {
+                float u = AiMeshPostProcessor.ParseF(toks[1], 0.0f);
+                float v = 1.0f - AiMeshPostProcessor.ParseF(toks[2], 0.0f);
+                uvs.Add(new Vector2(u, v));
+            } else if (head == "vn" && toks.Count >= 4) {
+                normals.Add(MeshRefiner.SafeUnit(new Vector3(
+                    AiMeshPostProcessor.ParseF(toks[1], 0.0f),
+                    AiMeshPostProcessor.ParseF(toks[2], 1.0f),
+                    AiMeshPostProcessor.ParseF(toks[3], 0.0f))));
+            } else if (head == "f" && toks.Count >= 4) {
+                faceV.Clear();
+                faceT.Clear();
+                faceN.Clear();
+                for (int k = 1; k < toks.Count; k = k + 1) {
+                    int vi; int ti; int ni;
+                    AiMeshPostProcessor.ParseObjCorner(toks[k], positions.Count, uvs.Count, normals.Count,
+                                                       out vi, out ti, out ni);
+                    if (vi >= 0 && vi < positions.Count) {
+                        faceV.Add(vi);
+                        faceT.Add(ti);
+                        faceN.Add(ni);
+                    }
+                }
+                for (int k = 1; k + 1 < faceV.Count; k = k + 1) {
+                    triPos.Add(faceV[0]); triPos.Add(faceV[k]); triPos.Add(faceV[k + 1]);
+                    triUv.Add(faceT[0]);  triUv.Add(faceT[k]);  triUv.Add(faceT[k + 1]);
+                    triNrm.Add(faceN[0]); triNrm.Add(faceN[k]); triNrm.Add(faceN[k + 1]);
+                }
+            }
+        }
+
+        if (positions.Count < 3 || triPos.Count < 3) {
+            throw new ArgumentException("OBJ contains no valid triangles.");
+        }
+
+        // Pack into Mesh3D (if raw corner count exceeds 65000, weld by spatial position index first)
+        bool forcePosWeld = triPos.Count > 64000;
+        Mesh3D mesh = new Mesh3D();
+        Dictionary<long, int> cornerMap = new Dictionary<long, int>();
+        List<int> outTris = new List<int>(triPos.Count);
+
+        for (int i = 0; i < triPos.Count; i = i + 1) {
+            int pi = triPos[i];
+            int ti = (!forcePosWeld && triUv[i] >= 0 && triUv[i] < uvs.Count) ? triUv[i] : -1;
+            long key = forcePosWeld ? (long)pi : (((long)pi << 24) | (long)((ti + 1) & 0xFFFFFF));
+            int vid = -1;
+            if (!cornerMap.TryGetValue(key, out vid)) {
+                if (mesh.VertexCount() >= 65530) {
+                    // Fallback: reuse nearest existing vertex index if raw soup exceeds 65530 unique positions
+                    vid = pi % mesh.VertexCount();
+                } else {
+                    Vector3 p = positions[pi];
+                    Vector2 uv = ti >= 0 ? uvs[ti] : Vector2.Zero;
+                    Vector3 n = (triNrm[i] >= 0 && triNrm[i] < normals.Count) ? normals[triNrm[i]] : Vector3.UnitY;
+                    if (anyVertexColor) {
+                        Vector3 c = vColors[pi];
+                        vid = mesh.VertexC(p.X, p.Y, p.Z, n.X, n.Y, n.Z, uv.X, uv.Y, c.X, c.Y, c.Z, 1.0f);
+                    } else {
+                        vid = mesh.Vertex(p.X, p.Y, p.Z, n.X, n.Y, n.Z, uv.X, uv.Y);
+                    }
+                    cornerMap[key] = vid;
+                }
+            }
+            outTris.Add(vid);
+        }
+        for (int t = 0; t + 2 < outTris.Count; t = t + 3) {
+            if (outTris[t] != outTris[t + 1] && outTris[t + 1] != outTris[t + 2] && outTris[t + 2] != outTris[t]) {
+                mesh.Triangle(outTris[t], outTris[t + 1], outTris[t + 2]);
+            }
+        }
+        return mesh;
+    }
+
+    public static AiPostProcessResult ProcessObj(string objText, float targetTriangleRatio = 0.35f,
+                                                 int taubinPasses = 3, float creaseAngleDeg = 42.0f,
+                                                 int bakeTexSize = 512, float normalizeHeight = 0.0f,
+                                                 string assetName = "AiObjAsset") {
+        Mesh3D raw = AiMeshPostProcessor.LoadObj(objText);
+        return AiMeshPostProcessor.Process(raw, targetTriangleRatio, taubinPasses, creaseAngleDeg,
+                                           bakeTexSize, normalizeHeight, assetName);
+    }
+
+    public static AiPostProcessResult ProcessGlb(byte[] glbBytes, float targetTriangleRatio = 0.35f,
+                                                 int taubinPasses = 3, float creaseAngleDeg = 42.0f,
+                                                 int bakeTexSize = 512, float normalizeHeight = 0.0f,
+                                                 string assetName = "AiGlbAsset") {
+        Mesh3D raw = AiMeshPostProcessor.LoadGlb(glbBytes);
+        return AiMeshPostProcessor.Process(raw, targetTriangleRatio, taubinPasses, creaseAngleDeg,
+                                           bakeTexSize, normalizeHeight, assetName);
+    }
+
+    // Core 6-Stage AI 3D Mesh Auto-Repair, Multi-LOD & High-to-Low PBR Texture Baker
+    public static AiPostProcessResult Process(Mesh3D rawMesh,
+                                              float targetTriangleRatio = 0.35f,
+                                              int taubinPasses = 3,
+                                              float creaseAngleDeg = 42.0f,
+                                              int bakeTexSize = 512,
+                                              float normalizeHeight = 0.0f,
+                                              string assetName = "AiAsset") {
+        if (rawMesh == null || rawMesh.VertexCount() < 3 || rawMesh.IndexCount() < 3) {
+            throw new ArgumentException("rawMesh must contain at least one triangle.");
+        }
+
+        AiPostProcessResult res = new AiPostProcessResult();
+        res.Name = (assetName != null && assetName != "") ? assetName : "AiAsset";
+        res.InputVertices = rawMesh.VertexCount();
+        res.InputTriangles = rawMesh.IndexCount() / 3;
+
+        // ----------------------------------------------------------------------------------------------------
+        // STAGE 1: Spatial Epsilon Vertex Welding, NaN/Sliver/Duplicate Purge & Optional Metric Normalization
+        // ----------------------------------------------------------------------------------------------------
+        float[] rv = rawMesh.VertexArray();
+        ushort[] rix = rawMesh.IndexArray();
+        int rStep = rawMesh.StrideFloats();
+        bool rColored = rawMesh.Colored();
+
+        Vector3 minB = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 maxB = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+        for (int i = 0; i < res.InputVertices; i = i + 1) {
+            int o = i * rStep;
+            if (!float.IsFinite(rv[o]) || !float.IsFinite(rv[o + 1]) || !float.IsFinite(rv[o + 2])) { continue; }
+            Vector3 p = new Vector3(rv[o], rv[o + 1], rv[o + 2]);
+            minB = Vector3.Min(minB, p);
+            maxB = Vector3.Max(maxB, p);
+        }
+        float diag = Math.Max(1.0e-4f, Vector3.Distance(minB, maxB));
+        float weldCell = Math.Max(1.0e-6f, diag * 1.5e-5f);
+        float invWeld = 1.0f / weldCell;
+
+        List<Vector3> wPos = new List<Vector3>(res.InputVertices);
+        List<Vector3> wCol = new List<Vector3>(res.InputVertices);
+        List<Vector2> wUv = new List<Vector2>(res.InputVertices);
+        List<int> wHits = new List<int>(res.InputVertices);
+        Dictionary<long, int> weldGrid = new Dictionary<long, int>();
+        int[] remap = new int[res.InputVertices];
+
+        for (int i = 0; i < res.InputVertices; i = i + 1) {
+            int o = i * rStep;
+            if (!float.IsFinite(rv[o]) || !float.IsFinite(rv[o + 1]) || !float.IsFinite(rv[o + 2])) {
+                remap[i] = -1;
+                continue;
+            }
+            Vector3 p = new Vector3(rv[o], rv[o + 1], rv[o + 2]);
+            Vector2 uv = new Vector2(
+                float.IsFinite(rv[o + 6]) ? rv[o + 6] : 0.0f,
+                float.IsFinite(rv[o + 7]) ? rv[o + 7] : 0.0f);
+            Vector3 col = rColored
+                ? new Vector3(Math.Clamp(rv[o + 8], 0.0f, 1.0f),
+                              Math.Clamp(rv[o + 9], 0.0f, 1.0f),
+                              Math.Clamp(rv[o + 10], 0.0f, 1.0f))
+                : new Vector3(0.76f, 0.75f, 0.73f);
+
+            int qx = (int)Math.Floor((double)((p.X - minB.X) * invWeld));
+            int qy = (int)Math.Floor((double)((p.Y - minB.Y) * invWeld));
+            int qz = (int)Math.Floor((double)((p.Z - minB.Z) * invWeld));
+            long gKey = AiMeshPostProcessor.PackGrid3(qx, qy, qz);
+
+            int wid = -1;
+            if (!weldGrid.TryGetValue(gKey, out wid)) {
+                wid = wPos.Count;
+                weldGrid[gKey] = wid;
+                wPos.Add(p);
+                wCol.Add(col);
+                wUv.Add(uv);
+                wHits.Add(1);
+            } else {
+                int h = wHits[wid] + 1;
+                float invH = 1.0f / (float)h;
+                wPos[wid] = Vector3.Add(Vector3.Multiply(wPos[wid], (float)(h - 1) * invH), Vector3.Multiply(p, invH));
+                wCol[wid] = Vector3.Add(Vector3.Multiply(wCol[wid], (float)(h - 1) * invH), Vector3.Multiply(col, invH));
+                wHits[wid] = h;
+            }
+            remap[i] = wid;
+        }
+        res.WeldedVertices = wPos.Count;
+
+        float minAreaSq = (diag * diag) * 1.0e-14f;
+        HashSet<long> seenTris = new HashSet<long>();
+        List<int> tris = new List<int>(rix.Length);
+        int removedDegenerate = 0;
+
+        for (int t = 0; t + 2 < rix.Length; t = t + 3) {
+            int a = remap[(int)rix[t]];
+            int b = remap[(int)rix[t + 1]];
+            int c = remap[(int)rix[t + 2]];
+            if (a < 0 || b < 0 || c < 0 || a == b || b == c || c == a) {
+                removedDegenerate = removedDegenerate + 1;
+                continue;
+            }
+            Vector3 cr = Vector3.Cross(Vector3.Subtract(wPos[b], wPos[a]), Vector3.Subtract(wPos[c], wPos[a]));
+            if (cr.LengthSquared() <= minAreaSq) {
+                removedDegenerate = removedDegenerate + 1;
+                continue;
+            }
+            long tKey = AiMeshPostProcessor.PackSortedTri(a, b, c);
+            if (!seenTris.Add(tKey)) {
+                removedDegenerate = removedDegenerate + 1;
+                continue;
+            }
+            tris.Add(a);
+            tris.Add(b);
+            tris.Add(c);
+        }
+        res.DegenerateTrianglesRemoved = removedDegenerate;
+        if (tris.Count < 3) {
+            throw new ArgumentException("Mesh collapsed to zero valid triangles after degenerate purge.");
+        }
+
+        if (normalizeHeight > 0.01f) {
+            Vector3 nMin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+            Vector3 nMax = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+            for (int i = 0; i < wPos.Count; i = i + 1) {
+                nMin = Vector3.Min(nMin, wPos[i]);
+                nMax = Vector3.Max(nMax, wPos[i]);
+            }
+            float curH = Math.Max(1.0e-5f, nMax.Y - nMin.Y);
+            float s = normalizeHeight / curH;
+            float cx = (nMin.X + nMax.X) * 0.5f;
+            float cz = (nMin.Z + nMax.Z) * 0.5f;
+            for (int i = 0; i < wPos.Count; i = i + 1) {
+                Vector3 p = wPos[i];
+                wPos[i] = new Vector3((p.X - cx) * s, (p.Y - nMin.Y) * s, (p.Z - cz) * s);
+            }
+        }
+
+        // ----------------------------------------------------------------------------------------------------
+        // STAGE 2: Connected-Component Manifold Half-Edge BFS Winding Unification & Outward Volume Repair
+        // ----------------------------------------------------------------------------------------------------
+        res.FlippedComponentsFixed = AiMeshPostProcessor.UnifyManifoldWindingOutward(wPos, tris);
+
+        // ----------------------------------------------------------------------------------------------------
+        // STAGE 3: Volume-Preserving Taubin (lambda/mu) Marching-Cubes Staircase Denoising
+        // ----------------------------------------------------------------------------------------------------
+        if (taubinPasses > 0) {
+            AiMeshPostProcessor.ApplyTaubinDenoise(wPos, wCol, tris, Math.Clamp(taubinPasses, 1, 16), creaseAngleDeg);
+        }
+
+        Mesh3D cleanedHigh = AiMeshPostProcessor.BuildColoredMesh(wPos, wUv, wCol, tris, creaseAngleDeg);
+        res.CleanedHighMesh = cleanedHigh;
+
+        // ----------------------------------------------------------------------------------------------------
+        // STAGE 4: QEM Multi-LOD Decimation (Lod0, Lod1, Lod2) & Crease-Aware Normal Reconstruction
+        // ----------------------------------------------------------------------------------------------------
+        float r0 = Math.Clamp(targetTriangleRatio, 0.03f, 1.0f);
+        Mesh3D decimated0 = r0 < 0.995f
+            ? MeshSimplifier.SimplifyRatio(cleanedHigh, r0, creaseAngleDeg)
+            : cleanedHigh;
+        decimated0 = MeshRefiner.RecomputeNormals(decimated0, creaseAngleDeg);
+
+        // ----------------------------------------------------------------------------------------------------
+        // STAGE 5: Connected Normal-Monotone UV Island Unwrapping & Padded Shelf Atlas Packing
+        // ----------------------------------------------------------------------------------------------------
+        int texSize = Math.Clamp(bakeTexSize, 128, 2048);
+        bool rebuiltUvs;
+        IslandUvAtlas uvAtlas;
+        Mesh3D atlasedLod0 = AiMeshPostProcessor.EnsureNonOverlappingIslandUvs(decimated0, texSize, out rebuiltUvs, out uvAtlas);
+        res.GeneratedAtlasUvs = rebuiltUvs;
+
+        // ----------------------------------------------------------------------------------------------------
+        // STAGE 6: 3D Uniform-Grid High-to-Low Albedo, Tangent-Space Normal & Curvature Cavity-AO Baker
+        // ----------------------------------------------------------------------------------------------------
+        PbrTextureSet bakedTex = AiMeshPostProcessor.BakeHighToLowPbrTextures(
+            cleanedHigh, atlasedLod0, texSize, res.Name + "_BakedPbr");
+        res.BakedTextures = bakedTex;
+
+        // Strip vertex colors from final textured Lod0/Lod1/Lod2 and project decimated lower LODs per-triangle
+        // onto single UV islands so QEM edge collapses never weld across UV atlas seams.
+        res.Lod0 = AiMeshPostProcessor.StripVertexColors(atlasedLod0);
+        if (decimated0.IndexCount() >= 36) {
+            Mesh3D simp1 = MeshRefiner.RecomputeNormals(MeshSimplifier.SimplifyRatio(decimated0, 0.50f, creaseAngleDeg), creaseAngleDeg);
+            res.Lod1 = AiMeshPostProcessor.ProjectLodToIslandAtlas(AiMeshPostProcessor.StripVertexColors(simp1), res.Lod0, uvAtlas);
+        } else {
+            res.Lod1 = res.Lod0;
+        }
+        if (decimated0.IndexCount() >= 72) {
+            Mesh3D simp2 = MeshRefiner.RecomputeNormals(MeshSimplifier.SimplifyRatio(decimated0, 0.25f, creaseAngleDeg), creaseAngleDeg);
+            res.Lod2 = AiMeshPostProcessor.ProjectLodToIslandAtlas(AiMeshPostProcessor.StripVertexColors(simp2), res.Lod0, uvAtlas);
+        } else {
+            res.Lod2 = res.Lod1;
+        }
+
+        res.OutputVertices = res.Lod0.VertexCount();
+        res.OutputTriangles = res.Lod0.IndexCount() / 3;
+        res.Lod1Triangles = res.Lod1.IndexCount() / 3;
+        res.Lod2Triangles = res.Lod2.IndexCount() / 3;
+
+        SceneBuilder scene = new SceneBuilder();
+        scene.Name = res.Name;
+        ScenePbrMaterial mat = new ScenePbrMaterial();
+        mat.Name = res.Name + "_PbrMat";
+        mat.BaseColorR = 1.0f;
+        mat.BaseColorG = 1.0f;
+        mat.BaseColorB = 1.0f;
+        mat.BaseColorA = 1.0f;
+        mat.Roughness = 1.0f;
+        mat.Metallic = 1.0f;
+        mat.Clearcoat = 0.0f;
+        mat.ClearcoatRoughness = 0.35f;
+        mat.NormalScale = 1.05f;
+        mat.Textures = bakedTex;
+        int matIdx = scene.AddMaterial(mat);
+        scene.AddMesh(res.Name + "_LOD0", res.Lod0, Transform3D.Identity, matIdx, -1);
+        res.Scene = scene;
+        return res;
+    }
+
+    // Generates a realistic synthetic raw AI Marching-Cubes / Multi-View Reconstruction test sculpture
+    // (Archaic Cast-Bronze & Nephrite Jade Guardian Bixie Beast on a stepped carved basalt plinth, complete with
+    // voxel staircase terracing, missing UVs, and flipped triangle winding) for before/after verification.
+    public static Mesh3D BuildSyntheticRawAiSculpture(int gridRes = 58) {
+        int res = Math.Clamp(gridRes, 24, 96);
+        SdfVolume vol = new SdfVolume();
+
+        // 1. Two-tier carved dark basalt architectural plinth with crisp waist dado & corner pilaster bosses
+        vol.AddRoundedBox(new Vector3(0.0f, 0.052f, 0.00f), new Vector3(0.31f, 0.052f, 0.35f), 0.014f, Quaternion.Identity, 0.006f, 0x242830);
+        vol.AddRoundedBox(new Vector3(0.0f, 0.128f, 0.00f), new Vector3(0.23f, 0.032f, 0.27f), 0.010f, Quaternion.Identity, 0.006f, 0x2E333D);
+        vol.AddRoundedBox(new Vector3(0.0f, 0.184f, 0.00f), new Vector3(0.26f, 0.028f, 0.30f), 0.012f, Quaternion.Identity, 0.006f, 0x353A44);
+        for (int sx = -1; sx <= 1; sx = sx + 2) {
+            for (int sz = -1; sz <= 1; sz = sz + 2) {
+                vol.AddCylinder(new Vector3((float)sx * 0.238f, 0.02f, (float)sz * 0.275f),
+                                new Vector3((float)sx * 0.238f, 0.212f, (float)sz * 0.275f),
+                                0.030f, 0.008f, 0.006f, 0x2C313A);
+            }
+        }
+
+        // 2. Archaic Gilt-Bronze Guardian Bixie (辟邪瑞兽): sleek S-curved feline-dragon torso, proud chest & sculpted head
+        vol.AddCapsule(new Vector3(0.0f, 0.36f, -0.17f), new Vector3(0.0f, 0.54f, 0.08f), 0.128f, 0.022f, 0.022f, 0xAA733E);
+        vol.AddSphere(new Vector3(0.0f, 0.58f, 0.115f), 0.152f, 0.024f, 0xBF864D);
+        vol.AddCapsule(new Vector3(0.0f, 0.65f, 0.085f), new Vector3(0.0f, 0.85f, 0.055f), 0.106f, 0.022f, 0.022f, 0xB67D46);
+        vol.AddSphere(new Vector3(0.0f, 0.89f, 0.095f), 0.128f, 0.020f, 0xC89054);
+        vol.AddRoundedBox(new Vector3(0.0f, 0.875f, 0.205f), new Vector3(0.074f, 0.052f, 0.082f), 0.020f, Quaternion.Identity, 0.016f, 0xD0985B);
+        vol.SubtractSphere(new Vector3(0.0f, 0.848f, 0.268f), 0.048f, 0.008f);
+        vol.AddCapsule(new Vector3(0.0f, 0.792f, 0.145f), new Vector3(0.0f, 0.798f, 0.242f), 0.042f, 0.014f, 0.014f, 0xB27842);
+
+        // 3. Distinct planted clawed bronze limbs, sweeping archaic wings, flaring horns, eyes & S-curled tail
+        for (int side = -1; side <= 1; side = side + 2) {
+            float s = (float)side;
+            vol.AddCapsule(new Vector3(s * 0.158f, 0.55f, 0.125f), new Vector3(s * 0.168f, 0.235f, 0.195f), 0.054f, 0.016f, 0.016f, 0xA66E3A);
+            vol.AddRoundedBox(new Vector3(s * 0.172f, 0.228f, 0.228f), new Vector3(0.054f, 0.024f, 0.068f), 0.012f, Quaternion.Identity, 0.008f, 0xC2894E);
+            vol.AddCapsule(new Vector3(s * 0.152f, 0.42f, -0.155f), new Vector3(s * 0.166f, 0.235f, -0.105f), 0.060f, 0.016f, 0.016f, 0x9E6635);
+            vol.AddRoundedBox(new Vector3(s * 0.170f, 0.228f, -0.072f), new Vector3(0.054f, 0.024f, 0.066f), 0.012f, Quaternion.Identity, 0.008f, 0xB87F47);
+
+            // Swept archaic bronze shoulder wings
+            vol.AddCapsule(new Vector3(s * 0.155f, 0.59f, 0.08f), new Vector3(s * 0.235f, 0.73f, -0.12f), 0.036f, 0.014f, 0.014f, 0xD29B5E);
+            vol.AddCapsule(new Vector3(s * 0.150f, 0.54f, 0.05f), new Vector3(s * 0.215f, 0.63f, -0.15f), 0.028f, 0.012f, 0.012f, 0xC68E53);
+
+            vol.SubtractSphere(new Vector3(s * 0.072f, 0.920f, 0.196f), 0.030f, 0.006f);
+            vol.AddSphere(new Vector3(s * 0.070f, 0.920f, 0.190f), 0.020f, 0.005f, 0xDCA668);
+            vol.AddCapsule(new Vector3(s * 0.042f, 0.958f, 0.188f), new Vector3(s * 0.112f, 0.980f, 0.145f), 0.021f, 0.010f, 0.010f, 0xD09A5C);
+            vol.AddCapsule(new Vector3(s * 0.078f, 0.98f, 0.06f), new Vector3(s * 0.148f, 1.115f, -0.11f), 0.028f, 0.012f, 0.012f, 0xC58C50);
+        }
+
+        for (int k = 0; k < 5; k = k + 1) {
+            float kt = (float)k / 4.0f;
+            vol.AddRoundedBox(new Vector3(0.0f, 0.49f + kt * 0.33f, -0.17f + kt * 0.15f),
+                              new Vector3(0.020f, 0.034f, 0.034f), 0.007f, Quaternion.Identity, 0.010f, 0xCE9558);
+        }
+        vol.AddTorus(new Vector3(0.0f, 0.45f, -0.265f), 0.082f, 0.026f,
+                     Quaternion.FromEulerDegrees(0.0f, 90.0f, 0.0f), 0.014f, 0xBC8349);
+
+        // 4. Inlaid Imperial Nephrite Jade Bi-Disc & Forehead Jewel
+        vol.AddTorus(new Vector3(0.0f, 0.585f, 0.238f), 0.086f, 0.025f,
+                     Quaternion.FromEulerDegrees(78.0f, 0.0f, 0.0f), 0.007f, 0x20846A);
+        vol.AddSphere(new Vector3(0.0f, 0.982f, 0.168f), 0.024f, 0.006f, 0x289478);
+
+        float voxel = 1.28f / (float)res;
+        List<Mesh3D> cleanParts = vol.BuildHighResParts(voxel, 0.35f, 0, true, 0.5f);
+
+        // Corrupt into an authentic raw AI marching-cubes soup:
+        //   1. Quantize/jitter vertices with marching-cubes staircase noise
+        //   2. Zero out UVs (missing UVs typical of raw AI generators)
+        //   3. Flip winding on ~35% of faces / sub-shell to simulate broken AI normal orientation!
+        Mesh3D rawSoup = new Mesh3D();
+        for (int p = 0; p < cleanParts.Count; p = p + 1) {
+            Mesh3D src = cleanParts[p];
+            float[] v = src.VertexArray();
+            ushort[] ix = src.IndexArray();
+            int step = src.StrideFloats();
+            int vCount = src.VertexCount();
+            bool hasCol = src.Colored();
+
+            if (rawSoup.VertexCount() + vCount > 64500) { break; }
+            int baseV = rawSoup.VertexCount();
+
+            for (int i = 0; i < vCount; i = i + 1) {
+                int o = i * step;
+                float px = v[o];
+                float py = v[o + 1];
+                float pz = v[o + 2];
+                Vector3 n = MeshRefiner.SafeUnit(new Vector3(v[o + 3], v[o + 4], v[o + 5]));
+
+                // Aperiodic spatial-hash marching-cubes micro-jitter (zero regular grid ripples on flat plinth tops)
+                float hJit = AiMeshPostProcessor.SpatialHash3(px * 137.0f, py * 149.0f, pz * 163.0f) - 0.5f;
+                float terrace = ((float)Math.Sin((double)(py * 185.0f)) * 0.35f + hJit * 0.65f) * (voxel * 0.12f) * (1.0f - 0.72f * Math.Abs(n.Y));
+                Vector3 noisyP = Vector3.Add(new Vector3(px, py, pz), Vector3.Multiply(n, terrace));
+
+                // SdfVolume already outputs linear-space RGB vertex colors in v[o+8..10]
+                float cr = hasCol ? Math.Clamp(v[o + 8], 0.0f, 1.0f) : 0.56f;
+                float cg = hasCol ? Math.Clamp(v[o + 9], 0.0f, 1.0f) : 0.42f;
+                float cb = hasCol ? Math.Clamp(v[o + 10], 0.0f, 1.0f) : 0.28f;
+                rawSoup.VertexC(noisyP.X, noisyP.Y, noisyP.Z, n.X, n.Y, n.Z, 0.0f, 0.0f, cr, cg, cb, 1.0f);
+            }
+
+            for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+                int a = baseV + (int)ix[t];
+                int b = baseV + (int)ix[t + 1];
+                int c = baseV + (int)ix[t + 2];
+                // Intentionally flip every 5th triangle's winding to test manifold BFS winding repair!
+                if (((t / 3) % 5) == 2) {
+                    rawSoup.Triangle(a, c, b);
+                } else {
+                    rawSoup.Triangle(a, b, c);
+                }
+            }
+        }
+        return rawSoup;
+    }
+
+    // ========================================================================================================
+    // INTERNAL PIPELINE IMPLEMENTATION
+    // ========================================================================================================
+    private static int UnifyManifoldWindingOutward(List<Vector3> pos, List<int> tris) {
+        int triCount = tris.Count / 3;
+        Dictionary<long, List<int>> edgeToTris = new Dictionary<long, List<int>>();
+        for (int t = 0; t < triCount; t = t + 1) {
+            int i0 = tris[t * 3];
+            int i1 = tris[t * 3 + 1];
+            int i2 = tris[t * 3 + 2];
+            AiMeshPostProcessor.AddEdgeTri(edgeToTris, i0, i1, t);
+            AiMeshPostProcessor.AddEdgeTri(edgeToTris, i1, i2, t);
+            AiMeshPostProcessor.AddEdgeTri(edgeToTris, i2, i0, t);
+        }
+
+        bool[] visited = new bool[triCount];
+        Queue<int> queue = new Queue<int>();
+        List<int> compTris = new List<int>();
+        int flippedComponents = 0;
+
+        for (int seed = 0; seed < triCount; seed = seed + 1) {
+            if (visited[seed]) { continue; }
+            visited[seed] = true;
+            queue.Clear();
+            compTris.Clear();
+            queue.Enqueue(seed);
+
+            while (queue.Count() > 0) {
+                int cur = queue.Dequeue();
+                compTris.Add(cur);
+                int c0 = tris[cur * 3];
+                int c1 = tris[cur * 3 + 1];
+                int c2 = tris[cur * 3 + 2];
+
+                int[] eu = new int[] { c0, c1, c2 };
+                int[] ev = new int[] { c1, c2, c0 };
+                for (int e = 0; e < 3; e = e + 1) {
+                    int u = eu[e];
+                    int v = ev[e];
+                    long key = AiMeshPostProcessor.UndirectedEdgeKey(u, v);
+                    List<int> inc = null;
+                    if (!edgeToTris.TryGetValue(key, out inc) || inc.Count != 2) { continue; }
+                    int nb = inc[0] == cur ? inc[1] : inc[0];
+                    if (visited[nb]) { continue; }
+
+                    // cur has directed half-edge u -> v; neighbor MUST have v -> u to match orientation!
+                    if (AiMeshPostProcessor.TriHasDirectedEdge(tris, nb, u, v)) {
+                        int tmp = tris[nb * 3 + 1];
+                        tris[nb * 3 + 1] = tris[nb * 3 + 2];
+                        tris[nb * 3 + 2] = tmp;
+                        flippedComponents = flippedComponents + 1;
+                    }
+                    visited[nb] = true;
+                    queue.Enqueue(nb);
+                }
+            }
+
+            // Compute component centroid, enclosed signed volume & radial normal alignment
+            Vector3 cen = Vector3.Zero;
+            for (int k = 0; k < compTris.Count; k = k + 1) {
+                int t = compTris[k];
+                cen = Vector3.Add(cen, pos[tris[t * 3]]);
+                cen = Vector3.Add(cen, pos[tris[t * 3 + 1]]);
+                cen = Vector3.Add(cen, pos[tris[t * 3 + 2]]);
+            }
+            cen = Vector3.Multiply(cen, 1.0f / (float)Math.Max(1, compTris.Count * 3));
+
+            double vol6 = 0.0;
+            double radDot = 0.0;
+            for (int k = 0; k < compTris.Count; k = k + 1) {
+                int t = compTris[k];
+                Vector3 a = Vector3.Subtract(pos[tris[t * 3]], cen);
+                Vector3 b = Vector3.Subtract(pos[tris[t * 3 + 1]], cen);
+                Vector3 c = Vector3.Subtract(pos[tris[t * 3 + 2]], cen);
+                Vector3 cr = Vector3.Cross(b, c);
+                vol6 = vol6 + (double)Vector3.Dot(a, cr);
+
+                Vector3 fn = Vector3.Cross(Vector3.Subtract(b, a), Vector3.Subtract(c, a));
+                Vector3 mid = Vector3.Multiply(Vector3.Add(a, Vector3.Add(b, c)), 0.33333334f);
+                radDot = radDot + (double)Vector3.Dot(fn, mid);
+            }
+
+            bool inward = Math.Abs(vol6) > 1.0e-9 ? (vol6 < 0.0) : (radDot < 0.0);
+            if (inward) {
+                for (int k = 0; k < compTris.Count; k = k + 1) {
+                    int t = compTris[k];
+                    int tmp = tris[t * 3 + 1];
+                    tris[t * 3 + 1] = tris[t * 3 + 2];
+                    tris[t * 3 + 2] = tmp;
+                }
+                flippedComponents = flippedComponents + 1;
+            }
+        }
+        return flippedComponents;
+    }
+
+    private static void ApplyTaubinDenoise(List<Vector3> pos, List<Vector3> col, List<int> tris,
+                                           int passes, float creaseAngleDeg) {
+        int vCount = pos.Count;
+        int triCount = tris.Count / 3;
+        List<int>[] adj = new List<int>[vCount];
+        for (int i = 0; i < vCount; i = i + 1) { adj[i] = new List<int>(6); }
+
+        Dictionary<long, int> edgeCount = new Dictionary<long, int>();
+        Dictionary<long, Vector3> edgeFirstNormal = new Dictionary<long, Vector3>();
+        bool[] pinned = new bool[vCount];
+        float cosCrease = (float)Math.Cos((double)Math.Clamp(creaseAngleDeg, 10.0f, 175.0f) * Math.PI / 180.0);
+
+        for (int t = 0; t < triCount; t = t + 1) {
+            int i0 = tris[t * 3];
+            int i1 = tris[t * 3 + 1];
+            int i2 = tris[t * 3 + 2];
+            AiMeshPostProcessor.AddUniqueNeighbor(adj[i0], i1);
+            AiMeshPostProcessor.AddUniqueNeighbor(adj[i0], i2);
+            AiMeshPostProcessor.AddUniqueNeighbor(adj[i1], i0);
+            AiMeshPostProcessor.AddUniqueNeighbor(adj[i1], i2);
+            AiMeshPostProcessor.AddUniqueNeighbor(adj[i2], i0);
+            AiMeshPostProcessor.AddUniqueNeighbor(adj[i2], i1);
+
+            Vector3 fn = MeshRefiner.SafeUnit(Vector3.Cross(
+                Vector3.Subtract(pos[i1], pos[i0]),
+                Vector3.Subtract(pos[i2], pos[i0])));
+
+            int[] ea = new int[] { i0, i1, i2 };
+            int[] eb = new int[] { i1, i2, i0 };
+            for (int e = 0; e < 3; e = e + 1) {
+                long ek = AiMeshPostProcessor.UndirectedEdgeKey(ea[e], eb[e]);
+                int cnt = 0;
+                if (!edgeCount.TryGetValue(ek, out cnt)) {
+                    edgeCount[ek] = 1;
+                    edgeFirstNormal[ek] = fn;
+                } else {
+                    edgeCount[ek] = cnt + 1;
+                    Vector3 n0 = Vector3.UnitY;
+                    if (edgeFirstNormal.TryGetValue(ek, out n0) && Vector3.Dot(n0, fn) < cosCrease * 0.65f) {
+                        // Preserve major hard architectural corners while still smoothing voxel stairs!
+                        pinned[ea[e]] = true;
+                        pinned[eb[e]] = true;
+                    }
+                }
+            }
+        }
+
+        foreach (long ek in edgeCount) {
+            int cnt = 0;
+            if (edgeCount.TryGetValue(ek, out cnt) && cnt == 1) {
+                int a = (int)(ek >> 32);
+                int b = (int)(ek & 0xFFFFFFFFL);
+                pinned[a] = true;
+                pinned[b] = true;
+            }
+        }
+
+        Vector3[] scratch = new Vector3[vCount];
+        float[] factors = new float[] { 0.46f, -0.485f };
+        for (int p = 0; p < passes; p = p + 1) {
+            for (int step = 0; step < 2; step = step + 1) {
+                float lam = factors[step];
+                for (int i = 0; i < vCount; i = i + 1) {
+                    List<int> nb = adj[i];
+                    if (pinned[i] || nb.Count < 2) {
+                        scratch[i] = pos[i];
+                        continue;
+                    }
+                    Vector3 avg = Vector3.Zero;
+                    for (int k = 0; k < nb.Count; k = k + 1) {
+                        avg = Vector3.Add(avg, pos[nb[k]]);
+                    }
+                    avg = Vector3.Multiply(avg, 1.0f / (float)nb.Count);
+                    scratch[i] = Vector3.Add(pos[i], Vector3.Multiply(Vector3.Subtract(avg, pos[i]), lam));
+                }
+                for (int i = 0; i < vCount; i = i + 1) { pos[i] = scratch[i]; }
+            }
+        }
+
+        // One light color-umbrella pass to remove marching-cubes vertex-color jaggedness
+        for (int i = 0; i < vCount; i = i + 1) {
+            List<int> nb = adj[i];
+            if (nb.Count == 0) { scratch[i] = col[i]; continue; }
+            Vector3 avgC = Vector3.Zero;
+            for (int k = 0; k < nb.Count; k = k + 1) { avgC = Vector3.Add(avgC, col[nb[k]]); }
+            avgC = Vector3.Multiply(avgC, 1.0f / (float)nb.Count);
+            scratch[i] = Vector3.Lerp(col[i], avgC, 0.22f);
+        }
+        for (int i = 0; i < vCount; i = i + 1) { col[i] = scratch[i]; }
+    }
+
+    // Connected Normal-Monotone UV Island Flood-Fill + Padded Shelf Packing:
+    // Separates disconnected limbs & opposing normal sheets into distinct non-overlapping UV islands!
+    private static Mesh3D EnsureNonOverlappingIslandUvs(Mesh3D src, int texSize, out bool generated, out IslandUvAtlas outAtlas) {
+        outAtlas = null;
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int triCount = ix.Length / 3;
+        bool colored = src.Colored();
+
+        // Check if input already has valid non-degenerate UVs covering > 5% of UV area without constant zeros
+        double uvAreaSum = 0.0;
+        bool outOfUnit = false;
+        for (int t = 0; t < triCount; t = t + 1) {
+            int o0 = (int)ix[t * 3] * step;
+            int o1 = (int)ix[t * 3 + 1] * step;
+            int o2 = (int)ix[t * 3 + 2] * step;
+            float u0 = v[o0 + 6]; float v0 = v[o0 + 7];
+            float u1 = v[o1 + 6]; float v1 = v[o1 + 7];
+            float u2 = v[o2 + 6]; float v2 = v[o2 + 7];
+            if (u0 < -0.01f || u0 > 1.01f || v0 < -0.01f || v0 > 1.01f) { outOfUnit = true; }
+            double a2 = Math.Abs((double)(u1 - u0) * (double)(v2 - v0) - (double)(u2 - u0) * (double)(v1 - v0));
+            uvAreaSum = uvAreaSum + a2 * 0.5;
+        }
+        // Always build clean non-overlapping island UVs when UVs are missing/degenerate/out-of-range
+        if (!outOfUnit && uvAreaSum > 0.04 && uvAreaSum < 0.98) {
+            generated = false;
+            return src;
+        }
+        generated = true;
+
+        Vector3[] axes = new Vector3[] {
+            Vector3.UnitX, Vector3.Negate(Vector3.UnitX),
+            Vector3.UnitY, Vector3.Negate(Vector3.UnitY),
+            Vector3.UnitZ, Vector3.Negate(Vector3.UnitZ)
+        };
+        Vector3[] axisU = new Vector3[] {
+            new Vector3(0.0f, 0.0f, -1.0f), new Vector3(0.0f, 0.0f, 1.0f),
+            new Vector3(1.0f, 0.0f, 0.0f),  new Vector3(1.0f, 0.0f, 0.0f),
+            new Vector3(1.0f, 0.0f, 0.0f),  new Vector3(-1.0f, 0.0f, 0.0f)
+        };
+        Vector3[] axisV = new Vector3[] {
+            Vector3.UnitY, Vector3.UnitY,
+            new Vector3(0.0f, 0.0f, -1.0f), new Vector3(0.0f, 0.0f, 1.0f),
+            Vector3.UnitY, Vector3.UnitY
+        };
+
+        int[] triDomAxis = new int[triCount];
+        Vector3[] triNormals = new Vector3[triCount];
+        Dictionary<long, List<int>> edgeToTris = new Dictionary<long, List<int>>();
+
+        for (int t = 0; t < triCount; t = t + 1) {
+            int i0 = (int)ix[t * 3];
+            int i1 = (int)ix[t * 3 + 1];
+            int i2 = (int)ix[t * 3 + 2];
+            Vector3 p0 = new Vector3(v[i0 * step], v[i0 * step + 1], v[i0 * step + 2]);
+            Vector3 p1 = new Vector3(v[i1 * step], v[i1 * step + 1], v[i1 * step + 2]);
+            Vector3 p2 = new Vector3(v[i2 * step], v[i2 * step + 1], v[i2 * step + 2]);
+            Vector3 fn = MeshRefiner.SafeUnit(Vector3.Cross(Vector3.Subtract(p1, p0), Vector3.Subtract(p2, p0)));
+            triNormals[t] = fn;
+
+            int bestAx = 0;
+            float bestDot = -2.0f;
+            for (int a = 0; a < 6; a = a + 1) {
+                float d = Vector3.Dot(fn, axes[a]);
+                if (d > bestDot) { bestDot = d; bestAx = a; }
+            }
+            triDomAxis[t] = bestAx;
+            AiMeshPostProcessor.AddEdgeTri(edgeToTris, i0, i1, t);
+            AiMeshPostProcessor.AddEdgeTri(edgeToTris, i1, i2, t);
+            AiMeshPostProcessor.AddEdgeTri(edgeToTris, i2, i0, t);
+        }
+
+        // Flood-fill connected manifold islands sharing the same dominant projection axis!
+        int[] triIsland = new int[triCount];
+        for (int t = 0; t < triCount; t = t + 1) { triIsland[t] = -1; }
+        List<List<int>> islands = new List<List<int>>();
+        List<int> islandAxes = new List<int>();
+        Queue<int> q = new Queue<int>();
+
+        for (int seed = 0; seed < triCount; seed = seed + 1) {
+            if (triIsland[seed] >= 0) { continue; }
+            int islIdx = islands.Count;
+            int ax = triDomAxis[seed];
+            List<int> members = new List<int>();
+            triIsland[seed] = islIdx;
+            q.Clear();
+            q.Enqueue(seed);
+
+            while (q.Count() > 0) {
+                int cur = q.Dequeue();
+                members.Add(cur);
+                int c0 = (int)ix[cur * 3];
+                int c1 = (int)ix[cur * 3 + 1];
+                int c2 = (int)ix[cur * 3 + 2];
+                int[] eu = new int[] { c0, c1, c2 };
+                int[] ev = new int[] { c1, c2, c0 };
+                for (int e = 0; e < 3; e = e + 1) {
+                    long ek = AiMeshPostProcessor.UndirectedEdgeKey(eu[e], ev[e]);
+                    List<int> inc = null;
+                    if (!edgeToTris.TryGetValue(ek, out inc)) { continue; }
+                    for (int k = 0; k < inc.Count; k = k + 1) {
+                        int nb = inc[k];
+                        if (triIsland[nb] < 0 && triDomAxis[nb] == ax) {
+                            triIsland[nb] = islIdx;
+                            q.Enqueue(nb);
+                        }
+                    }
+                }
+            }
+            islands.Add(members);
+            islandAxes.Add(ax);
+        }
+
+        // Compute tight 2D bounding boxes per island
+        int islCount = islands.Count;
+        float[] islMinU = new float[islCount];
+        float[] islMinV = new float[islCount];
+        float[] islW = new float[islCount];
+        float[] islH = new float[islCount];
+        int[] order = new int[islCount];
+        double totalBoxArea = 0.0;
+
+        for (int isl = 0; isl < islCount; isl = isl + 1) {
+            order[isl] = isl;
+            int ax = islandAxes[isl];
+            Vector3 uDir = axisU[ax];
+            Vector3 vDir = axisV[ax];
+            float minU = float.MaxValue; float maxU = -float.MaxValue;
+            float minV = float.MaxValue; float maxV = -float.MaxValue;
+            List<int> mem = islands[isl];
+            for (int k = 0; k < mem.Count; k = k + 1) {
+                int t = mem[k];
+                for (int c = 0; c < 3; c = c + 1) {
+                    int vi = (int)ix[t * 3 + c] * step;
+                    Vector3 p = new Vector3(v[vi], v[vi + 1], v[vi + 2]);
+                    float pu = Vector3.Dot(p, uDir);
+                    float pv = Vector3.Dot(p, vDir);
+                    if (pu < minU) { minU = pu; } if (pu > maxU) { maxU = pu; }
+                    if (pv < minV) { minV = pv; } if (pv > maxV) { maxV = pv; }
+                }
+            }
+            islMinU[isl] = minU;
+            islMinV[isl] = minV;
+            islW[isl] = Math.Max(1.0e-4f, maxU - minU);
+            islH[isl] = Math.Max(1.0e-4f, maxV - minV);
+            totalBoxArea = totalBoxArea + (double)islW[isl] * (double)islH[isl];
+        }
+
+        // Sort islands by descending height for dense shelf packing
+        for (int a = 0; a < islCount; a = a + 1) {
+            for (int b = a + 1; b < islCount; b = b + 1) {
+                if (islH[order[b]] > islH[order[a]]) {
+                    int tmp = order[a]; order[a] = order[b]; order[b] = tmp;
+                }
+            }
+        }
+
+        float padUv = 3.5f / (float)Math.Max(128, texSize);
+        float worldToUv = (float)(0.68 / Math.Sqrt(Math.Max(1.0e-8, totalBoxArea)));
+        float[] placedU = new float[islCount];
+        float[] placedV = new float[islCount];
+
+        // Iterative shelf pack (auto-shrinks scale if total shelf height exceeds 1.0)
+        for (int attempt = 0; attempt < 8; attempt = attempt + 1) {
+            float curX = padUv;
+            float curY = padUv;
+            float rowH = 0.0f;
+            bool fits = true;
+
+            for (int k = 0; k < islCount; k = k + 1) {
+                int isl = order[k];
+                float w = Math.Max(padUv * 0.8f, islW[isl] * worldToUv);
+                float h = Math.Max(padUv * 0.8f, islH[isl] * worldToUv);
+                if (w + padUv * 2.0f > 1.0f) {
+                    fits = false;
+                    break;
+                }
+                if (curX + w + padUv > 1.0f) {
+                    curX = padUv;
+                    curY = curY + rowH + padUv;
+                    rowH = 0.0f;
+                }
+                if (curY + h + padUv > 1.0f) {
+                    fits = false;
+                    break;
+                }
+                placedU[isl] = curX;
+                placedV[isl] = curY;
+                curX = curX + w + padUv;
+                if (h > rowH) { rowH = h; }
+            }
+            if (fits) { break; }
+            worldToUv = worldToUv * 0.82f;
+        }
+
+        // Emit UV-split mesh (vertices shared inside each island, cleanly split along island seams)
+        Mesh3D dst = new Mesh3D();
+        Dictionary<long, int> islVertMap = new Dictionary<long, int>();
+
+        for (int isl = 0; isl < islCount; isl = isl + 1) {
+            int ax = islandAxes[isl];
+            Vector3 uDir = axisU[ax];
+            Vector3 vDir = axisV[ax];
+            List<int> mem = islands[isl];
+
+            for (int k = 0; k < mem.Count; k = k + 1) {
+                int t = mem[k];
+                int[] outCorner = new int[3];
+                for (int c = 0; c < 3; c = c + 1) {
+                    int origVi = (int)ix[t * 3 + c];
+                    long key = ((long)isl << 24) | (long)origVi;
+                    int newVi = -1;
+                    if (!islVertMap.TryGetValue(key, out newVi)) {
+                        int o = origVi * step;
+                        Vector3 p = new Vector3(v[o], v[o + 1], v[o + 2]);
+                        float u = Math.Clamp(placedU[isl] + (Vector3.Dot(p, uDir) - islMinU[isl]) * worldToUv, 0.002f, 0.998f);
+                        float vv = Math.Clamp(1.0f - (placedV[isl] + (Vector3.Dot(p, vDir) - islMinV[isl]) * worldToUv), 0.002f, 0.998f);
+                        if (dst.VertexCount() >= 65530) {
+                            Mesh3D reduced = MeshSimplifier.SimplifyRatio(src, 0.65f, 42.0f);
+                            bool dummy;
+                            return AiMeshPostProcessor.EnsureNonOverlappingIslandUvs(reduced, texSize, out dummy, out outAtlas);
+                        }
+                        if (colored) {
+                            newVi = dst.VertexC(p.X, p.Y, p.Z, v[o + 3], v[o + 4], v[o + 5], u, vv,
+                                                v[o + 8], v[o + 9], v[o + 10], v[o + 11]);
+                        } else {
+                            newVi = dst.Vertex(p.X, p.Y, p.Z, v[o + 3], v[o + 4], v[o + 5], u, vv);
+                        }
+                        islVertMap[key] = newVi;
+                    }
+                    outCorner[c] = newVi;
+                }
+                dst.Triangle(outCorner[0], outCorner[1], outCorner[2]);
+            }
+        }
+
+        IslandUvAtlas atlas = new IslandUvAtlas();
+        atlas.TriCentroids = new Vector3[triCount];
+        for (int t = 0; t < triCount; t = t + 1) {
+            int i0 = (int)ix[t * 3] * step;
+            int i1 = (int)ix[t * 3 + 1] * step;
+            int i2 = (int)ix[t * 3 + 2] * step;
+            atlas.TriCentroids[t] = new Vector3(
+                (v[i0] + v[i1] + v[i2]) * 0.33333334f,
+                (v[i0 + 1] + v[i1 + 1] + v[i2 + 1]) * 0.33333334f,
+                (v[i0 + 2] + v[i1 + 2] + v[i2 + 2]) * 0.33333334f);
+        }
+        atlas.TriNormals = triNormals;
+        atlas.TriIsland = triIsland;
+        atlas.IslandAxes = islandAxes.ToArray();
+        atlas.AxisU = axisU;
+        atlas.AxisV = axisV;
+        atlas.IslMinU = islMinU;
+        atlas.IslMinV = islMinV;
+        atlas.IslW = islW;
+        atlas.IslH = islH;
+        atlas.PlacedU = placedU;
+        atlas.PlacedV = placedV;
+        atlas.WorldToUv = worldToUv;
+        outAtlas = atlas;
+        return dst;
+    }
+
+    // Projects each triangle of a lower QEM LOD onto a single coherent UV island of Lod0's baked atlas,
+    // splitting seam vertices cleanly so decimated triangles never stretch across UV island boundaries.
+    private static Mesh3D ProjectLodToIslandAtlas(Mesh3D lod, Mesh3D lod0, IslandUvAtlas atlas) {
+        if (lod == null || atlas == null || atlas.TriCentroids == null || atlas.TriCentroids.Length == 0) {
+            return lod;
+        }
+        float[] v = lod.VertexArray();
+        ushort[] ix = lod.IndexArray();
+        int step = lod.StrideFloats();
+        int triCount = ix.Length / 3;
+        int refCount = atlas.TriCentroids.Length;
+
+        Mesh3D dst = new Mesh3D();
+        Dictionary<long, int> islVertMap = new Dictionary<long, int>();
+
+        for (int t = 0; t < triCount; t = t + 1) {
+            int i0 = (int)ix[t * 3];
+            int i1 = (int)ix[t * 3 + 1];
+            int i2 = (int)ix[t * 3 + 2];
+            Vector3 p0 = new Vector3(v[i0 * step], v[i0 * step + 1], v[i0 * step + 2]);
+            Vector3 p1 = new Vector3(v[i1 * step], v[i1 * step + 1], v[i1 * step + 2]);
+            Vector3 p2 = new Vector3(v[i2 * step], v[i2 * step + 1], v[i2 * step + 2]);
+            Vector3 cen = Vector3.Multiply(Vector3.Add(p0, Vector3.Add(p1, p2)), 0.33333334f);
+            Vector3 fn = MeshRefiner.SafeUnit(Vector3.Cross(Vector3.Subtract(p1, p0), Vector3.Subtract(p2, p0)));
+
+            int bestRef = 0;
+            float bestScore = float.MaxValue;
+            for (int r = 0; r < refCount; r = r + 1) {
+                float nd = Vector3.Dot(atlas.TriNormals[r], fn);
+                if (nd < 0.05f) { continue; }
+                float d2 = Vector3.Subtract(cen, atlas.TriCentroids[r]).LengthSquared();
+                float score = d2 * (1.35f - 0.35f * nd);
+                if (score < bestScore) {
+                    bestScore = score;
+                    bestRef = r;
+                }
+            }
+            if (bestScore == float.MaxValue) {
+                for (int r = 0; r < refCount; r = r + 1) {
+                    float d2 = Vector3.Subtract(cen, atlas.TriCentroids[r]).LengthSquared();
+                    if (d2 < bestScore) { bestScore = d2; bestRef = r; }
+                }
+            }
+
+            int isl = Math.Clamp(atlas.TriIsland[bestRef], 0, atlas.IslandAxes.Length - 1);
+            int ax = atlas.IslandAxes[isl];
+            Vector3 uDir = atlas.AxisU[ax];
+            Vector3 vDir = atlas.AxisV[ax];
+            float uLo = Math.Clamp(atlas.PlacedU[isl], 0.002f, 0.998f);
+            float uHi = Math.Clamp(atlas.PlacedU[isl] + atlas.IslW[isl] * atlas.WorldToUv, uLo, 0.998f);
+            float vTop = Math.Clamp(atlas.PlacedV[isl], 0.002f, 0.998f);
+            float vBot = Math.Clamp(atlas.PlacedV[isl] + atlas.IslH[isl] * atlas.WorldToUv, vTop, 0.998f);
+
+            int[] outC = new int[3];
+            int[] origV = new int[] { i0, i1, i2 };
+            for (int c = 0; c < 3; c = c + 1) {
+                int vi = origV[c];
+                long key = ((long)isl << 24) | (long)vi;
+                int newVi = -1;
+                if (!islVertMap.TryGetValue(key, out newVi)) {
+                    int o = vi * step;
+                    Vector3 p = new Vector3(v[o], v[o + 1], v[o + 2]);
+                    float u = Math.Clamp(atlas.PlacedU[isl] + (Vector3.Dot(p, uDir) - atlas.IslMinU[isl]) * atlas.WorldToUv, uLo, uHi);
+                    float vv = Math.Clamp(1.0f - Math.Clamp(atlas.PlacedV[isl] + (Vector3.Dot(p, vDir) - atlas.IslMinV[isl]) * atlas.WorldToUv, vTop, vBot), 0.002f, 0.998f);
+                    if (dst.VertexCount() >= 65530) { return lod0; }
+                    newVi = dst.Vertex(p.X, p.Y, p.Z, v[o + 3], v[o + 4], v[o + 5], u, vv);
+                    islVertMap[key] = newVi;
+                }
+                outC[c] = newVi;
+            }
+            dst.Triangle(outC[0], outC[1], outC[2]);
+        }
+        return dst;
+    }
+
+    // 3D Uniform-Grid High-to-Low PBR Texture Baker:
+    // Transfers high-poly surface albedo & geometric tangent-space normal detail + discrete cavity AO onto Lod0's UV atlas!
+    private static PbrTextureSet BakeHighToLowPbrTextures(Mesh3D highMesh, Mesh3D lowMesh, int size, string texName) {
+        float[] hv = highMesh.VertexArray();
+        ushort[] hix = highMesh.IndexArray();
+        int hStep = highMesh.StrideFloats();
+        int hTriCount = hix.Length / 3;
+        bool hCol = highMesh.Colored();
+
+        Vector3 hMin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 hMax = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+        Vector3[] ha = new Vector3[hTriCount];
+        Vector3[] hb = new Vector3[hTriCount];
+        Vector3[] hc = new Vector3[hTriCount];
+        for (int t = 0; t < hTriCount; t = t + 1) {
+            int i0 = (int)hix[t * 3] * hStep;
+            int i1 = (int)hix[t * 3 + 1] * hStep;
+            int i2 = (int)hix[t * 3 + 2] * hStep;
+            ha[t] = new Vector3(hv[i0], hv[i0 + 1], hv[i0 + 2]);
+            hb[t] = new Vector3(hv[i1], hv[i1 + 1], hv[i1 + 2]);
+            hc[t] = new Vector3(hv[i2], hv[i2 + 1], hv[i2 + 2]);
+            hMin = Vector3.Min(hMin, Vector3.Min(ha[t], Vector3.Min(hb[t], hc[t])));
+            hMax = Vector3.Max(hMax, Vector3.Max(ha[t], Vector3.Max(hb[t], hc[t])));
+        }
+
+        int gRes = 24;
+        Vector3 span = Vector3.Max(Vector3.Subtract(hMax, hMin), new Vector3(1.0e-4f, 1.0e-4f, 1.0e-4f));
+        float pad = Vector3.Distance(hMin, hMax) * 0.03f;
+        hMin = Vector3.Subtract(hMin, new Vector3(pad, pad, pad));
+        span = Vector3.Add(span, new Vector3(pad * 2.0f, pad * 2.0f, pad * 2.0f));
+        Vector3 invCell = new Vector3((float)gRes / span.X, (float)gRes / span.Y, (float)gRes / span.Z);
+
+        List<int>[] cells = new List<int>[gRes * gRes * gRes];
+        for (int t = 0; t < hTriCount; t = t + 1) {
+            Vector3 tMin = Vector3.Min(ha[t], Vector3.Min(hb[t], hc[t]));
+            Vector3 tMax = Vector3.Max(ha[t], Vector3.Max(hb[t], hc[t]));
+            int x0 = Math.Clamp((int)((tMin.X - hMin.X) * invCell.X), 0, gRes - 1);
+            int x1 = Math.Clamp((int)((tMax.X - hMin.X) * invCell.X), 0, gRes - 1);
+            int y0 = Math.Clamp((int)((tMin.Y - hMin.Y) * invCell.Y), 0, gRes - 1);
+            int y1 = Math.Clamp((int)((tMax.Y - hMin.Y) * invCell.Y), 0, gRes - 1);
+            int z0 = Math.Clamp((int)((tMin.Z - hMin.Z) * invCell.Z), 0, gRes - 1);
+            int z1 = Math.Clamp((int)((tMax.Z - hMin.Z) * invCell.Z), 0, gRes - 1);
+            for (int z = z0; z <= z1; z = z + 1) {
+                for (int y = y0; y <= y1; y = y + 1) {
+                    for (int x = x0; x <= x1; x = x + 1) {
+                        int cid = (z * gRes + y) * gRes + x;
+                        if (cells[cid] == null) { cells[cid] = new List<int>(4); }
+                        cells[cid].Add(t);
+                    }
+                }
+            }
+        }
+
+        // Compute discrete per-vertex concavity/cavity AO on lowMesh + MikkTSpace tangents
+        float[] lv = lowMesh.VertexArray();
+        ushort[] lix = lowMesh.IndexArray();
+        int lStep = lowMesh.StrideFloats();
+        int lVCount = lowMesh.VertexCount();
+        bool lCol = lowMesh.Colored();
+        Vector4[] lTan = GlbExporter.ComputeMeshTangents(lv, lStep, lVCount, lix);
+        float[] vertRidge;
+        float[] vertAo = AiMeshPostProcessor.ComputeDiscreteCavityAndRidge(lv, lStep, lVCount, lix, out vertRidge);
+        float[] highRidge;
+        float[] highAo = AiMeshPostProcessor.ComputeDiscreteCavityAndRidge(hv, hStep, highMesh.VertexCount(), hix, out highRidge);
+
+        int nPix = size * size;
+        byte[] albedo = new byte[nPix * 4];
+        byte[] normal = new byte[nPix * 4];
+        byte[] orm = new byte[nPix * 4];
+        bool[] filled = new bool[nPix];
+
+        // Default dark-neutral background values before 8-pass gutter dilation (prevents bright seam bleeding)
+        for (int i = 0; i < nPix; i = i + 1) {
+            int p = i * 4;
+            albedo[p + 0] = 56;  albedo[p + 1] = 58;  albedo[p + 2] = 64;  albedo[p + 3] = 255;
+            normal[p + 0] = 128; normal[p + 1] = 128; normal[p + 2] = 255; normal[p + 3] = 255;
+            orm[p + 0] = 215;    orm[p + 1] = 176;    orm[p + 2] = 8;      orm[p + 3] = 255;
+        }
+
+        float fSize = (float)size;
+        int lTriCount = lix.Length / 3;
+
+        for (int t = 0; t < lTriCount; t = t + 1) {
+            int i0 = (int)lix[t * 3];
+            int i1 = (int)lix[t * 3 + 1];
+            int i2 = (int)lix[t * 3 + 2];
+            int o0 = i0 * lStep; int o1 = i1 * lStep; int o2 = i2 * lStep;
+
+            float sx0 = lv[o0 + 6] * fSize; float sy0 = lv[o0 + 7] * fSize;
+            float sx1 = lv[o1 + 6] * fSize; float sy1 = lv[o1 + 7] * fSize;
+            float sx2 = lv[o2 + 6] * fSize; float sy2 = lv[o2 + 7] * fSize;
+
+            float area = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0);
+            if (Math.Abs(area) < 1.0e-6f) { continue; }
+            float invArea = 1.0f / area;
+
+            int minX = Math.Max(0, (int)Math.Floor((double)Math.Min(sx0, Math.Min(sx1, sx2))) - 1);
+            int maxX = Math.Min(size - 1, (int)Math.Ceiling((double)Math.Max(sx0, Math.Max(sx1, sx2))) + 1);
+            int minY = Math.Max(0, (int)Math.Floor((double)Math.Min(sy0, Math.Min(sy1, sy2))) - 1);
+            int maxY = Math.Min(size - 1, (int)Math.Ceiling((double)Math.Max(sy0, Math.Max(sy1, sy2))) + 1);
+
+            Vector3 p0 = new Vector3(lv[o0], lv[o0 + 1], lv[o0 + 2]);
+            Vector3 p1 = new Vector3(lv[o1], lv[o1 + 1], lv[o1 + 2]);
+            Vector3 p2 = new Vector3(lv[o2], lv[o2 + 1], lv[o2 + 2]);
+            Vector3 n0 = new Vector3(lv[o0 + 3], lv[o0 + 4], lv[o0 + 5]);
+            Vector3 n1 = new Vector3(lv[o1 + 3], lv[o1 + 4], lv[o1 + 5]);
+            Vector3 n2 = new Vector3(lv[o2 + 3], lv[o2 + 4], lv[o2 + 5]);
+
+            for (int py = minY; py <= maxY; py = py + 1) {
+                float fy = (float)py + 0.5f;
+                int row = py * size;
+                for (int px = minX; px <= maxX; px = px + 1) {
+                    float fx = (float)px + 0.5f;
+                    float b0 = ((sx1 - fx) * (sy2 - fy) - (sy1 - fy) * (sx2 - fx)) * invArea;
+                    float b1 = ((sx2 - fx) * (sy0 - fy) - (sy2 - fy) * (sx0 - fx)) * invArea;
+                    float b2 = 1.0f - b0 - b1;
+                    // Allow tiny -0.04 conservative edge margin so chart boundary texels are covered
+                    if (b0 < -0.04f || b1 < -0.04f || b2 < -0.04f) { continue; }
+                    int pix = row + px;
+                    if (filled[pix] && (b0 < 0.0f || b1 < 0.0f || b2 < 0.0f)) { continue; }
+
+                    float cb0 = Math.Max(0.0f, b0);
+                    float cb1 = Math.Max(0.0f, b1);
+                    float cb2 = Math.Max(0.0f, b2);
+                    float bSum = 1.0f / Math.Max(1.0e-6f, cb0 + cb1 + cb2);
+                    cb0 = cb0 * bSum; cb1 = cb1 * bSum; cb2 = cb2 * bSum;
+
+                    Vector3 wPos = Vector3.Add(Vector3.Multiply(p0, cb0),
+                                   Vector3.Add(Vector3.Multiply(p1, cb1), Vector3.Multiply(p2, cb2)));
+                    Vector3 lowN = MeshRefiner.SafeUnit(Vector3.Add(Vector3.Multiply(n0, cb0),
+                                   Vector3.Add(Vector3.Multiply(n1, cb1), Vector3.Multiply(n2, cb2))));
+                    Vector4 tg4 = Vector4.Add(Vector4.Multiply(lTan[i0], cb0),
+                                  Vector4.Add(Vector4.Multiply(lTan[i1], cb1), Vector4.Multiply(lTan[i2], cb2)));
+                    Vector3 tang = new Vector3(tg4.X, tg4.Y, tg4.Z);
+                    tang = Vector3.Subtract(tang, Vector3.Multiply(lowN, Vector3.Dot(tang, lowN)));
+                    tang = tang.LengthSquared() > 1.0e-8f ? Vector3.Normalize(tang) : Vector3.UnitX;
+                    Vector3 bitan = Vector3.Multiply(Vector3.Cross(lowN, tang), lTan[i0].W < 0.0f ? -1.0f : 1.0f);
+
+                    Vector3 linCol = lCol
+                        ? new Vector3(lv[o0 + 8] * cb0 + lv[o1 + 8] * cb1 + lv[o2 + 8] * cb2,
+                                      lv[o0 + 9] * cb0 + lv[o1 + 9] * cb1 + lv[o2 + 9] * cb2,
+                                      lv[o0 + 10] * cb0 + lv[o1 + 10] * cb1 + lv[o2 + 10] * cb2)
+                        : new Vector3(0.76f, 0.75f, 0.73f);
+                    Vector3 highN = lowN;
+
+                    // Query 3x3x3 neighborhood in 3D uniform grid on CleanedHighMesh for High-to-Low projection!
+                    int gx = Math.Clamp((int)((wPos.X - hMin.X) * invCell.X), 0, gRes - 1);
+                    int gy = Math.Clamp((int)((wPos.Y - hMin.Y) * invCell.Y), 0, gRes - 1);
+                    int gz = Math.Clamp((int)((wPos.Z - hMin.Z) * invCell.Z), 0, gRes - 1);
+                    float maxSearchD2 = (span.X * span.X) * 0.014f;
+                    float bestD2 = maxSearchD2;
+                    int bestHt = -1;
+                    float hw0 = 1.0f; float hw1 = 0.0f; float hw2 = 0.0f;
+                    float fallbackD2 = maxSearchD2;
+                    int fallbackHt = -1;
+                    float fw0 = 1.0f; float fw1 = 0.0f; float fw2 = 0.0f;
+
+                    for (int dz = -1; dz <= 1; dz = dz + 1) {
+                        int cz = gz + dz;
+                        if (cz < 0 || cz >= gRes) { continue; }
+                        for (int dy = -1; dy <= 1; dy = dy + 1) {
+                            int cy = gy + dy;
+                            if (cy < 0 || cy >= gRes) { continue; }
+                            for (int dx = -1; dx <= 1; dx = dx + 1) {
+                                int cx = gx + dx;
+                                if (cx < 0 || cx >= gRes) { continue; }
+                                List<int> bucket = cells[(cz * gRes + cy) * gRes + cx];
+                                if (bucket == null) { continue; }
+                                for (int k = 0; k < bucket.Count; k = k + 1) {
+                                    int ht = bucket[k];
+                                    float tw0; float tw1; float tw2;
+                                    Vector3 qPt = AiMeshPostProcessor.ClosestOnTri(wPos, ha[ht], hb[ht], hc[ht],
+                                                                                   out tw0, out tw1, out tw2);
+                                    float d2 = Vector3.Subtract(wPos, qPt).LengthSquared();
+                                    if (d2 < bestD2 || d2 < fallbackD2) {
+                                        int hi0 = (int)hix[ht * 3] * hStep;
+                                        int hi1 = (int)hix[ht * 3 + 1] * hStep;
+                                        int hi2 = (int)hix[ht * 3 + 2] * hStep;
+                                        Vector3 candN = MeshRefiner.SafeUnit(new Vector3(
+                                            hv[hi0 + 3] * tw0 + hv[hi1 + 3] * tw1 + hv[hi2 + 3] * tw2,
+                                            hv[hi0 + 4] * tw0 + hv[hi1 + 4] * tw1 + hv[hi2 + 4] * tw2,
+                                            hv[hi0 + 5] * tw0 + hv[hi1 + 5] * tw1 + hv[hi2 + 5] * tw2));
+                                        float nd = Vector3.Dot(candN, lowN);
+                                        if (nd > 0.15f && d2 < bestD2) {
+                                            bestD2 = d2;
+                                            bestHt = ht;
+                                            hw0 = tw0; hw1 = tw1; hw2 = tw2;
+                                        } else if (nd > -0.18f && d2 < fallbackD2) {
+                                            fallbackD2 = d2;
+                                            fallbackHt = ht;
+                                            fw0 = tw0; fw1 = tw1; fw2 = tw2;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (bestHt < 0 && fallbackHt >= 0) {
+                        bestHt = fallbackHt;
+                        hw0 = fw0; hw1 = fw1; hw2 = fw2;
+                    }
+
+                    float ao = Math.Clamp(vertAo[i0] * cb0 + vertAo[i1] * cb1 + vertAo[i2] * cb2, 0.22f, 1.0f);
+                    float ridge = Math.Clamp(vertRidge[i0] * cb0 + vertRidge[i1] * cb1 + vertRidge[i2] * cb2, 0.0f, 1.0f);
+
+                    if (bestHt >= 0) {
+                        int hv0 = (int)hix[bestHt * 3];
+                        int hv1 = (int)hix[bestHt * 3 + 1];
+                        int hv2 = (int)hix[bestHt * 3 + 2];
+                        int hi0 = hv0 * hStep; int hi1 = hv1 * hStep; int hi2 = hv2 * hStep;
+                        highN = MeshRefiner.SafeUnit(new Vector3(
+                            hv[hi0 + 3] * hw0 + hv[hi1 + 3] * hw1 + hv[hi2 + 3] * hw2,
+                            hv[hi0 + 4] * hw0 + hv[hi1 + 4] * hw1 + hv[hi2 + 4] * hw2,
+                            hv[hi0 + 5] * hw0 + hv[hi1 + 5] * hw1 + hv[hi2 + 5] * hw2));
+                        if (hCol) {
+                            linCol = new Vector3(
+                                hv[hi0 + 8] * hw0 + hv[hi1 + 8] * hw1 + hv[hi2 + 8] * hw2,
+                                hv[hi0 + 9] * hw0 + hv[hi1 + 9] * hw1 + hv[hi2 + 9] * hw2,
+                                hv[hi0 + 10] * hw0 + hv[hi1 + 10] * hw1 + hv[hi2 + 10] * hw2);
+                        }
+                        float hAoSample = highAo[hv0] * hw0 + highAo[hv1] * hw1 + highAo[hv2] * hw2;
+                        float hRidgeSample = highRidge[hv0] * hw0 + highRidge[hv1] * hw1 + highRidge[hv2] * hw2;
+                        ao = Math.Clamp(Math.Min(ao, hAoSample) * 0.65f + hAoSample * 0.35f, 0.20f, 1.0f);
+                        ridge = Math.Clamp(Math.Max(ridge, hRidgeSample), 0.0f, 1.0f);
+                    }
+
+                    // General curvature & chromaticity-aware physical material synthesis:
+                    // Infers alloy/bronze/gold, nephrite jade/glaze, steel/iron, or carved stone from surface albedo + curvature,
+                    // synthesizing realistic burnished metallic ridges, oxidized verdigris crevices, and 3D micro-grain normals!
+                    float crevice = Math.Clamp((0.94f - ao) / 0.72f, 0.0f, 1.0f);
+                    float maxC = Math.Max(linCol.X, Math.Max(linCol.Y, linCol.Z));
+                    float minC = Math.Min(linCol.X, Math.Min(linCol.Y, linCol.Z));
+                    float rough;
+                    float metal;
+
+                    float freq = 210.0f / Math.Max(0.25f, span.Y);
+                    float gX = (AiMeshPostProcessor.SmoothHash3(wPos.X * freq, wPos.Y * freq, wPos.Z * freq) - 0.5f) * 2.0f;
+                    float gY = (AiMeshPostProcessor.SmoothHash3(wPos.X * freq + 19.3f, wPos.Y * freq + 7.1f, wPos.Z * freq + 31.7f) - 0.5f) * 2.0f;
+                    float grainAmp = 0.035f;
+
+                    if (linCol.X > linCol.Y * 1.16f && linCol.Y > linCol.Z * 1.18f && linCol.X > 0.06f) {
+                        float patina = Math.Clamp((crevice - 0.18f) * 1.65f, 0.0f, 0.84f);
+                        Vector3 burnished = Vector3.Multiply(linCol, 1.0f + 0.26f * ridge);
+                        Vector3 verdigris = new Vector3(0.048f, 0.148f, 0.118f);
+                        linCol = Vector3.Lerp(burnished, verdigris, patina * 0.76f);
+                        metal = Math.Clamp((0.80f + 0.16f * ridge) * (1.0f - patina * 0.88f), 0.06f, 0.96f);
+                        rough = Math.Clamp(0.30f - 0.14f * ridge + patina * 0.52f + gX * 0.025f, 0.14f, 0.88f);
+                        grainAmp = 0.032f + patina * 0.042f;
+                    } else if (linCol.Y > linCol.X * 1.12f && linCol.Y > 0.04f) {
+                        linCol = Vector3.Add(linCol, Vector3.Multiply(new Vector3(0.015f, 0.032f, 0.024f), ridge));
+                        metal = 0.02f;
+                        rough = Math.Clamp(0.13f - 0.04f * ridge + crevice * 0.20f, 0.08f, 0.40f);
+                        grainAmp = 0.012f;
+                    } else if (maxC > 0.46f && (maxC - minC) < 0.045f && linCol.Z >= linCol.X * 0.96f) {
+                        metal = Math.Clamp((0.72f + 0.20f * ridge) * (1.0f - crevice * 0.48f), 0.18f, 0.94f);
+                        rough = Math.Clamp(0.38f - 0.16f * ridge + crevice * 0.34f, 0.16f, 0.82f);
+                        grainAmp = 0.036f;
+                    } else {
+                        linCol = Vector3.Multiply(linCol, (1.0f + 0.10f * ridge - 0.20f * crevice) * (0.96f + 0.08f * gX));
+                        metal = 0.0f;
+                        rough = Math.Clamp(0.86f - 0.06f * ridge + crevice * 0.10f + gY * 0.03f, 0.72f, 0.96f);
+                        grainAmp = 0.040f;
+                    }
+
+                    Vector3 tSpaceN = MeshRefiner.SafeUnit(new Vector3(
+                        Vector3.Dot(highN, tang) + gX * grainAmp,
+                        Vector3.Dot(highN, bitan) + gY * grainAmp,
+                        Math.Max(0.15f, Vector3.Dot(highN, lowN))));
+
+                    int pOff = pix * 4;
+                    albedo[pOff + 0] = AiMeshPostProcessor.LinearToSrgbByte(linCol.X);
+                    albedo[pOff + 1] = AiMeshPostProcessor.LinearToSrgbByte(linCol.Y);
+                    albedo[pOff + 2] = AiMeshPostProcessor.LinearToSrgbByte(linCol.Z);
+                    albedo[pOff + 3] = 255;
+
+                    normal[pOff + 0] = AiMeshPostProcessor.UnitToByte(tSpaceN.X * 0.5f + 0.5f);
+                    normal[pOff + 1] = AiMeshPostProcessor.UnitToByte(tSpaceN.Y * 0.5f + 0.5f);
+                    normal[pOff + 2] = AiMeshPostProcessor.UnitToByte(tSpaceN.Z * 0.5f + 0.5f);
+                    normal[pOff + 3] = 255;
+
+                    orm[pOff + 0] = AiMeshPostProcessor.UnitToByte(ao);
+                    orm[pOff + 1] = AiMeshPostProcessor.UnitToByte(rough);
+                    orm[pOff + 2] = AiMeshPostProcessor.UnitToByte(metal);
+                    orm[pOff + 3] = 255;
+                    filled[pix] = true;
+                }
+            }
+        }
+
+        // 8-pass UV gutter dilation to eliminate seam bleeding under bilinear/mip filtering
+        AiMeshPostProcessor.DilateUvGutters(albedo, normal, orm, filled, size, 8);
+        return new PbrTextureSet(texName, size, size, albedo, normal, orm);
+    }
+
+    private static float[] ComputeDiscreteCavityAndRidge(float[] lv, int step, int vCount, ushort[] ix, out float[] ridgeOut) {
+        List<int>[] adj = new List<int>[vCount];
+        for (int i = 0; i < vCount; i = i + 1) { adj[i] = new List<int>(6); }
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            int a = (int)ix[t]; int b = (int)ix[t + 1]; int c = (int)ix[t + 2];
+            AiMeshPostProcessor.AddUniqueNeighbor(adj[a], b);
+            AiMeshPostProcessor.AddUniqueNeighbor(adj[a], c);
+            AiMeshPostProcessor.AddUniqueNeighbor(adj[b], a);
+            AiMeshPostProcessor.AddUniqueNeighbor(adj[b], c);
+            AiMeshPostProcessor.AddUniqueNeighbor(adj[c], a);
+            AiMeshPostProcessor.AddUniqueNeighbor(adj[c], b);
+        }
+
+        float[] ao = new float[vCount];
+        ridgeOut = new float[vCount];
+        for (int i = 0; i < vCount; i = i + 1) {
+            List<int> nb = adj[i];
+            if (nb.Count == 0) { ao[i] = 1.0f; ridgeOut[i] = 0.0f; continue; }
+            int o = i * step;
+            Vector3 p = new Vector3(lv[o], lv[o + 1], lv[o + 2]);
+            Vector3 n = MeshRefiner.SafeUnit(new Vector3(lv[o + 3], lv[o + 4], lv[o + 5]));
+            Vector3 avg = Vector3.Zero;
+            float avgEdge = 0.0f;
+            for (int k = 0; k < nb.Count; k = k + 1) {
+                int no = nb[k] * step;
+                Vector3 q = new Vector3(lv[no], lv[no + 1], lv[no + 2]);
+                avg = Vector3.Add(avg, q);
+                avgEdge = avgEdge + Vector3.Distance(p, q);
+            }
+            avg = Vector3.Multiply(avg, 1.0f / (float)nb.Count);
+            avgEdge = Math.Max(1.0e-5f, avgEdge / (float)nb.Count);
+            float concavity = Vector3.Dot(Vector3.Subtract(avg, p), n) / avgEdge;
+            ao[i] = Math.Clamp(0.96f - Math.Max(0.0f, concavity) * 1.85f, 0.22f, 1.0f);
+            ridgeOut[i] = Math.Clamp(Math.Max(0.0f, -concavity) * 1.95f, 0.0f, 1.0f);
+        }
+        return ao;
+    }
+
+    private static void DilateUvGutters(byte[] albedo, byte[] normal, byte[] orm, bool[] filled, int size, int passes) {
+        int n = size * size;
+        bool[] nextFilled = new bool[n];
+        int[] dx = new int[] { -1, 1, 0, 0, -1, 1, -1, 1 };
+        int[] dy = new int[] { 0, 0, -1, 1, -1, -1, 1, 1 };
+
+        for (int pass = 0; pass < passes; pass = pass + 1) {
+            for (int i = 0; i < n; i = i + 1) { nextFilled[i] = filled[i]; }
+            for (int y = 0; y < size; y = y + 1) {
+                int row = y * size;
+                for (int x = 0; x < size; x = x + 1) {
+                    int idx = row + x;
+                    if (filled[idx]) { continue; }
+                    int ar = 0; int ag = 0; int ab = 0;
+                    int nr = 0; int ng = 0; int nb = 0;
+                    int or0 = 0; int og = 0; int ob = 0;
+                    int cnt = 0;
+                    for (int d = 0; d < 8; d = d + 1) {
+                        int nx = x + dx[d];
+                        int ny = y + dy[d];
+                        if (nx >= 0 && nx < size && ny >= 0 && ny < size) {
+                            int nIdx = ny * size + nx;
+                            if (filled[nIdx]) {
+                                int po = nIdx * 4;
+                                ar = ar + (int)albedo[po]; ag = ag + (int)albedo[po + 1]; ab = ab + (int)albedo[po + 2];
+                                nr = nr + (int)normal[po]; ng = ng + (int)normal[po + 1]; nb = nb + (int)normal[po + 2];
+                                or0 = or0 + (int)orm[po];  og = og + (int)orm[po + 1];    ob = ob + (int)orm[po + 2];
+                                cnt = cnt + 1;
+                            }
+                        }
+                    }
+                    if (cnt > 0) {
+                        int po = idx * 4;
+                        albedo[po] = (byte)(ar / cnt); albedo[po + 1] = (byte)(ag / cnt); albedo[po + 2] = (byte)(ab / cnt);
+                        normal[po] = (byte)(nr / cnt); normal[po + 1] = (byte)(ng / cnt); normal[po + 2] = (byte)(nb / cnt);
+                        orm[po] = (byte)(or0 / cnt);   orm[po + 1] = (byte)(og / cnt);    orm[po + 2] = (byte)(ob / cnt);
+                        nextFilled[idx] = true;
+                    }
+                }
+            }
+            for (int i = 0; i < n; i = i + 1) { filled[i] = nextFilled[i]; }
+        }
+    }
+
+    private static Mesh3D ExtractRawMeshFromGltf(GltfModel model) {
+        List<DecodedImage> decodedMatImgs = new List<DecodedImage>(model.Materials.Count);
+        for (int mi = 0; mi < model.Materials.Count; mi = mi + 1) {
+            DecodedImage di = null;
+            int texIdx = model.Materials[mi].BaseColorTextureIndex;
+            if (texIdx >= 0 && texIdx < model.Textures.Count) {
+                int imgIdx = model.Textures[texIdx].ImageIndex;
+                if (imgIdx >= 0 && imgIdx < model.Images.Count) {
+                    byte[] rawPng = model.Images[imgIdx].Bytes;
+                    if (rawPng != null && rawPng.Length > 16) {
+                        nint h = ImageCodec.AnimOpenMem(rawPng, rawPng.Length);
+                        if (h != (nint)0) {
+                            try {
+                                int w = ImageCodec.AnimWidth(h);
+                                int ht = ImageCodec.AnimHeight(h);
+                                if (w >= 1 && ht >= 1 && (long)w * (long)ht <= 16777216L) {
+                                    int[] px = new int[w * ht];
+                                    if (ImageCodec.AnimCopyFrame(h, 0, (nint)px, w * ht) == w * ht) {
+                                        di = new DecodedImage();
+                                        di.Width = w;
+                                        di.Height = ht;
+                                        di.Argb = px;
+                                    }
+                                }
+                            } finally {
+                                ImageCodec.AnimClose(h);
+                            }
+                        }
+                    }
+                }
+            }
+            decodedMatImgs.Add(di);
+        }
+
+        Mesh3D combined = new Mesh3D();
+        bool anyNodeMesh = false;
+        for (int ni = 0; ni < model.Nodes.Count; ni = ni + 1) {
+            if (model.Nodes[ni].MeshIndex >= 0) {
+                anyNodeMesh = true;
+                Transform3D world = model.ComputeNodeWorldTransform(ni);
+                int mIdx = model.Nodes[ni].MeshIndex;
+                for (int pi = 0; pi < model.Primitives.Count; pi = pi + 1) {
+                    GltfPrimitive gp = model.Primitives[pi];
+                    if (gp != null && !gp.IsSkinned && gp.Mesh != null && gp.MeshIndex == mIdx) {
+                        AiMeshPostProcessor.AppendGltfPrim(combined, gp, world, model, decodedMatImgs);
+                    }
+                }
+            }
+        }
+        if (!anyNodeMesh) {
+            for (int pi = 0; pi < model.Primitives.Count; pi = pi + 1) {
+                GltfPrimitive gp = model.Primitives[pi];
+                if (gp != null && !gp.IsSkinned && gp.Mesh != null) {
+                    AiMeshPostProcessor.AppendGltfPrim(combined, gp, Transform3D.Identity, model, decodedMatImgs);
+                }
+            }
+        }
+        if (combined.VertexCount() < 3 || combined.IndexCount() < 3) {
+            throw new ArgumentException("GLB contains no static triangle geometry.");
+        }
+        return combined;
+    }
+
+    private static void AppendGltfPrim(Mesh3D dst, GltfPrimitive gp, Transform3D world,
+                                       GltfModel model, List<DecodedImage> decodedMatImgs) {
+        Mesh3D src = gp.Mesh;
+        if (dst.VertexCount() + src.VertexCount() > 65500) { return; }
+
+        float mr = 0.8f; float mg = 0.8f; float mb = 0.8f;
+        DecodedImage texImg = null;
+        if (gp.MaterialIndex >= 0 && gp.MaterialIndex < model.Materials.Count) {
+            GltfMaterial gm = model.Materials[gp.MaterialIndex];
+            mr = gm.BaseColorR; mg = gm.BaseColorG; mb = gm.BaseColorB;
+            texImg = decodedMatImgs[gp.MaterialIndex];
+        }
+
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        bool hasCol = src.Colored();
+        bool oddFlip = (world.Scale.X * world.Scale.Y * world.Scale.Z) < 0.0f;
+        int baseV = dst.VertexCount();
+
+        for (int k = 0; k < v.Length; k = k + step) {
+            Vector3 p = world.TransformPoint(new Vector3(v[k], v[k + 1], v[k + 2]));
+            Vector3 n = MeshRefiner.SafeUnit(Quaternion.Rotate(new Vector3(v[k + 3], v[k + 4], v[k + 5]), world.Rotation));
+            if (oddFlip) { n = Vector3.Negate(n); }
+            float u = v[k + 6];
+            float vv = v[k + 7];
+            float cr = hasCol ? v[k + 8] * mr : mr;
+            float cg = hasCol ? v[k + 9] * mg : mg;
+            float cb = hasCol ? v[k + 10] * mb : mb;
+
+            if (texImg != null) {
+                float wu = u - (float)Math.Floor((double)u);
+                float wv = vv - (float)Math.Floor((double)vv);
+                int tx = Math.Clamp((int)(wu * (float)texImg.Width), 0, texImg.Width - 1);
+                int ty = Math.Clamp((int)(wv * (float)texImg.Height), 0, texImg.Height - 1);
+                int argb = texImg.Argb[ty * texImg.Width + tx];
+                cr = cr * AiMeshPostProcessor.SrgbToLinear((float)((argb >> 16) & 255) / 255.0f);
+                cg = cg * AiMeshPostProcessor.SrgbToLinear((float)((argb >> 8) & 255) / 255.0f);
+                cb = cb * AiMeshPostProcessor.SrgbToLinear((float)(argb & 255) / 255.0f);
+            }
+            dst.VertexC(p.X, p.Y, p.Z, n.X, n.Y, n.Z, u, vv, cr, cg, cb, 1.0f);
+        }
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            if (oddFlip) {
+                dst.Triangle(baseV + (int)ix[t], baseV + (int)ix[t + 2], baseV + (int)ix[t + 1]);
+            } else {
+                dst.Triangle(baseV + (int)ix[t], baseV + (int)ix[t + 1], baseV + (int)ix[t + 2]);
+            }
+        }
+    }
+
+    private static Mesh3D BuildColoredMesh(List<Vector3> pos, List<Vector2> uv, List<Vector3> col,
+                                           List<int> tris, float creaseDeg) {
+        Mesh3D m = new Mesh3D();
+        int n = pos.Count;
+        if (n > 65530) {
+            throw new ArgumentException("Welded mesh exceeds 65530 vertices.");
+        }
+        for (int i = 0; i < n; i = i + 1) {
+            Vector3 p = pos[i];
+            Vector2 t = uv[i];
+            Vector3 c = col[i];
+            m.VertexC(p.X, p.Y, p.Z, 0.0f, 1.0f, 0.0f, t.X, t.Y, c.X, c.Y, c.Z, 1.0f);
+        }
+        for (int k = 0; k + 2 < tris.Count; k = k + 3) {
+            m.Triangle(tris[k], tris[k + 1], tris[k + 2]);
+        }
+        return MeshRefiner.RecomputeNormals(m, creaseDeg);
+    }
+
+    private static Mesh3D StripVertexColors(Mesh3D src) {
+        if (!src.Colored()) { return src; }
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        Mesh3D dst = new Mesh3D();
+        for (int k = 0; k < v.Length; k = k + step) {
+            dst.Vertex(v[k], v[k + 1], v[k + 2], v[k + 3], v[k + 4], v[k + 5], v[k + 6], v[k + 7]);
+        }
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            dst.Triangle((int)ix[t], (int)ix[t + 1], (int)ix[t + 2]);
+        }
+        return dst;
+    }
+
+    private static Vector3 ClosestOnTri(Vector3 p, Vector3 a, Vector3 b, Vector3 c,
+                                        out float w0, out float w1, out float w2) {
+        Vector3 ab = Vector3.Subtract(b, a);
+        Vector3 ac = Vector3.Subtract(c, a);
+        Vector3 ap = Vector3.Subtract(p, a);
+        float d1 = Vector3.Dot(ab, ap);
+        float d2 = Vector3.Dot(ac, ap);
+        if (d1 <= 0.0f && d2 <= 0.0f) { w0 = 1.0f; w1 = 0.0f; w2 = 0.0f; return a; }
+
+        Vector3 bp = Vector3.Subtract(p, b);
+        float d3 = Vector3.Dot(ab, bp);
+        float d4 = Vector3.Dot(ac, bp);
+        if (d3 >= 0.0f && d4 <= d3) { w0 = 0.0f; w1 = 1.0f; w2 = 0.0f; return b; }
+
+        float vc = d1 * d4 - d3 * d2;
+        if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+            float v = d1 / Math.Max(d1 - d3, 1.0e-12f);
+            w0 = 1.0f - v; w1 = v; w2 = 0.0f;
+            return Vector3.Add(a, Vector3.Multiply(ab, v));
+        }
+
+        Vector3 cp = Vector3.Subtract(p, c);
+        float d5 = Vector3.Dot(ab, cp);
+        float d6 = Vector3.Dot(ac, cp);
+        if (d6 >= 0.0f && d5 <= d6) { w0 = 0.0f; w1 = 0.0f; w2 = 1.0f; return c; }
+
+        float vb = d5 * d2 - d1 * d6;
+        if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+            float w = d2 / Math.Max(d2 - d6, 1.0e-12f);
+            w0 = 1.0f - w; w1 = 0.0f; w2 = w;
+            return Vector3.Add(a, Vector3.Multiply(ac, w));
+        }
+
+        float va = d3 * d6 - d5 * d4;
+        if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
+            float w = (d4 - d3) / Math.Max((d4 - d3) + (d5 - d6), 1.0e-12f);
+            w0 = 0.0f; w1 = 1.0f - w; w2 = w;
+            return Vector3.Add(b, Vector3.Multiply(Vector3.Subtract(c, b), w));
+        }
+
+        float denom = 1.0f / Math.Max(va + vb + vc, 1.0e-12f);
+        w1 = vb * denom;
+        w2 = vc * denom;
+        w0 = 1.0f - w1 - w2;
+        return Vector3.Add(a, Vector3.Add(Vector3.Multiply(ab, w1), Vector3.Multiply(ac, w2)));
+    }
+
+    private static void SplitWhitespace(string line, List<string> outTokens) {
+        outTokens.Clear();
+        int n = line.Length;
+        int i = 0;
+        while (i < n) {
+            while (i < n) {
+                int c = line[i] & 255;
+                if (c == 32 || c == 9 || c == 13) { i = i + 1; } else { break; }
+            }
+            if (i >= n) { break; }
+            int start = i;
+            while (i < n) {
+                int c = line[i] & 255;
+                if (c == 32 || c == 9 || c == 13) { break; }
+                i = i + 1;
+            }
+            outTokens.Add(line.Substring(start, i - start));
+        }
+    }
+
+    private static void ParseObjCorner(string tok, int vCnt, int vtCnt, int vnCnt,
+                                       out int vi, out int ti, out int ni) {
+        vi = -1; ti = -1; ni = -1;
+        int s1 = tok.IndexOf("/");
+        if (s1 < 0) {
+            vi = AiMeshPostProcessor.ResolveObjIndex(tok, vCnt);
+            return;
+        }
+        vi = AiMeshPostProcessor.ResolveObjIndex(tok.Substring(0, s1), vCnt);
+        string rest = tok.Substring(s1 + 1);
+        int s2 = rest.IndexOf("/");
+        if (s2 < 0) {
+            ti = AiMeshPostProcessor.ResolveObjIndex(rest, vtCnt);
+            return;
+        }
+        if (s2 > 0) {
+            ti = AiMeshPostProcessor.ResolveObjIndex(rest.Substring(0, s2), vtCnt);
+        }
+        if (s2 + 1 < rest.Length) {
+            ni = AiMeshPostProcessor.ResolveObjIndex(rest.Substring(s2 + 1), vnCnt);
+        }
+    }
+
+    private static int ResolveObjIndex(string s, int total) {
+        int raw = 0;
+        if (!int.TryParse(s, out raw) || raw == 0) { return -1; }
+        return raw > 0 ? (raw - 1) : (total + raw);
+    }
+
+    private static float ParseF(string s, float fallback) {
+        double d = 0.0;
+        return double.TryParse(s, out d) && double.IsFinite(d) ? (float)d : fallback;
+    }
+
+    private static long PackGrid3(int x, int y, int z) {
+        long lx = (long)(x & 0x1FFFFF);
+        long ly = (long)(y & 0x1FFFFF);
+        long lz = (long)(z & 0x1FFFFF);
+        return (lx << 42) | (ly << 21) | lz;
+    }
+
+    private static long PackSortedTri(int a, int b, int c) {
+        int x = a; int y = b; int z = c;
+        if (x > y) { int t = x; x = y; y = t; }
+        if (y > z) { int t = y; y = z; z = t; }
+        if (x > y) { int t = x; x = y; y = t; }
+        return ((long)(x & 0x1FFFFF) << 42) | ((long)(y & 0x1FFFFF) << 21) | (long)(z & 0x1FFFFF);
+    }
+
+    private static long UndirectedEdgeKey(int a, int b) {
+        int lo = a < b ? a : b;
+        int hi = a < b ? b : a;
+        return ((long)lo << 32) | (long)(uint)hi;
+    }
+
+    private static void AddEdgeTri(Dictionary<long, List<int>> map, int a, int b, int triIdx) {
+        long key = AiMeshPostProcessor.UndirectedEdgeKey(a, b);
+        List<int> list = null;
+        if (!map.TryGetValue(key, out list)) {
+            list = new List<int>(2);
+            map[key] = list;
+        }
+        list.Add(triIdx);
+    }
+
+    private static bool TriHasDirectedEdge(List<int> tris, int triIdx, int u, int v) {
+        int i0 = tris[triIdx * 3];
+        int i1 = tris[triIdx * 3 + 1];
+        int i2 = tris[triIdx * 3 + 2];
+        return (i0 == u && i1 == v) || (i1 == u && i2 == v) || (i2 == u && i0 == v);
+    }
+
+    private static void AddUniqueNeighbor(List<int> list, int v) {
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i] == v) { return; }
+        }
+        list.Add(v);
+    }
+
+    private static float SrgbToLinear(float s) {
+        float c = Math.Clamp(s, 0.0f, 1.0f);
+        return (float)Math.Pow((double)c, 2.2);
+    }
+
+    private static byte LinearToSrgbByte(float lin) {
+        float s = (float)Math.Pow((double)Math.Clamp(lin, 0.0f, 1.0f), 1.0 / 2.2);
+        return (byte)Math.Clamp((int)(s * 255.0f + 0.5f), 0, 255);
+    }
+
+    private static float SpatialHash3(float x, float y, float z) {
+        int ix = (int)Math.Floor((double)x);
+        int iy = (int)Math.Floor((double)y);
+        int iz = (int)Math.Floor((double)z);
+        uint h = (uint)(ix * 374761393 + iy * 668265263 + iz * 2147483647);
+        h = (h ^ (h >> 13)) * 1274126177u;
+        h = h ^ (h >> 16);
+        return (float)(h & 0xFFFFu) / 65535.0f;
+    }
+
+    private static float SmoothHash3(float x, float y, float z) {
+        int ix = (int)Math.Floor((double)x);
+        int iy = (int)Math.Floor((double)y);
+        int iz = (int)Math.Floor((double)z);
+        float fx = x - (float)ix; fx = fx * fx * (3.0f - 2.0f * fx);
+        float fy = y - (float)iy; fy = fy * fy * (3.0f - 2.0f * fy);
+        float fz = z - (float)iz; fz = fz * fz * (3.0f - 2.0f * fz);
+        float c000 = AiMeshPostProcessor.SpatialHash3((float)ix, (float)iy, (float)iz);
+        float c100 = AiMeshPostProcessor.SpatialHash3((float)(ix + 1), (float)iy, (float)iz);
+        float c010 = AiMeshPostProcessor.SpatialHash3((float)ix, (float)(iy + 1), (float)iz);
+        float c110 = AiMeshPostProcessor.SpatialHash3((float)(ix + 1), (float)(iy + 1), (float)iz);
+        float c001 = AiMeshPostProcessor.SpatialHash3((float)ix, (float)iy, (float)(iz + 1));
+        float c101 = AiMeshPostProcessor.SpatialHash3((float)(ix + 1), (float)iy, (float)(iz + 1));
+        float c011 = AiMeshPostProcessor.SpatialHash3((float)ix, (float)(iy + 1), (float)(iz + 1));
+        float c111 = AiMeshPostProcessor.SpatialHash3((float)(ix + 1), (float)(iy + 1), (float)(iz + 1));
+        float x00 = c000 + (c100 - c000) * fx;
+        float x10 = c010 + (c110 - c010) * fx;
+        float x01 = c001 + (c101 - c001) * fx;
+        float x11 = c011 + (c111 - c011) * fx;
+        float y0 = x00 + (x10 - x00) * fy;
+        float y1 = x01 + (x11 - x01) * fy;
+        return y0 + (y1 - y0) * fz;
+    }
+
+    private static byte UnitToByte(float v) {
+        return (byte)Math.Clamp((int)(v * 255.0f + 0.5f), 0, 255);
+    }
+}

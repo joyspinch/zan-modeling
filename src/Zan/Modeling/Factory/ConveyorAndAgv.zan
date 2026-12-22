@@ -1,0 +1,374 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Animation;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.Scene;
+
+namespace Zan.Modeling.Factory;
+
+// Instanced straight & 90-degree curved roller conveyor lines, EUR-1 wooden/composite pallets,
+// industrial ESD workpiece totes, and Laser-SLAM autonomous lift AGV/AMR mobile robots.
+public static class ConveyorAndAgv {
+    private static Mesh3D sharedRollerUnit;
+    private static Mesh3D sharedPalletMesh;
+    private static Mesh3D sharedToteMesh;
+
+    // Unit-width (Y-aligned -> rotated along local X) galvanized steel roller with stepped axle journals.
+    public static Mesh3D BuildRollerMesh(float width = 0.72f, float radius = 0.030f) {
+        float w = Math.Max(0.20f, width);
+        float r = Math.Max(0.012f, radius);
+        float halfW = w * 0.5f;
+        Mesh3D cyl = Shapes.Revolve(new Vector2[] {
+            new Vector2(0.0f,      -halfW - 0.022f),
+            new Vector2(r * 0.36f, -halfW - 0.020f),
+            new Vector2(r * 0.36f, -halfW - 0.002f),
+            new Vector2(r,         -halfW),
+            new Vector2(r,          halfW),
+            new Vector2(r * 0.36f,  halfW + 0.002f),
+            new Vector2(r * 0.36f,  halfW + 0.020f),
+            new Vector2(0.0f,       halfW + 0.022f)
+        }, 16, true);
+
+        Mesh3D m = new Mesh3D();
+        FactoryBuilding.AppendPart(
+            m, cyl, Vector3.Zero,
+            Quaternion.FromAxisAngle(Vector3.UnitZ, -(float)Math.PI * 0.5f),
+            Vector3.One);
+        return m;
+    }
+
+    // Standard EUR-1 (1.20m x 0.80m x 0.144m) industrial pallet mesh (single compact buffer for 10,000+ instancing).
+    public static Mesh3D BuildEuroPalletMesh(float lengthZ = 1.20f, float widthX = 0.80f, float heightY = 0.144f) {
+        float lz = Math.Max(0.40f, lengthZ);
+        float wx = Math.Max(0.40f, widthX);
+        float hy = Math.Max(0.08f, heightY);
+
+        Mesh3D m = new Mesh3D();
+        float boardT = hy * 0.16f;
+        float blockH = hy - boardT * 2.0f;
+
+        // 3 longitudinal bottom skids
+        Mesh3D skid = FactoryBuilding.SafeBox(wx * 0.14f, boardT, lz, 0.002f);
+        float edgeX = (wx - wx * 0.14f) * 0.5f;
+        FactoryBuilding.AppendAt(m, skid, new Vector3(-edgeX, boardT * 0.5f, 0.0f));
+        FactoryBuilding.AppendAt(m, skid, new Vector3( 0.0f,  boardT * 0.5f, 0.0f));
+        FactoryBuilding.AppendAt(m, skid, new Vector3( edgeX, boardT * 0.5f, 0.0f));
+
+        // 9 spacer blocks
+        Mesh3D blk = FactoryBuilding.SafeBox(wx * 0.14f, blockH, lz * 0.12f, 0.002f);
+        float edgeZ = (lz - lz * 0.12f) * 0.5f;
+        float[] xs = new float[] { -edgeX, 0.0f, edgeX };
+        float[] zs = new float[] { -edgeZ, 0.0f, edgeZ };
+        for (int ix = 0; ix < 3; ix = ix + 1) {
+            for (int iz = 0; iz < 3; iz = iz + 1) {
+                FactoryBuilding.AppendAt(m, blk, new Vector3(xs[ix], boardT + blockH * 0.5f, zs[iz]));
+            }
+        }
+
+        // 5 top deck slats
+        Mesh3D topSlat = FactoryBuilding.SafeBox(wx, boardT, lz * 0.145f, 0.002f);
+        for (int s = 0; s < 5; s = s + 1) {
+            float sz = -edgeZ + (2.0f * edgeZ) * ((float)s / 4.0f);
+            FactoryBuilding.AppendAt(m, topSlat, new Vector3(0.0f, hy - boardT * 0.5f, sz));
+        }
+        return HardSurfaceOps.ApplyMetricBoxUvs(m, 0.8f);
+    }
+
+    // Industrial ESD tote box carrying a machined cylindrical alloy workpiece blank.
+    public static Mesh3D BuildWorkpieceToteMesh(float widthX = 0.48f, float heightY = 0.22f, float lengthZ = 0.60f) {
+        float wx = Math.Max(0.20f, widthX);
+        float hy = Math.Max(0.10f, heightY);
+        float lz = Math.Max(0.20f, lengthZ);
+        float wall = 0.024f;
+
+        Mesh3D m = new Mesh3D();
+        FactoryBuilding.AppendAt(m, FactoryBuilding.SafeBox(wx, wall, lz, 0.004f), new Vector3(0.0f, wall * 0.5f, 0.0f));
+        Mesh3D sideWall = FactoryBuilding.SafeBox(wall, hy - wall, lz, 0.004f);
+        FactoryBuilding.AppendAt(m, sideWall, new Vector3(-(wx - wall) * 0.5f, wall + (hy - wall) * 0.5f, 0.0f));
+        FactoryBuilding.AppendAt(m, sideWall, new Vector3( (wx - wall) * 0.5f, wall + (hy - wall) * 0.5f, 0.0f));
+        Mesh3D endWall = FactoryBuilding.SafeBox(wx - wall * 2.0f, hy - wall, wall, 0.004f);
+        FactoryBuilding.AppendAt(m, endWall, new Vector3(0.0f, wall + (hy - wall) * 0.5f, -(lz - wall) * 0.5f));
+        FactoryBuilding.AppendAt(m, endWall, new Vector3(0.0f, wall + (hy - wall) * 0.5f,  (lz - wall) * 0.5f));
+
+        // Top stacking rim + machined gear housing blank seated inside
+        FactoryBuilding.AppendAt(m, FactoryBuilding.SafeBox(wx + 0.024f, 0.024f, lz + 0.024f, 0.004f),
+                                 new Vector3(0.0f, hy - 0.012f, 0.0f));
+        Mesh3D blank = Shapes.Revolve(new Vector2[] {
+            new Vector2(0.0f,  0.000f),
+            new Vector2(0.12f, 0.002f),
+            new Vector2(0.12f, 0.085f),
+            new Vector2(0.08f, 0.088f),
+            new Vector2(0.08f, 0.145f),
+            new Vector2(0.0f,  0.147f)
+        }, 20, true);
+        FactoryBuilding.AppendAt(m, blank, new Vector3(0.0f, wall, 0.0f));
+        return m;
+    }
+
+    public static Mesh3D GetSharedPalletMesh() {
+        if (sharedPalletMesh == null) {
+            sharedPalletMesh = ConveyorAndAgv.BuildEuroPalletMesh();
+        }
+        return sharedPalletMesh;
+    }
+
+    public static Mesh3D GetSharedToteMesh() {
+        if (sharedToteMesh == null) {
+            sharedToteMesh = ConveyorAndAgv.BuildWorkpieceToteMesh();
+        }
+        return sharedToteMesh;
+    }
+
+    private static Mesh3D GetSharedUnitRoller() {
+        if (sharedRollerUnit == null) {
+            sharedRollerUnit = ConveyorAndAgv.BuildRollerMesh(1.0f, 0.030f);
+        }
+        return sharedRollerUnit;
+    }
+
+    // Adds a straight motorized roller conveyor from `startPos` to `endPos` using shared-mesh roller & tote instancing.
+    public static int AddStraightRollerConveyor(SceneBuilder scene, string convId,
+                                                Vector3 startPos, Vector3 endPos,
+                                                float height = 0.78f, float width = 0.84f,
+                                                int toteCount = 3) {
+        if (scene == null) { throw new ArgumentNullException("scene"); }
+        string id = (convId != null && convId != "") ? convId : "CONV_01";
+        Vector3 delta = new Vector3(endPos.X - startPos.X, 0.0f, endPos.Z - startPos.Z);
+        float len = delta.Length();
+        if (len < 0.25f) { len = 2.0f; delta = new Vector3(0.0f, 0.0f, len); }
+
+        float yawRad = (float)Math.Atan2((double)delta.X, (double)delta.Z);
+        float yawDeg = yawRad * (180.0f / (float)Math.PI);
+        Vector3 mid = new Vector3((startPos.X + endPos.X) * 0.5f, startPos.Y, (startPos.Z + endPos.Z) * 0.5f);
+
+        int root = scene.AddEmptyNode(
+            id,
+            new Transform3D(mid, Quaternion.FromEulerDegrees(0.0f, yawDeg, 0.0f), Vector3.One),
+            -1);
+        scene.TagEquipment(root, id, "RollerConveyor", "RUNNING 0.45 m/s");
+
+        int matFrame = scene.AddSrgbMaterial(id + "_FrameSlate", 0x293548, 0.46f, 0.56f, false);
+        int matRoller = scene.AddSrgbMaterial(id + "_GalvRoller", 0xCBD5E1, 0.24f, 0.88f, false);
+        int matTote = scene.AddSrgbMaterial(id + "_EsdBlueTote", 0x1D4ED8, 0.42f, 0.06f, false);
+        int matSensorLed = scene.AddEmissiveMaterial(id + "_PhotoGateLed", 0x22C55E, 0.12f, 2.80f, 0.36f, 0.20f);
+
+        float h = Math.Max(0.30f, height);
+        float w = Math.Max(0.40f, width);
+        float innerW = w - 0.11f;
+        float railX = (w - 0.055f) * 0.5f;
+
+        // Side C-channel frames + H-leg supports
+        Mesh3D frameMesh = new Mesh3D();
+        Mesh3D sideChannel = FactoryBuilding.SafeBox(0.055f, 0.12f, len, 0.005f);
+        FactoryBuilding.AppendAt(frameMesh, sideChannel, new Vector3(-railX, h - 0.04f, 0.0f));
+        FactoryBuilding.AppendAt(frameMesh, sideChannel, new Vector3( railX, h - 0.04f, 0.0f));
+
+        int legPairs = Math.Max(2, (int)Math.Round((double)(len / 2.2f)) + 1);
+        Mesh3D legPost = FactoryBuilding.SafeBox(0.055f, h - 0.10f, 0.055f, 0.004f);
+        Mesh3D footPad = FactoryBuilding.SafeBox(0.13f, 0.018f, 0.13f, 0.003f);
+        Mesh3D crossTie = FactoryBuilding.SafeBox(w - 0.08f, 0.045f, 0.045f, 0.003f);
+        for (int i = 0; i < legPairs; i = i + 1) {
+            float lz = -len * 0.46f + (len * 0.92f) * ((float)i / (float)(legPairs - 1));
+            FactoryBuilding.AppendAt(frameMesh, legPost, new Vector3(-railX, (h - 0.10f) * 0.5f, lz));
+            FactoryBuilding.AppendAt(frameMesh, legPost, new Vector3( railX, (h - 0.10f) * 0.5f, lz));
+            FactoryBuilding.AppendAt(frameMesh, footPad, new Vector3(-railX, 0.009f, lz));
+            FactoryBuilding.AppendAt(frameMesh, footPad, new Vector3( railX, 0.009f, lz));
+            FactoryBuilding.AppendAt(frameMesh, crossTie, new Vector3(0.0f, h * 0.34f, lz));
+        }
+        // Overhead Vision / Barcode Scanner Gantry Bridge at mid-conveyor
+        FactoryBuilding.AppendAt(frameMesh, FactoryBuilding.SafeBox(0.036f, 0.44f, 0.045f, 0.004f),
+                                 new Vector3(-railX - 0.032f, h + 0.22f, 0.0f));
+        FactoryBuilding.AppendAt(frameMesh, FactoryBuilding.SafeBox(0.036f, 0.44f, 0.045f, 0.004f),
+                                 new Vector3( railX + 0.032f, h + 0.22f, 0.0f));
+        FactoryBuilding.AppendAt(frameMesh, FactoryBuilding.SafeBox(w + 0.10f, 0.040f, 0.056f, 0.005f),
+                                 new Vector3(0.0f, h + 0.43f, 0.0f));
+        FactoryBuilding.AppendAt(frameMesh, FactoryBuilding.SafeBox(0.18f, 0.065f, 0.11f, 0.008f),
+                                 new Vector3(0.0f, h + 0.39f, 0.0f));
+        scene.AddMesh(id + "_Frame", frameMesh, Transform3D.Identity, matFrame, root);
+        Mesh3D gateLeds = new Mesh3D();
+        FactoryBuilding.AppendAt(gateLeds, FactoryBuilding.SafeBox(0.028f, 0.055f, 0.052f, 0.004f),
+                                 new Vector3( railX + 0.046f, h + 0.34f, 0.0f));
+        FactoryBuilding.AppendAt(gateLeds, FactoryBuilding.SafeBox(0.028f, 0.055f, 0.052f, 0.004f),
+                                 new Vector3(-railX - 0.046f, h + 0.34f, 0.0f));
+        FactoryBuilding.AppendAt(gateLeds, FactoryBuilding.SafeBox(0.12f, 0.016f, 0.022f, 0.003f),
+                                 new Vector3(0.0f, h + 0.39f, 0.058f));
+        scene.AddMesh(id + "_PhotoSensorLed", gateLeds, Transform3D.Identity, matSensorLed, root);
+
+        // Shared-mesh instanced galvanized steel rollers
+        float pitch = 0.115f;
+        int rollerCount = Math.Max(4, (int)Math.Floor((double)(len / pitch)));
+        List<Transform3D> rollerInst = new List<Transform3D>(rollerCount);
+        for (int r = 0; r < rollerCount; r = r + 1) {
+            float rz = -len * 0.5f + pitch * 0.5f + ((float)r / (float)Math.Max(1, rollerCount - 1)) * (len - pitch);
+            rollerInst.Add(new Transform3D(
+                new Vector3(0.0f, h, rz),
+                Quaternion.Identity,
+                new Vector3(innerW, 1.0f, 1.0f)));
+        }
+        scene.AddInstancedMesh(id + "_Rollers", ConveyorAndAgv.GetSharedUnitRoller(), rollerInst, matRoller, root);
+
+        // Shared-mesh instanced ESD workpiece totes riding on top of rollers
+        if (toteCount > 0) {
+            List<Transform3D> toteInst = new List<Transform3D>(toteCount);
+            for (int k = 0; k < toteCount; k = k + 1) {
+                float tz = -len * 0.36f + (len * 0.72f) * ((float)(k + 1) / (float)(toteCount + 1));
+                toteInst.Add(new Transform3D(
+                    new Vector3(0.0f, h + 0.031f, tz),
+                    Quaternion.Identity,
+                    Vector3.One));
+            }
+            scene.AddInstancedMesh(id + "_WorkpieceTotes", ConveyorAndAgv.GetSharedToteMesh(), toteInst, matTote, root);
+        }
+        return root;
+    }
+
+    // Adds a 90-degree curved roller conveyor section with radially fanned instanced rollers.
+    public static int AddCurvedRollerConveyor90(SceneBuilder scene, string convId,
+                                                Vector3 arcCenter, float radius = 1.35f,
+                                                float startAngleDeg = 0.0f,
+                                                float height = 0.78f, float width = 0.84f) {
+        if (scene == null) { throw new ArgumentNullException("scene"); }
+        string id = (convId != null && convId != "") ? convId : "CONV_CURVE_01";
+        float rad = Math.Max(0.75f, radius);
+        float h = Math.Max(0.30f, height);
+        float w = Math.Max(0.40f, width);
+        float innerW = w - 0.11f;
+        float rIn = rad - w * 0.47f;
+        float rOut = rad + w * 0.47f;
+
+        int root = scene.AddEmptyNode(
+            id,
+            new Transform3D(arcCenter, Quaternion.FromEulerDegrees(0.0f, startAngleDeg, 0.0f), Vector3.One),
+            -1);
+        scene.TagEquipment(root, id, "CurvedRollerConveyor", "RUNNING");
+
+        int matFrame = scene.AddSrgbMaterial(id + "_FrameSlate", 0x293548, 0.46f, 0.56f, false);
+        int matRoller = scene.AddSrgbMaterial(id + "_GalvRoller", 0xCBD5E1, 0.24f, 0.88f, false);
+
+        int segs = 14;
+        Vector3[] inPts = new Vector3[segs + 1];
+        Vector3[] outPts = new Vector3[segs + 1];
+        for (int i = 0; i <= segs; i = i + 1) {
+            double a = ((double)i / (double)segs) * (Math.PI * 0.5);
+            float ca = (float)Math.Cos(a);
+            float sa = (float)Math.Sin(a);
+            inPts[i] = new Vector3(rIn * ca, h - 0.03f, rIn * sa);
+            outPts[i] = new Vector3(rOut * ca, h - 0.03f, rOut * sa);
+        }
+        Mesh3D frameMesh = new Mesh3D();
+        FactoryBuilding.AppendAt(frameMesh, Shapes.SweepTube(inPts, 0.038f, 12, true), Vector3.Zero);
+        FactoryBuilding.AppendAt(frameMesh, Shapes.SweepTube(outPts, 0.038f, 12, true), Vector3.Zero);
+
+        // 3 radial leg stands
+        Mesh3D legPost = FactoryBuilding.SafeBox(0.055f, h - 0.08f, 0.055f, 0.004f);
+        for (int s = 0; s <= 2; s = s + 1) {
+            double a = ((double)s * 0.5) * (Math.PI * 0.5);
+            float ca = (float)Math.Cos(a);
+            float sa = (float)Math.Sin(a);
+            FactoryBuilding.AppendAt(frameMesh, legPost, new Vector3(rIn * ca, (h - 0.08f) * 0.5f, rIn * sa));
+            FactoryBuilding.AppendAt(frameMesh, legPost, new Vector3(rOut * ca, (h - 0.08f) * 0.5f, rOut * sa));
+        }
+        scene.AddMesh(id + "_CurvedFrame", frameMesh, Transform3D.Identity, matFrame, root);
+
+        int nRollers = 15;
+        List<Transform3D> rollerInst = new List<Transform3D>(nRollers);
+        for (int k = 0; k < nRollers; k = k + 1) {
+            float deg = 3.0f + 84.0f * ((float)k / (float)(nRollers - 1));
+            double a = (double)deg * Math.PI / 180.0;
+            Vector3 rp = new Vector3(rad * (float)Math.Cos(a), h, rad * (float)Math.Sin(a));
+            rollerInst.Add(new Transform3D(
+                rp,
+                Quaternion.FromEulerDegrees(0.0f, -deg, 0.0f),
+                new Vector3(innerW, 1.0f, 1.0f)));
+        }
+        scene.AddInstancedMesh(id + "_CurvedRollers", ConveyorAndAgv.GetSharedUnitRoller(), rollerInst, matRoller, root);
+        return root;
+    }
+
+    // Builds the low-profile chassis of a Laser-SLAM autonomous mobile robot (AMR / AGV).
+    public static Mesh3D BuildAgvChassisMesh(float widthX = 0.84f, float lengthZ = 1.28f) {
+        float wx = Math.Max(0.45f, widthX);
+        float lz = Math.Max(0.65f, lengthZ);
+
+        Mesh3D m = new Mesh3D();
+        // Lower bumper skirt + main sculpted battery/drive body
+        FactoryBuilding.AppendAt(m, FactoryBuilding.SafeBox(wx, 0.075f, lz, 0.018f), new Vector3(0.0f, 0.085f, 0.0f));
+        FactoryBuilding.AppendAt(m, FactoryBuilding.SafeBox(wx - 0.05f, 0.165f, lz - 0.08f, 0.022f), new Vector3(0.0f, 0.195f, 0.0f));
+
+        // 4 industrial polyurethane wheels
+        Quaternion wheelRot = Quaternion.FromAxisAngle(Vector3.UnitZ, -(float)Math.PI * 0.5f);
+        Mesh3D wheel = Shapes.Revolve(new Vector2[] {
+            new Vector2(0.0f,   -0.032f),
+            new Vector2(0.076f, -0.030f),
+            new Vector2(0.076f,  0.030f),
+            new Vector2(0.0f,    0.032f)
+        }, 18, true);
+        float wheelX = wx * 0.44f;
+        float wheelZ = lz * 0.34f;
+        FactoryBuilding.AppendPart(m, wheel, new Vector3(-wheelX, 0.076f, -wheelZ), wheelRot, Vector3.One);
+        FactoryBuilding.AppendPart(m, wheel, new Vector3( wheelX, 0.076f, -wheelZ), wheelRot, Vector3.One);
+        FactoryBuilding.AppendPart(m, wheel, new Vector3(-wheelX, 0.076f,  wheelZ), wheelRot, Vector3.One);
+        FactoryBuilding.AppendPart(m, wheel, new Vector3( wheelX, 0.076f,  wheelZ), wheelRot, Vector3.One);
+        return m;
+    }
+
+    // Deploys a Laser-SLAM AGV with glowing status LED strip, 360° LiDAR turret, and kinematic Prismatic `.Lift` platform.
+    public static int AddAgv(SceneBuilder scene, string agvId, Vector3 position,
+                             float yawDeg = 0.0f, bool withPalletLoad = true) {
+        if (scene == null) { throw new ArgumentNullException("scene"); }
+        string id = (agvId != null && agvId != "") ? agvId : "AGV_01";
+
+        int root = scene.AddEmptyNode(
+            id,
+            new Transform3D(position, Quaternion.FromEulerDegrees(0.0f, yawDeg, 0.0f), Vector3.One),
+            -1);
+        scene.TagEquipment(root, id, "LaserSlamAgv", "NAVIGATING 1.2 m/s");
+
+        ScenePbrMaterial shellMat = ScenePbrMaterial.FromClearcoat(id + "_Shell", 0xF97316, 0.28f, 0.12f, 0.65f, 0.10f, null);
+        int matShell = scene.AddMaterial(shellMat);
+        int matDark = scene.AddSrgbMaterial(id + "_ChassisDark", 0x1E293B, 0.48f, 0.45f, false);
+        int matLed = scene.AddEmissiveMaterial(id + "_SlamLed", 0x06B6D4, 0.16f, 2.55f, 2.95f, 0.18f);
+        int matPallet = scene.AddSrgbMaterial(id + "_PalletWood", 0xB98952, 0.76f, 0.0f, false);
+        int matTote = scene.AddSrgbMaterial(id + "_LoadTote", 0x334155, 0.44f, 0.15f, false);
+
+        scene.AddMesh(id + "_Chassis", ConveyorAndAgv.BuildAgvChassisMesh(0.84f, 1.28f),
+                      Transform3D.Identity, matDark, root);
+        scene.AddMeshAt(id + "_TopCover", FactoryBuilding.SafeBox(0.80f, 0.11f, 1.18f, 0.018f),
+                        new Vector3(0.0f, 0.22f, 0.0f), 0.0f, 1.0f, matShell, root);
+
+        // Perimeter glowing cyan SLAM status light band
+        scene.AddMeshAt(id + "_StatusLightStrip", FactoryBuilding.SafeBox(0.845f, 0.022f, 1.25f, 0.005f),
+                        new Vector3(0.0f, 0.165f, 0.0f), 0.0f, 1.0f, matLed, root);
+
+        // Front 360-degree LiDAR dome
+        Mesh3D lidar = Shapes.Revolve(new Vector2[] {
+            new Vector2(0.0f,   0.000f),
+            new Vector2(0.062f, 0.002f),
+            new Vector2(0.062f, 0.085f),
+            new Vector2(0.052f, 0.115f),
+            new Vector2(0.0f,   0.125f)
+        }, 20, true);
+        scene.AddMeshAt(id + "_LidarScanner", lidar, new Vector3(0.0f, 0.275f, 0.50f), 0.0f, 1.0f, matDark, root);
+
+        // Prismatic Lift Deck Joint ([0.0 .. 0.16m] vertical travel)
+        int liftJoint = scene.AddPrismaticJoint(
+            id + "_LiftDeck", id + ".Lift",
+            new Transform3D(new Vector3(0.0f, 0.295f, -0.04f), Quaternion.Identity, Vector3.One),
+            Vector3.UnitY, 0.0f, 0.16f, withPalletLoad ? 0.065f : 0.0f, root);
+        scene.AddMesh(id + "_LiftPlatform", FactoryBuilding.SafeBox(0.70f, 0.036f, 0.92f, 0.006f),
+                      Transform3D.Identity, matDark, liftJoint);
+
+        if (withPalletLoad) {
+            scene.AddMeshAt(id + "_Pallet", ConveyorAndAgv.GetSharedPalletMesh(),
+                            new Vector3(0.0f, 0.018f, 0.0f), 0.0f, 1.0f, matPallet, liftJoint);
+            List<Transform3D> totes = new List<Transform3D>(2);
+            totes.Add(new Transform3D(new Vector3(0.0f, 0.162f, -0.28f), Quaternion.Identity, Vector3.One));
+            totes.Add(new Transform3D(new Vector3(0.0f, 0.162f,  0.28f), Quaternion.Identity, Vector3.One));
+            scene.AddInstancedMesh(id + "_LoadedTotes", ConveyorAndAgv.GetSharedToteMesh(), totes, matTote, liftJoint);
+        }
+        return root;
+    }
+}

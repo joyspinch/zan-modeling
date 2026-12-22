@@ -1,0 +1,91 @@
+using System;
+using Zan.Modeling.Textures;
+
+namespace Zan.Modeling.Scene;
+
+public sealed class ScenePbrMaterial {
+    public string Name = "Default";
+    public float BaseColorR = 0.8f;
+    public float BaseColorG = 0.8f;
+    public float BaseColorB = 0.8f;
+    public float BaseColorA = 1.0f;
+    public float Roughness = 0.7f;
+    public float Metallic = 0.0f;
+    public float EmissiveR = 0.0f;
+    public float EmissiveG = 0.0f;
+    public float EmissiveB = 0.0f;
+    public float Clearcoat = 0.0f;
+    public float ClearcoatRoughness = 0.04f;
+    public float Subsurface = 0.0f;
+    public float Sheen = 0.0f;
+    public float NormalScale = 1.0f;
+    public bool AlphaBlend = false;
+    public bool DoubleSided = false;
+    public bool CastShadows = true;
+    // When true, packed ORM G/B channels act as [0..1] micro-multipliers scaled by Roughness/Metallic
+    // (matching standard glTF 2.0 roughnessFactor * orm.g semantics for shared micro-surface maps).
+    public bool ScaleOrmWithFactors = false;
+    public PbrTextureSet Textures = null;
+
+    public static ScenePbrMaterial FromSrgb(string name, int rgb, float roughness = 0.7f,
+                                            float metallic = 0.0f, bool doubleSided = false) {
+        ScenePbrMaterial mat = new ScenePbrMaterial();
+        mat.Name = name != null && name != "" ? name : "Material";
+        mat.BaseColorR = ScenePbrMaterial.SrgbChannelToLinear((rgb >> 16) & 255);
+        mat.BaseColorG = ScenePbrMaterial.SrgbChannelToLinear((rgb >> 8) & 255);
+        mat.BaseColorB = ScenePbrMaterial.SrgbChannelToLinear(rgb & 255);
+        mat.BaseColorA = 1.0f;
+        mat.Roughness = Math.Clamp(roughness, 0.0f, 1.0f);
+        mat.Metallic = Math.Clamp(metallic, 0.0f, 1.0f);
+        mat.DoubleSided = doubleSided;
+        return mat;
+    }
+
+    public static ScenePbrMaterial FromClearcoat(string name, int rgb, float baseRoughness, float baseMetallic,
+                                                 float clearcoat = 1.0f, float clearcoatRoughness = 0.04f,
+                                                 PbrTextureSet textures = null) {
+        ScenePbrMaterial mat = ScenePbrMaterial.FromSrgb(
+            name, textures != null ? 0xFFFFFF : rgb, baseRoughness, baseMetallic, false);
+        mat.Clearcoat = Math.Clamp(clearcoat, 0.0f, 1.0f);
+        mat.ClearcoatRoughness = Math.Clamp(clearcoatRoughness, 0.02f, 1.0f);
+        mat.Textures = textures;
+        return mat;
+    }
+
+    public static ScenePbrMaterial FromGlazing(string name, int tintSrgb = 0x1A303A, float opacity = 0.38f,
+                                               float roughness = 0.025f, PbrTextureSet textures = null) {
+        ScenePbrMaterial mat = ScenePbrMaterial.FromSrgb(
+            name, textures != null ? 0xFFFFFF : tintSrgb, roughness, 0.0f, true);
+        mat.BaseColorA = textures != null ? 1.0f : Math.Clamp(opacity, 0.05f, 1.0f);
+        mat.Clearcoat = 1.0f;
+        mat.ClearcoatRoughness = Math.Clamp(roughness, 0.015f, 0.25f);
+        mat.AlphaBlend = true;
+        mat.Textures = textures;
+        return mat;
+    }
+
+    public static ScenePbrMaterial FromSubsurfaceSkin(string name, int skinSrgb = 0xE4B59B,
+                                                      float roughness = 0.46f, float subsurface = 0.80f,
+                                                      PbrTextureSet textures = null) {
+        ScenePbrMaterial mat = ScenePbrMaterial.FromSrgb(
+            name, textures != null ? 0xFFFFFF : skinSrgb, roughness, 0.0f, false);
+        mat.Subsurface = Math.Clamp(subsurface, 0.0f, 1.0f);
+        mat.Textures = textures;
+        return mat;
+    }
+
+    public static ScenePbrMaterial FromCloth(string name, int clothSrgb, float roughness = 0.82f,
+                                             float sheen = 0.65f, PbrTextureSet textures = null) {
+        ScenePbrMaterial mat = ScenePbrMaterial.FromSrgb(
+            name, textures != null ? 0xFFFFFF : clothSrgb, roughness, 0.0f, false);
+        mat.Sheen = Math.Clamp(sheen, 0.0f, 1.0f);
+        mat.Textures = textures;
+        return mat;
+    }
+
+    internal static float SrgbChannelToLinear(int c) {
+        double s = (double)(c & 255) / 255.0;
+        if (s <= 0.04045) { return (float)(s / 12.92); }
+        return (float)Math.Pow((s + 0.055) / 1.055, 2.4);
+    }
+}

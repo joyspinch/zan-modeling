@@ -1,0 +1,1412 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Threading;
+using Zan.Drawing.Imaging;
+using Zan.Game.Animation;
+using Zan.Game.Render3D;
+using Zan.Modeling.Scene;
+using Zan.Modeling.Textures;
+
+namespace Zan.Modeling.Preview;
+
+// Apple Metal hardware-accelerated backend & MSL shader facet for GpuPbrSceneRenderer.
+public static partial class GpuPbrSceneRenderer {
+#if (MACOS || IOS) && ARM64
+    private static bool mtlLoaded;
+    private static bool mtlOk;
+    private static nint mtlCachedDev;
+    private static nint mtlCachedQueue;
+    private static nint mtlCachedLib;
+    private static nint mtlCachedSkyPso;
+    private static nint mtlCachedShadowPso;
+    private static nint mtlCachedOpaquePso;
+    private static nint mtlCachedGlassPso;
+    private static nint mtlCachedPostPso;
+    private static nint mtlCachedOpaqueDss;
+    private static nint mtlCachedGlassDss;
+    private static nint mtlCachedSkyDss;
+    private static nint fnSend;
+    private static nint fnGetClass;
+    private static nint fnSelReg;
+    private static nint fnPoolPush;
+    private static nint fnPoolPop;
+    private static nint fnCreateDevice;
+
+    private static nint clsNsString;
+    private static nint clsTexDesc;
+    private static nint clsRpd;
+    private static nint clsDsd;
+    private static nint clsPassDesc;
+
+    private static nint selAlloc;
+    private static nint selInit;
+    private static nint selRelease;
+    private static nint selName;
+    private static nint selUtf8String;
+    private static nint selLocalDesc;
+    private static nint selStringUtf8;
+    private static nint selNewCmdQueue;
+    private static nint selNewBufBytes;
+    private static nint selNewLibSrc;
+    private static nint selNewFuncName;
+    private static nint selSetVertexFunc;
+    private static nint selSetFragFunc;
+    private static nint selColorAtts;
+    private static nint selObjAtIdx;
+    private static nint selSetPixelFmt;
+    private static nint selSetDepthFmt;
+    private static nint selSetBlendEnabled;
+    private static nint selSetSrcRgbBlend;
+    private static nint selSetDstRgbBlend;
+    private static nint selSetSrcAlphaBlend;
+    private static nint selSetDstAlphaBlend;
+    private static nint selNewPso;
+    private static nint selSetDepthCmp;
+    private static nint selSetDepthWrite;
+    private static nint selNewDss;
+    private static nint selTex2DDesc;
+    private static nint selSetMipmapCount;
+    private static nint selSetUsage;
+    private static nint selSetStorageMode;
+    private static nint selNewTex;
+    private static nint selReplaceRegion;
+    private static nint selRenderPassDesc;
+    private static nint selSetTexture;
+    private static nint selSetLoadAction;
+    private static nint selSetStoreAction;
+    private static nint selSetClearColor;
+    private static nint selDepthAtt;
+    private static nint selSetClearDepth;
+    private static nint selCmdBuffer;
+    private static nint selRenderEncoder;
+    private static nint selSetPso;
+    private static nint selSetDss;
+    private static nint selSetCullMode;
+    private static nint selSetDepthBias;
+    private static nint selSetVb;
+    private static nint selSetFb;
+    private static nint selSetFragTex;
+    private static nint selDrawPrims;
+    private static nint selDrawIndexed;
+    private static nint selEndEncoding;
+    private static nint selCommit;
+    private static nint selWaitCompleted;
+    private static nint selGetBytes;
+
+    private static nint RegSel(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        nint s = NativeMemory.Invoke<nint>(fnSelReg, p);
+        Marshal.FreeHGlobal(p);
+        return s;
+    }
+
+    private static nint GetCls(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        nint c = NativeMemory.Invoke<nint>(fnGetClass, p);
+        Marshal.FreeHGlobal(p);
+        return c;
+    }
+
+    private static nint MakeNsString(string text) {
+        nint p = Marshal.StringToHGlobalUtf8(text);
+        if (p == (nint)0) { return (nint)0; }
+        nint ns = NativeMemory.Invoke<nint>(fnSend, clsNsString, selStringUtf8, p);
+        Marshal.FreeHGlobal(p);
+        return ns;
+    }
+
+    private static bool EnsureMetalSelectors() {
+        if (mtlLoaded) { return mtlOk; }
+        mtlLoaded = true;
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        Interop.Load("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
+        nint mtl = Interop.Load("/System/Library/Frameworks/Metal.framework/Metal");
+        if (objc == (nint)0 || mtl == (nint)0) { return false; }
+
+        fnSend = Interop.Symbol(objc, "objc_msgSend");
+        fnGetClass = Interop.Symbol(objc, "objc_getClass");
+        fnSelReg = Interop.Symbol(objc, "sel_registerName");
+        fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        fnCreateDevice = Interop.Symbol(mtl, "MTLCreateSystemDefaultDevice");
+        if (fnSend == (nint)0 || fnGetClass == (nint)0 || fnSelReg == (nint)0 || fnCreateDevice == (nint)0) {
+            return false;
+        }
+
+        clsNsString = GetCls("NSString");
+        clsTexDesc = GetCls("MTLTextureDescriptor");
+        clsRpd = GetCls("MTLRenderPipelineDescriptor");
+        clsDsd = GetCls("MTLDepthStencilDescriptor");
+        clsPassDesc = GetCls("MTLRenderPassDescriptor");
+        if (clsNsString == (nint)0 || clsTexDesc == (nint)0 || clsRpd == (nint)0 || clsDsd == (nint)0 || clsPassDesc == (nint)0) {
+            return false;
+        }
+
+        selAlloc = RegSel("alloc");
+        selInit = RegSel("init");
+        selRelease = RegSel("release");
+        selName = RegSel("name");
+        selUtf8String = RegSel("UTF8String");
+        selLocalDesc = RegSel("localizedDescription");
+        selStringUtf8 = RegSel("stringWithUTF8String:");
+        selNewCmdQueue = RegSel("newCommandQueue");
+        selNewBufBytes = RegSel("newBufferWithBytes:length:options:");
+        selNewLibSrc = RegSel("newLibraryWithSource:options:error:");
+        selNewFuncName = RegSel("newFunctionWithName:");
+        selSetVertexFunc = RegSel("setVertexFunction:");
+        selSetFragFunc = RegSel("setFragmentFunction:");
+        selColorAtts = RegSel("colorAttachments");
+        selObjAtIdx = RegSel("objectAtIndexedSubscript:");
+        selSetPixelFmt = RegSel("setPixelFormat:");
+        selSetDepthFmt = RegSel("setDepthAttachmentPixelFormat:");
+        selSetBlendEnabled = RegSel("setBlendingEnabled:");
+        selSetSrcRgbBlend = RegSel("setSourceRGBBlendFactor:");
+        selSetDstRgbBlend = RegSel("setDestinationRGBBlendFactor:");
+        selSetSrcAlphaBlend = RegSel("setSourceAlphaBlendFactor:");
+        selSetDstAlphaBlend = RegSel("setDestinationAlphaBlendFactor:");
+        selNewPso = RegSel("newRenderPipelineStateWithDescriptor:error:");
+        selSetDepthCmp = RegSel("setDepthCompareFunction:");
+        selSetDepthWrite = RegSel("setDepthWriteEnabled:");
+        selNewDss = RegSel("newDepthStencilStateWithDescriptor:");
+        selTex2DDesc = RegSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:");
+        selSetMipmapCount = RegSel("setMipmapLevelCount:");
+        selSetUsage = RegSel("setUsage:");
+        selSetStorageMode = RegSel("setStorageMode:");
+        selNewTex = RegSel("newTextureWithDescriptor:");
+        selReplaceRegion = RegSel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:");
+        selRenderPassDesc = RegSel("renderPassDescriptor");
+        selSetTexture = RegSel("setTexture:");
+        selSetLoadAction = RegSel("setLoadAction:");
+        selSetStoreAction = RegSel("setStoreAction:");
+        selSetClearColor = RegSel("setClearColor:");
+        selDepthAtt = RegSel("depthAttachment");
+        selSetClearDepth = RegSel("setClearDepth:");
+        selCmdBuffer = RegSel("commandBuffer");
+        selRenderEncoder = RegSel("renderCommandEncoderWithDescriptor:");
+        selSetPso = RegSel("setRenderPipelineState:");
+        selSetDss = RegSel("setDepthStencilState:");
+        selSetCullMode = RegSel("setCullMode:");
+        selSetDepthBias = RegSel("setDepthBias:slopeScale:clamp:");
+        selSetVb = RegSel("setVertexBuffer:offset:atIndex:");
+        selSetFb = RegSel("setFragmentBuffer:offset:atIndex:");
+        selSetFragTex = RegSel("setFragmentTexture:atIndex:");
+        selDrawPrims = RegSel("drawPrimitives:vertexStart:vertexCount:");
+        selDrawIndexed = RegSel("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:");
+        selEndEncoding = RegSel("endEncoding");
+        selCommit = RegSel("commit");
+        selWaitCompleted = RegSel("waitUntilCompleted");
+        selGetBytes = RegSel("getBytes:bytesPerRow:fromRegion:mipmapLevel:");
+        mtlOk = true;
+        return true;
+    }
+#endif
+
+    public static string BuildStudioPbrMsl() {
+        return "#include <metal_stdlib>\n"
+             + "using namespace metal;\n"
+             + "struct Vertex64 {\n"
+             + "  packed_float3 pos; packed_float3 nrm; packed_float2 uv;\n"
+             + "  packed_float4 tan; packed_float4 col;\n"
+             + "};\n"
+             + "struct FrameCB {\n"
+             + "  float4x4 uViewProj;\n"
+             + "  float4x4 uLightViewProj;\n"
+             + "  float4 uCamEye;\n"
+             + "  float4 uCamRight;\n"
+             + "  float4 uCamUp;\n"
+             + "  float4 uCamForward;\n"
+             + "  float4 uSunDirBias;\n"
+             + "  float4 uSunColorExp;\n"
+             + "  float4 uFlags;\n"
+             + "  float4 uRimDirSsao;\n"
+             + "  float4 uNearFarRes;\n"
+             + "};\n"
+             + "struct MatCB {\n"
+             + "  float4 uBaseColor;\n"
+             + "  float4 uPbrParams;\n"
+             + "  float4 uSubsurfSheen;\n"
+             + "  float4 uEmissiveTex;\n"
+             + "};\n"
+             + "static inline float2 dirToLatLong(float3 d) {\n"
+             + "  float3 n = normalize(d);\n"
+             + "  float phi = atan2(n.x, n.z);\n"
+             + "  float theta = acos(clamp(n.y, -1.0, 1.0));\n"
+             + "  float u = phi * (0.5 / 3.14159265) + 0.5;\n"
+             + "  float v = clamp(theta * (1.0 / 3.14159265), 0.005, 0.995);\n"
+             + "  return float2(u, v);\n"
+             + "}\n"
+             + "static inline float3 sampleEnvHdr(texture2d<float> envTex, sampler envSamp, float3 dir, float rough) {\n"
+             + "  float4 e = envTex.sample(envSamp, dirToLatLong(dir), level(clamp(rough, 0.0, 1.0) * 5.0));\n"
+             + "  return e.rgb / max(float3(1.0) - e.rgb, float3(0.006));\n"
+             + "}\n"
+             + "static inline float2 envBrdfApprox(float rough, float ndv) {\n"
+             + "  const float4 c0 = float4(-1.0, -0.0275, -0.572, 0.022);\n"
+             + "  const float4 c1 = float4(1.0, 0.0425, 1.04, -0.04);\n"
+             + "  float4 r = rough * c0 + c1;\n"
+             + "  float a004 = min(r.x * r.x, exp2(-9.28 * ndv)) * r.x + r.y;\n"
+             + "  return float2(-1.04, 1.04) * a004 + r.zw;\n"
+             + "}\n"
+             + "static inline float3 agxFilmicTonemapSrgb(float3 hdr) {\n"
+             + "  float3 x = max(hdr, float3(0.0)) * 1.04;\n"
+             + "  float3 ins = float3(\n"
+             + "    0.856 * x.r + 0.095 * x.g + 0.049 * x.b,\n"
+             + "    0.070 * x.r + 0.878 * x.g + 0.052 * x.b,\n"
+             + "    0.074 * x.r + 0.078 * x.g + 0.848 * x.b);\n"
+             + "  float3 t = saturate((ins * (2.36 * ins + 0.045)) / (ins * (2.28 * ins + 0.72) + 0.16));\n"
+             + "  float lum = dot(t, float3(0.2126, 0.7152, 0.0722));\n"
+             + "  float3 outLin = saturate(float3(lum) + (t - float3(lum)) * 1.05);\n"
+             + "  return pow(outLin, float3(1.0 / 2.2));\n"
+             + "}\n"
+             + "struct SkyOut { float4 pos [[position]]; float2 ndc; };\n"
+             + "vertex SkyOut SkyVS(uint vid [[vertex_id]]) {\n"
+             + "  float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);\n"
+             + "  SkyOut o; o.pos = float4(p, 0.99999, 1.0); o.ndc = p; return o;\n"
+             + "}\n"
+             + "fragment float4 SkyPS(SkyOut i [[stage_in]], constant FrameCB& fcb [[buffer(0)]]) {\n"
+             + "  float3 ray = normalize(-fcb.uCamForward.xyz\n"
+             + "                         + fcb.uCamRight.xyz * (i.ndc.x / max(fcb.uCamRight.w, 0.1))\n"
+             + "                         + fcb.uCamUp.xyz * (i.ndc.y / max(fcb.uCamUp.w, 0.1)));\n"
+             + "  if (fcb.uFlags.z > 1.5) {\n"
+             + "    float el = ray.y + 0.16;\n"
+             + "    float hz = exp(-abs(el) * 8.5);\n"
+             + "    float kg = pow(max(dot(ray, normalize(fcb.uSunDirBias.xyz)), 0.0), 9.0) * 0.026;\n"
+             + "    float3 dk;\n"
+             + "    if (el >= 0.0) {\n"
+             + "      float zm = sqrt(clamp(el / 1.16, 0.0, 1.0));\n"
+             + "      dk = mix(float3(0.022, 0.038, 0.064), float3(0.008, 0.013, 0.024), zm) + hz * float3(0.016, 0.034, 0.058) + kg * float3(0.85, 1.05, 1.32);\n"
+             + "    } else {\n"
+             + "      float dm = clamp(-el * 2.8, 0.0, 1.0);\n"
+             + "      dk = mix(float3(0.020, 0.034, 0.056), float3(0.007, 0.011, 0.019), dm) + hz * float3(0.012, 0.026, 0.044);\n"
+             + "    }\n"
+             + "    return float4(dk, 0.0);\n"
+             + "  }\n"
+             + "  float elev = ray.y + 0.24;\n"
+             + "  float3 env;\n"
+             + "  if (elev >= 0.0) {\n"
+             + "    float zMix = pow(clamp(elev / 1.24, 0.0, 1.0), 0.54);\n"
+             + "    env = mix(float3(0.68, 0.75, 0.92), float3(0.11, 0.28, 0.68), zMix) + exp(-elev * 14.0) * float3(0.34, 0.34, 0.33);\n"
+             + "    float glow = pow(max(dot(ray, normalize(fcb.uSunDirBias.xyz)), 0.0), 16.0) * 0.55;\n"
+             + "    env += glow * float3(1.05, 0.96, 0.84);\n"
+             + "  } else {\n"
+             + "    float d = clamp(-elev * 3.2, 0.0, 1.0);\n"
+             + "    env = mix(float3(0.70, 0.74, 0.80), float3(0.36, 0.39, 0.44), d);\n"
+             + "  }\n"
+             + "  return float4(env, 0.0);\n"
+             + "}\n"
+             + "struct ShadowOut { float4 pos [[position]]; };\n"
+             + "vertex ShadowOut ShadowVS(const device Vertex64* verts [[buffer(0)]],\n"
+             + "                          constant FrameCB& fcb [[buffer(1)]],\n"
+             + "                          uint vid [[vertex_id]]) {\n"
+             + "  ShadowOut o;\n"
+             + "  o.pos = fcb.uLightViewProj * float4(float3(verts[vid].pos), 1.0);\n"
+             + "  return o;\n"
+             + "}\n"
+             + "struct LitOut {\n"
+             + "  float4 svPos [[position]];\n"
+             + "  float3 wPos; float3 wNrm; float4 wTan; float2 uv; float4 col; float4 shPos;\n"
+             + "};\n"
+             + "vertex LitOut LitVS(const device Vertex64* verts [[buffer(0)]],\n"
+             + "                    constant FrameCB& fcb [[buffer(1)]],\n"
+             + "                    uint vid [[vertex_id]]) {\n"
+             + "  Vertex64 v = verts[vid];\n"
+             + "  float4 wp = float4(float3(v.pos), 1.0);\n"
+             + "  LitOut o;\n"
+             + "  o.svPos = fcb.uViewProj * wp;\n"
+             + "  o.wPos = wp.xyz;\n"
+             + "  o.wNrm = float3(v.nrm);\n"
+             + "  o.wTan = float4(v.tan);\n"
+             + "  o.uv = float2(v.uv);\n"
+             + "  o.col = float4(v.col);\n"
+             + "  o.shPos = fcb.uLightViewProj * wp;\n"
+             + "  return o;\n"
+             + "}\n"
+             + "fragment float4 LitPS(LitOut i [[stage_in]],\n"
+             + "                      constant FrameCB& fcb [[buffer(1)]],\n"
+             + "                      constant MatCB& mcb [[buffer(2)]],\n"
+             + "                      texture2d<float> uAlbedoTex [[texture(0)]],\n"
+             + "                      texture2d<float> uNormalTex [[texture(1)]],\n"
+             + "                      texture2d<float> uOrmTex [[texture(2)]],\n"
+             + "                      depth2d<float> uShadowTex [[texture(3)]],\n"
+             + "                      texture2d<float> uEnvTex [[texture(4)]]) {\n"
+             + "  constexpr sampler uLinSamp(mag_filter::linear, min_filter::linear, mip_filter::linear, address::repeat);\n"
+             + "  constexpr sampler uEnvSamp(mag_filter::linear, min_filter::linear, mip_filter::linear, address::repeat);\n"
+             + "  constexpr sampler uShRead(coord::normalized, filter::nearest, address::clamp_to_edge);\n"
+             + "  constexpr sampler uShadowSamp(coord::normalized, filter::linear, address::clamp_to_edge, compare_func::less_equal);\n"
+             + "  int mask = int(mcb.uEmissiveTex.w + 0.5);\n"
+             + "  float3 V = (fcb.uCamEye.w > 0.5) ? normalize(fcb.uCamEye.xyz - i.wPos) : normalize(fcb.uCamForward.xyz);\n"
+             + "  float3 geomN = normalize(i.wNrm);\n"
+             + "  if ((mask & 8) != 0 && dot(geomN, V) < 0.0) { geomN = -geomN; }\n"
+             + "  float3 N = geomN;\n"
+             + "  float3 T = i.wTan.xyz - dot(i.wTan.xyz, geomN) * geomN;\n"
+             + "  float tLen = length(T);\n"
+             + "  float3 B = float3(0.0, 1.0, 0.0);\n"
+             + "  if (tLen > 1e-4) {\n"
+             + "    T /= tLen;\n"
+             + "    B = cross(geomN, T) * i.wTan.w;\n"
+             + "    if (fcb.uFlags.x < 0.5 && (mask & 2) != 0) {\n"
+             + "      float3 tn = uNormalTex.sample(uLinSamp, i.uv).xyz * 2.0 - 1.0;\n"
+             + "      tn.xy *= mcb.uSubsurfSheen.z;\n"
+             + "      N = normalize(T * tn.x + B * tn.y + geomN * max(tn.z, 0.08));\n"
+             + "    }\n"
+             + "  }\n"
+             + "  float3 baseCol = i.col.rgb * mcb.uBaseColor.rgb;\n"
+             + "  float baseAlpha = i.col.a * mcb.uBaseColor.a;\n"
+             + "  if ((mask & 1) != 0) {\n"
+             + "    float4 ts = uAlbedoTex.sample(uLinSamp, i.uv);\n"
+             + "    baseCol *= pow(max(ts.rgb, float3(0.0)), float3(2.2));\n"
+             + "    baseAlpha *= ts.a;\n"
+             + "  }\n"
+             + "  float ao = 1.0;\n"
+             + "  float rough = mcb.uPbrParams.x;\n"
+             + "  float metal = mcb.uPbrParams.y;\n"
+             + "  if ((mask & 4) != 0) {\n"
+             + "    float3 orm = uOrmTex.sample(uLinSamp, i.uv).rgb;\n"
+             + "    ao = orm.r;\n"
+             + "    if ((mask & 16) != 0) {\n"
+             + "      rough = mcb.uPbrParams.x * orm.g;\n"
+             + "      metal = mcb.uPbrParams.y * orm.b;\n"
+             + "    } else {\n"
+             + "      rough = orm.g; metal = orm.b;\n"
+             + "    }\n"
+             + "  }\n"
+             + "  float clearcoat = mcb.uPbrParams.z;\n"
+             + "  float ccRough = clamp(mcb.uPbrParams.w, 0.014, 1.0);\n"
+             + "  float subsurf = mcb.uSubsurfSheen.x;\n"
+             + "  float sheen = mcb.uSubsurfSheen.y;\n"
+             + "  if (fcb.uFlags.x > 0.5) {\n"
+             + "    baseCol = float3(0.74, 0.70, 0.65); baseAlpha = 1.0;\n"
+             + "    rough = 0.58; metal = 0.0; clearcoat = 0.0; subsurf = 0.0; sheen = 0.0;\n"
+             + "  }\n"
+             + "  rough = clamp(rough, 0.025, 1.0);\n"
+             + "  metal = clamp(metal, 0.0, 1.0);\n"
+             + "  float3 L = normalize(fcb.uSunDirBias.xyz);\n"
+             + "  float3 H = normalize(L + V);\n"
+             + "  float rawNdl = dot(N, L);\n"
+             + "  float ndl = max(rawNdl, 0.0);\n"
+             + "  float ndv = max(dot(N, V), 0.001);\n"
+             + "  float ndh = max(dot(N, H), 0.0);\n"
+             + "  float vdh = max(dot(V, H), 0.0);\n"
+             + "  float shadowVis = 1.0;\n"
+             + "  if (fcb.uFlags.y > 0.5) {\n"
+             + "    float3 lndc = i.shPos.xyz / max(i.shPos.w, 1e-6);\n"
+             + "    float2 suv = float2(lndc.x * 0.5 + 0.5, 0.5 - lndc.y * 0.5);\n"
+             + "    if (suv.x > 0.002 && suv.x < 0.998 && suv.y > 0.002 && suv.y < 0.998 && lndc.z >= 0.0 && lndc.z <= 1.0) {\n"
+             + "      float cmpZ = lndc.z - fcb.uSunDirBias.w * (1.0 + 1.5 * (1.0 - max(dot(geomN, L), 0.0)));\n"
+             + "      float ts = fcb.uCamForward.w;\n"
+             + "      uint2 spx = uint2(i.svPos.xy);\n"
+             + "      float ang = float(((spx.x * 73856093u) ^ (spx.y * 19349663u)) & 1023u) * (6.2831853 / 1024.0);\n"
+             + "      float ca = cos(ang); float sa = sin(ang);\n"
+             + "      const float2 vogel[12] = {\n"
+             + "        float2(0.280, 0.082), float2(-0.342, 0.258), float2(0.056, -0.512), float2(0.422, 0.448),\n"
+             + "        float2(-0.618, -0.228), float2(0.594, -0.456), float2(-0.148, 0.784), float2(-0.562, 0.618),\n"
+             + "        float2(0.854, 0.194), float2(-0.824, -0.522), float2(0.312, -0.912), float2(0.162, 0.968)\n"
+             + "      };\n"
+             + "      float bSum = 0.0; int bCnt = 0;\n"
+             + "      for (int k = 0; k < 12; k += 2) {\n"
+             + "        float2 rot = float2(vogel[k].x * ca - vogel[k].y * sa, vogel[k].x * sa + vogel[k].y * ca) * (5.4 * ts);\n"
+             + "        float sz = uShadowTex.sample(uShRead, suv + rot);\n"
+             + "        if (sz < cmpZ) { bSum += sz; bCnt++; }\n"
+             + "      }\n"
+             + "      float cz0 = uShadowTex.sample(uShRead, suv);\n"
+             + "      if (cz0 < cmpZ) { bSum += cz0; bCnt++; }\n"
+             + "      if (bCnt > 0) {\n"
+             + "        float avgB = bSum / float(bCnt);\n"
+             + "        float pen = clamp(((cmpZ - avgB) / max(0.035, avgB)) * 26.0, 0.85, 5.80) * ts;\n"
+             + "        float acc = 0.0;\n"
+             + "        for (int k = 0; k < 12; k++) {\n"
+             + "          float2 rot = float2(vogel[k].x * ca - vogel[k].y * sa, vogel[k].x * sa + vogel[k].y * ca) * pen;\n"
+             + "          acc += uShadowTex.sample_compare(uShadowSamp, suv + rot, cmpZ);\n"
+             + "        }\n"
+             + "        shadowVis = acc * (1.0 / 12.0);\n"
+             + "      }\n"
+             + "    }\n"
+             + "  }\n"
+             + "  bool isSkin = (subsurf > 0.50 && clearcoat < 0.05 && metal < 0.05);\n"
+             + "  bool isHair = (sheen > 0.55 && clearcoat < 0.05 && subsurf < 0.05);\n"
+             + "  bool isCloth = (sheen > 0.08 && !isHair && clearcoat < 0.05 && metal < 0.05 && subsurf < 0.10);\n"
+             + "  float a = rough * rough; float a2 = a * a;\n"
+             + "  float dT = ndh * ndh * (a2 - 1.0) + 1.0;\n"
+             + "  float D = a2 / max(3.14159265 * dT * dT, 1e-6);\n"
+             + "  float r1 = rough + 1.0; float kG = (r1 * r1) * 0.125;\n"
+             + "  float G = (ndv / (ndv * (1.0 - kG) + kG)) * (ndl / (ndl * (1.0 - kG) + kG));\n"
+             + "  float dgProd = D * G;\n"
+             + "  if (isSkin) {\n"
+             + "    float roughB = min(1.0, rough * 1.65);\n"
+             + "    float aB = roughB * roughB; float aB2 = aB * aB;\n"
+             + "    float dTB = ndh * ndh * (aB2 - 1.0) + 1.0;\n"
+             + "    float DB = aB2 / max(3.14159265 * dTB * dTB, 1e-6);\n"
+             + "    float r1B = roughB + 1.0; float kGB = (r1B * r1B) * 0.125;\n"
+             + "    float GB = (ndv / (ndv * (1.0 - kGB) + kGB)) * (ndl / (ndl * (1.0 - kGB) + kGB));\n"
+             + "    dgProd = 0.60 * dgProd + 0.40 * (DB * GB);\n"
+             + "  }\n"
+             + "  float3 dielF0 = isSkin ? float3(0.026) : (isHair ? float3(0.018) : (isCloth ? float3(0.014) : float3(0.04)));\n"
+             + "  float3 f0 = mix(dielF0, baseCol, metal);\n"
+             + "  float omv = 1.0 - vdh; float omv5 = omv * omv * omv * omv * omv;\n"
+             + "  float fresAtten = isSkin ? (1.0 - 0.65 * rough) : (isCloth ? (1.0 - 0.88 * rough) : (isHair ? 0.25 : 1.0));\n"
+             + "  float3 F = f0 + (1.0 - f0) * (omv5 * max(0.0, fresAtten));\n"
+             + "  float3 specBrdf = ((dgProd * F) / max(4.0 * ndv * ndl, 0.001)) * (isHair ? 0.22 : 1.0);\n"
+             + "  float3 kD = (float3(1.0) - F) * (1.0 - metal);\n"
+             + "  float3 diffTerm = float3(ndl * shadowVis);\n"
+             + "  if (subsurf > 0.01) {\n"
+             + "    float3 wrap3 = clamp((float3(rawNdl) + float3(0.46, 0.24, 0.14)) / float3(1.46, 1.24, 1.14), float3(0.0), float3(1.0));\n"
+             + "    float terminator = exp(-abs(rawNdl) * 4.2) * (0.40 + 0.60 * shadowVis);\n"
+             + "    float shMix = 0.28 + 0.72 * shadowVis;\n"
+             + "    float3 sssCol = wrap3 * shMix * float3(0.94, 0.89, 0.85) + float3(0.48, 0.14, 0.06) * terminator * 0.24;\n"
+             + "    diffTerm = mix(diffTerm, sssCol, subsurf);\n"
+             + "  }\n"
+             + "  float3 sunRad = fcb.uSunColorExp.rgb;\n"
+             + "  float3 direct = kD * baseCol * sunRad * diffTerm + specBrdf * sunRad * ndl * shadowVis;\n"
+             + "  if (isSkin || isCloth) {\n"
+             + "    float bounce = max(0.0, -0.32 * N.y + 0.50 * max(0.0, -rawNdl)) * 0.095 * ao;\n"
+             + "    direct += kD * baseCol * bounce * float3(1.04, 1.00, 0.96);\n"
+             + "  }\n"
+             + "  if (isSkin) {\n"
+             + "    float vellus = pow(1.0 - ndv, 4.6) * 0.038 * (0.35 + 0.65 * ndl * shadowVis);\n"
+             + "    direct += (baseCol * 0.72 + float3(0.28, 0.26, 0.24)) * vellus * sunRad;\n"
+             + "  }\n"
+             + "  if (sheen > 0.01) {\n"
+             + "    float rimSheen = pow(1.0 - ndv, 4.0) * sheen * (isHair ? 0.09 : 0.16) * (0.35 + 0.65 * ndl * shadowVis);\n"
+             + "    float3 sheenTint = isHair ? (baseCol * float3(1.45, 1.38, 1.30) + float3(0.016, 0.014, 0.013)) : (baseCol * 0.88 + float3(0.032));\n"
+             + "    direct += sheenTint * rimSheen * sunRad;\n"
+             + "    if (isHair && tLen > 1e-4) {\n"
+             + "      float3 tS1 = normalize(B - N * 0.10);\n"
+             + "      float3 tS2 = normalize(B + N * 0.18);\n"
+             + "      float s1 = sqrt(max(0.0, 1.0 - dot(tS1, H) * dot(tS1, H)));\n"
+             + "      float s2 = sqrt(max(0.0, 1.0 - dot(tS2, H) * dot(tS2, H)));\n"
+             + "      float kk1 = pow(s1, 84.0) * 0.055 * ndl * shadowVis;\n"
+             + "      float kk2 = pow(s2, 24.0) * 0.36 * ndl * shadowVis;\n"
+             + "      direct += (float3(kk1 * 0.62) + kk2 * (baseCol * float3(1.85, 1.68, 1.50) + float3(0.018, 0.013, 0.011))) * sunRad;\n"
+             + "    }\n"
+             + "  }\n"
+             + "  float3 rimL = normalize(fcb.uRimDirSsao.xyz);\n"
+             + "  float rimNdl = max(dot(N, rimL), 0.0);\n"
+             + "  if (rimNdl > 0.001) {\n"
+             + "    float3 rimH = normalize(rimL + V);\n"
+             + "    float rimFres = pow(1.0 - ndv, 2.8);\n"
+             + "    float smoothFac = max(0.14, 1.0 - rough * 0.86);\n"
+             + "    float rimSpecDamp = (isCloth || isHair) ? 0.06 : (isSkin ? 0.24 : 1.0);\n"
+             + "    float rimSpec = pow(max(dot(N, rimH), 0.0), clamp(18.0 / max(0.08, rough), 4.0, 160.0)) * (0.045 * smoothFac * rimSpecDamp + 0.55 * metal + 0.25 * clearcoat);\n"
+             + "    float3 rimRad = float3(0.42, 0.48, 0.58);\n"
+             + "    direct += rimRad * (kD * baseCol * (rimNdl * (0.16 + 0.64 * rimFres) * ao) + rimSpec * rimNdl);\n"
+             + "  }\n"
+             + "  float3 R = reflect(-V, N);\n"
+             + "  float iblStr = fcb.uFlags.w;\n"
+             + "  float3 envIrr = sampleEnvHdr(uEnvTex, uEnvSamp, N, 0.92) * iblStr;\n"
+             + "  float3 envPref = sampleEnvHdr(uEnvTex, uEnvSamp, R, rough) * iblStr;\n"
+             + "  float2 brdfLut = envBrdfApprox(rough, ndv);\n"
+             + "  float f90 = isCloth ? clamp(1.0 - rough * 0.94, 0.04, 1.0) : (isHair ? 0.12 : (isSkin ? clamp(1.0 - rough * 0.74, 0.16, 1.0) : 1.0));\n"
+             + "  float3 iblSpec = envPref * (f0 * brdfLut.x + f90 * brdfLut.y) * (isHair ? 0.18 : 1.0);\n"
+             + "  float3 iblDiff = kD * baseCol * envIrr * 0.54;\n"
+             + "  float specOcc = clamp(pow(ndv + ao, a + 0.25) - 1.0 + ao, 0.15, 1.0);\n"
+             + "  float3 bodyHdr = direct + iblDiff * ao + iblSpec * specOcc;\n"
+             + "  float ccFresnelView = 0.0;\n"
+             + "  float ccSpecLum = 0.0;\n"
+             + "  float3 ccSum = float3(0.0);\n"
+             + "  if (clearcoat > 0.005) {\n"
+             + "    float3 Nc = geomN;\n"
+             + "    float ndlC = max(dot(Nc, L), 0.0);\n"
+             + "    float ndvC = max(dot(Nc, V), 0.001);\n"
+             + "    float ndhC = max(dot(Nc, H), 0.0);\n"
+             + "    float ac = ccRough * ccRough; float ac2 = ac * ac;\n"
+             + "    float dTc = ndhC * ndhC * (ac2 - 1.0) + 1.0;\n"
+             + "    float Dc = ac2 / max(3.14159265 * dTc * dTc, 1e-6);\n"
+             + "    float kCc = ((ccRough + 1.0) * (ccRough + 1.0)) * 0.125;\n"
+             + "    float Gc = (ndvC / (ndvC * (1.0 - kCc) + kCc)) * (ndlC / (ndlC * (1.0 - kCc) + kCc));\n"
+             + "    float Fc = (0.04 + 0.96 * omv5) * clearcoat;\n"
+             + "    float omVc = 1.0 - ndvC;\n"
+             + "    ccFresnelView = (0.04 + 0.96 * (omVc * omVc * omVc * omVc * omVc)) * clearcoat;\n"
+             + "    float3 Rc = reflect(-V, Nc);\n"
+             + "    float3 ccDirect = sunRad * ((Dc * Gc * Fc) / max(4.0 * ndvC * ndlC, 0.001)) * ndlC * shadowVis;\n"
+             + "    float3 ccEnv = sampleEnvHdr(uEnvTex, uEnvSamp, Rc, ccRough) * iblStr * ccFresnelView * (0.50 + 0.50 * ao);\n"
+             + "    ccSum = ccDirect + ccEnv;\n"
+             + "    ccSpecLum = dot(ccSum, float3(0.2126, 0.7152, 0.0722));\n"
+             + "  }\n"
+             + "  float3 totalHdr = bodyHdr * (1.0 - ccFresnelView * 0.65) + ccSum + mcb.uEmissiveTex.rgb;\n"
+             + "  float outAlpha = subsurf;\n"
+             + "  if (mcb.uSubsurfSheen.w > 0.5) {\n"
+             + "    if (clearcoat < 0.50) {\n"
+             + "      outAlpha = clamp(baseAlpha, 0.0, 1.0);\n"
+             + "    } else if (baseAlpha < 0.16) {\n"
+             + "      float transLoss = clamp(baseAlpha + ccFresnelView * 0.85, 0.025, 0.96);\n"
+             + "      float blendA = clamp(transLoss + min(ccSpecLum * 0.44, 0.82), 0.025, 0.995);\n"
+             + "      totalHdr = bodyHdr * (transLoss / blendA) + ccSum * (1.0 / blendA);\n"
+             + "      outAlpha = blendA;\n"
+             + "    } else {\n"
+             + "      outAlpha = clamp(baseAlpha + ccFresnelView * 0.82 + min(ccSpecLum * 0.45, 0.55), 0.12, 0.995);\n"
+             + "    }\n"
+             + "  } else if (subsurf <= 0.05 && clearcoat >= 0.42 && geomN.y > 0.95 && abs(i.wPos.y) < 0.06) {\n"
+             + "    outAlpha = 1.25 + clearcoat * 0.50;\n"
+             + "  }\n"
+             + "  return float4(totalHdr, outAlpha);\n"
+             + "}\n"
+             + "static inline float3 viewPosAt(depth2d<float> dTex, int2 px, int2 dim, float2 fxy, float nearZ, float farZ, thread float& zNdc) {\n"
+             + "  int2 c = clamp(px, int2(0), dim - int2(1));\n"
+             + "  zNdc = dTex.read(uint2(c));\n"
+             + "  float vz = (farZ * nearZ) / max(1e-5, farZ - zNdc * (farZ - nearZ));\n"
+             + "  float2 ndc = float2(((float(c.x) + 0.5) / float(dim.x)) * 2.0 - 1.0, 1.0 - ((float(c.y) + 0.5) / float(dim.y)) * 2.0);\n"
+             + "  return float3((ndc.x / fxy.x) * vz, (ndc.y / fxy.y) * vz, -vz);\n"
+             + "}\n"
+             + "fragment float4 PostResolvePS(SkyOut i [[stage_in]],\n"
+             + "                              constant FrameCB& fcb [[buffer(0)]],\n"
+             + "                              texture2d<float> uHdr2x [[texture(0)]],\n"
+             + "                              depth2d<float> uDepth2x [[texture(1)]]) {\n"
+             + "  int2 outPx = int2(i.pos.xy);\n"
+             + "  int ss = (fcb.uSunColorExp.w < 1.5) ? 1 : 2;\n"
+             + "  int2 base2x = outPx * ss;\n"
+             + "  int2 dim2x = int2(int(fcb.uNearFarRes.z + 0.5), int(fcb.uNearFarRes.w + 0.5));\n"
+             + "  float4 c00 = uHdr2x.read(uint2(clamp(base2x, int2(0), dim2x - 1)));\n"
+             + "  float3 hdrAvg = c00.rgb;\n"
+             + "  float sssC = c00.a;\n"
+             + "  if (ss == 2) {\n"
+             + "    float4 c10 = uHdr2x.read(uint2(clamp(base2x + int2(1, 0), int2(0), dim2x - 1)));\n"
+             + "    float4 c01 = uHdr2x.read(uint2(clamp(base2x + int2(0, 1), int2(0), dim2x - 1)));\n"
+             + "    float4 c11 = uHdr2x.read(uint2(clamp(base2x + int2(1, 1), int2(0), dim2x - 1)));\n"
+             + "    hdrAvg = (c00.rgb + c10.rgb + c01.rgb + c11.rgb) * 0.25;\n"
+             + "    sssC = (c00.a + c10.a + c01.a + c11.a) * 0.25;\n"
+             + "  }\n"
+             + "  float zC = 1.0;\n"
+             + "  float2 fxy = float2(max(fcb.uCamRight.w, 0.1), max(fcb.uCamUp.w, 0.1));\n"
+             + "  float nearZ = fcb.uNearFarRes.x; float farZ = fcb.uNearFarRes.y;\n"
+             + "  float3 pC = viewPosAt(uDepth2x, base2x, dim2x, fxy, nearZ, farZ, zC);\n"
+             + "  if (zC >= 0.9999 && fcb.uFlags.z < 0.5) {\n"
+             + "    return float4(pow(clamp(hdrAvg, float3(0.0), float3(1.0)), float3(1.0 / 2.2)), 1.0);\n"
+             + "  }\n"
+             + "  if (sssC > 0.08 && sssC <= 1.0 && fcb.uCamEye.w > 0.5 && fcb.uFlags.x < 0.5 && zC < 0.9999) {\n"
+             + "    float vzC = -pC.z;\n"
+             + "    float2 sssPx = clamp((0.0040 * sssC / vzC) * fxy * float2(dim2x) * 0.5, float2(0.0), float2(8.5));\n"
+             + "    if (sssPx.x > 1.0) {\n"
+             + "      float4 nL = uHdr2x.read(uint2(clamp(base2x + int2(-1, 0), int2(0), dim2x - 1)));\n"
+             + "      float4 nR = uHdr2x.read(uint2(clamp(base2x + int2( 2, 0), int2(0), dim2x - 1)));\n"
+             + "      float4 nU = uHdr2x.read(uint2(clamp(base2x + int2(0, -1), int2(0), dim2x - 1)));\n"
+             + "      float4 nD = uHdr2x.read(uint2(clamp(base2x + int2(0,  2), int2(0), dim2x - 1)));\n"
+             + "      float3 locSum = hdrAvg; float locW = 1.0;\n"
+             + "      if (nL.a > 0.05 && nL.a <= 1.0) { locSum += nL.rgb; locW += 1.0; }\n"
+             + "      if (nR.a > 0.05 && nR.a <= 1.0) { locSum += nR.rgb; locW += 1.0; }\n"
+             + "      if (nU.a > 0.05 && nU.a <= 1.0) { locSum += nU.rgb; locW += 1.0; }\n"
+             + "      if (nD.a > 0.05 && nD.a <= 1.0) { locSum += nD.rgb; locW += 1.0; }\n"
+             + "      float3 microPore = clamp(hdrAvg - locSum / locW, float3(-0.12), float3(0.28)) * 0.96;\n"
+             + "      const int2 sDirs[8] = { int2(-1,0), int2(1,0), int2(0,-1), int2(0,1), int2(-1,-1), int2(1,1), int2(-1,1), int2(1,-1) };\n"
+             + "      float3 acc = (hdrAvg - microPore) * float3(0.28, 0.48, 0.62);\n"
+             + "      float3 wSum = float3(0.28, 0.48, 0.62);\n"
+             + "      for (int k = 0; k < 8; k++) {\n"
+             + "        float rScale = (k < 4) ? 0.52 : 0.88;\n"
+             + "        int2 sp = clamp(base2x + int2(round(float2(sDirs[k]) * sssPx * rScale)), int2(0), dim2x - 1);\n"
+             + "        float4 sc = uHdr2x.read(uint2(sp));\n"
+             + "        if (sc.a <= 0.05 || sc.a > 1.0) { continue; }\n"
+             + "        float sz = uDepth2x.read(uint2(sp));\n"
+             + "        float vzS = (farZ * nearZ) / max(1e-5, farZ - sz * (farZ - nearZ));\n"
+             + "        float dz = (vzS - vzC) / 0.009;\n"
+             + "        float bw = exp(-dz * dz);\n"
+             + "        float3 prof = (k < 4) ? float3(0.12, 0.10, 0.07) : float3(0.06, 0.025, 0.01);\n"
+             + "        acc += sc.rgb * prof * bw;\n"
+             + "        wSum += prof * bw;\n"
+             + "      }\n"
+             + "      float3 diffSss = acc / max(wSum, float3(1e-4)) + microPore;\n"
+             + "      hdrAvg = mix(hdrAvg, diffSss, clamp(sssC * 0.44, 0.0, 0.40));\n"
+             + "    }\n"
+             + "  }\n"
+             + "  if (fcb.uRimDirSsao.w > 0.5 && fcb.uCamEye.w > 0.5 && zC < 0.9999) {\n"
+             + "    float zL, zR, zU, zD;\n"
+             + "    float3 pL = viewPosAt(uDepth2x, base2x + int2(-2, 0), dim2x, fxy, nearZ, farZ, zL);\n"
+             + "    float3 pR = viewPosAt(uDepth2x, base2x + int2( 2, 0), dim2x, fxy, nearZ, farZ, zR);\n"
+             + "    float3 pU = viewPosAt(uDepth2x, base2x + int2(0, -2), dim2x, fxy, nearZ, farZ, zU);\n"
+             + "    float3 pD = viewPosAt(uDepth2x, base2x + int2(0,  2), dim2x, fxy, nearZ, farZ, zD);\n"
+             + "    float3 dX = (abs(pR.z - pC.z) < abs(pC.z - pL.z)) ? (pR - pC) : (pC - pL);\n"
+             + "    float3 dY = (abs(pU.z - pC.z) < abs(pC.z - pD.z)) ? (pU - pC) : (pC - pD);\n"
+             + "    float3 nV = cross(dX, dY);\n"
+             + "    float nLen = length(nV);\n"
+             + "    if (nLen > 1e-6) {\n"
+             + "      nV /= nLen;\n"
+             + "      if (nV.z < 0.0) { nV = -nV; }\n"
+             + "      float viewDist = -pC.z;\n"
+             + "      float radWorld = clamp(viewDist * 0.042, 0.012, 0.85);\n"
+             + "      float2 radPx = clamp((radWorld / viewDist) * fxy * float2(dim2x) * 0.5, float2(3.0), float2(44.0));\n"
+             + "      float bias = radWorld * 0.065;\n"
+             + "      uint h = uint(base2x.x * 73856093) ^ uint(base2x.y * 19349663);\n"
+             + "      float ang = float(h & 1023u) * (6.2831853 / 1024.0);\n"
+             + "      float ca = cos(ang); float sa = sin(ang);\n"
+             + "      const float2 vogel[12] = {\n"
+             + "        float2(0.280, 0.082), float2(-0.342, 0.258), float2(0.056, -0.512), float2(0.422, 0.448),\n"
+             + "        float2(-0.618, -0.228), float2(0.594, -0.456), float2(-0.148, 0.784), float2(-0.562, 0.618),\n"
+             + "        float2(0.854, 0.194), float2(-0.824, -0.522), float2(0.312, -0.912), float2(0.162, 0.968)\n"
+             + "      };\n"
+             + "      float occ = 0.0;\n"
+             + "      for (int k = 0; k < 12; k++) {\n"
+             + "        float2 rot = float2(vogel[k].x * ca - vogel[k].y * sa, vogel[k].x * sa + vogel[k].y * ca);\n"
+             + "        int2 sPx = base2x + int2(round(rot * radPx));\n"
+             + "        float zS;\n"
+             + "        float3 pS = viewPosAt(uDepth2x, sPx, dim2x, fxy, nearZ, farZ, zS);\n"
+             + "        if (zS >= 0.9999) { continue; }\n"
+             + "        float3 diff = pS - pC;\n"
+             + "        float dist = length(diff);\n"
+             + "        if (dist > 1e-5 && dist < radWorld * 1.15 && dot(diff, nV) > bias) {\n"
+             + "          float cosH = dot(diff, nV) / dist;\n"
+             + "          float rangeW = 1.0 - clamp(dist / (radWorld * 1.15), 0.0, 1.0);\n"
+             + "          occ += clamp(cosH - 0.10, 0.0, 1.0) * rangeW;\n"
+             + "        }\n"
+             + "      }\n"
+             + "      float ao = clamp(1.0 - (occ / 12.0) * 1.65, 0.28, 1.0);\n"
+             + "      float3 warmAo = pow(float3(ao), float3(0.90, 1.04, 1.13));\n"
+             + "      float lum = dot(hdrAvg, float3(0.2126, 0.7152, 0.0722));\n"
+             + "      float specProtect = clamp((lum - 1.08) * 0.48, 0.0, 0.84);\n"
+             + "      hdrAvg *= mix(warmAo, float3(1.0), specProtect);\n"
+             + "    }\n"
+             + "  }\n"
+             + "  if (fcb.uFlags.z > 1.5) {\n"
+             + "    constexpr sampler uLinClamp(coord::normalized, filter::linear, address::clamp_to_edge);\n"
+             + "    float2 invDim2x = 1.0 / float2(dim2x);\n"
+             + "    if (c00.a > 1.15 && ss == 2 && fcb.uCamEye.w > 0.5 && fcb.uCamEye.y > 0.15) {\n"
+             + "      float3 ray = normalize(-fcb.uCamForward.xyz\n"
+             + "                             + fcb.uCamRight.xyz * (i.ndc.x / fxy.x)\n"
+             + "                             + fcb.uCamUp.xyz * (i.ndc.y / fxy.y));\n"
+             + "      if (ray.y < -0.025) {\n"
+             + "        float tFloor = -fcb.uCamEye.y / ray.y;\n"
+             + "        if (tFloor > 0.20 && tFloor < 65.0) {\n"
+             + "          float3 pFloor = fcb.uCamEye.xyz + ray * tFloor;\n"
+             + "          float3 reflDir = float3(ray.x, -ray.y, ray.z);\n"
+             + "          const float ssrD[16] = { 0.12, 0.22, 0.35, 0.52, 0.72, 0.96, 1.25, 1.58, 1.96, 2.40, 2.90, 3.48, 4.14, 4.88, 5.70, 6.60 };\n"
+             + "          float prevD = 0.04;\n"
+             + "          for (int st = 0; st < 16; st++) {\n"
+             + "            float curD = ssrD[st];\n"
+             + "            float4 cp = fcb.uViewProj * float4(pFloor + reflDir * curD, 1.0);\n"
+             + "            if (cp.w <= 0.05) { break; }\n"
+             + "            float3 ndcP = cp.xyz / cp.w;\n"
+             + "            float2 sPxF = float2((ndcP.x * 0.5 + 0.5) * float(dim2x.x), (0.5 - ndcP.y * 0.5) * float(dim2x.y));\n"
+             + "            int2 sPx = int2(sPxF);\n"
+             + "            if (sPx.x < 2 || sPx.x >= dim2x.x - 2 || sPx.y < 2 || sPx.y >= dim2x.y - 2) { break; }\n"
+             + "            float zBuf = uDepth2x.read(uint2(sPx));\n"
+             + "            if (zBuf < 0.9998 && ndcP.z >= zBuf - 0.0004) {\n"
+             + "              float loD = prevD; float hiD = curD;\n"
+             + "              for (int rf = 0; rf < 3; rf++) {\n"
+             + "                float midD = 0.5 * (loD + hiD);\n"
+             + "                float4 mcp = fcb.uViewProj * float4(pFloor + reflDir * midD, 1.0);\n"
+             + "                float3 mndc = mcp.xyz / max(mcp.w, 1e-4);\n"
+             + "                int2 mPx = clamp(int2((mndc.x * 0.5 + 0.5) * float(dim2x.x), (0.5 - mndc.y * 0.5) * float(dim2x.y)), int2(0), dim2x - 1);\n"
+             + "                float mz = uDepth2x.read(uint2(mPx));\n"
+             + "                if (mz < 0.9998 && mndc.z >= mz - 0.0003) { hiD = midD; sPx = mPx; ndcP = mndc; zBuf = mz; }\n"
+             + "                else { loD = midD; }\n"
+             + "              }\n"
+             + "              float4 hitC = uHdr2x.read(uint2(sPx));\n"
+             + "              if (hitC.a <= 1.10) {\n"
+             + "                float vzRay = (farZ * nearZ) / max(1e-5, farZ - ndcP.z * (farZ - nearZ));\n"
+             + "                float vzBuf = (farZ * nearZ) / max(1e-5, farZ - zBuf * (farZ - nearZ));\n"
+             + "                if (vzRay - vzBuf < 0.80 + hiD * 0.20) {\n"
+             + "                  float2 hitUv = (float2(sPx) + float2(0.5)) * invDim2x;\n"
+             + "                  float2 blurStep = float2(2.2) * invDim2x;\n"
+             + "                  float3 reflCol = hitC.rgb * 0.36\n"
+             + "                    + (uHdr2x.sample(uLinClamp, hitUv + float2(blurStep.x, 0.0)).rgb\n"
+             + "                     + uHdr2x.sample(uLinClamp, hitUv - float2(blurStep.x, 0.0)).rgb\n"
+             + "                     + uHdr2x.sample(uLinClamp, hitUv + float2(0.0, blurStep.y)).rgb\n"
+             + "                     + uHdr2x.sample(uLinClamp, hitUv - float2(0.0, blurStep.y)).rgb) * 0.16;\n"
+             + "                  float ccFloor = clamp((c00.a - 1.25) * 2.0, 0.40, 0.95);\n"
+             + "                  float omCos = clamp(1.0 + ray.y, 0.0, 1.0);\n"
+             + "                  float fres = (0.16 + 0.44 * omCos * omCos * omCos) * ccFloor;\n"
+             + "                  float distFade = exp(-hiD * 0.22);\n"
+             + "                  float edgeFade = clamp(min(min(sPxF.x, float(dim2x.x) - sPxF.x), min(sPxF.y, float(dim2x.y) - sPxF.y)) / 48.0, 0.0, 1.0);\n"
+             + "                  float wSsr = clamp(fres * distFade * edgeFade, 0.0, 0.48);\n"
+             + "                  hdrAvg = hdrAvg * (1.0 - wSsr * 0.42) + reflCol * wSsr;\n"
+             + "                  break;\n"
+             + "                }\n"
+             + "              }\n"
+             + "            }\n"
+             + "            prevD = curD;\n"
+             + "          }\n"
+             + "        }\n"
+             + "      }\n"
+             + "    }\n"
+             + "    float2 centerUv = (float2(base2x) + float2(0.5 * float(ss))) * invDim2x;\n"
+             + "    float2 pxToUv = float(ss) * invDim2x;\n"
+             + "    const float2 ring8[8] = {\n"
+             + "      float2(1.0, 0.0), float2(0.7071, 0.7071), float2(0.0, 1.0), float2(-0.7071, 0.7071),\n"
+             + "      float2(-1.0, 0.0), float2(-0.7071, -0.7071), float2(0.0, -1.0), float2(0.7071, -0.7071)\n"
+             + "    };\n"
+             + "    const float2 ring12[12] = {\n"
+             + "      float2(1.0, 0.0), float2(0.8660, 0.5), float2(0.5, 0.8660), float2(0.0, 1.0),\n"
+             + "      float2(-0.5, 0.8660), float2(-0.8660, 0.5), float2(-1.0, 0.0), float2(-0.8660, -0.5),\n"
+             + "      float2(-0.5, -0.8660), float2(0.0, -1.0), float2(0.5, -0.8660), float2(0.8660, -0.5)\n"
+             + "    };\n"
+             + "    float3 bloomAcc = float3(0.0);\n"
+             + "    for (int k = 0; k < 8; k++) {\n"
+             + "      float3 bc1 = uHdr2x.sample(uLinClamp, centerUv + ring8[k] * (2.2 * pxToUv)).rgb;\n"
+             + "      float m1 = max(bc1.r, max(bc1.g, bc1.b));\n"
+             + "      if (m1 > 1.16) { bloomAcc += min(bc1 * min(1.0, (m1 - 1.16) / (m1 + 0.42)), float3(4.2)) * 0.052; }\n"
+             + "      float3 bc2 = uHdr2x.sample(uLinClamp, centerUv + ring8[k] * (5.2 * pxToUv)).rgb;\n"
+             + "      float m2 = max(bc2.r, max(bc2.g, bc2.b));\n"
+             + "      if (m2 > 1.16) { bloomAcc += min(bc2 * min(1.0, (m2 - 1.16) / (m2 + 0.42)), float3(4.2)) * 0.036; }\n"
+             + "    }\n"
+             + "    for (int k = 0; k < 12; k++) {\n"
+             + "      float3 bc3 = uHdr2x.sample(uLinClamp, centerUv + ring12[k] * (9.5 * pxToUv)).rgb;\n"
+             + "      float m3 = max(bc3.r, max(bc3.g, bc3.b));\n"
+             + "      if (m3 > 1.16) { bloomAcc += min(bc3 * min(1.0, (m3 - 1.16) / (m3 + 0.42)), float3(4.2)) * 0.016; }\n"
+             + "      float3 bc4 = uHdr2x.sample(uLinClamp, centerUv + ring12[k] * (15.5 * pxToUv)).rgb;\n"
+             + "      float m4 = max(bc4.r, max(bc4.g, bc4.b));\n"
+             + "      if (m4 > 1.16) { bloomAcc += min(bc4 * min(1.0, (m4 - 1.16) / (m4 + 0.42)), float3(4.2)) * 0.008; }\n"
+             + "    }\n"
+             + "    hdrAvg += bloomAcc * 0.48;\n"
+             + "  }\n"
+             + "  return float4(agxFilmicTonemapSrgb(hdrAvg), 1.0);\n"
+             + "}\n";
+    }
+
+#if (MACOS || IOS) && ARM64
+    private static byte[] TryRenderMetal(List<PreparedDraw> draws, ModelViewOptions opt,
+                                         float[] viewProjCol, float[] lightVpCol,
+                                         Vector3 camEye, Vector3 right, Vector3 up, Vector3 forward,
+                                         float fx, float fy, float nearZ, float farZ,
+                                         Vector3 sunDir, Vector3 rimDir,
+                                         bool encodePng, int[] reuseArgb, out int[] outArgb, out bool metalDone) {
+        outArgb = reuseArgb;
+        metalDone = false;
+        if (!EnsureMetalSelectors()) { return null; }
+
+        int ss = opt.InteractiveFast ? 1 : 2;
+        int rw = opt.Width * ss;
+        int rh = opt.Height * ss;
+        int shMapDim = opt.InteractiveFast ? 1024 : ShadowMapSize;
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+
+        nint dev = (nint)0;
+        nint queue = (nint)0;
+        nint lib = (nint)0;
+        nint skyPso = (nint)0;
+        nint shadowPso = (nint)0;
+        nint opaquePso = (nint)0;
+        nint glassPso = (nint)0;
+        nint postPso = (nint)0;
+        nint opaqueDss = (nint)0;
+        nint glassDss = (nint)0;
+        nint skyDss = (nint)0;
+        nint colorTex = (nint)0;
+        nint resolvedTex = (nint)0;
+        nint mainDepthTex = (nint)0;
+        nint shadowDepthTex = (nint)0;
+        nint envTex = (nint)0;
+        nint whiteTex = (nint)0;
+        nint flatNormTex = (nint)0;
+        nint defOrmTex = (nint)0;
+        nint frameCbBuf = (nint)0;
+        List<nint> allocatedObjs = new List<nint>();
+
+        bool ownsPipeline = true;
+        try {
+            if (persistentCacheEnabled && mtlCachedDev != (nint)0 && mtlCachedPostPso != (nint)0 && mtlCachedSkyDss != (nint)0) {
+                dev = mtlCachedDev;
+                queue = mtlCachedQueue;
+                lib = mtlCachedLib;
+                skyPso = mtlCachedSkyPso;
+                shadowPso = mtlCachedShadowPso;
+                opaquePso = mtlCachedOpaquePso;
+                glassPso = mtlCachedGlassPso;
+                postPso = mtlCachedPostPso;
+                opaqueDss = mtlCachedOpaqueDss;
+                glassDss = mtlCachedGlassDss;
+                skyDss = mtlCachedSkyDss;
+                ownsPipeline = false;
+            } else {
+                dev = NativeMemory.Invoke<nint>(fnCreateDevice);
+                if (dev == (nint)0) { return null; }
+                queue = NativeMemory.Invoke<nint>(fnSend, dev, selNewCmdQueue);
+                if (queue == (nint)0) { return null; }
+
+                nint errPtr = (nint)0;
+                lib = NativeMemory.Invoke<nint>(fnSend, dev, selNewLibSrc, MakeNsString(BuildStudioPbrMsl()), (nint)0, ref errPtr);
+                if (lib == (nint)0) {
+                    string errMsg = "MSL compilation failed.";
+                    if (errPtr != (nint)0) {
+                        nint desc = NativeMemory.Invoke<nint>(fnSend, errPtr, selLocalDesc);
+                        if (desc != (nint)0) {
+                            nint u8 = NativeMemory.Invoke<nint>(fnSend, desc, selUtf8String);
+                            if (u8 != (nint)0) {
+                                string? s = Marshal.PtrToStringUtf8(u8);
+                                if (s != null) { errMsg = "MSL compilation failed: " + s; }
+                            }
+                        }
+                    }
+                    throw new InvalidOperationException(errMsg);
+                }
+
+                nint skyVs = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString("SkyVS"));
+                nint skyPs = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString("SkyPS"));
+                nint shVs = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString("ShadowVS"));
+                nint ltVs = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString("LitVS"));
+                nint ltPs = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString("LitPS"));
+                nint postPs = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString("PostResolvePS"));
+                if (skyVs != (nint)0) { allocatedObjs.Add(skyVs); }
+                if (skyPs != (nint)0) { allocatedObjs.Add(skyPs); }
+                if (shVs != (nint)0) { allocatedObjs.Add(shVs); }
+                if (ltVs != (nint)0) { allocatedObjs.Add(ltVs); }
+                if (ltPs != (nint)0) { allocatedObjs.Add(ltPs); }
+                if (postPs != (nint)0) { allocatedObjs.Add(postPs); }
+
+                nint skyDesc = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsRpd, selAlloc), selInit);
+                NativeMemory.InvokeVoid(fnSend, skyDesc, selSetVertexFunc, skyVs);
+                NativeMemory.InvokeVoid(fnSend, skyDesc, selSetFragFunc, skyPs);
+                nint skyCa = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, skyDesc, selColorAtts), selObjAtIdx, 0UL);
+                NativeMemory.InvokeVoid(fnSend, skyCa, selSetPixelFmt, 115UL);
+                NativeMemory.InvokeVoid(fnSend, skyDesc, selSetDepthFmt, 252UL);
+                nint pErr = (nint)0;
+                skyPso = NativeMemory.Invoke<nint>(fnSend, dev, selNewPso, skyDesc, ref pErr);
+                NativeMemory.InvokeVoid(fnSend, skyDesc, selRelease);
+
+                nint shDesc = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsRpd, selAlloc), selInit);
+                NativeMemory.InvokeVoid(fnSend, shDesc, selSetVertexFunc, shVs);
+                NativeMemory.InvokeVoid(fnSend, shDesc, selSetDepthFmt, 252UL);
+                shadowPso = NativeMemory.Invoke<nint>(fnSend, dev, selNewPso, shDesc, ref pErr);
+                NativeMemory.InvokeVoid(fnSend, shDesc, selRelease);
+
+                nint opDesc = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsRpd, selAlloc), selInit);
+                NativeMemory.InvokeVoid(fnSend, opDesc, selSetVertexFunc, ltVs);
+                NativeMemory.InvokeVoid(fnSend, opDesc, selSetFragFunc, ltPs);
+                nint opCa = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, opDesc, selColorAtts), selObjAtIdx, 0UL);
+                NativeMemory.InvokeVoid(fnSend, opCa, selSetPixelFmt, 115UL);
+                NativeMemory.InvokeVoid(fnSend, opDesc, selSetDepthFmt, 252UL);
+                opaquePso = NativeMemory.Invoke<nint>(fnSend, dev, selNewPso, opDesc, ref pErr);
+                NativeMemory.InvokeVoid(fnSend, opDesc, selRelease);
+
+                nint glDesc = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsRpd, selAlloc), selInit);
+                NativeMemory.InvokeVoid(fnSend, glDesc, selSetVertexFunc, ltVs);
+                NativeMemory.InvokeVoid(fnSend, glDesc, selSetFragFunc, ltPs);
+                nint glCa = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, glDesc, selColorAtts), selObjAtIdx, 0UL);
+                NativeMemory.InvokeVoid(fnSend, glCa, selSetPixelFmt, 115UL);
+                NativeMemory.InvokeVoid(fnSend, glCa, selSetBlendEnabled, 1);
+                NativeMemory.InvokeVoid(fnSend, glCa, selSetSrcRgbBlend, 4UL);
+                NativeMemory.InvokeVoid(fnSend, glCa, selSetDstRgbBlend, 5UL);
+                NativeMemory.InvokeVoid(fnSend, glCa, selSetSrcAlphaBlend, 0UL);
+                NativeMemory.InvokeVoid(fnSend, glCa, selSetDstAlphaBlend, 5UL);
+                NativeMemory.InvokeVoid(fnSend, glDesc, selSetDepthFmt, 252UL);
+                glassPso = NativeMemory.Invoke<nint>(fnSend, dev, selNewPso, glDesc, ref pErr);
+                NativeMemory.InvokeVoid(fnSend, glDesc, selRelease);
+
+                nint postDesc = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsRpd, selAlloc), selInit);
+                NativeMemory.InvokeVoid(fnSend, postDesc, selSetVertexFunc, skyVs);
+                NativeMemory.InvokeVoid(fnSend, postDesc, selSetFragFunc, postPs);
+                nint postCa = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, postDesc, selColorAtts), selObjAtIdx, 0UL);
+                NativeMemory.InvokeVoid(fnSend, postCa, selSetPixelFmt, 70UL);
+                postPso = NativeMemory.Invoke<nint>(fnSend, dev, selNewPso, postDesc, ref pErr);
+                NativeMemory.InvokeVoid(fnSend, postDesc, selRelease);
+
+                if (skyPso == (nint)0 || shadowPso == (nint)0 || opaquePso == (nint)0 || glassPso == (nint)0 || postPso == (nint)0) {
+                    return null;
+                }
+
+                nint d1 = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsDsd, selAlloc), selInit);
+                NativeMemory.InvokeVoid(fnSend, d1, selSetDepthCmp, 3UL);
+                NativeMemory.InvokeVoid(fnSend, d1, selSetDepthWrite, 1);
+                opaqueDss = NativeMemory.Invoke<nint>(fnSend, dev, selNewDss, d1);
+                NativeMemory.InvokeVoid(fnSend, d1, selRelease);
+
+                nint d2 = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsDsd, selAlloc), selInit);
+                NativeMemory.InvokeVoid(fnSend, d2, selSetDepthCmp, 4UL);
+                NativeMemory.InvokeVoid(fnSend, d2, selSetDepthWrite, 0);
+                glassDss = NativeMemory.Invoke<nint>(fnSend, dev, selNewDss, d2);
+                NativeMemory.InvokeVoid(fnSend, d2, selRelease);
+
+                nint d3 = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsDsd, selAlloc), selInit);
+                NativeMemory.InvokeVoid(fnSend, d3, selSetDepthCmp, 7UL);
+                NativeMemory.InvokeVoid(fnSend, d3, selSetDepthWrite, 0);
+                skyDss = NativeMemory.Invoke<nint>(fnSend, dev, selNewDss, d3);
+                NativeMemory.InvokeVoid(fnSend, d3, selRelease);
+
+                if (persistentCacheEnabled && opaqueDss != (nint)0 && glassDss != (nint)0 && skyDss != (nint)0) {
+                    mtlCachedDev = dev;
+                    mtlCachedQueue = queue;
+                    mtlCachedLib = lib;
+                    mtlCachedSkyPso = skyPso;
+                    mtlCachedShadowPso = shadowPso;
+                    mtlCachedOpaquePso = opaquePso;
+                    mtlCachedGlassPso = glassPso;
+                    mtlCachedPostPso = postPso;
+                    mtlCachedOpaqueDss = opaqueDss;
+                    mtlCachedGlassDss = glassDss;
+                    mtlCachedSkyDss = skyDss;
+                    ownsPipeline = false;
+                }
+            }
+
+            nint ctd = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 115UL, (ulong)rw, (ulong)rh, 0);
+            NativeMemory.InvokeVoid(fnSend, ctd, selSetUsage, 5UL);
+            NativeMemory.InvokeVoid(fnSend, ctd, selSetStorageMode, 2UL);
+            colorTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, ctd);
+
+            nint rtd = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 70UL, (ulong)opt.Width, (ulong)opt.Height, 0);
+            NativeMemory.InvokeVoid(fnSend, rtd, selSetUsage, 4UL);
+            NativeMemory.InvokeVoid(fnSend, rtd, selSetStorageMode, 0UL);
+            resolvedTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, rtd);
+
+            nint dtd = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 252UL, (ulong)rw, (ulong)rh, 0);
+            NativeMemory.InvokeVoid(fnSend, dtd, selSetUsage, 5UL);
+            NativeMemory.InvokeVoid(fnSend, dtd, selSetStorageMode, 2UL);
+            mainDepthTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, dtd);
+
+            nint std = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 252UL, (ulong)shMapDim, (ulong)shMapDim, 0);
+            NativeMemory.InvokeVoid(fnSend, std, selSetUsage, 5UL);
+            NativeMemory.InvokeVoid(fnSend, std, selSetStorageMode, 2UL);
+            shadowDepthTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, std);
+
+            if (colorTex == (nint)0 || resolvedTex == (nint)0 || mainDepthTex == (nint)0 || shadowDepthTex == (nint)0) {
+                return null;
+            }
+
+            envTex = GpuPbrSceneRenderer.UploadMipmappedEnvTex(dev, opt, sunDir, rimDir, forward);
+            whiteTex = GpuPbrSceneRenderer.UploadTex2D(dev, 1, 1, new byte[] { 255, 255, 255, 255 });
+            flatNormTex = GpuPbrSceneRenderer.UploadTex2D(dev, 1, 1, new byte[] { 128, 128, 255, 255 });
+            defOrmTex = GpuPbrSceneRenderer.UploadTex2D(dev, 1, 1, new byte[] { 255, 178, 0, 255 });
+
+            nint fcbRaw = NativeMemory.Alloc(320);
+            NativeMemory.Fill(fcbRaw, 0, 320);
+            for (int k = 0; k < 16; k = k + 1) {
+                NativeMemory.At<float>(fcbRaw, (long)k) = viewProjCol[k];
+                NativeMemory.At<float>(fcbRaw, 16L + (long)k) = lightVpCol[k];
+            }
+            NativeMemory.At<float>(fcbRaw, 32L) = camEye.X;
+            NativeMemory.At<float>(fcbRaw, 33L) = camEye.Y;
+            NativeMemory.At<float>(fcbRaw, 34L) = camEye.Z;
+            NativeMemory.At<float>(fcbRaw, 35L) = opt.Perspective ? 1.0f : 0.0f;
+
+            NativeMemory.At<float>(fcbRaw, 36L) = right.X;
+            NativeMemory.At<float>(fcbRaw, 37L) = right.Y;
+            NativeMemory.At<float>(fcbRaw, 38L) = right.Z;
+            NativeMemory.At<float>(fcbRaw, 39L) = fx;
+
+            NativeMemory.At<float>(fcbRaw, 40L) = up.X;
+            NativeMemory.At<float>(fcbRaw, 41L) = up.Y;
+            NativeMemory.At<float>(fcbRaw, 42L) = up.Z;
+            NativeMemory.At<float>(fcbRaw, 43L) = fy;
+
+            NativeMemory.At<float>(fcbRaw, 44L) = forward.X;
+            NativeMemory.At<float>(fcbRaw, 45L) = forward.Y;
+            NativeMemory.At<float>(fcbRaw, 46L) = forward.Z;
+            NativeMemory.At<float>(fcbRaw, 47L) = 1.0f / (float)shMapDim;
+
+            NativeMemory.At<float>(fcbRaw, 48L) = sunDir.X;
+            NativeMemory.At<float>(fcbRaw, 49L) = sunDir.Y;
+            NativeMemory.At<float>(fcbRaw, 50L) = sunDir.Z;
+            NativeMemory.At<float>(fcbRaw, 51L) = 0.0018f;
+
+            NativeMemory.At<float>(fcbRaw, 52L) = 1.66f;
+            NativeMemory.At<float>(fcbRaw, 53L) = 1.60f;
+            NativeMemory.At<float>(fcbRaw, 54L) = 1.53f;
+            NativeMemory.At<float>(fcbRaw, 55L) = (float)ss;
+
+            NativeMemory.At<float>(fcbRaw, 56L) = opt.ClayMode ? 1.0f : 0.0f;
+            NativeMemory.At<float>(fcbRaw, 57L) = opt.CastShadows ? 1.0f : 0.0f;
+            NativeMemory.At<float>(fcbRaw, 58L) = opt.DarkStudioBackdrop ? 2.0f : (opt.SkyGradient ? 1.0f : 0.0f);
+            NativeMemory.At<float>(fcbRaw, 59L) = opt.ClayMode ? 0.52f : 0.86f;
+
+            NativeMemory.At<float>(fcbRaw, 60L) = rimDir.X;
+            NativeMemory.At<float>(fcbRaw, 61L) = rimDir.Y;
+            NativeMemory.At<float>(fcbRaw, 62L) = rimDir.Z;
+            NativeMemory.At<float>(fcbRaw, 63L) = (!opt.InteractiveFast && opt.ContactShadow) ? 1.0f : 0.0f;
+
+            NativeMemory.At<float>(fcbRaw, 64L) = nearZ;
+            NativeMemory.At<float>(fcbRaw, 65L) = farZ;
+            NativeMemory.At<float>(fcbRaw, 66L) = (float)rw;
+            NativeMemory.At<float>(fcbRaw, 67L) = (float)rh;
+
+            frameCbBuf = NativeMemory.Invoke<nint>(fnSend, dev, selNewBufBytes, fcbRaw, 320UL, 0UL);
+            NativeMemory.Free(fcbRaw);
+
+            List<PbrTextureSet> uploadedSets = new List<PbrTextureSet>();
+            List<nint> setAlbTex = new List<nint>();
+            List<nint> setNrmTex = new List<nint>();
+            List<nint> setOrmTex = new List<nint>();
+
+            int dCount = draws.Count;
+            nint[] vbObjs = new nint[dCount];
+            nint[] ibObjs = new nint[dCount];
+            nint[] mcbObjs = new nint[dCount];
+            nint[] drawAlb = new nint[dCount];
+            nint[] drawNrm = new nint[dCount];
+            nint[] drawOrm = new nint[dCount];
+
+            Dictionary<nint, nint> sharedIbMap = new Dictionary<nint, nint>();
+            List<ScenePbrMaterial> sharedMats = new List<ScenePbrMaterial>(32);
+            List<nint> sharedMcbList = new List<nint>(32);
+            List<nint> sharedAlbList = new List<nint>(32);
+            List<nint> sharedNrmList = new List<nint>(32);
+            List<nint> sharedOrmList = new List<nint>(32);
+
+            List<int> shadowOpaqueList = new List<int>(dCount);
+            List<int> opaqueList = new List<int>(dCount);
+            List<int> glassList = new List<int>();
+
+            nint mcbScratch = NativeMemory.Alloc(64);
+            for (int i = 0; i < dCount; i = i + 1) {
+                PreparedDraw pd = draws[i];
+                ScenePbrMaterial m = pd.Material;
+                bool isAlpha = !opt.ClayMode && m.AlphaBlend;
+                bool inView = !GpuPbrSceneRenderer.IsAabbOutsideClipFrustum(pd.WorldMin, pd.WorldMax, viewProjCol);
+                bool inShadow = opt.CastShadows && m.CastShadows && !isAlpha && !GpuPbrSceneRenderer.IsAabbOutsideClipFrustum(pd.WorldMin, pd.WorldMax, lightVpCol);
+                if (!inView && !inShadow) { continue; }
+
+                vbObjs[i] = NativeMemory.Invoke<nint>(fnSend, dev, selNewBufBytes, pd.Verts64, (ulong)(pd.VertexCount * 64), 0UL);
+                allocatedObjs.Add(vbObjs[i]);
+
+                nint cachedIb = (nint)0;
+                if (!sharedIbMap.TryGetValue(pd.Indices32, out cachedIb)) {
+                    cachedIb = NativeMemory.Invoke<nint>(fnSend, dev, selNewBufBytes, pd.Indices32, (ulong)(pd.IndexCount * 4), 0UL);
+                    allocatedObjs.Add(cachedIb);
+                    sharedIbMap[pd.Indices32] = cachedIb;
+                }
+                ibObjs[i] = cachedIb;
+
+                if (inShadow) { shadowOpaqueList.Add(i); }
+                if (inView) {
+                    if (isAlpha) { glassList.Add(i); }
+                    else { opaqueList.Add(i); }
+                } else {
+                    continue;
+                }
+
+                int matSlot = -1;
+                for (int sm = 0; sm < sharedMats.Count; sm = sm + 1) {
+                    if ((object)sharedMats[sm] == (object)m) { matSlot = sm; break; }
+                }
+                if (matSlot < 0) {
+                    nint albT = whiteTex;
+                    nint nrmT = flatNormTex;
+                    nint ormT = defOrmTex;
+                    int texMask = (m.DoubleSided ? 8 : 0) | (m.ScaleOrmWithFactors ? 16 : 0);
+
+                    if (!opt.ClayMode && m.Textures != null) {
+                        int found = -1;
+                        for (int s = 0; s < uploadedSets.Count; s = s + 1) {
+                            if ((object)uploadedSets[s] == (object)m.Textures) { found = s; break; }
+                        }
+                        if (found < 0) {
+                            PbrTextureSet ts = m.Textures;
+                            nint aObj = ts.AlbedoRgba != null ? GpuPbrSceneRenderer.UploadTex2D(dev, ts.Width, ts.Height, ts.AlbedoRgba) : whiteTex;
+                            nint nObj = ts.NormalRgba != null ? GpuPbrSceneRenderer.UploadTex2D(dev, ts.Width, ts.Height, ts.NormalRgba) : flatNormTex;
+                            nint oObj = ts.OrmRgba != null ? GpuPbrSceneRenderer.UploadTex2D(dev, ts.Width, ts.Height, ts.OrmRgba) : defOrmTex;
+                            if (aObj != whiteTex) { allocatedObjs.Add(aObj); }
+                            if (nObj != flatNormTex) { allocatedObjs.Add(nObj); }
+                            if (oObj != defOrmTex) { allocatedObjs.Add(oObj); }
+                            uploadedSets.Add(ts);
+                            setAlbTex.Add(aObj);
+                            setNrmTex.Add(nObj);
+                            setOrmTex.Add(oObj);
+                            found = uploadedSets.Count - 1;
+                        }
+                        albT = setAlbTex[found];
+                        nrmT = setNrmTex[found];
+                        ormT = setOrmTex[found];
+                        if (m.Textures.AlbedoRgba != null) { texMask = texMask | 1; }
+                        if (m.Textures.NormalRgba != null) { texMask = texMask | 2; }
+                        if (m.Textures.OrmRgba != null) { texMask = texMask | 4; }
+                    }
+
+                    NativeMemory.Fill(mcbScratch, 0, 64);
+                    NativeMemory.At<float>(mcbScratch, 0L) = m.BaseColorR;
+                    NativeMemory.At<float>(mcbScratch, 1L) = m.BaseColorG;
+                    NativeMemory.At<float>(mcbScratch, 2L) = m.BaseColorB;
+                    NativeMemory.At<float>(mcbScratch, 3L) = m.BaseColorA;
+                    NativeMemory.At<float>(mcbScratch, 4L) = m.Roughness;
+                    NativeMemory.At<float>(mcbScratch, 5L) = m.Metallic;
+                    NativeMemory.At<float>(mcbScratch, 6L) = m.Clearcoat;
+                    NativeMemory.At<float>(mcbScratch, 7L) = m.ClearcoatRoughness;
+                    NativeMemory.At<float>(mcbScratch, 8L) = m.Subsurface;
+                    NativeMemory.At<float>(mcbScratch, 9L) = m.Sheen;
+                    NativeMemory.At<float>(mcbScratch, 10L) = m.NormalScale;
+                    NativeMemory.At<float>(mcbScratch, 11L) = m.AlphaBlend ? 1.0f : 0.0f;
+                    NativeMemory.At<float>(mcbScratch, 12L) = m.EmissiveR;
+                    NativeMemory.At<float>(mcbScratch, 13L) = m.EmissiveG;
+                    NativeMemory.At<float>(mcbScratch, 14L) = m.EmissiveB;
+                    NativeMemory.At<float>(mcbScratch, 15L) = (float)texMask;
+
+                    nint mcbObj = NativeMemory.Invoke<nint>(fnSend, dev, selNewBufBytes, mcbScratch, 64UL, 0UL);
+                    allocatedObjs.Add(mcbObj);
+
+                    sharedMats.Add(m);
+                    sharedMcbList.Add(mcbObj);
+                    sharedAlbList.Add(albT);
+                    sharedNrmList.Add(nrmT);
+                    sharedOrmList.Add(ormT);
+                    matSlot = sharedMats.Count - 1;
+                }
+                drawAlb[i] = sharedAlbList[matSlot];
+                drawNrm[i] = sharedNrmList[matSlot];
+                drawOrm[i] = sharedOrmList[matSlot];
+                mcbObjs[i] = sharedMcbList[matSlot];
+            }
+            NativeMemory.Free(mcbScratch);
+
+            for (int a = 0; a < glassList.Count; a = a + 1) {
+                for (int b = a + 1; b < glassList.Count; b = b + 1) {
+                    if (draws[glassList[b]].SortDepth > draws[glassList[a]].SortDepth) {
+                        int tmp = glassList[a]; glassList[a] = glassList[b]; glassList[b] = tmp;
+                    }
+                }
+            }
+
+            nint cb = NativeMemory.Invoke<nint>(fnSend, queue, selCmdBuffer);
+            if (cb == (nint)0) { return null; }
+
+            if (opt.CastShadows) {
+                nint shPass = NativeMemory.Invoke<nint>(fnSend, clsPassDesc, selRenderPassDesc);
+                nint sda = NativeMemory.Invoke<nint>(fnSend, shPass, selDepthAtt);
+                NativeMemory.InvokeVoid(fnSend, sda, selSetTexture, shadowDepthTex);
+                NativeMemory.InvokeVoid(fnSend, sda, selSetLoadAction, 2UL);
+                NativeMemory.InvokeVoid(fnSend, sda, selSetStoreAction, 1UL);
+                NativeMemory.InvokeVoid(fnSend, sda, selSetClearDepth, 1.0);
+
+                nint shEnc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, shPass);
+                if (shEnc != (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, shEnc, selSetPso, shadowPso);
+                    NativeMemory.InvokeVoid(fnSend, shEnc, selSetDss, opaqueDss);
+                    NativeMemory.InvokeVoid(fnSend, shEnc, selSetCullMode, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, shEnc, selSetDepthBias, 1.5f, 2.0f, 0.0f);
+                    NativeMemory.InvokeVoid(fnSend, shEnc, selSetVb, frameCbBuf, 0UL, 1UL);
+                    for (int k = 0; k < shadowOpaqueList.Count; k = k + 1) {
+                        int di = shadowOpaqueList[k];
+                        NativeMemory.InvokeVoid(fnSend, shEnc, selSetVb, vbObjs[di], 0UL, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, shEnc, selDrawIndexed, 3UL, (ulong)draws[di].IndexCount, 1UL, ibObjs[di], 0UL);
+                    }
+                    NativeMemory.InvokeVoid(fnSend, shEnc, selEndEncoding);
+                }
+            }
+
+            double bgLinR = (double)ScenePbrMaterial.SrgbChannelToLinear((opt.BackgroundArgb >> 16) & 255);
+            double bgLinG = (double)ScenePbrMaterial.SrgbChannelToLinear((opt.BackgroundArgb >> 8) & 255);
+            double bgLinB = (double)ScenePbrMaterial.SrgbChannelToLinear(opt.BackgroundArgb & 255);
+
+            nint ltPass = NativeMemory.Invoke<nint>(fnSend, clsPassDesc, selRenderPassDesc);
+            nint ca0 = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, ltPass, selColorAtts), selObjAtIdx, 0UL);
+            NativeMemory.InvokeVoid(fnSend, ca0, selSetTexture, colorTex);
+            NativeMemory.InvokeVoid(fnSend, ca0, selSetLoadAction, 2UL);
+            NativeMemory.InvokeVoid(fnSend, ca0, selSetStoreAction, 1UL);
+            NativeMemory.InvokeVoid(fnSend, ca0, selSetClearColor, bgLinR, bgLinG, bgLinB, 0.0);
+
+            nint mda = NativeMemory.Invoke<nint>(fnSend, ltPass, selDepthAtt);
+            NativeMemory.InvokeVoid(fnSend, mda, selSetTexture, mainDepthTex);
+            NativeMemory.InvokeVoid(fnSend, mda, selSetLoadAction, 2UL);
+            NativeMemory.InvokeVoid(fnSend, mda, selSetStoreAction, 1UL);
+            NativeMemory.InvokeVoid(fnSend, mda, selSetClearDepth, 1.0);
+
+            nint ltEnc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, ltPass);
+            if (ltEnc == (nint)0) { return null; }
+
+            if (opt.DarkStudioBackdrop || opt.SkyGradient) {
+                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetPso, skyPso);
+                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetDss, skyDss);
+                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetCullMode, 0UL);
+                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFb, frameCbBuf, 0UL, 0UL);
+                NativeMemory.InvokeVoid(fnSend, ltEnc, selDrawPrims, 3UL, 0UL, 3UL);
+            }
+
+            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetPso, opaquePso);
+            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetDss, opaqueDss);
+            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetCullMode, 0UL);
+            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetVb, frameCbBuf, 0UL, 1UL);
+            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFb, frameCbBuf, 0UL, 1UL);
+            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, shadowDepthTex, 3UL);
+            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, envTex, 4UL);
+
+            for (int k = 0; k < opaqueList.Count; k = k + 1) {
+                int di = opaqueList[k];
+                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetVb, vbObjs[di], 0UL, 0UL);
+                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFb, mcbObjs[di], 0UL, 2UL);
+                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, drawAlb[di], 0UL);
+                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, drawNrm[di], 1UL);
+                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, drawOrm[di], 2UL);
+                NativeMemory.InvokeVoid(fnSend, ltEnc, selDrawIndexed, 3UL, (ulong)draws[di].IndexCount, 1UL, ibObjs[di], 0UL);
+            }
+
+            if (glassList.Count > 0) {
+                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetPso, glassPso);
+                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetDss, glassDss);
+                for (int k = 0; k < glassList.Count; k = k + 1) {
+                    int di = glassList[k];
+                    NativeMemory.InvokeVoid(fnSend, ltEnc, selSetVb, vbObjs[di], 0UL, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFb, mcbObjs[di], 0UL, 2UL);
+                    NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, drawAlb[di], 0UL);
+                    NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, drawNrm[di], 1UL);
+                    NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, drawOrm[di], 2UL);
+                    NativeMemory.InvokeVoid(fnSend, ltEnc, selDrawIndexed, 3UL, (ulong)draws[di].IndexCount, 1UL, ibObjs[di], 0UL);
+                }
+            }
+            NativeMemory.InvokeVoid(fnSend, ltEnc, selEndEncoding);
+
+            nint postPass = NativeMemory.Invoke<nint>(fnSend, clsPassDesc, selRenderPassDesc);
+            nint pca0 = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, postPass, selColorAtts), selObjAtIdx, 0UL);
+            NativeMemory.InvokeVoid(fnSend, pca0, selSetTexture, resolvedTex);
+            NativeMemory.InvokeVoid(fnSend, pca0, selSetLoadAction, 2UL);
+            NativeMemory.InvokeVoid(fnSend, pca0, selSetStoreAction, 1UL);
+            NativeMemory.InvokeVoid(fnSend, pca0, selSetClearColor,
+                (double)((opt.BackgroundArgb >> 16) & 255) / 255.0,
+                (double)((opt.BackgroundArgb >> 8) & 255) / 255.0,
+                (double)(opt.BackgroundArgb & 255) / 255.0, 1.0);
+
+            nint postEnc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, postPass);
+            if (postEnc == (nint)0) { return null; }
+            NativeMemory.InvokeVoid(fnSend, postEnc, selSetPso, postPso);
+            NativeMemory.InvokeVoid(fnSend, postEnc, selSetCullMode, 0UL);
+            NativeMemory.InvokeVoid(fnSend, postEnc, selSetFb, frameCbBuf, 0UL, 0UL);
+            NativeMemory.InvokeVoid(fnSend, postEnc, selSetFragTex, colorTex, 0UL);
+            NativeMemory.InvokeVoid(fnSend, postEnc, selSetFragTex, mainDepthTex, 1UL);
+            NativeMemory.InvokeVoid(fnSend, postEnc, selDrawPrims, 3UL, 0UL, 3UL);
+            NativeMemory.InvokeVoid(fnSend, postEnc, selEndEncoding);
+
+            NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+            NativeMemory.InvokeVoid(fnSend, cb, selWaitCompleted);
+
+            int totalPixels = opt.Width * opt.Height;
+            int totalBytes = totalPixels * 4;
+            nint rawOut = NativeMemory.Alloc((long)totalBytes);
+            nint region = NativeMemory.Alloc(48);
+            NativeMemory.Write<ulong>(region + (nint)0, 0UL);
+            NativeMemory.Write<ulong>(region + (nint)8, 0UL);
+            NativeMemory.Write<ulong>(region + (nint)16, 0UL);
+            NativeMemory.Write<ulong>(region + (nint)24, (ulong)opt.Width);
+            NativeMemory.Write<ulong>(region + (nint)32, (ulong)opt.Height);
+            NativeMemory.Write<ulong>(region + (nint)40, 1UL);
+            NativeMemory.InvokeVoid(fnSend, resolvedTex, selGetBytes, rawOut, (ulong)(opt.Width * 4), region, 0UL);
+            NativeMemory.Free(region);
+
+            metalDone = true;
+            if (encodePng) {
+                byte[] outRgba = new byte[totalBytes];
+                for (int p = 0; p < totalBytes; p = p + 4) {
+                    outRgba[p] = NativeMemory.Read<byte>(rawOut + (nint)p);
+                    outRgba[p + 1] = NativeMemory.Read<byte>(rawOut + (nint)(p + 1));
+                    outRgba[p + 2] = NativeMemory.Read<byte>(rawOut + (nint)(p + 2));
+                    outRgba[p + 3] = 255;
+                }
+                NativeMemory.Free(rawOut);
+                return Png.Encode(opt.Width, opt.Height, outRgba);
+            }
+            int[] targetArgb = (reuseArgb != null && reuseArgb.Length >= totalPixels) ? reuseArgb : new int[totalPixels];
+            for (int px = 0; px < totalPixels; px = px + 1) {
+                int p = px * 4;
+                int r8 = (int)NativeMemory.Read<byte>(rawOut + (nint)p);
+                int g8 = (int)NativeMemory.Read<byte>(rawOut + (nint)(p + 1));
+                int b8 = (int)NativeMemory.Read<byte>(rawOut + (nint)(p + 2));
+                targetArgb[px] = unchecked((int)0xFF000000) | (r8 << 16) | (g8 << 8) | b8;
+            }
+            NativeMemory.Free(rawOut);
+            outArgb = targetArgb;
+            return null;
+        } finally {
+            for (int i = 0; i < allocatedObjs.Count; i = i + 1) {
+                if (allocatedObjs[i] != (nint)0) { NativeMemory.InvokeVoid(fnSend, allocatedObjs[i], selRelease); }
+            }
+            if (frameCbBuf != (nint)0) { NativeMemory.InvokeVoid(fnSend, frameCbBuf, selRelease); }
+            if (defOrmTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, defOrmTex, selRelease); }
+            if (flatNormTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, flatNormTex, selRelease); }
+            if (whiteTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, whiteTex, selRelease); }
+            if (envTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, envTex, selRelease); }
+            if (shadowDepthTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, shadowDepthTex, selRelease); }
+            if (mainDepthTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, mainDepthTex, selRelease); }
+            if (resolvedTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, resolvedTex, selRelease); }
+            if (colorTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, colorTex, selRelease); }
+            if (ownsPipeline) {
+                if (skyDss != (nint)0) { NativeMemory.InvokeVoid(fnSend, skyDss, selRelease); }
+                if (glassDss != (nint)0) { NativeMemory.InvokeVoid(fnSend, glassDss, selRelease); }
+                if (opaqueDss != (nint)0) { NativeMemory.InvokeVoid(fnSend, opaqueDss, selRelease); }
+                if (postPso != (nint)0) { NativeMemory.InvokeVoid(fnSend, postPso, selRelease); }
+                if (glassPso != (nint)0) { NativeMemory.InvokeVoid(fnSend, glassPso, selRelease); }
+                if (opaquePso != (nint)0) { NativeMemory.InvokeVoid(fnSend, opaquePso, selRelease); }
+                if (shadowPso != (nint)0) { NativeMemory.InvokeVoid(fnSend, shadowPso, selRelease); }
+                if (skyPso != (nint)0) { NativeMemory.InvokeVoid(fnSend, skyPso, selRelease); }
+                if (lib != (nint)0) { NativeMemory.InvokeVoid(fnSend, lib, selRelease); }
+                if (queue != (nint)0) { NativeMemory.InvokeVoid(fnSend, queue, selRelease); }
+                if (dev != (nint)0) { NativeMemory.InvokeVoid(fnSend, dev, selRelease); }
+            }
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+    }
+
+    private static nint UploadTex2D(nint dev, int w, int h, byte[] rgba) {
+        bool buildMips = w >= 16 && h >= 16 && ((w & (w - 1)) == 0) && ((h & (h - 1)) == 0);
+        int mipCount = 1;
+        if (buildMips) {
+            int maxDim = Math.Max(w, h);
+            while (maxDim > 1) {
+                mipCount = mipCount + 1;
+                maxDim = maxDim >> 1;
+            }
+        }
+        nint td = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 70UL, (ulong)w, (ulong)h, buildMips ? 1 : 0);
+        if (buildMips) {
+            NativeMemory.InvokeVoid(fnSend, td, selSetMipmapCount, (ulong)mipCount);
+        }
+        NativeMemory.InvokeVoid(fnSend, td, selSetUsage, 1UL);
+        NativeMemory.InvokeVoid(fnSend, td, selSetStorageMode, 0UL);
+        nint tex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, td);
+        if (tex == (nint)0) { return (nint)0; }
+
+        nint region = NativeMemory.Alloc(48);
+        int curW = w;
+        int curH = h;
+        byte[] curData = rgba;
+        for (int lv = 0; lv < mipCount; lv = lv + 1) {
+            NativeMemory.Write<ulong>(region + (nint)0, 0UL);
+            NativeMemory.Write<ulong>(region + (nint)8, 0UL);
+            NativeMemory.Write<ulong>(region + (nint)16, 0UL);
+            NativeMemory.Write<ulong>(region + (nint)24, (ulong)curW);
+            NativeMemory.Write<ulong>(region + (nint)32, (ulong)curH);
+            NativeMemory.Write<ulong>(region + (nint)40, 1UL);
+            NativeMemory.InvokeVoid(fnSend, tex, selReplaceRegion, region, (ulong)lv, (nint)curData, (ulong)(curW * 4));
+
+            if (lv + 1 < mipCount) {
+                int nextW = Math.Max(1, curW >> 1);
+                int nextH = Math.Max(1, curH >> 1);
+                byte[] nextData = new byte[nextW * nextH * 4];
+                for (int y = 0; y < nextH; y = y + 1) {
+                    int sy0 = Math.Min(curH - 1, y * 2);
+                    int sy1 = Math.Min(curH - 1, y * 2 + 1);
+                    for (int x = 0; x < nextW; x = x + 1) {
+                        int sx0 = Math.Min(curW - 1, x * 2);
+                        int sx1 = Math.Min(curW - 1, x * 2 + 1);
+                        int p00 = (sy0 * curW + sx0) * 4;
+                        int p10 = (sy0 * curW + sx1) * 4;
+                        int p01 = (sy1 * curW + sx0) * 4;
+                        int p11 = (sy1 * curW + sx1) * 4;
+                        int dp = (y * nextW + x) * 4;
+                        nextData[dp + 0] = (byte)(((int)curData[p00] + (int)curData[p10] + (int)curData[p01] + (int)curData[p11] + 2) >> 2);
+                        nextData[dp + 1] = (byte)(((int)curData[p00 + 1] + (int)curData[p10 + 1] + (int)curData[p01 + 1] + (int)curData[p11 + 1] + 2) >> 2);
+                        nextData[dp + 2] = (byte)(((int)curData[p00 + 2] + (int)curData[p10 + 2] + (int)curData[p01 + 2] + (int)curData[p11 + 2] + 2) >> 2);
+                        nextData[dp + 3] = (byte)(((int)curData[p00 + 3] + (int)curData[p10 + 3] + (int)curData[p01 + 3] + (int)curData[p11 + 3] + 2) >> 2);
+                    }
+                }
+                curData = nextData;
+                curW = nextW;
+                curH = nextH;
+            }
+        }
+        NativeMemory.Free(region);
+        return tex;
+    }
+
+    private static nint UploadMipmappedEnvTex(nint dev, ModelViewOptions opt, Vector3 sunDir, Vector3 rimDir, Vector3 camForward) {
+        List<byte[]> mips = GpuPbrSceneRenderer.BuildEnvironmentMips(opt, sunDir, rimDir, camForward);
+        nint td = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 70UL, (ulong)EnvBaseWidth, (ulong)EnvBaseHeight, 1);
+        NativeMemory.InvokeVoid(fnSend, td, selSetMipmapCount, (ulong)mips.Count);
+        NativeMemory.InvokeVoid(fnSend, td, selSetUsage, 1UL);
+        NativeMemory.InvokeVoid(fnSend, td, selSetStorageMode, 0UL);
+        nint tex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, td);
+        if (tex == (nint)0) { return (nint)0; }
+
+        nint region = NativeMemory.Alloc(48);
+        int mw = EnvBaseWidth;
+        int mh = EnvBaseHeight;
+        for (int lv = 0; lv < mips.Count; lv = lv + 1) {
+            byte[] data = mips[lv];
+            NativeMemory.Write<ulong>(region + (nint)0, 0UL);
+            NativeMemory.Write<ulong>(region + (nint)8, 0UL);
+            NativeMemory.Write<ulong>(region + (nint)16, 0UL);
+            NativeMemory.Write<ulong>(region + (nint)24, (ulong)mw);
+            NativeMemory.Write<ulong>(region + (nint)32, (ulong)mh);
+            NativeMemory.Write<ulong>(region + (nint)40, 1UL);
+            NativeMemory.InvokeVoid(fnSend, tex, selReplaceRegion, region, (ulong)lv, (nint)data, (ulong)(mw * 4));
+            mw = Math.Max(1, mw / 2);
+            mh = Math.Max(1, mh / 2);
+        }
+        NativeMemory.Free(region);
+        return tex;
+    }
+#endif
+}

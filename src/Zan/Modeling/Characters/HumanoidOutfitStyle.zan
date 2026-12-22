@@ -1,0 +1,10 @@
+namespace Zan.Modeling.Characters;
+
+public enum HumanoidOutfitStyle {
+    CasualTeeAndPants = 0,
+    JacketAndJeans = 1,
+    FittedDress = 2,
+    AthleticWear = 3,
+    FormalSuit = 4,
+    QipaoDress = 5
+}

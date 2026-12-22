@@ -1,0 +1,2621 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Numerics;
+using System.Text;
+using Zan.Game.Animation;
+using Zan.Game.Render3D;
+using Zan.Game.Render3D.Characters;
+using Zan.Game.Render3D.Modeling;
+using Zan.Modeling.Textures;
+
+namespace Zan.Modeling.Characters;
+
+// Data carrier passed within a single MorphableHuman.Build invocation (zero static retention for deterministic ARC cleanup).
+internal sealed class MorphableContext {
+    public int VertexCount;
+    public int UvCount;
+    public Vector3[] PosedPos;
+    public Vector3[] BodyNormals;
+    public Vector2[] Uvs;
+    public byte[] MetaBytes;
+    public byte[] SkinBytes;
+
+    // 15 pre-triangulated CC0 mesh groups: each entry is ushort[triCount * 6] = (p0, t0, p1, t1, p2, t2)
+    public ushort[][] GroupTris;
+
+    // Key posed 3D skeletal joint positions & rotations in final world meters (Y=0 at soles)
+    public Vector3[] BoneHead;
+    public Vector3[] BoneTail;
+    public Quaternion[] BoneRot;
+
+    // Landmarks
+    public ushort[] LeftBrowVerts;
+    public ushort[] RightBrowVerts;
+    public ushort[] HeadAnchorVerts;
+    public ushort[] SoleAnchorVerts;
+
+    public float FinalScale = 1.0f;
+    public float MaleWeight;
+    public float FemaleWeight;
+    public float ElderWeight;
+    public float ChildWeight;
+
+    // Unposed morphed bind geometry & unscaled joint frames for CC0 `.mhclo` 3D garment fitting & PSD skinning
+    public float[] UnposedMorphedPos;
+    public Vector3[] UnscaledBindHead;
+    public Vector3[] UnscaledBindTail;
+    public Vector3[] UnscaledPosedBoneHead;
+    public Vector3[] UnscaledPosedBoneTail;
+    public float MinFootY;
+    public float ShoeSoleLift;
+
+    // Selective CC0 Wardrobe bundle plan & merged hidden-body polygon mask
+    public WardrobeBundle Wardrobe;
+    public bool[] ClothDeleteMask;
+    public string BrowKey = "";
+    public string LashKey = "";
+    public string HairKey = "";
+    public List<string> GarmentKeys;
+    public string ShoeKey = "";
+}
+
+// Pure-Zan CC0 1.0 anatomical human character engine (`cc0_hm08.zhm`):
+// - Streams 19,158 real human vertices + 67 MakeHuman/MPFB2 CC0 trilinear demographic, body, craniofacial & FACS morph targets
+// - Supports arbitrary external MakeHuman `.target` ASCII morph files & `morph:<name>=<weight>` overrides
+// - 56-bone artist-weighted Linear Blend Skinning (LBS) articulation with cervical spine distribution, clavicular lift,
+//   5-finger MCP/PIP/DIP cascade curl, natural stance adduction & flat-planted foot leveling
+// - Unified C1 manifold dermal normals + living chromophore shading, dual-layer refractive cornea eyes, 3D dental arches,
+//   feathered CC0 palpebral eyelashes & supraorbital eyebrows, tailored XPBD garments, and 23-bone glTF SkinnedMesh3D export.
+public static class MorphableHuman {
+    private const uint ZhmMagic = 0x314D485Au;
+    private const double Pi = 3.141592653589793;
+
+    // Bone indices in cc0_hm08.zhm (56-bone collapsed default.mhskel hierarchy)
+    internal const int BoneRoot = 0;
+    internal const int BoneSpine05 = 1;
+    internal const int BoneSpine04 = 2;
+    internal const int BoneSpine03 = 3;
+    internal const int BoneSpine02 = 4;
+    internal const int BoneSpine01 = 5;
+    internal const int BoneNeck01 = 6;
+    internal const int BoneNeck02 = 7;
+    internal const int BoneNeck03 = 8;
+    internal const int BoneHead = 9;
+    internal const int BoneClavicleL = 10;
+    internal const int BoneUpperArmL = 11;
+    internal const int BoneLowerArmL = 12;
+    internal const int BoneWristL = 13;
+    internal const int BoneFingerBaseL = 14; // 14..28 (5 fingers x 3 phalanges)
+    internal const int BoneClavicleR = 29;
+    internal const int BoneUpperArmR = 30;
+    internal const int BoneLowerArmR = 31;
+    internal const int BoneWristR = 32;
+    internal const int BoneFingerBaseR = 33; // 33..47 (5 fingers x 3 phalanges)
+    internal const int BoneUpperLegL = 48;
+    internal const int BoneLowerLegL = 49;
+    internal const int BoneFootL = 50;
+    internal const int BoneToeL = 51;
+    internal const int BoneUpperLegR = 52;
+    internal const int BoneLowerLegR = 53;
+    internal const int BoneFootR = 54;
+    internal const int BoneToeR = 55;
+
+    // Group indices in cc0_hm08.zhm
+    internal const int GrpHeadSkin = 0;
+    internal const int GrpLips = 1;
+    internal const int GrpOralSocket = 2;
+    internal const int GrpBodyTorsoLimbs = 3;
+    internal const int GrpHands = 4;
+    internal const int GrpFeet = 5;
+    internal const int GrpCranialScalp = 6;
+    internal const int GrpHelperTights = 7;
+    internal const int GrpHelperSkirt = 8;
+    internal const int GrpLeftEyeRef = 9;
+    internal const int GrpRightEyeRef = 10;
+    internal const int GrpTeethUpper = 11;
+    internal const int GrpTeethLower = 12;
+    internal const int GrpTongue = 13;
+    internal const int GrpEyelashes = 14;
+
+    public static string ResolveAssetPath() {
+        string envPath = Environment.GetEnvironmentVariable("ZAN_HUMAN_ASSET_PATH");
+        if (envPath != null && envPath != "" && File.Exists(envPath)) {
+            return envPath;
+        }
+        string[] relCandidates = new string[] {
+            "assets/human/cc0_hm08.zhm",
+            "../assets/human/cc0_hm08.zhm",
+            "../../assets/human/cc0_hm08.zhm",
+            "../../../assets/human/cc0_hm08.zhm",
+            "packages/zan-modeling/assets/human/cc0_hm08.zhm",
+            "packages/Zan.Modeling/assets/human/cc0_hm08.zhm",
+            "../zan-packages-split/zan-modeling/assets/human/cc0_hm08.zhm",
+            "../../zan-packages-split/zan-modeling/assets/human/cc0_hm08.zhm"
+        };
+        for (int i = 0; i < relCandidates.Length; i = i + 1) {
+            if (File.Exists(relCandidates[i])) {
+                return relCandidates[i];
+            }
+        }
+        return "";
+    }
+
+    public static bool IsAvailable() {
+        return MorphableHuman.ResolveAssetPath() != "";
+    }
+
+    public static List<string> ListBuiltInTargets() {
+        List<string> names = new List<string>();
+        string path = MorphableHuman.ResolveAssetPath();
+        if (path == "") { return names; }
+        byte[] raw = File.ReadAllBytes(path);
+        int pos = 0;
+        uint magic = MorphableHuman.ReadU32(raw, ref pos);
+        uint ver = MorphableHuman.ReadU32(raw, ref pos);
+        if (magic != ZhmMagic || ver != 1u) { return names; }
+        int numV = (int)MorphableHuman.ReadU32(raw, ref pos);
+        int numUv = (int)MorphableHuman.ReadU32(raw, ref pos);
+        int numBones = (int)MorphableHuman.ReadU32(raw, ref pos);
+        int numGroups = (int)MorphableHuman.ReadU32(raw, ref pos);
+        int numTargets = (int)MorphableHuman.ReadU32(raw, ref pos);
+        int numLandmarks = (int)MorphableHuman.ReadU32(raw, ref pos);
+        pos = pos + 4; // flags
+        pos = pos + numV * 12 + numUv * 8 + numV * 8 + numV * 8;
+        for (int b = 0; b < numBones; b = b + 1) {
+            MorphableHuman.SkipString(raw, ref pos);
+            pos = pos + 2;
+            int hc = (int)MorphableHuman.ReadU16(raw, ref pos);
+            int tc = (int)MorphableHuman.ReadU16(raw, ref pos);
+            pos = pos + (hc + tc) * 2;
+        }
+        for (int g = 0; g < numGroups; g = g + 1) {
+            MorphableHuman.SkipString(raw, ref pos);
+            int tris = (int)MorphableHuman.ReadU32(raw, ref pos);
+            pos = pos + tris * 12;
+        }
+        for (int l = 0; l < numLandmarks; l = l + 1) {
+            MorphableHuman.SkipString(raw, ref pos);
+            int lc = (int)MorphableHuman.ReadU16(raw, ref pos);
+            pos = pos + lc * 2;
+        }
+        for (int t = 0; t < numTargets; t = t + 1) {
+            string tName = MorphableHuman.ReadString(raw, ref pos);
+            names.Add(tName);
+            int mode = raw[pos] & 255;
+            pos = pos + 5; // mode(1) + scale(4)
+            int cnt = (int)MorphableHuman.ReadU32(raw, ref pos);
+            pos = pos + (mode == 1 ? (cnt * 6) : (cnt * 8));
+        }
+        return names;
+    }
+
+    // Applies an external MakeHuman `.target` ASCII file (`<vertex_index> <dx_dm> <dy_dm> <dz_dm>`) onto meter positions.
+    public static int ApplyExternalTargetFile(string filePath, float weight, float[] morphedPos, int vertexCount) {
+        if (filePath == null || filePath == "" || !File.Exists(filePath) || Math.Abs(weight) < 1.0e-5f) {
+            return 0;
+        }
+        string text = File.ReadAllText(filePath);
+        List<string> lines = text.Split('\n');
+        int applied = 0;
+        float wMeters = weight * 0.1f; // MakeHuman .target deltas are in decimeters
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string line = lines[i].Trim();
+            if (line == "" || (line[0] & 255) == 35) { continue; }
+            List<string> parts = MorphableHuman.SplitWhitespace(line);
+            if (parts.Count < 4) { continue; }
+            int vi = 0;
+            double dx = 0.0;
+            double dy = 0.0;
+            double dz = 0.0;
+            if (int.TryParse(parts[0], out vi) && vi >= 0 && vi < vertexCount
+                && double.TryParse(parts[1], out dx)
+                && double.TryParse(parts[2], out dy)
+                && double.TryParse(parts[3], out dz)) {
+                int o = vi * 3;
+                morphedPos[o] = morphedPos[o] + (float)dx * wMeters;
+                morphedPos[o + 1] = morphedPos[o + 1] + (float)dy * wMeters;
+                morphedPos[o + 2] = morphedPos[o + 2] + (float)dz * wMeters;
+                applied = applied + 1;
+            }
+        }
+        return applied;
+    }
+
+    public static HumanoidModel Build(HumanoidParams p, bool buildRigAndSkin = true) {
+        if (p == null) { throw new ArgumentNullException("p"); }
+        p.Validate();
+        string assetPath = MorphableHuman.ResolveAssetPath();
+        if (assetPath == "") {
+            throw new FileNotFoundException("CC0 anatomical human asset cc0_hm08.zhm not found.");
+        }
+        byte[] raw = File.ReadAllBytes(assetPath);
+        return MorphableHuman.BuildFromBytes(raw, p, buildRigAndSkin, false);
+    }
+
+    internal static HumanoidModel BuildFromBytes(byte[] raw, HumanoidParams p, bool buildRigAndSkin, bool tPoseBindOnly) {
+        int pos = 0;
+        uint magic = MorphableHuman.ReadU32(raw, ref pos);
+        uint ver = MorphableHuman.ReadU32(raw, ref pos);
+        if (magic != ZhmMagic || ver != 1u) {
+            throw new InvalidOperationException("Invalid ZHM1 binary header in cc0_hm08.zhm.");
+        }
+
+        int numV = (int)MorphableHuman.ReadU32(raw, ref pos);
+        int numUv = (int)MorphableHuman.ReadU32(raw, ref pos);
+        int numBones = (int)MorphableHuman.ReadU32(raw, ref pos);
+        int numGroups = (int)MorphableHuman.ReadU32(raw, ref pos);
+        int numTargets = (int)MorphableHuman.ReadU32(raw, ref pos);
+        int numLandmarks = (int)MorphableHuman.ReadU32(raw, ref pos);
+        pos = pos + 4; // flags
+
+        float[] morphedPos = new float[numV * 3];
+        for (int i = 0; i < morphedPos.Length; i = i + 1) {
+            morphedPos[i] = MorphableHuman.ReadF32(raw, ref pos);
+        }
+
+        Vector2[] uvs = new Vector2[numUv];
+        for (int i = 0; i < numUv; i = i + 1) {
+            float u = MorphableHuman.ReadF32(raw, ref pos);
+            float v = MorphableHuman.ReadF32(raw, ref pos);
+            uvs[i] = new Vector2(u, v);
+        }
+
+        byte[] skinBytes = new byte[numV * 8];
+        NativeMemory.Copy((nint)skinBytes, (nint)raw + (nint)pos, skinBytes.Length);
+        pos = pos + skinBytes.Length;
+
+        byte[] metaBytes = new byte[numV * 8];
+        NativeMemory.Copy((nint)metaBytes, (nint)raw + (nint)pos, metaBytes.Length);
+        pos = pos + metaBytes.Length;
+
+        int[] boneParent = new int[numBones];
+        ushort[][] boneHeadVerts = new ushort[numBones][];
+        ushort[][] boneTailVerts = new ushort[numBones][];
+        for (int b = 0; b < numBones; b = b + 1) {
+            MorphableHuman.SkipString(raw, ref pos);
+            boneParent[b] = (int)MorphableHuman.ReadI16(raw, ref pos);
+            int hc = (int)MorphableHuman.ReadU16(raw, ref pos);
+            int tc = (int)MorphableHuman.ReadU16(raw, ref pos);
+            ushort[] hv = new ushort[hc];
+            ushort[] tv = new ushort[tc];
+            for (int k = 0; k < hc; k = k + 1) { hv[k] = MorphableHuman.ReadU16(raw, ref pos); }
+            for (int k = 0; k < tc; k = k + 1) { tv[k] = MorphableHuman.ReadU16(raw, ref pos); }
+            boneHeadVerts[b] = hv;
+            boneTailVerts[b] = tv;
+        }
+
+        ushort[][] groupTris = new ushort[numGroups][];
+        for (int g = 0; g < numGroups; g = g + 1) {
+            MorphableHuman.SkipString(raw, ref pos);
+            int triCount = (int)MorphableHuman.ReadU32(raw, ref pos);
+            ushort[] arr = new ushort[triCount * 6];
+            for (int k = 0; k < arr.Length; k = k + 1) {
+                arr[k] = MorphableHuman.ReadU16(raw, ref pos);
+            }
+            groupTris[g] = arr;
+        }
+
+        ushort[] leftBrow = null;
+        ushort[] rightBrow = null;
+        ushort[] headAnchors = null;
+        ushort[] soleAnchors = null;
+        for (int l = 0; l < numLandmarks; l = l + 1) {
+            string lName = MorphableHuman.ReadString(raw, ref pos);
+            int lc = (int)MorphableHuman.ReadU16(raw, ref pos);
+            ushort[] lArr = new ushort[lc];
+            for (int k = 0; k < lc; k = k + 1) { lArr[k] = MorphableHuman.ReadU16(raw, ref pos); }
+            if (lName == "LeftBrow") { leftBrow = lArr; }
+            else if (lName == "RightBrow") { rightBrow = lArr; }
+            else if (lName == "HeadAnchors") { headAnchors = lArr; }
+            else if (lName == "SoleAnchors") { soleAnchors = lArr; }
+        }
+
+        // 1. Evaluate active morph weights (trilinear demographic macro-space + body + craniofacial + FACS + CustomMorphs)
+        float maleW = 0.0f;
+        float femW = 0.0f;
+        float childW = 0.0f;
+        float elderW = 0.0f;
+        Dictionary<string, float> weights = MorphableHuman.BuildMorphWeights(
+            p, tPoseBindOnly, out maleW, out femW, out childW, out elderW);
+
+        for (int t = 0; t < numTargets; t = t + 1) {
+            string tName = MorphableHuman.ReadString(raw, ref pos);
+            int mode = raw[pos] & 255;
+            pos = pos + 1;
+            float scale = MorphableHuman.ReadF32(raw, ref pos);
+            int cnt = (int)MorphableHuman.ReadU32(raw, ref pos);
+
+            float w = 0.0f;
+            bool hasW = weights.TryGetValue(tName, out w) && Math.Abs(w) >= 1.0e-5f;
+            if (!hasW) {
+                pos = pos + (mode == 1 ? (cnt * 6) : (cnt * 8));
+                continue;
+            }
+
+            float ws = w * scale;
+            if (mode == 1) {
+                for (int vi = 0; vi < cnt; vi = vi + 1) {
+                    short qx = (short)(raw[pos] | (raw[pos + 1] << 8));
+                    short qy = (short)(raw[pos + 2] | (raw[pos + 3] << 8));
+                    short qz = (short)(raw[pos + 4] | (raw[pos + 5] << 8));
+                    pos = pos + 6;
+                    if ((qx | qy | qz) != 0) {
+                        int o = vi * 3;
+                        morphedPos[o] = morphedPos[o] + (float)qx * ws;
+                        morphedPos[o + 1] = morphedPos[o + 1] + (float)qy * ws;
+                        morphedPos[o + 2] = morphedPos[o + 2] + (float)qz * ws;
+                    }
+                }
+            } else {
+                for (int e = 0; e < cnt; e = e + 1) {
+                    int vi = raw[pos] | (raw[pos + 1] << 8);
+                    short qx = (short)(raw[pos + 2] | (raw[pos + 3] << 8));
+                    short qy = (short)(raw[pos + 4] | (raw[pos + 5] << 8));
+                    short qz = (short)(raw[pos + 6] | (raw[pos + 7] << 8));
+                    pos = pos + 8;
+                    int o = vi * 3;
+                    morphedPos[o] = morphedPos[o] + (float)qx * ws;
+                    morphedPos[o + 1] = morphedPos[o + 1] + (float)qy * ws;
+                    morphedPos[o + 2] = morphedPos[o + 2] + (float)qz * ws;
+                }
+            }
+        }
+
+        // Apply any external `.target` files passed in CustomMorphs
+        if (p.CustomMorphs != null) {
+            foreach (string customKey in p.CustomMorphs) {
+                float cw = 0.0f;
+                if (p.CustomMorphs.TryGetValue(customKey, out cw) && Math.Abs(cw) >= 1.0e-5f) {
+                    if (customKey.EndsWith(".target") || File.Exists(customKey)) {
+                        MorphableHuman.ApplyExternalTargetFile(customKey, cw, morphedPos, numV);
+                    }
+                }
+            }
+        }
+
+        // Gentle proportional head-scale dampener around neck03 so explicit HeadScale overrides still work without bobblehead double-scaling
+        float extraHeadScale = 1.0f + (p.HeadScale - 1.0f) * (childW > 0.35f ? 0.14f : 0.45f);
+        if (Math.Abs(extraHeadScale - 1.0f) > 0.004f) {
+            Vector3 neckPiv = MorphableHuman.AverageVerts(morphedPos, boneHeadVerts[BoneNeck03]);
+            for (int vi = 0; vi < numV; vi = vi + 1) {
+                // Scale vertices weighted primarily to head/neck03
+                int sOff = vi * 8;
+                float headInf = 0.0f;
+                for (int k = 0; k < 4; k = k + 1) {
+                    int bi = skinBytes[sOff + k] & 255;
+                    if (bi == BoneHead || bi == BoneNeck03) {
+                        headInf = headInf + (float)(skinBytes[sOff + 4 + k] & 255) / 255.0f;
+                    }
+                }
+                if (headInf > 0.01f) {
+                    float sc = 1.0f + (extraHeadScale - 1.0f) * headInf;
+                    int o = vi * 3;
+                    morphedPos[o] = neckPiv.X + (morphedPos[o] - neckPiv.X) * sc;
+                    morphedPos[o + 1] = neckPiv.Y + (morphedPos[o + 1] - neckPiv.Y) * sc;
+                    morphedPos[o + 2] = neckPiv.Z + (morphedPos[o + 2] - neckPiv.Z) * sc;
+                }
+            }
+        }
+
+        // 2. Compute morphed bind-pose bone heads/tails & solve 56-bone LBS articulation
+        Vector3[] bindHead = new Vector3[numBones];
+        Vector3[] bindTail = new Vector3[numBones];
+        for (int b = 0; b < numBones; b = b + 1) {
+            bindHead[b] = MorphableHuman.AverageVerts(morphedPos, boneHeadVerts[b]);
+            bindTail[b] = MorphableHuman.AverageVerts(morphedPos, boneTailVerts[b]);
+        }
+
+        // Compute pre-pose standing crown-to-sole span so upright height scale is pose-invariant (crouching/striding won't stretch body!)
+        float preSoleY = Math.Min(morphedPos[(int)soleAnchors[0] * 3 + 1], morphedPos[(int)soleAnchors[1] * 3 + 1]);
+        float preCrownY = morphedPos[(int)headAnchors[0] * 3 + 1];
+        float rawSpan = Math.Max(0.40f, preCrownY - preSoleY);
+        float shoeSoleLift = p.Height * (p.OutfitStyle == HumanoidOutfitStyle.AthleticWear ? 0.012f : 0.010f);
+        float targetBodySpan = Math.Max(0.35f, p.Height - shoeSoleLift);
+        float finalScale = targetBodySpan / rawSpan;
+
+        Vector3[] posedBoneHead = new Vector3[numBones];
+        Vector3[] posedBoneTail = new Vector3[numBones];
+        Quaternion[] posedBoneRot = new Quaternion[numBones];
+        MorphableHuman.SolveSkeletalPose(
+            p, femW, tPoseBindOnly, numBones, boneParent, bindHead, bindTail,
+            posedBoneHead, posedBoneTail, posedBoneRot);
+
+        Vector3[] unscaledPosedHead = new Vector3[numBones];
+        Vector3[] unscaledPosedTail = new Vector3[numBones];
+        for (int b = 0; b < numBones; b = b + 1) {
+            unscaledPosedHead[b] = posedBoneHead[b];
+            unscaledPosedTail[b] = posedBoneTail[b];
+        }
+
+        // Apply 4-bone Non-Linear Volume-Preserving Pose-Space Deformation (PSD) skinning to all 19,158 vertices
+        Vector3[] posedPos = new Vector3[numV];
+        for (int vi = 0; vi < numV; vi = vi + 1) {
+            int o = vi * 3;
+            Vector3 vBind = new Vector3(morphedPos[o], morphedPos[o + 1], morphedPos[o + 2]);
+            posedPos[vi] = MorphableHuman.PoseBodyVertexPsd(
+                vBind, skinBytes, vi * 8, bindHead, unscaledPosedHead, unscaledPosedTail, posedBoneRot);
+        }
+
+        // Plant lowest posed sole onto Y = shoeSoleLift and scale uniformly to meters
+        float minFootY = float.MaxValue;
+        ushort[] feetTris = groupTris[GrpFeet];
+        for (int i = 0; i < feetTris.Length; i = i + 2) {
+            float fy = posedPos[(int)feetTris[i]].Y;
+            if (fy < minFootY) { minFootY = fy; }
+        }
+        if (!float.IsFinite(minFootY)) { minFootY = preSoleY; }
+
+        for (int vi = 0; vi < numV; vi = vi + 1) {
+            Vector3 q = posedPos[vi];
+            posedPos[vi] = new Vector3(
+                q.X * finalScale,
+                (q.Y - minFootY) * finalScale + shoeSoleLift,
+                q.Z * finalScale);
+        }
+        for (int b = 0; b < numBones; b = b + 1) {
+            Vector3 bh = posedBoneHead[b];
+            Vector3 bt = posedBoneTail[b];
+            posedBoneHead[b] = new Vector3(bh.X * finalScale, (bh.Y - minFootY) * finalScale + shoeSoleLift, bh.Z * finalScale);
+            posedBoneTail[b] = new Vector3(bt.X * finalScale, (bt.Y - minFootY) * finalScale + shoeSoleLift, bt.Z * finalScale);
+        }
+
+        // 3. Compute unified smooth C1 area-weighted normals across the entire 0..13379 human body skin manifold!
+        Vector3[] bodyNormals = new Vector3[numV];
+        int[] skinGroups = new int[] { GrpHeadSkin, GrpLips, GrpOralSocket, GrpBodyTorsoLimbs, GrpHands, GrpFeet };
+        for (int sg = 0; sg < skinGroups.Length; sg = sg + 1) {
+            ushort[] tris = groupTris[skinGroups[sg]];
+            for (int t = 0; t + 5 < tris.Length; t = t + 6) {
+                int i0 = (int)tris[t];
+                int i1 = (int)tris[t + 2];
+                int i2 = (int)tris[t + 4];
+                Vector3 fc = Vector3.Cross(
+                    Vector3.Subtract(posedPos[i1], posedPos[i0]),
+                    Vector3.Subtract(posedPos[i2], posedPos[i0]));
+                bodyNormals[i0] = Vector3.Add(bodyNormals[i0], fc);
+                bodyNormals[i1] = Vector3.Add(bodyNormals[i1], fc);
+                bodyNormals[i2] = Vector3.Add(bodyNormals[i2], fc);
+            }
+        }
+        for (int vi = 0; vi < 13380; vi = vi + 1) {
+            bodyNormals[vi] = MorphableHuman.UnitNormal(bodyNormals[vi], Vector3.UnitY);
+        }
+
+        MorphableContext ctx = new MorphableContext();
+        ctx.VertexCount = numV;
+        ctx.UvCount = numUv;
+        ctx.PosedPos = posedPos;
+        ctx.BodyNormals = bodyNormals;
+        ctx.Uvs = uvs;
+        ctx.MetaBytes = metaBytes;
+        ctx.SkinBytes = skinBytes;
+        ctx.GroupTris = groupTris;
+        ctx.BoneHead = posedBoneHead;
+        ctx.BoneTail = posedBoneTail;
+        ctx.BoneRot = posedBoneRot;
+        ctx.LeftBrowVerts = leftBrow;
+        ctx.RightBrowVerts = rightBrow;
+        ctx.HeadAnchorVerts = headAnchors;
+        ctx.SoleAnchorVerts = soleAnchors;
+        ctx.FinalScale = finalScale;
+        ctx.MaleWeight = maleW;
+        ctx.FemaleWeight = femW;
+        ctx.ElderWeight = elderW;
+        ctx.ChildWeight = childW;
+        ctx.UnposedMorphedPos = morphedPos;
+        ctx.UnscaledBindHead = bindHead;
+        ctx.UnscaledBindTail = bindTail;
+        ctx.UnscaledPosedBoneHead = unscaledPosedHead;
+        ctx.UnscaledPosedBoneTail = unscaledPosedTail;
+        ctx.MinFootY = minFootY;
+        ctx.ShoeSoleLift = shoeSoleLift;
+
+        if (!tPoseBindOnly) {
+            WardrobeBundle bundle = MorphableWardrobe.OpenBundle();
+            ctx.Wardrobe = bundle;
+            if (bundle != null) {
+                string browK; string lashK; string hairK; List<string> gKeys; string shoeK;
+                MorphableWardrobe.SelectWardrobePlan(ctx, p, out browK, out lashK, out hairK, out gKeys, out shoeK);
+                ctx.BrowKey = browK;
+                ctx.LashKey = lashK;
+                ctx.HairKey = hairK;
+                ctx.GarmentKeys = gKeys;
+                ctx.ShoeKey = shoeK;
+                ctx.ClothDeleteMask = MorphableWardrobe.BuildMergedDeleteMask(bundle, gKeys, shoeK, numV);
+            }
+        }
+
+        HumanoidModel model = new HumanoidModel();
+        model.Name = (p.Name != null && p.Name != "") ? p.Name : "Character";
+
+        // 4. Emit C1 anatomical head/face, lips, dual-layer refractive eyes, teeth/oral cavity, 3D brows/lashes, hands & visible body skin
+        MorphableHuman.EmitAnatomicalBodyAndHead(model, ctx, p, tPoseBindOnly);
+
+        // 5. Emit real CC0 3D hair & `.mhclo` tailored garments (or bespoke silk Qipao + fallback) & accessories
+        MorphableGarmentHair.BuildHairAndWardrobe(model, ctx, p, tPoseBindOnly);
+
+        // 6. Standard 23-Bone Humanoid Skeleton + SkinnedMesh3D for glTF 2.0 / runtime animation compatibility
+        if (buildRigAndSkin && !tPoseBindOnly) {
+            Skeleton rig23 = MorphableHuman.BuildStandard23Skeleton(ctx, p);
+            model.Rig = rig23;
+            model.SkinnedBody = MorphableHuman.BuildBindPoseSkinnedMesh(raw, p, rig23);
+        }
+
+        return model;
+    }
+
+    private static Dictionary<string, float> BuildMorphWeights(HumanoidParams p, bool neutralExpression,
+                                                               out float outMale, out float outFem,
+                                                               out float outChild, out float outElder) {
+        Dictionary<string, float> w = new Dictionary<string, float>();
+
+        // Gender: ChestCurve <= 0.18 -> 1.0 male, >= 0.78 -> 0.0 male
+        float femRaw = Math.Clamp((p.ChestCurve - 0.16f) / 0.62f, 0.0f, 1.0f);
+        float fem = femRaw * femRaw * (3.0f - 2.0f * femRaw);
+        float male = 1.0f - fem;
+
+        // Age: [0.0..0.28] blends child -> young, [0.28..1.0] blends young -> old
+        float age = Math.Clamp(p.Age, 0.0f, 1.0f);
+        // Auto-infer child/elder if caller created custom HumanoidParams via old HeadScale/AccessoryGlasses conventions without setting Age
+        if (Math.Abs(age - 0.28f) < 0.005f) {
+            if (p.Height < 1.38f && p.HeadScale > 1.15f) { age = 0.02f; }
+            else if (p.AccessoryGlasses && p.BrowRidge > 1.24f && p.Height < 1.72f) { age = 0.88f; }
+        }
+
+        float wChild = 0.0f;
+        float wYoung = 0.0f;
+        float wOld = 0.0f;
+        if (age <= 0.28f) {
+            float t = age / 0.28f;
+            wChild = 1.0f - t;
+            wYoung = t;
+        } else {
+            float t = (age - 0.28f) / 0.72f;
+            wYoung = 1.0f - t;
+            wOld = t;
+        }
+
+        outMale = male;
+        outFem = fem;
+        outChild = wChild;
+        outElder = wOld;
+
+        // Ethnicity trilinear normalization
+        float eAsian = Math.Max(0.0f, p.AsianBlend);
+        float eCauc = Math.Max(0.0f, p.CaucasianBlend);
+        float eAfr = Math.Max(0.0f, p.AfricanBlend);
+        float eSum = eAsian + eCauc + eAfr;
+        if (eSum < 1.0e-5f) {
+            eAsian = 0.82f;
+            eCauc = 0.18f;
+            eAfr = 0.0f;
+            eSum = 1.0f;
+        }
+        eAsian = eAsian / eSum;
+        eCauc = eCauc / eSum;
+        eAfr = eAfr / eSum;
+
+        string[] ethNames = new string[] { "asian", "caucasian", "african" };
+        float[] ethVals = new float[] { eAsian, eCauc, eAfr };
+        string[] sexNames = new string[] { "female", "male" };
+        float[] sexVals = new float[] { fem, male };
+        string[] ageNames = new string[] { "child", "young", "old" };
+        float[] ageVals = new float[] { wChild, wYoung, wOld };
+
+        for (int ei = 0; ei < 3; ei = ei + 1) {
+            if (ethVals[ei] < 1.0e-4f) { continue; }
+            for (int si = 0; si < 2; si = si + 1) {
+                if (sexVals[si] < 1.0e-4f) { continue; }
+                for (int ai = 0; ai < 3; ai = ai + 1) {
+                    float mw = ethVals[ei] * sexVals[si] * ageVals[ai];
+                    if (mw >= 1.0e-4f) {
+                        MorphableHuman.AddWeight(w, "macro/" + ethNames[ei] + "-" + sexNames[si] + "-" + ageNames[ai], mw);
+                    }
+                }
+            }
+        }
+
+        // Differential Muscle & BodyWeight (scaled down smoothly for young children)
+        float adultFactor = 1.0f - 0.65f * wChild;
+        float muscDelta = Math.Clamp((p.MuscleBuild - 1.0f) * 2.4f, -1.0f, 1.0f) * adultFactor;
+        if (muscDelta > 0.01f) {
+            MorphableHuman.AddWeight(w, "body/m-muscle-max", muscDelta * male);
+            MorphableHuman.AddWeight(w, "body/f-muscle-max", muscDelta * fem);
+            MorphableHuman.AddWeight(w, "body/pectoral-incr", muscDelta * male * 0.42f);
+        } else if (muscDelta < -0.01f) {
+            MorphableHuman.AddWeight(w, "body/m-muscle-min", (-muscDelta) * male * 0.65f);
+            MorphableHuman.AddWeight(w, "body/f-muscle-min", (-muscDelta) * fem * 0.55f);
+        }
+
+        float wtDelta = Math.Clamp((p.BodyWeight - 0.50f) * 2.0f, -1.0f, 1.0f) * adultFactor;
+        if (wtDelta > 0.01f) {
+            MorphableHuman.AddWeight(w, "body/m-weight-max", wtDelta * male);
+            MorphableHuman.AddWeight(w, "body/f-weight-max", wtDelta * fem);
+        } else if (wtDelta < -0.01f) {
+            MorphableHuman.AddWeight(w, "body/m-weight-min", (-wtDelta) * male * 0.60f);
+            MorphableHuman.AddWeight(w, "body/f-weight-min", (-wtDelta) * fem * 0.55f);
+        }
+
+        // Torso / Shoulder / Waist / Hip / Bust fine proportions
+        float shDelta = Math.Clamp((p.ShoulderWidth - 1.0f) * 1.6f, -0.75f, 0.85f) * adultFactor;
+        if (shDelta > 0.01f) {
+            MorphableHuman.AddWeight(w, "body/torso-vshape-incr", shDelta * 0.65f);
+            MorphableHuman.AddWeight(w, "body/torso-width-incr", shDelta * 0.35f);
+        } else if (shDelta < -0.01f) {
+            MorphableHuman.AddWeight(w, "body/torso-vshape-decr", (-shDelta) * 0.45f);
+            MorphableHuman.AddWeight(w, "body/torso-width-decr", (-shDelta) * 0.35f);
+        }
+
+        float hipDelta = Math.Clamp((p.HipWidth - 1.0f) * 1.8f, -0.70f, 0.80f) * adultFactor;
+        if (hipDelta > 0.01f) {
+            MorphableHuman.AddWeight(w, "body/hip-width-incr", hipDelta * 0.55f);
+        } else if (hipDelta < -0.01f) {
+            MorphableHuman.AddWeight(w, "body/hip-width-decr", (-hipDelta) * 0.50f);
+        }
+
+        float waistTaper = Math.Clamp((0.92f - p.WaistScale) * 1.35f, 0.0f, 0.36f) * adultFactor;
+        if (waistTaper > 0.01f) {
+            MorphableHuman.AddWeight(w, "body/waist-taper", waistTaper);
+        }
+
+        if (fem > 0.35f && adultFactor > 0.5f) {
+            float cupDelta = Math.Clamp((p.ChestCurve - 0.82f) * 1.6f, -0.45f, 0.55f) * fem * adultFactor;
+            if (cupDelta > 0.01f) { MorphableHuman.AddWeight(w, "body/breast-maxcup", cupDelta); }
+            else if (cupDelta < -0.01f) { MorphableHuman.AddWeight(w, "body/breast-mincup", -cupDelta); }
+        }
+
+        // Craniofacial osteology sliders (damped relative to already-dimorphic macro targets so presets stay natural!)
+        float jawBase = 1.0f + 0.08f * male - 0.10f * fem;
+        float jawD = Math.Clamp((p.JawWidth - jawBase) * 1.8f, -0.85f, 0.85f);
+        MorphableHuman.AddSignedPair(w, jawD, "face/jaw-width-incr", "face/jaw-width-decr");
+
+        float chinBase = 1.0f + 0.06f * male - 0.04f * fem;
+        float chinD = Math.Clamp((p.ChinProminence - chinBase) * 1.8f, -0.85f, 0.85f);
+        MorphableHuman.AddSignedPair(w, chinD, "face/chin-prom-incr", "face/chin-prom-decr");
+
+        float noseD = Math.Clamp((p.NoseProminence - 1.0f) * 1.7f, -0.85f, 0.85f);
+        MorphableHuman.AddSignedPair(w, noseD, "face/nose-depth-incr", "face/nose-depth-decr");
+
+        float browBase = 1.0f + 0.20f * male - 0.20f * fem;
+        float browD = Math.Clamp((p.BrowRidge - browBase) * 1.5f, -0.75f, 0.85f);
+        MorphableHuman.AddSignedPair(w, browD, "face/brow-ridge-incr", "face/brow-ridge-decr");
+
+        float eyeBase = 1.0f + 0.04f * fem + 0.08f * wChild - 0.04f * male;
+        float eyeD = Math.Clamp((p.EyeScale - eyeBase) * 2.2f, -0.85f, 0.95f);
+        if (eyeD > 0.01f) {
+            MorphableHuman.AddWeight(w, "face/eye-scale-l-incr", eyeD);
+            MorphableHuman.AddWeight(w, "face/eye-scale-r-incr", eyeD);
+        } else if (eyeD < -0.01f) {
+            MorphableHuman.AddWeight(w, "face/eye-scale-l-decr", -eyeD);
+            MorphableHuman.AddWeight(w, "face/eye-scale-r-decr", -eyeD);
+        }
+
+        // FACS Facial Expressions
+        if (!neutralExpression) {
+            float smile = Math.Clamp(p.Smile, -0.8f, 1.0f);
+            if (smile > 0.01f) {
+                MorphableHuman.AddWeight(w, "expr/smile-pull", smile * 0.82f);
+                MorphableHuman.AddWeight(w, "expr/smile-lift", smile * 0.36f);
+                MorphableHuman.AddWeight(w, "expr/squint-l", smile * 0.26f);
+                MorphableHuman.AddWeight(w, "expr/squint-r", smile * 0.26f);
+            } else if (smile < -0.01f) {
+                MorphableHuman.AddWeight(w, "expr/mouth-frown", (-smile) * 0.78f);
+                MorphableHuman.AddWeight(w, "expr/mouth-compress", (-smile) * 0.28f);
+            }
+
+            float mOpen = Math.Clamp(p.MouthOpen, 0.0f, 1.0f);
+            if (mOpen > 0.01f) {
+                MorphableHuman.AddWeight(w, "expr/mouth-open", mOpen * 0.84f);
+            }
+
+            float blink = Math.Clamp(p.EyeBlink, 0.0f, 1.0f);
+            if (blink > 0.01f) {
+                MorphableHuman.AddWeight(w, "expr/blink-l", blink);
+                MorphableHuman.AddWeight(w, "expr/blink-r", blink);
+            }
+
+            float browLift = Math.Clamp(p.BrowLift, -1.0f, 1.0f);
+            if (browLift > 0.01f) {
+                MorphableHuman.AddWeight(w, "expr/brow-up-l", browLift * 0.88f);
+                MorphableHuman.AddWeight(w, "expr/brow-up-r", browLift * 0.88f);
+            } else if (browLift < -0.01f) {
+                MorphableHuman.AddWeight(w, "expr/brow-down-l", (-browLift) * 0.88f);
+                MorphableHuman.AddWeight(w, "expr/brow-down-r", (-browLift) * 0.88f);
+            }
+        }
+
+        // User-supplied named built-in morph overrides (`morph:face/cheekbone-l-incr=0.5`)
+        if (p.CustomMorphs != null) {
+            foreach (string ck in p.CustomMorphs) {
+                float cv = 0.0f;
+                if (p.CustomMorphs.TryGetValue(ck, out cv) && !ck.EndsWith(".target")) {
+                    MorphableHuman.AddWeight(w, ck, cv);
+                }
+            }
+        }
+        return w;
+    }
+
+    private static void AddSignedPair(Dictionary<string, float> w, float val, string posName, string negName) {
+        if (val > 0.01f) { MorphableHuman.AddWeight(w, posName, val); }
+        else if (val < -0.01f) { MorphableHuman.AddWeight(w, negName, -val); }
+    }
+
+    private static void AddWeight(Dictionary<string, float> w, string key, float delta) {
+        if (Math.Abs(delta) < 1.0e-5f) { return; }
+        float prev = 0.0f;
+        if (w.TryGetValue(key, out prev)) {
+            w[key] = prev + delta;
+        } else {
+            w[key] = delta;
+        }
+    }
+
+    // Solves 56-bone hierarchical world poses from HumanoidParams joint angles.
+    // Note: in MakeHuman hm08 (+Y up, +Z forward), anatomical Left (.L) is +X and anatomical Right (.R) is -X.
+    private static void SolveSkeletalPose(HumanoidParams p, float femWeight, bool tPoseBindOnly,
+                                          int numBones, int[] parent, Vector3[] bindHead, Vector3[] bindTail,
+                                          Vector3[] outHead, Vector3[] outTail, Quaternion[] outRot) {
+        Quaternion[] worldDelta = new Quaternion[numBones];
+        for (int b = 0; b < numBones; b = b + 1) {
+            worldDelta[b] = Quaternion.Identity;
+        }
+
+        if (!tPoseBindOnly) {
+            // 1. Smooth cervical spine & head rotation (20% neck01, 25% neck02, 25% neck03, 30% head)
+            Quaternion fullHeadQ = Quaternion.FromEulerDegrees(p.HeadPitchDeg, p.HeadYawDeg, p.HeadRollDeg);
+            worldDelta[BoneNeck01] = Quaternion.Slerp(Quaternion.Identity, fullHeadQ, 0.20f);
+            worldDelta[BoneNeck02] = Quaternion.Slerp(Quaternion.Identity, fullHeadQ, 0.25f);
+            worldDelta[BoneNeck03] = Quaternion.Slerp(Quaternion.Identity, fullHeadQ, 0.25f);
+            worldDelta[BoneHead] = Quaternion.Slerp(Quaternion.Identity, fullHeadQ, 0.30f);
+
+            // Subtle contrapposto / natural spine poise when striding
+            if (Math.Abs(p.StrideDeg) > 0.5f) {
+                float torsoTwist = -p.StrideDeg * 0.16f;
+                worldDelta[BoneSpine03] = Quaternion.FromEulerDegrees(0.0f, torsoTwist * 0.5f, 0.0f);
+                worldDelta[BoneSpine01] = Quaternion.FromEulerDegrees(0.0f, torsoTwist * 0.5f, 0.0f);
+            }
+        }
+
+        // Forward kinematics pass 1 for spine/neck/head, and specialized limb chain alignment for arms, fingers & legs
+        for (int b = 0; b < numBones; b = b + 1) {
+            int par = parent[b];
+            if (par < 0) {
+                outHead[b] = bindHead[b];
+                outRot[b] = worldDelta[b];
+            } else {
+                outHead[b] = Vector3.Add(outHead[par], Quaternion.Rotate(Vector3.Subtract(bindHead[b], bindHead[par]), outRot[par]));
+                outRot[b] = Quaternion.Normalize(Quaternion.Multiply(worldDelta[b], outRot[par]));
+            }
+            outTail[b] = Vector3.Add(outHead[b], Quaternion.Rotate(Vector3.Subtract(bindTail[b], bindHead[b]), outRot[b]));
+        }
+
+        // 2. Left (+X, sideSign=+1) and Right (-X, sideSign=-1) Arm & 5-Finger Chains
+        MorphableHuman.PoseArmChain(p, true, tPoseBindOnly, parent, bindHead, bindTail, outHead, outTail, outRot);
+        MorphableHuman.PoseArmChain(p, false, tPoseBindOnly, parent, bindHead, bindTail, outHead, outTail, outRot);
+
+        // 3. Left (+X) and Right (-X) Leg & Foot Chains (bringing 7.84 deg A-pose straddle to natural human stance + level soles!)
+        MorphableHuman.PoseLegChain(p, femWeight, true, tPoseBindOnly, parent, bindHead, bindTail, outHead, outTail, outRot);
+        MorphableHuman.PoseLegChain(p, femWeight, false, tPoseBindOnly, parent, bindHead, bindTail, outHead, outTail, outRot);
+    }
+
+    private static void PoseArmChain(HumanoidParams p, bool isLeft, bool tPoseBindOnly,
+                                     int[] parent, Vector3[] bindHead, Vector3[] bindTail,
+                                     Vector3[] outHead, Vector3[] outTail, Quaternion[] outRot) {
+        float sx = isLeft ? 1.0f : -1.0f; // +X = Left, -X = Right
+        int bClav = isLeft ? BoneClavicleL : BoneClavicleR;
+        int bUp = isLeft ? BoneUpperArmL : BoneUpperArmR;
+        int bLo = isLeft ? BoneLowerArmL : BoneLowerArmR;
+        int bWr = isLeft ? BoneWristL : BoneWristR;
+        int bFinger0 = isLeft ? BoneFingerBaseL : BoneFingerBaseR;
+
+        float spreadDeg = tPoseBindOnly ? 86.0f : (p.ArmSpreadDeg + (isLeft ? p.LeftArmSpreadAddDeg : p.RightArmSpreadAddDeg));
+        float pitchDeg = tPoseBindOnly ? 0.0f : (isLeft ? p.LeftArmPitchDeg : p.RightArmPitchDeg);
+        float elbowDeg = tPoseBindOnly ? 4.0f : (isLeft ? p.LeftElbowBendDeg : p.RightElbowBendDeg);
+        float inwardDeg = tPoseBindOnly ? 0.0f : (isLeft ? p.LeftForearmInwardDeg : p.RightForearmInwardDeg);
+        float wristRollDeg = tPoseBindOnly ? 0.0f : (isLeft ? p.LeftWristRollDeg : p.RightWristRollDeg);
+        float curl = tPoseBindOnly ? 0.05f : (p.ArticulatedFingers ? Math.Clamp(p.FingerCurl, 0.0f, 1.15f) : 0.18f);
+
+        // 1) Natural clavicular/scapular elevation when arm lifts above 24 deg
+        float clavLiftRad = Math.Clamp((spreadDeg - 24.0f) * 0.22f, -3.5f, 18.0f) * (float)Pi / 180.0f;
+        Quaternion qClavDelta = Quaternion.FromAxisAngle(Vector3.UnitZ, sx * clavLiftRad);
+        MorphableHuman.ApplyBoneWorldDelta(bClav, qClavDelta, parent, bindHead, bindTail, outHead, outTail, outRot);
+
+        // 2) Target humerus direction uTarget
+        float spreadRad = spreadDeg * (float)Pi / 180.0f;
+        float pitchRad = pitchDeg * (float)Pi / 180.0f;
+        Vector3 uTarget = Vector3.Normalize(new Vector3(
+            sx * (float)Math.Sin((double)spreadRad) * (float)Math.Cos((double)pitchRad),
+            -(float)Math.Cos((double)spreadRad) * (float)Math.Cos((double)pitchRad),
+            -(float)Math.Sin((double)pitchRad)));
+
+        MorphableHuman.PropagateFromParent(bUp, parent, bindHead, bindTail, outHead, outTail, outRot);
+        Vector3 uCur = MorphableHuman.SafeDir(Vector3.Subtract(outTail[bUp], outHead[bUp]), new Vector3(sx, -1.0f, 0.0f));
+        Quaternion qUpDelta = MorphableHuman.FromToRotation(uCur, uTarget);
+        MorphableHuman.ApplyBoneWorldDelta(bUp, qUpDelta, parent, bindHead, bindTail, outHead, outTail, outRot);
+
+        // 3) Target forearm direction fTarget matching exact elbow flexion & medial inward swing
+        float elbowRad = elbowDeg * (float)Pi / 180.0f;
+        float inwardRad = inwardDeg * (float)Pi / 180.0f;
+        // Mirror into canonical +X lateral frame so Right (-X) & Left (+X) execute symmetric inward/salute/welcome arcs!
+        Vector3 uMirror = new Vector3(sx * uTarget.X, uTarget.Y, uTarget.Z);
+        Quaternion bendCan = Quaternion.Multiply(
+            Quaternion.FromAxisAngle(Vector3.UnitZ, -(elbowRad * 0.16f + inwardRad)),
+            Quaternion.FromAxisAngle(Vector3.UnitX, -elbowRad));
+        Vector3 fCan = Vector3.Normalize(Quaternion.Rotate(uMirror, bendCan));
+        Vector3 fTarget = Vector3.Normalize(new Vector3(sx * fCan.X, fCan.Y, fCan.Z));
+
+        MorphableHuman.PropagateFromParent(bLo, parent, bindHead, bindTail, outHead, outTail, outRot);
+        Vector3 fCur = MorphableHuman.SafeDir(Vector3.Subtract(outTail[bLo], outHead[bLo]), uTarget);
+        Quaternion qLoDelta = MorphableHuman.FromToRotation(fCur, fTarget);
+        // Add subtle natural pronation/supination twist (50% of wrist roll carried smoothly by radius/ulna forearm!)
+        Quaternion qForeTwist = Quaternion.FromAxisAngle(fTarget, -sx * (wristRollDeg * 0.45f * (float)Pi / 180.0f));
+        MorphableHuman.ApplyBoneWorldDelta(bLo, Quaternion.Multiply(qForeTwist, qLoDelta), parent, bindHead, bindTail, outHead, outTail, outRot);
+
+        // 4) Wrist continuation + remaining wrist roll
+        MorphableHuman.PropagateFromParent(bWr, parent, bindHead, bindTail, outHead, outTail, outRot);
+        Vector3 wCur = MorphableHuman.SafeDir(Vector3.Subtract(outTail[bWr], outHead[bWr]), fTarget);
+        // Align hand slightly along forearm axis + remaining wrist roll
+        Quaternion qWrAlign = Quaternion.Slerp(Quaternion.Identity, MorphableHuman.FromToRotation(wCur, fTarget), 0.55f);
+        Quaternion qWrRoll = Quaternion.FromAxisAngle(fTarget, -sx * (wristRollDeg * 0.55f * (float)Pi / 180.0f));
+        MorphableHuman.ApplyBoneWorldDelta(bWr, Quaternion.Multiply(qWrRoll, qWrAlign), parent, bindHead, bindTail, outHead, outTail, outRot);
+
+        // 5) 5-Finger x 3-Phalange anatomical palmar curl cascade
+        // Determine palmar inward vector from posed thumb-to-pinky metacarpal plane!
+        Vector3 idxRoot = Vector3.Add(outHead[bWr], Quaternion.Rotate(Vector3.Subtract(bindHead[bFinger0 + 3], bindHead[bWr]), outRot[bWr]));
+        Vector3 pnkRoot = Vector3.Add(outHead[bWr], Quaternion.Rotate(Vector3.Subtract(bindHead[bFinger0 + 12], bindHead[bWr]), outRot[bWr]));
+        Vector3 handDir = MorphableHuman.SafeDir(Vector3.Subtract(outTail[bWr], outHead[bWr]), fTarget);
+        Vector3 acrossKnuckles = MorphableHuman.SafeDir(Vector3.Subtract(pnkRoot, idxRoot), Vector3.UnitZ);
+        // For Left (+X): handDir points down/forward, index->pinky points backward (-Z); handDir x index->pinky:
+        // (-Y) x (-Z) = +X (dorsal!), so palmar = sx * (acrossKnuckles x handDir) -> check: (-Z) x (-Y) = -X (medial/palmar for +X left hand!)
+        Vector3 palmarDir = MorphableHuman.SafeDir(Vector3.Multiply(Vector3.Cross(acrossKnuckles, handDir), sx), new Vector3(-sx, 0.0f, 0.0f));
+
+        float[] cascade = new float[] { 0.45f, 0.88f, 1.00f, 1.10f, 1.20f };
+        float[] phDeg = new float[] { 20.0f, 32.0f, 22.0f };
+        for (int f = 0; f < 5; f = f + 1) {
+            for (int ph = 0; ph < 3; ph = ph + 1) {
+                int bf = bFinger0 + f * 3 + ph;
+                MorphableHuman.PropagateFromParent(bf, parent, bindHead, bindTail, outHead, outTail, outRot);
+                Vector3 phDir = MorphableHuman.SafeDir(Vector3.Subtract(outTail[bf], outHead[bf]), handDir);
+                Vector3 targetBendDir = f == 0
+                    ? Vector3.Normalize(Vector3.Add(Vector3.Multiply(palmarDir, 0.65f), Vector3.Multiply(acrossKnuckles, 0.75f)))
+                    : palmarDir;
+                Vector3 flexAxis = Vector3.Cross(phDir, targetBendDir);
+                if (flexAxis.LengthSquared() > 1.0e-8f) {
+                    float angRad = (curl * cascade[f] * phDeg[ph]) * (float)Pi / 180.0f;
+                    Quaternion qCurl = Quaternion.FromAxisAngle(MorphableHuman.UnitNormal(flexAxis, Vector3.UnitZ), angRad);
+                    MorphableHuman.ApplyBoneWorldDelta(bf, qCurl, parent, bindHead, bindTail, outHead, outTail, outRot);
+                }
+            }
+        }
+    }
+
+    private static void PoseLegChain(HumanoidParams p, float femWeight, bool isLeft, bool tPoseBindOnly,
+                                     int[] parent, Vector3[] bindHead, Vector3[] bindTail,
+                                     Vector3[] outHead, Vector3[] outTail, Quaternion[] outRot) {
+        float sx = isLeft ? 1.0f : -1.0f;
+        int bThigh = isLeft ? BoneUpperLegL : BoneUpperLegR;
+        int bCalf = isLeft ? BoneLowerLegL : BoneLowerLegR;
+        int bFoot = isLeft ? BoneFootL : BoneFootR;
+        int bToe = isLeft ? BoneToeL : BoneToeR;
+
+        // Natural standing stance angle: ~1.7 deg for Qipao/dress/feminine, ~3.4 deg for men's stance (down from 7.84 deg A-pose!)
+        bool isDress = p.OutfitStyle == HumanoidOutfitStyle.QipaoDress || p.OutfitStyle == HumanoidOutfitStyle.FittedDress;
+        float stanceDeg = tPoseBindOnly ? 6.5f : (isDress ? 1.55f : (3.55f - 1.55f * femWeight));
+        float strideDeg = tPoseBindOnly ? 0.0f : (isLeft ? -p.StrideDeg : p.StrideDeg);
+
+        float stanceRad = stanceDeg * (float)Pi / 180.0f;
+        float strideRad = strideDeg * (float)Pi / 180.0f;
+
+        Vector3 thighTarget = Vector3.Normalize(new Vector3(
+            sx * (float)Math.Sin((double)stanceRad),
+            -(float)Math.Cos((double)stanceRad) * (float)Math.Cos((double)strideRad),
+            (float)Math.Sin((double)strideRad)));
+
+        MorphableHuman.PropagateFromParent(bThigh, parent, bindHead, bindTail, outHead, outTail, outRot);
+        Vector3 thighCur = MorphableHuman.SafeDir(Vector3.Subtract(outTail[bThigh], outHead[bThigh]), new Vector3(0.0f, -1.0f, 0.0f));
+        MorphableHuman.ApplyBoneWorldDelta(bThigh, MorphableHuman.FromToRotation(thighCur, thighTarget), parent, bindHead, bindTail, outHead, outTail, outRot);
+
+        float kneePitch = strideRad > 0.0f ? (strideRad * 0.32f) : (-strideRad * 0.58f);
+        float calfStanceRad = stanceRad * 0.85f;
+        Vector3 calfTarget = Vector3.Normalize(new Vector3(
+            sx * (float)Math.Sin((double)calfStanceRad),
+            -(float)Math.Cos((double)calfStanceRad) * (float)Math.Cos((double)kneePitch),
+            (float)Math.Sin((double)kneePitch)));
+        if (Math.Abs(strideDeg) < 0.05f && !tPoseBindOnly) {
+            calfTarget = Vector3.Normalize(new Vector3(sx * (float)Math.Sin((double)calfStanceRad), -(float)Math.Cos((double)calfStanceRad), -0.012f));
+        }
+
+        MorphableHuman.PropagateFromParent(bCalf, parent, bindHead, bindTail, outHead, outTail, outRot);
+        Vector3 calfCur = MorphableHuman.SafeDir(Vector3.Subtract(outTail[bCalf], outHead[bCalf]), thighTarget);
+        MorphableHuman.ApplyBoneWorldDelta(bCalf, MorphableHuman.FromToRotation(calfCur, calfTarget), parent, bindHead, bindTail, outHead, outTail, outRot);
+
+        // Counter-level the foot so soles rest flat on horizontal ground (with subtle natural 4 deg toe-out turnout!)
+        MorphableHuman.PropagateFromParent(bFoot, parent, bindHead, bindTail, outHead, outTail, outRot);
+        Quaternion cancelTilt = Quaternion.Inverse(outRot[bCalf]);
+        float toeOutDeg = isDress ? 2.5f : 5.0f;
+        float footPitchDeg = Math.Abs(strideDeg) > 0.5f ? (strideDeg * 0.25f) : 0.0f;
+        Quaternion desiredFootWorld = Quaternion.FromEulerDegrees(footPitchDeg, sx * toeOutDeg, 0.0f);
+        Quaternion qFootDelta = Quaternion.Multiply(desiredFootWorld, cancelTilt);
+        MorphableHuman.ApplyBoneWorldDelta(bFoot, qFootDelta, parent, bindHead, bindTail, outHead, outTail, outRot);
+
+        MorphableHuman.PropagateFromParent(bToe, parent, bindHead, bindTail, outHead, outTail, outRot);
+    }
+
+    private static void PropagateFromParent(int b, int[] parent, Vector3[] bindHead, Vector3[] bindTail,
+                                            Vector3[] outHead, Vector3[] outTail, Quaternion[] outRot) {
+        int par = parent[b];
+        if (par >= 0) {
+            outHead[b] = Vector3.Add(outHead[par], Quaternion.Rotate(Vector3.Subtract(bindHead[b], bindHead[par]), outRot[par]));
+            outRot[b] = outRot[par];
+        } else {
+            outHead[b] = bindHead[b];
+            outRot[b] = Quaternion.Identity;
+        }
+        outTail[b] = Vector3.Add(outHead[b], Quaternion.Rotate(Vector3.Subtract(bindTail[b], bindHead[b]), outRot[b]));
+    }
+
+    private static void ApplyBoneWorldDelta(int b, Quaternion worldDelta, int[] parent,
+                                            Vector3[] bindHead, Vector3[] bindTail,
+                                            Vector3[] outHead, Vector3[] outTail, Quaternion[] outRot) {
+        int par = parent[b];
+        Quaternion baseRot = par >= 0 ? outRot[par] : Quaternion.Identity;
+        if (par >= 0) {
+            outHead[b] = Vector3.Add(outHead[par], Quaternion.Rotate(Vector3.Subtract(bindHead[b], bindHead[par]), baseRot));
+        }
+        outRot[b] = Quaternion.Normalize(Quaternion.Multiply(worldDelta, baseRot));
+        outTail[b] = Vector3.Add(outHead[b], Quaternion.Rotate(Vector3.Subtract(bindTail[b], bindHead[b]), outRot[b]));
+    }
+
+    internal static Quaternion FromToRotation(Vector3 fromDir, Vector3 toDir) {
+        Vector3 a = MorphableHuman.SafeDir(fromDir, Vector3.UnitY);
+        Vector3 b = MorphableHuman.SafeDir(toDir, Vector3.UnitY);
+        float dot = Math.Clamp(Vector3.Dot(a, b), -1.0f, 1.0f);
+        if (dot > 0.99995f) {
+            return Quaternion.Identity;
+        }
+        if (dot < -0.9999f) {
+            Vector3 ortho = Math.Abs(a.X) < 0.85f ? Vector3.Cross(a, Vector3.UnitX) : Vector3.Cross(a, Vector3.UnitY);
+            return Quaternion.FromAxisAngle(Vector3.Normalize(ortho), (float)Pi);
+        }
+        Vector3 axis = Vector3.Cross(a, b);
+        float s = (float)Math.Sqrt((double)((1.0f + dot) * 2.0f));
+        float invS = 1.0f / s;
+        return Quaternion.Normalize(new Quaternion(axis.X * invS, axis.Y * invS, axis.Z * invS, s * 0.5f));
+    }
+
+    internal static Vector3 UnitNormal(Vector3 v, Vector3 fallback) {
+        double dx = (double)v.X;
+        double dy = (double)v.Y;
+        double dz = (double)v.Z;
+        double l2 = dx * dx + dy * dy + dz * dz;
+        if (l2 > 1.0e-28) {
+            double inv = 1.0 / Math.Sqrt(l2);
+            return new Vector3((float)(dx * inv), (float)(dy * inv), (float)(dz * inv));
+        }
+        double fx = (double)fallback.X;
+        double fy = (double)fallback.Y;
+        double fz = (double)fallback.Z;
+        double fl2 = fx * fx + fy * fy + fz * fz;
+        if (fl2 > 1.0e-28) {
+            double finv = 1.0 / Math.Sqrt(fl2);
+            return new Vector3((float)(fx * finv), (float)(fy * finv), (float)(fz * finv));
+        }
+        return Vector3.UnitY;
+    }
+
+    internal static Vector3 SafeDir(Vector3 v, Vector3 fallback) {
+        return MorphableHuman.UnitNormal(v, fallback);
+    }
+
+    internal static Vector3 PoseBodyVertexPsd(Vector3 vBind, byte[] skinBytes, int sOff,
+                                              Vector3[] bindHead, Vector3[] posedHead,
+                                              Vector3[] posedTail, Quaternion[] boneRot) {
+        Vector3 acc = Vector3.Zero;
+        int domBone = 0;
+        int maxW = -1;
+        for (int k = 0; k < 4; k = k + 1) {
+            int wByte = skinBytes[sOff + 4 + k] & 255;
+            if (wByte > maxW) {
+                maxW = wByte;
+                domBone = skinBytes[sOff + k] & 255;
+            }
+        }
+        Quaternion qRef = boneRot[domBone];
+        float qx = 0.0f; float qy = 0.0f; float qz = 0.0f; float qw = 0.0f;
+        for (int k = 0; k < 4; k = k + 1) {
+            int wByte = skinBytes[sOff + 4 + k] & 255;
+            if (wByte == 0) { continue; }
+            int bi = skinBytes[sOff + k] & 255;
+            float wf = (float)wByte / 255.0f;
+            Quaternion qk = boneRot[bi];
+            Vector3 local = Vector3.Subtract(vBind, bindHead[bi]);
+            Vector3 tr = Vector3.Add(posedHead[bi], Quaternion.Rotate(local, qk));
+            acc = Vector3.Add(acc, Vector3.Multiply(tr, wf));
+
+            float dotQ = qRef.X * qk.X + qRef.Y * qk.Y + qRef.Z * qk.Z + qRef.W * qk.W;
+            float sw = dotQ < 0.0f ? -wf : wf;
+            qx = qx + qk.X * sw;
+            qy = qy + qk.Y * sw;
+            qz = qz + qk.Z * sw;
+            qw = qw + qk.W * sw;
+        }
+
+        // Non-Linear Volume-Preserving Pose-Space Deformation (PSD): compensates LBS candy-wrapper collapse at bent joints
+        float qLenSq = qx * qx + qy * qy + qz * qz + qw * qw;
+        if (qLenSq < 0.997f && qLenSq > 0.04f) {
+            float qLen = (float)Math.Sqrt((double)qLenSq);
+            Vector3 axis = MorphableHuman.SafeDir(Vector3.Subtract(posedTail[domBone], posedHead[domBone]), Vector3.UnitY);
+            Vector3 rel = Vector3.Subtract(acc, posedHead[domBone]);
+            Vector3 radial = Vector3.Subtract(rel, Vector3.Multiply(axis, Vector3.Dot(rel, axis)));
+            float rLen = radial.Length();
+            if (rLen > 1.0e-4f && rLen < 0.24f) {
+                float bulge = Math.Min(0.022f, (1.0f - qLen) * 0.56f * rLen);
+                acc = Vector3.Add(acc, Vector3.Multiply(radial, bulge / rLen));
+            }
+        }
+        return acc;
+    }
+
+    internal static Vector3 PoseClothVertexPsd(MorphableContext ctx, Vector3 vBind,
+                                               int b0, int b1, int b2, float w0, float w1, float w2) {
+        int[] anchors = new int[] { b0, b1, b2 };
+        float[] aWeights = new float[] { w0, w1, w2 };
+        byte[] sb = ctx.SkinBytes;
+        Vector3[] bHead = ctx.UnscaledBindHead;
+        Vector3[] pHead = ctx.UnscaledPosedBoneHead;
+        Vector3[] pTail = ctx.UnscaledPosedBoneTail;
+        Quaternion[] bRot = ctx.BoneRot;
+
+        Vector3 acc = Vector3.Zero;
+        int domBone = 0;
+        float bestW = -1.0f;
+        for (int a = 0; a < 3; a = a + 1) {
+            float aw = aWeights[a];
+            if (aw <= 1.0e-6f) { continue; }
+            int sOff = anchors[a] * 8;
+            for (int k = 0; k < 4; k = k + 1) {
+                int wByte = sb[sOff + 4 + k] & 255;
+                if (wByte == 0) { continue; }
+                float wf = aw * ((float)wByte / 255.0f);
+                int bi = sb[sOff + k] & 255;
+                if (wf > bestW) {
+                    bestW = wf;
+                    domBone = bi;
+                }
+            }
+        }
+
+        Quaternion qRef = bRot[domBone];
+        float qx = 0.0f; float qy = 0.0f; float qz = 0.0f; float qw = 0.0f;
+        float wTotal = 0.0f;
+        for (int a = 0; a < 3; a = a + 1) {
+            float aw = aWeights[a];
+            if (aw <= 1.0e-6f) { continue; }
+            int sOff = anchors[a] * 8;
+            for (int k = 0; k < 4; k = k + 1) {
+                int wByte = sb[sOff + 4 + k] & 255;
+                if (wByte == 0) { continue; }
+                int bi = sb[sOff + k] & 255;
+                float wf = aw * ((float)wByte / 255.0f);
+                wTotal = wTotal + wf;
+                Quaternion qk = bRot[bi];
+                Vector3 local = Vector3.Subtract(vBind, bHead[bi]);
+                Vector3 tr = Vector3.Add(pHead[bi], Quaternion.Rotate(local, qk));
+                acc = Vector3.Add(acc, Vector3.Multiply(tr, wf));
+
+                float dotQ = qRef.X * qk.X + qRef.Y * qk.Y + qRef.Z * qk.Z + qRef.W * qk.W;
+                float sw = dotQ < 0.0f ? -wf : wf;
+                qx = qx + qk.X * sw;
+                qy = qy + qk.Y * sw;
+                qz = qz + qk.Z * sw;
+                qw = qw + qk.W * sw;
+            }
+        }
+
+        if (wTotal > 1.0e-6f && Math.Abs(wTotal - 1.0f) > 1.0e-4f) {
+            float invW = 1.0f / wTotal;
+            acc = Vector3.Multiply(acc, invW);
+            qx = qx * invW; qy = qy * invW; qz = qz * invW; qw = qw * invW;
+        }
+
+        float qLenSq = qx * qx + qy * qy + qz * qz + qw * qw;
+        if (qLenSq < 0.997f && qLenSq > 0.04f) {
+            float qLen = (float)Math.Sqrt((double)qLenSq);
+            Vector3 axis = MorphableHuman.SafeDir(Vector3.Subtract(pTail[domBone], pHead[domBone]), Vector3.UnitY);
+            Vector3 rel = Vector3.Subtract(acc, pHead[domBone]);
+            Vector3 radial = Vector3.Subtract(rel, Vector3.Multiply(axis, Vector3.Dot(rel, axis)));
+            float rLen = radial.Length();
+            if (rLen > 1.0e-4f && rLen < 0.26f) {
+                float bulge = Math.Min(0.023f, (1.0f - qLen) * 0.56f * rLen);
+                acc = Vector3.Add(acc, Vector3.Multiply(radial, bulge / rLen));
+            }
+        }
+
+        return new Vector3(
+            acc.X * ctx.FinalScale,
+            (acc.Y - ctx.MinFootY) * ctx.FinalScale + ctx.ShoeSoleLift,
+            acc.Z * ctx.FinalScale);
+    }
+
+    // Emits HeadSkin, C1-seamless Vermilion Lips, Dual-Layer Refractive Cornea Eyes, 3D Dental Arch & Tongue,
+    // Real CC0 3D Strand Eyebrows & Eyelashes, Eyeglasses, Sculpted 5-Finger Hands & Exposed Limb/Torso Skin.
+    private static void EmitAnatomicalBodyAndHead(HumanoidModel model, MorphableContext ctx,
+                                                  HumanoidParams p, bool lowPolyBind) {
+        Quaternion headRot = ctx.BoneRot[BoneHead];
+        Quaternion invHeadRot = Quaternion.Conjugate(headRot);
+        Vector3 headPivot = ctx.BoneHead[BoneHead];
+        Vector3 noseBridge = ctx.PosedPos[(int)ctx.HeadAnchorVerts[2]];
+        Vector3 chinTip = ctx.PosedPos[(int)ctx.HeadAnchorVerts[1]];
+        float faceSpan = Math.Max(0.08f, Vector3.Distance(noseBridge, chinTip));
+
+        int refSkinSrgb = 0xCFA28D;
+        int refLipSrgb = 0xB56A65;
+        PbrTextureSet cc0SkinTex = (!lowPolyBind && ctx.Wardrobe != null)
+            ? MorphableWardrobe.LoadSkinTextureSet(ctx.Wardrobe, ctx, p, out refSkinSrgb, out refLipSrgb)
+            : null;
+        bool hasRealSkin = cc0SkinTex != null && cc0SkinTex.HasAlbedo();
+
+        // 1. HeadSkin (whole sculpted CC0 cranium, face, nostrils, eyelids, ears & upper neck!)
+        Mesh3D headMesh = MorphableHuman.BuildBodyGroupMesh(
+            ctx, GrpHeadSkin, p, headPivot, invHeadRot, faceSpan, false, hasRealSkin, refSkinSrgb, refLipSrgb, -1, 0.0f, 0.0f);
+        model.EmitTexturedPart("HeadSkin", headMesh, p.SkinRgb, 0.45f + 0.06f * ctx.MaleWeight, 0.0f, cc0SkinTex, false, false);
+
+        // 2. Vermilion Lips (228 CC0 orbicularis quad rings sharing exact vertices, UVs & C1 normals with HeadSkin!)
+        Mesh3D lipMesh = MorphableHuman.BuildBodyGroupMesh(
+            ctx, GrpLips, p, headPivot, invHeadRot, faceSpan, true, hasRealSkin, refSkinSrgb, refLipSrgb, -1, 0.0f, 0.0f);
+        model.EmitTexturedPart("Lips", lipMesh, p.LipRgb, 0.28f + 0.14f * ctx.MaleWeight, 0.0f, cc0SkinTex, false, false);
+
+        // 3. Sculpted 10-Finger Hands (with real CC0 nail plates & knuckle detail!)
+        Mesh3D handMesh = MorphableHuman.BuildBodyGroupMesh(
+            ctx, GrpHands, p, headPivot, invHeadRot, faceSpan, false, hasRealSkin, refSkinSrgb, refLipSrgb, -1, 0.0f, 0.0f);
+        model.EmitTexturedPart("Hands", handMesh, p.SkinRgb, 0.48f, 0.0f, cc0SkinTex, false, false);
+
+        // 4. Selective Visible Body Skin (combines CC0 `.mhclo` delete_verts polygon mask + parametric zone exposure!)
+        bool isFem = ctx.FemaleWeight >= 0.50f;
+        bool hasBundle = ctx.Wardrobe != null;
+        float armExposeFrom = 1.05f;
+        float legExposeFrom = 1.05f;
+        float torsoExposeS = 8850.0f;
+
+        if (p.OutfitStyle == HumanoidOutfitStyle.FormalSuit) {
+            armExposeFrom = 0.945f;
+            legExposeFrom = 1.05f;
+            torsoExposeS = (hasBundle && isFem) ? 6850.0f : 8650.0f;
+        } else if (p.OutfitStyle == HumanoidOutfitStyle.JacketAndJeans) {
+            armExposeFrom = (hasBundle && isFem) ? -0.05f : 0.945f;
+            legExposeFrom = 1.05f;
+            torsoExposeS = (hasBundle && isFem) ? 6600.0f : 7800.0f;
+        } else if (p.OutfitStyle == HumanoidOutfitStyle.QipaoDress) {
+            armExposeFrom = 0.56f;
+            legExposeFrom = 0.46f;
+            torsoExposeS = 8850.0f;
+        } else if (p.OutfitStyle == HumanoidOutfitStyle.FittedDress) {
+            armExposeFrom = hasBundle ? -0.05f : 0.16f;
+            legExposeFrom = hasBundle ? 0.34f : 0.40f;
+            torsoExposeS = hasBundle ? 6100.0f : 7450.0f;
+        } else if (p.OutfitStyle == HumanoidOutfitStyle.CasualTeeAndPants) {
+            armExposeFrom = hasBundle ? 0.28f : 0.32f;
+            legExposeFrom = 1.05f;
+            torsoExposeS = hasBundle ? 8050.0f : 7450.0f;
+        } else if (p.OutfitStyle == HumanoidOutfitStyle.AthleticWear) {
+            if (hasBundle) {
+                armExposeFrom = isFem ? 0.12f : 0.28f;
+                legExposeFrom = 1.05f;
+                torsoExposeS = isFem ? 6800.0f : 8050.0f;
+            } else {
+                armExposeFrom = -0.02f;
+                legExposeFrom = 0.26f;
+                torsoExposeS = 5600.0f;
+            }
+        }
+
+        Mesh3D visibleTorsoSkin = MorphableHuman.BuildBodyGroupMesh(
+            ctx, GrpBodyTorsoLimbs, p, headPivot, invHeadRot, faceSpan, false, hasRealSkin, refSkinSrgb, refLipSrgb, 0, torsoExposeS, 0.0f);
+        if (visibleTorsoSkin.IndexCount() > 0) {
+            model.EmitTexturedPart("NeckSkin", visibleTorsoSkin, p.SkinRgb, 0.48f, 0.0f, cc0SkinTex, false, false);
+        }
+
+        if (armExposeFrom < 0.99f) {
+            Mesh3D armSkin = MorphableHuman.BuildBodyGroupMesh(
+                ctx, GrpBodyTorsoLimbs, p, headPivot, invHeadRot, faceSpan, false, hasRealSkin, refSkinSrgb, refLipSrgb, 1, armExposeFrom * 10000.0f, 0.0f);
+            if (armSkin.IndexCount() > 0) {
+                model.EmitTexturedPart("LimbSkin", armSkin, p.SkinRgb, 0.50f, 0.0f, cc0SkinTex, false, false);
+            }
+        }
+        if (legExposeFrom < 0.99f) {
+            float legCutS = -9500.0f * legExposeFrom;
+            Mesh3D legSkin = MorphableHuman.BuildBodyGroupMesh(
+                ctx, GrpBodyTorsoLimbs, p, headPivot, invHeadRot, faceSpan, false, hasRealSkin, refSkinSrgb, refLipSrgb, 2, legCutS, 0.0f);
+            if (legSkin.IndexCount() > 0) {
+                model.EmitTexturedPart("LegSkin", legSkin, p.SkinRgb, 0.50f, 0.0f, cc0SkinTex, false, false);
+            }
+        }
+        // Expose upper foot instep for open-top T-bar flats (`shoes_flats` used by QipaoDress, FittedDress, female Suit/Casual)!
+        if (p.OutfitStyle == HumanoidOutfitStyle.QipaoDress
+            || p.OutfitStyle == HumanoidOutfitStyle.FittedDress
+            || (hasBundle && ctx.ShoeKey == "shoes_flats")) {
+            float instepCut = hasBundle ? 8200.0f : 5200.0f;
+            Mesh3D instepSkin = MorphableHuman.BuildBodyGroupMesh(
+                ctx, GrpFeet, p, headPivot, invHeadRot, faceSpan, false, hasRealSkin, refSkinSrgb, refLipSrgb, 3, instepCut, 0.0f);
+            if (instepSkin.IndexCount() > 0) {
+                model.EmitTexturedPart("LegSkin_Instep", instepSkin, p.SkinRgb, 0.50f, 0.0f, cc0SkinTex, false, false);
+            }
+        }
+
+        if (lowPolyBind) { return; }
+
+        // 5. Dual-Layer Optical Parallax Eyes with Real CC0 Pupil-Centered Iris & Vascular Sclera Map!
+        int eyeCol = p.ClayMode ? 0xEAE2D8 : p.IrisRgb;
+        PbrTextureSet cc0EyeTex = ctx.Wardrobe != null
+            ? MorphableWardrobe.LoadEyeTextureSet(ctx.Wardrobe, p.IrisRgb, p.ClayMode)
+            : null;
+        for (int side = 0; side < 2; side = side + 1) {
+            bool isLeft = side == 0;
+            int refGrp = isLeft ? GrpLeftEyeRef : GrpRightEyeRef;
+            Mesh3D cornea = null;
+            Mesh3D eyeball = MorphableHuman.BuildAnatomicalDualLayerEye(ctx, refGrp, isLeft, p, headRot, out cornea);
+            model.EmitTexturedPart(isLeft ? "LeftEye" : "RightEye", eyeball, eyeCol, 0.040f, 0.0f, cc0EyeTex, false, false);
+            if (!p.ClayMode && cornea != null && cornea.IndexCount() > 0) {
+                HumanoidHeadBuilder.EmitPart(model, isLeft ? "LeftCornea" : "RightCornea", cornea, 0xF8FCFF, 0.020f, 0.0f);
+            }
+        }
+
+        // 6. 3D Anatomical Dental Arches & Tongue (emitted only when lips actually part so closed mouths never leak white teeth!)
+        List<Mesh3D> coreBrowAndOral = new List<Mesh3D>();
+        Mesh3D oralAndSocket = MorphableHuman.BuildOralAndCaruncleMesh(ctx, p.ClayMode);
+        if (oralAndSocket.IndexCount() > 0) {
+            coreBrowAndOral.Add(oralAndSocket);
+        }
+        if (p.MouthOpen > 0.025f) {
+            Mesh3D teethMesh = MorphableHuman.BuildAnatomicalDentalArch(ctx, GrpTeethUpper, true, p, headPivot, headRot);
+            Mesh3D lowerTeeth = MorphableHuman.BuildAnatomicalDentalArch(ctx, GrpTeethLower, false, p, headPivot, headRot);
+            teethMesh.AppendFrom(lowerTeeth);
+            HumanoidHeadBuilder.EmitPart(model, "Teeth", teethMesh, 0xF5F0E6, 0.18f, 0.0f);
+            Mesh3D tongueMesh = MorphableHuman.BuildHelperGroupMesh(ctx, GrpTongue, 0x96484C, p.ClayMode, false);
+            if (tongueMesh.IndexCount() > 0) {
+                coreBrowAndOral.Add(tongueMesh);
+            }
+        }
+
+        // 7. True 3D Sculpted Strand-by-Strand Eyebrows & Eyelashes (from CC0 `.mhclo` fiber meshes; fallback to feathered cards)
+        if (ctx.Wardrobe != null && !p.ClayMode) {
+            Mesh3D packedOral = MorphableHuman.PackMeshes(coreBrowAndOral);
+            if (packedOral.IndexCount() > 0) {
+                HumanoidHeadBuilder.EmitPart(model, "EyesAndBrows", packedOral, p.HairRgb, 0.36f, 0.02f);
+            }
+            Mesh3D fiberBrowLash = MorphableWardrobe.Build3DFiberBrowsAndLashes(
+                ctx.Wardrobe, ctx, p, ctx.BrowKey, ctx.LashKey);
+            if (fiberBrowLash.IndexCount() > 0) {
+                model.EmitTexturedPart("BrowLashCard_3DFiber", fiberBrowLash, p.HairRgb, 0.42f, 0.0f, null, false, true);
+            }
+        } else {
+            List<Mesh3D> browLashCards = new List<Mesh3D>();
+            int lashRgb = ctx.MaleWeight > 0.55f ? HumanoidDetailBuilder.ShiftSrgb(p.HairRgb, 0.80f) : 0x1B1114;
+            if (!p.ClayMode) {
+                Mesh3D cc0Lashes = MorphableHuman.BuildAnatomicalFeatheredEyelashes(ctx, headRot, lashRgb);
+                if (cc0Lashes.IndexCount() > 0) {
+                    browLashCards.Add(cc0Lashes);
+                }
+            }
+            MorphableHuman.BuildSupraorbitalEyebrows(ctx, p, headRot, coreBrowAndOral, browLashCards);
+
+            Mesh3D packedCore = MorphableHuman.PackMeshes(coreBrowAndOral);
+            if (packedCore.IndexCount() > 0) {
+                HumanoidHeadBuilder.EmitPart(model, "EyesAndBrows", packedCore, p.HairRgb, 0.36f, 0.02f);
+            }
+            if (!p.ClayMode && browLashCards.Count > 0) {
+                Mesh3D packedCards = MorphableHuman.PackMeshes(browLashCards);
+                if (packedCards.IndexCount() > 0) {
+                    HumanoidHeadBuilder.EmitPart(model, "BrowLashCard", packedCards, p.HairRgb, 0.32f, 0.02f);
+                }
+            }
+        }
+
+        // 8. Precision Thin-Rim Eyeglasses anchored directly onto the morphed CC0 nasal bridge & ear roots!
+        if (p.AccessoryGlasses) {
+            Mesh3D glasses = MorphableHuman.BuildAnatomicalEyeglasses(ctx, p, headRot);
+            HumanoidHeadBuilder.EmitPart(model, "Eyeglasses", glasses, p.AccentRgb, 0.18f, 0.88f);
+        }
+
+        // Optional earrings for Qipao / FittedDress anchored to actual morphed earlobes
+        if (p.OutfitStyle == HumanoidOutfitStyle.QipaoDress || p.OutfitStyle == HumanoidOutfitStyle.FittedDress) {
+            Mesh3D earrings = MorphableHuman.BuildAnatomicalEarrings(ctx, p, headRot);
+            if (earrings.IndexCount() > 0) {
+                HumanoidHeadBuilder.EmitPart(model, "Ears_Jewelry", earrings, p.AccentRgb, 0.24f, 0.78f);
+            }
+        }
+    }
+
+    private static Mesh3D BuildBodyGroupMesh(MorphableContext ctx, int grpIdx, HumanoidParams p,
+                                             Vector3 headPivot, Quaternion invHeadRot, float faceSpan,
+                                             bool isLips, bool hasRealSkin, int refSkinSrgb, int refLipSrgb,
+                                             int filterMode, float cutA, float cutB) {
+        ushort[] tris = ctx.GroupTris[grpIdx];
+        Mesh3D dst = new Mesh3D();
+        Dictionary<long, int> vertMap = new Dictionary<long, int>();
+
+        float srBase = MorphableHuman.SoftClampSkinLinear(HumanoidHeadBuilder.LinearChannel(p.SkinRgb >> 16));
+        float sgBase = MorphableHuman.SoftClampSkinLinear(HumanoidHeadBuilder.LinearChannel(p.SkinRgb >> 8));
+        float sbBase = MorphableHuman.SoftClampSkinLinear(HumanoidHeadBuilder.LinearChannel(p.SkinRgb));
+
+        float lrBase = HumanoidHeadBuilder.LinearChannel(p.LipRgb >> 16);
+        float lgBase = HumanoidHeadBuilder.LinearChannel(p.LipRgb >> 8);
+        float lbBase = HumanoidHeadBuilder.LinearChannel(p.LipRgb);
+        float lipSkinMix = 0.30f * ctx.MaleWeight + 0.14f * ctx.ElderWeight;
+        lrBase = lrBase * (1.0f - lipSkinMix) + srBase * 0.86f * lipSkinMix;
+        lgBase = lgBase * (1.0f - lipSkinMix) + sgBase * 0.74f * lipSkinMix;
+        lbBase = lbBase * (1.0f - lipSkinMix) + sbBase * 0.74f * lipSkinMix;
+
+        float refSr = Math.Max(0.04f, HumanoidHeadBuilder.LinearChannel(refSkinSrgb >> 16));
+        float refSg = Math.Max(0.04f, HumanoidHeadBuilder.LinearChannel(refSkinSrgb >> 8));
+        float refSb = Math.Max(0.04f, HumanoidHeadBuilder.LinearChannel(refSkinSrgb));
+        float skinTintR = Math.Clamp(1.0f + ((srBase / refSr) - 1.0f) * 0.58f, 0.42f, 1.08f) / 1.08f;
+        float skinTintG = Math.Clamp(1.0f + ((sgBase / refSg) - 1.0f) * 0.58f, 0.42f, 1.08f) / 1.08f;
+        float skinTintB = Math.Clamp(1.0f + ((sbBase / refSb) - 1.0f) * 0.58f, 0.42f, 1.08f) / 1.08f;
+
+        float refLr = Math.Max(0.04f, HumanoidHeadBuilder.LinearChannel(refLipSrgb >> 16));
+        float refLg = Math.Max(0.04f, HumanoidHeadBuilder.LinearChannel(refLipSrgb >> 8));
+        float refLb = Math.Max(0.04f, HumanoidHeadBuilder.LinearChannel(refLipSrgb));
+        float lipTintR = Math.Clamp(1.0f + ((lrBase / refLr) - 1.0f) * 0.48f, 0.45f, 1.08f) / 1.08f;
+        float lipTintG = Math.Clamp(1.0f + ((lgBase / refLg) - 1.0f) * 0.48f, 0.45f, 1.08f) / 1.08f;
+        float lipTintB = Math.Clamp(1.0f + ((lbBase / refLb) - 1.0f) * 0.48f, 0.45f, 1.08f) / 1.08f;
+
+        float clayR = HumanoidHeadBuilder.LinearChannel(0xEA);
+        float clayG = HumanoidHeadBuilder.LinearChannel(0xE2);
+        float clayB = HumanoidHeadBuilder.LinearChannel(0xD8);
+        float uvTile = hasRealSkin ? 1.0f : ((grpIdx == GrpHeadSkin || isLips) ? 15.0f : (grpIdx == GrpHands ? 13.0f : 10.0f));
+        bool[] delMask = (grpIdx == GrpBodyTorsoLimbs || grpIdx == GrpFeet) ? ctx.ClothDeleteMask : null;
+
+        for (int t = 0; t + 5 < tris.Length; t = t + 6) {
+            int p0 = (int)tris[t];
+            int t0 = (int)tris[t + 1];
+            int p1 = (int)tris[t + 2];
+            int t1 = (int)tris[t + 3];
+            int p2 = (int)tris[t + 4];
+            int t2 = (int)tris[t + 5];
+
+            if (delMask != null && delMask[p0] && delMask[p1] && delMask[p2]) {
+                continue;
+            }
+            if (filterMode >= 0) {
+                if (!MorphableHuman.PassBodyFilter(ctx.MetaBytes, p0, p1, p2, filterMode, cutA, cutB)) {
+                    continue;
+                }
+            }
+
+            Vector3 v0 = ctx.PosedPos[p0];
+            Vector3 v1 = ctx.PosedPos[p1];
+            Vector3 v2 = ctx.PosedPos[p2];
+            Vector3 e1 = Vector3.Subtract(v1, v0);
+            Vector3 e2 = Vector3.Subtract(v2, v0);
+            Vector3 fc = Vector3.Cross(e1, e2);
+            double scale = (double)e1.LengthSquared() * (double)e2.LengthSquared();
+            double fc2 = (double)fc.X * fc.X + (double)fc.Y * fc.Y + (double)fc.Z * fc.Z;
+            if (fc2 <= scale * 1.0e-14 || fc2 <= 1.0e-22) {
+                continue;
+            }
+
+            Vector3 n0 = ctx.BodyNormals[p0];
+            Vector3 n1 = ctx.BodyNormals[p1];
+            Vector3 n2 = ctx.BodyNormals[p2];
+            Vector3 nSum = Vector3.Add(Vector3.Add(n0, n1), n2);
+            bool creaseSplit = Vector3.Dot(fc, nSum) <= 1.0e-7f;
+            Vector3 fn = Vector3.Divide(fc, (float)Math.Sqrt(fc2));
+
+            int idx0 = MorphableHuman.EmitBodyVertex(
+                dst, vertMap, ctx, p, p0, t0, creaseSplit ? MorphableHuman.SafeNormalBlend(n0, fn) : n0, creaseSplit,
+                headPivot, invHeadRot, faceSpan, isLips, hasRealSkin, uvTile,
+                srBase, sgBase, sbBase, lrBase, lgBase, lbBase,
+                skinTintR, skinTintG, skinTintB, lipTintR, lipTintG, lipTintB, clayR, clayG, clayB);
+            int idx1 = MorphableHuman.EmitBodyVertex(
+                dst, vertMap, ctx, p, p1, t1, creaseSplit ? MorphableHuman.SafeNormalBlend(n1, fn) : n1, creaseSplit,
+                headPivot, invHeadRot, faceSpan, isLips, hasRealSkin, uvTile,
+                srBase, sgBase, sbBase, lrBase, lgBase, lbBase,
+                skinTintR, skinTintG, skinTintB, lipTintR, lipTintG, lipTintB, clayR, clayG, clayB);
+            int idx2 = MorphableHuman.EmitBodyVertex(
+                dst, vertMap, ctx, p, p2, t2, creaseSplit ? MorphableHuman.SafeNormalBlend(n2, fn) : n2, creaseSplit,
+                headPivot, invHeadRot, faceSpan, isLips, hasRealSkin, uvTile,
+                srBase, sgBase, sbBase, lrBase, lgBase, lbBase,
+                skinTintR, skinTintG, skinTintB, lipTintR, lipTintG, lipTintB, clayR, clayG, clayB);
+
+            if (dst.VertexCount() > 64800) { break; }
+            dst.Triangle(idx0, idx1, idx2);
+        }
+        return dst;
+    }
+
+    private static bool PassBodyFilter(byte[] meta, int p0, int p1, int p2, int mode, float cutA, float cutB) {
+        int c0 = MorphableHuman.VertMatchesFilter(meta, p0, mode, cutA, cutB) ? 1 : 0;
+        int c1 = MorphableHuman.VertMatchesFilter(meta, p1, mode, cutA, cutB) ? 1 : 0;
+        int c2 = MorphableHuman.VertMatchesFilter(meta, p2, mode, cutA, cutB) ? 1 : 0;
+        return (c0 + c1 + c2) >= 2;
+    }
+
+    private static bool VertMatchesFilter(byte[] meta, int vi, int mode, float cutA, float cutB) {
+        int off = vi * 8;
+        int zone = meta[off] & 255;
+        short pS = (short)(meta[off + 2] | (meta[off + 3] << 8));
+        int pArm = meta[off + 6] | (meta[off + 7] << 8);
+        if (mode == 0) {
+            return zone == 0 && (float)pS >= cutA;
+        }
+        if (mode == 1) {
+            return (zone == 4 || zone == 5) && (float)pArm >= cutA;
+        }
+        if (mode == 2) {
+            return (zone == 7 || zone == 8) && (float)pS <= cutA;
+        }
+        if (mode == 3) {
+            return zone == 9 && (float)pS <= cutA && (float)pS >= cutB;
+        }
+        return true;
+    }
+
+    private static int EmitBodyVertex(Mesh3D dst, Dictionary<long, int> vertMap, MorphableContext ctx,
+                                      HumanoidParams p, int posIdx, int uvIdx, Vector3 nrm, bool forceUnique,
+                                      Vector3 headPivot, Quaternion invHeadRot, float faceSpan,
+                                      bool isLips, bool hasRealSkin, float uvTile,
+                                      float srBase, float sgBase, float sbBase,
+                                      float lrBase, float lgBase, float lbBase,
+                                      float skinTintR, float skinTintG, float skinTintB,
+                                      float lipTintR, float lipTintG, float lipTintB,
+                                      float clayR, float clayG, float clayB) {
+        long key = (((long)posIdx) << 20) | (long)uvIdx;
+        int existing = 0;
+        if (!forceUnique && vertMap.TryGetValue(key, out existing)) {
+            return existing;
+        }
+
+        Vector3 pt = ctx.PosedPos[posIdx];
+        Vector2 uv = ctx.Uvs[uvIdx];
+        float cr = clayR;
+        float cg = clayG;
+        float cb = clayB;
+
+        if (!p.ClayMode) {
+            int mOff = posIdx * 8;
+            int zone = ctx.MetaBytes[mOff] & 255;
+            int sub = ctx.MetaBytes[mOff + 1] & 255;
+            short pS = (short)(ctx.MetaBytes[mOff + 2] | (ctx.MetaBytes[mOff + 3] << 8));
+            int pArm = ctx.MetaBytes[mOff + 6] | (ctx.MetaBytes[mOff + 7] << 8);
+
+            if (hasRealSkin) {
+                // Real 1024x1024 CC0 skin texture carries authentic lip vermilion, pores, follicles, nostrils, blush & nails!
+                // Apply gentle custom SkinRgb/LipRgb ratio tint + dynamic smile/mouth-seam AO while keeping C1 lip border seamless.
+                cr = skinTintR;
+                cg = skinTintG;
+                cb = skinTintB;
+                if (p.Smile > 0.05f && (zone == 1 || zone == 2) && sub != 2) {
+                    Vector3 loc = Vector3.Divide(Quaternion.Rotate(Vector3.Subtract(pt, headPivot), invHeadRot), faceSpan);
+                    if (loc.Z > 0.12f) {
+                        double cheek = Math.Exp(-Math.Pow((Math.Abs((double)loc.X) - 0.35) / 0.21, 2.0) - Math.Pow(((double)loc.Y - 0.03) / 0.18, 2.0));
+                        float sBlush = (float)(0.045 * (double)p.Smile * cheek);
+                        cg = Math.Clamp(cg * (1.0f - sBlush), 0.0f, 1.0f);
+                        cb = Math.Clamp(cb * (1.0f - sBlush * 0.75f), 0.0f, 1.0f);
+                    }
+                }
+                if (isLips) {
+                    float ringFrac = Math.Clamp((float)pS / 10000.0f, 0.0f, 1.0f);
+                    float tBorder = Math.Clamp((ringFrac - 0.64f) / 0.36f, 0.0f, 1.0f);
+                    float skinMix = tBorder * tBorder * (3.0f - 2.0f * tBorder);
+                    float seamAo = p.MouthOpen <= 0.025f
+                        ? (0.76f + 0.24f * Math.Clamp(ringFrac / 0.22f, 0.0f, 1.0f))
+                        : (0.90f + 0.10f * Math.Clamp(ringFrac / 0.32f, 0.0f, 1.0f));
+                    cr = Math.Clamp((lipTintR * seamAo) * (1.0f - skinMix) + cr * skinMix, 0.0f, 1.0f);
+                    cg = Math.Clamp((lipTintG * seamAo) * (1.0f - skinMix) + cg * skinMix, 0.0f, 1.0f);
+                    cb = Math.Clamp((lipTintB * seamAo) * (1.0f - skinMix) + cb * skinMix, 0.0f, 1.0f);
+                }
+            } else {
+                MorphableHuman.EvalAnatomicalSkinColor(
+                    pt, zone, sub, pArm, headPivot, invHeadRot, faceSpan,
+                    ctx.FemaleWeight, ctx.MaleWeight, ctx.ElderWeight, p.Smile,
+                    srBase, sgBase, sbBase, out cr, out cg, out cb);
+
+                if (isLips) {
+                    float ringFrac = Math.Clamp((float)pS / 10000.0f, 0.0f, 1.0f);
+                    float tBorder = Math.Clamp((ringFrac - 0.66f) / 0.34f, 0.0f, 1.0f);
+                    float skinMix = tBorder * tBorder * (3.0f - 2.0f * tBorder) * 0.96f;
+                    Vector3 lipLoc = Quaternion.Rotate(Vector3.Subtract(pt, headPivot), invHeadRot);
+                    double lxNorm = (double)(lipLoc.X / Math.Max(0.06f, faceSpan));
+                    float plicae = 1.0f - 0.055f * (float)Math.Pow(Math.Abs(Math.Sin(lxNorm * 188.0 + 0.4 * Math.Sin(lxNorm * 57.0))), 3.0) * (1.0f - skinMix);
+                    float seamContactAo = p.MouthOpen <= 0.025f ? (0.64f + 0.36f * Math.Clamp(ringFrac / 0.24f, 0.0f, 1.0f)) : (0.85f + 0.15f * Math.Clamp(ringFrac / 0.38f, 0.0f, 1.0f));
+                    float wetInner = seamContactAo * plicae;
+                    cr = Math.Clamp((lrBase * wetInner) * (1.0f - skinMix) + cr * skinMix, 0.0f, 1.0f);
+                    cg = Math.Clamp((lgBase * wetInner * 0.95f) * (1.0f - skinMix) + cg * skinMix, 0.0f, 1.0f);
+                    cb = Math.Clamp((lbBase * wetInner * 0.95f) * (1.0f - skinMix) + cb * skinMix, 0.0f, 1.0f);
+                }
+            }
+        }
+
+        Vector3 un = MorphableHuman.UnitNormal(nrm, Vector3.UnitY);
+        int outIdx = dst.VertexC(pt.X, pt.Y, pt.Z, un.X, un.Y, un.Z, uv.X * uvTile, uv.Y * uvTile, cr, cg, cb, 1.0f);
+        if (!forceUnique) {
+            vertMap[key] = outIdx;
+        }
+        return outIdx;
+    }
+
+    private static void EvalAnatomicalSkinColor(Vector3 worldPt, int zone, int sub, int pArm,
+                                                Vector3 headPivot, Quaternion invHeadRot, float faceSpan,
+                                                float fem, float masc, float elder, float smile,
+                                                float r, float g, float b,
+                                                out float outR, out float outG, out float outB) {
+        outR = r;
+        outG = g;
+        outB = b;
+
+        if (zone == 1 || zone == 2) {
+            // Normalize into scale-invariant head-local units around headPivot
+            Vector3 loc = Vector3.Divide(Quaternion.Rotate(Vector3.Subtract(worldPt, headPivot), invHeadRot), faceSpan);
+            double ax = Math.Abs((double)loc.X);
+            double y = (double)loc.Y;
+            double z = (double)loc.Z;
+
+            if (sub == 2) {
+                // Sculpted ear concha bowl cavity AO + outer helix/lobe oxygenated hemoglobin warmth
+                double conchaBowl = Math.Exp(-Math.Pow((ax - 0.62) / 0.10, 2.0) - Math.Pow((y - 0.16) / 0.16, 2.0));
+                float earAo = (float)(1.0 - 0.14 * conchaBowl);
+                float earWarm = 0.09f + 0.05f * fem;
+                outR = Math.Clamp(r * earAo * 1.02f, 0.0f, 1.0f);
+                outG = Math.Clamp(g * earAo * (1.0f - earWarm * 0.74f), 0.0f, 1.0f);
+                outB = Math.Clamp(b * earAo * (1.0f - earWarm * 0.60f), 0.0f, 1.0f);
+                return;
+            }
+
+            if (z > 0.12) {
+                // 1) Oxygenated hemoglobin zones: malar cheek blush, nasal tip/alae warmth & upper eyelid capillary warmth
+                double cheekSpot = Math.Exp(-Math.Pow((ax - 0.35) / 0.21, 2.0) - Math.Pow((y - 0.03) / 0.18, 2.0));
+                double noseSpot = Math.Exp(-Math.Pow(ax / 0.13, 2.0) - Math.Pow((y + 0.01) / 0.11, 2.0));
+                double lidWarm = Math.Exp(-Math.Pow((ax - 0.26) / 0.14, 2.0) - Math.Pow((y - 0.27) / 0.065, 2.0));
+                double chinWarm = Math.Exp(-Math.Pow(ax / 0.18, 2.0) - Math.Pow((y + 0.42) / 0.12, 2.0));
+                float blush = (float)((0.055 + 0.105 * (double)fem + 0.035 * Math.Max(0.0, (double)smile)) * cheekSpot
+                                    + 0.072 * noseSpot
+                                    + (0.050 + 0.055 * (double)fem) * lidWarm
+                                    + 0.032 * chinWarm);
+
+                // 2) Forehead solar melanin warmth & subtle supraorbital brow-follicle shadow bed
+                double foreheadMel = Math.Exp(-Math.Pow(ax / 0.48, 2.0) - Math.Pow((y - 0.60) / 0.22, 2.0));
+                double browBed = Math.Exp(-Math.Pow((ax - 0.27) / 0.16, 2.0) - Math.Pow((y - 0.38) / 0.038, 2.0));
+
+                // 3) Periorbital ciliary lash-root pigment, infraorbital tear-trough cool venous undertone, alar nostril & oral corner AO
+                double ciliaryLine = Math.Exp(-Math.Pow((ax - 0.26) / 0.12, 2.0) - Math.Pow((y - 0.245) / 0.024, 2.0));
+                double tearTrough = Math.Exp(-Math.Pow((ax - 0.22) / 0.11, 2.0) - Math.Pow((y - 0.18) / 0.036, 2.0));
+                double alarCrease = Math.Exp(-Math.Pow((ax - 0.14) / 0.048, 2.0) - Math.Pow((y + 0.03) / 0.055, 2.0));
+                double oralCorner = Math.Exp(-Math.Pow((ax - 0.21) / 0.055, 2.0) - Math.Pow((y + 0.22) / 0.045, 2.0));
+                double philtrum = Math.Exp(-Math.Pow(ax / 0.045, 2.0) - Math.Pow((y + 0.12) / 0.055, 2.0));
+
+                // 4) Subtle male jaw/mustache follicular cool undertone
+                float coolBeard = 0.0f;
+                if (masc > 0.45f && y < 0.02) {
+                    double jawZone = Math.Exp(-Math.Pow(ax / 0.38, 2.0) - Math.Pow((y + 0.30) / 0.24, 2.0));
+                    coolBeard = (float)(0.042 * (double)masc * (1.0 - 0.45 * (double)elder) * jawZone);
+                }
+                float coolVenous = (float)((0.032 + 0.025 * (double)elder) * tearTrough) + coolBeard;
+
+                double totalAo = (0.065 + 0.035 * (double)masc + 0.04 * (double)elder) * lidWarm
+                               + (0.10 + 0.04 * (double)fem) * ciliaryLine
+                               + (0.08 + 0.03 * (double)masc) * browBed
+                               + 0.11 * alarCrease
+                               + 0.08 * oralCorner
+                               + 0.04 * philtrum
+                               + 0.035 * foreheadMel;
+                float shade = (float)Math.Clamp(1.0 - totalAo, 0.72, 1.0);
+
+                outR = Math.Clamp(r * shade * (1.0f - coolVenous * 1.08f), 0.0f, 1.0f);
+                outG = Math.Clamp(g * shade * (1.0f - blush - coolVenous * 0.44f - (float)foreheadMel * 0.018f), 0.0f, 1.0f);
+                outB = Math.Clamp(b * shade * (1.0f - blush * 0.72f + coolVenous * 0.22f - (float)foreheadMel * 0.032f), 0.0f, 1.0f);
+            }
+            return;
+        }
+
+        if (zone == 6 && pArm > 3800) {
+            // Dorsal fingernail keratin plate: subtle rosy-ivory nail bed gleam
+            float nailT = Math.Clamp(((float)pArm - 3800.0f) / 4500.0f, 0.0f, 1.0f);
+            float nr = Math.Min(1.0f, r * 1.08f + 0.03f);
+            float ng = Math.Min(1.0f, g * 1.02f + 0.02f);
+            float nb = Math.Min(1.0f, b * 1.04f + 0.025f);
+            outR = r + (nr - r) * nailT;
+            outG = g + (ng - g) * nailT;
+            outB = b + (nb - b) * nailT;
+        }
+    }
+
+    // Builds dual-layer anatomical eyeball (LeftEye/RightEye concave iris chamber + LeftCornea/RightCornea protruding refractive dome)
+    // seated directly at the morphed & posed CC0 `helper-l/r-eye` orbital sphere!
+    private static Mesh3D BuildAnatomicalDualLayerEye(MorphableContext ctx, int eyeRefGrp, bool isLeft,
+                                                      HumanoidParams p, Quaternion headRot, out Mesh3D corneaOut) {
+        ushort[] refTris = ctx.GroupTris[eyeRefGrp];
+        Vector3 minE = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 maxE = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+        for (int i = 0; i < refTris.Length; i = i + 2) {
+            Vector3 pt = ctx.PosedPos[(int)refTris[i]];
+            minE = Vector3.Min(minE, pt);
+            maxE = Vector3.Max(maxE, pt);
+        }
+        Vector3 center = Vector3.Multiply(Vector3.Add(minE, maxE), 0.5f);
+        Vector3 ext = Vector3.Multiply(Vector3.Subtract(maxE, minE), 0.5f);
+        float radius = Math.Max(0.008f, (ext.X + ext.Y + ext.Z) / 3.0f * 0.992f);
+
+        // Conjugate eye gaze rotation in head-local frame
+        Quaternion gazeLocal = Quaternion.FromEulerDegrees(-p.GazePitchDeg, p.GazeYawDeg, 0.0f);
+        Quaternion eyeRot = Quaternion.Normalize(Quaternion.Multiply(headRot, gazeLocal));
+        Vector3 axX = Quaternion.Rotate(Vector3.UnitX, eyeRot);
+        Vector3 axY = Quaternion.Rotate(Vector3.UnitY, eyeRot);
+        Vector3 axZ = Quaternion.Rotate(Vector3.UnitZ, eyeRot);
+
+        // BakeRealisticEye maps iris to center (0.5, 0.5) with outer limbus radius ~0.442 in [0..1] UV space.
+        // Real human iris diameter is ~11.8mm on a ~24-27mm eyeball => angular limbus half-angle ~ 27 deg (sin = 0.454).
+        const float sinLimbus = 0.455f;
+        const float uvScale = 0.442f / sinLimbus;
+
+        int uSegs = 28;
+        int vSegs = 16; // Front hemisphere + posterior scleral skirt up to 115 deg from +Z optical axis
+        float maxTheta = (float)(Pi * 0.64);
+        Mesh3D eye = new Mesh3D();
+
+        float clayR = HumanoidHeadBuilder.LinearChannel(0xEA);
+        float clayG = HumanoidHeadBuilder.LinearChannel(0xE2);
+        float clayB = HumanoidHeadBuilder.LinearChannel(0xD8);
+
+        for (int j = 0; j <= vSegs; j = j + 1) {
+            float theta = maxTheta * ((float)j / (float)vSegs); // 0 at optical pole (+axZ)
+            float sinT = (float)Math.Sin((double)theta);
+            float cosT = (float)Math.Cos((double)theta);
+
+            // Recessed concave anterior iris chamber inside the limbus (theta < 27 deg -> sinT < sinLimbus)
+            float cNorm = Math.Clamp(1.0f - sinT / (sinLimbus * 1.02f), 0.0f, 1.0f);
+            float concaveDepth = radius * 0.105f * cNorm * (1.25f - 0.25f * cNorm);
+
+            for (int i = 0; i <= uSegs; i = i + 1) {
+                float phi = (float)(2.0 * Pi * (double)i / (double)uSegs);
+                float lx = sinT * (float)Math.Cos((double)phi);
+                float ly = sinT * (float)Math.Sin((double)phi);
+                float lz = cosT - concaveDepth / radius;
+
+                Vector3 localPos = new Vector3(lx * radius, ly * radius, lz * radius);
+                Vector3 wp = Vector3.Add(center,
+                    Vector3.Add(Vector3.Add(Vector3.Multiply(axX, localPos.X), Vector3.Multiply(axY, localPos.Y)),
+                                Vector3.Multiply(axZ, localPos.Z)));
+
+                // Concave iris bowl normal tilts inward toward optical axis for authentic anterior chamber shading!
+                float dSlope = 0.22f * cNorm * (1.0f - cNorm) * 4.0f;
+                Vector3 localN = Vector3.Normalize(new Vector3(lx - lx * dSlope, ly - ly * dSlope, Math.Max(0.15f, cosT)));
+                Vector3 wn = Vector3.Normalize(
+                    Vector3.Add(Vector3.Add(Vector3.Multiply(axX, localN.X), Vector3.Multiply(axY, localN.Y)),
+                                Vector3.Multiply(axZ, localN.Z)));
+
+                float uEye = Math.Clamp(0.5f + lx * uvScale * 0.5f, 0.015f, 0.985f);
+                float vEye = Math.Clamp(0.5f - ly * uvScale * 0.5f, 0.015f, 0.985f);
+
+                // Realistic upper-eyelid cast shadow across upper iris/sclera + lower tear-meniscus moisture gleam
+                float upperShadow = 1.0f - 0.40f * Math.Clamp((ly - 0.02f) / 0.46f, 0.0f, 1.0f);
+                float periphAo = 1.0f - 0.22f * Math.Clamp((sinT - 0.44f) / 0.54f, 0.0f, 1.0f);
+                float lowerMeniscus = 0.05f * (float)Math.Exp(-Math.Pow(((double)ly + 0.34) / 0.11, 2.0));
+                float ao = Math.Clamp(upperShadow * periphAo + lowerMeniscus, 0.48f, 1.02f);
+
+                float cr = p.ClayMode ? clayR : ao;
+                float cg = p.ClayMode ? clayG : ao * 0.985f;
+                float cb = p.ClayMode ? clayB : ao * 0.975f;
+                eye.VertexC(wp.X, wp.Y, wp.Z, wn.X, wn.Y, wn.Z, uEye, vEye, cr, cg, cb, 1.0f);
+            }
+        }
+
+        int stride = uSegs + 1;
+        for (int j = 0; j < vSegs; j = j + 1) {
+            for (int i = 0; i < uSegs; i = i + 1) {
+                int a = j * stride + i;
+                int b = a + 1;
+                int c = a + stride;
+                int d = c + 1;
+                if (j > 0) {
+                    eye.Triangle(a, c, b);
+                }
+                eye.Triangle(b, c, d);
+            }
+        }
+
+        // Layer 2: Outer Protruding Transparent Refractive Cornea Dome (~7.8mm corneal radius bulging +1.35mm over limbus!)
+        corneaOut = new Mesh3D();
+        int cuSegs = 22;
+        int cvSegs = 10;
+        float cMaxTheta = (float)(Pi * 0.28); // Covers iris + limbal sclera cleanly without poking through closed eyelids!
+        float blinkDamp = 1.0f - 0.65f * Math.Clamp(p.EyeBlink, 0.0f, 1.0f);
+        float corneaVault = radius * 0.115f * blinkDamp;
+
+        for (int j = 0; j <= cvSegs; j = j + 1) {
+            float frac = (float)j / (float)cvSegs;
+            float theta = cMaxTheta * frac;
+            float sinT = (float)Math.Sin((double)theta);
+            float cosT = (float)Math.Cos((double)theta);
+            float dome = (1.0f - frac * frac);
+            float bulge = radius * 0.008f + corneaVault * dome * (1.15f - 0.15f * dome);
+
+            for (int i = 0; i <= cuSegs; i = i + 1) {
+                float phi = (float)(2.0 * Pi * (double)i / (double)cuSegs);
+                float cPhi = (float)Math.Cos((double)phi);
+                float sPhi = (float)Math.Sin((double)phi);
+                float lx = sinT * cPhi;
+                float ly = sinT * sPhi;
+
+                Vector3 localPos = new Vector3(lx * (radius + bulge * 0.18f), ly * (radius + bulge * 0.18f), cosT * radius + bulge);
+                Vector3 wp = Vector3.Add(center,
+                    Vector3.Add(Vector3.Add(Vector3.Multiply(axX, localPos.X), Vector3.Multiply(axY, localPos.Y)),
+                                Vector3.Multiply(axZ, localPos.Z)));
+
+                // Steeper ~38 deg peripheral corneal slope so studio softboxes reflect crisp jewel-like catchlights!
+                float steep = 1.55f;
+                Vector3 localN = Vector3.Normalize(new Vector3(lx * steep, ly * steep, Math.Max(0.25f, cosT)));
+                Vector3 wn = Vector3.Normalize(
+                    Vector3.Add(Vector3.Add(Vector3.Multiply(axX, localN.X), Vector3.Multiply(axY, localN.Y)),
+                                Vector3.Multiply(axZ, localN.Z)));
+
+                corneaOut.VertexC(wp.X, wp.Y, wp.Z, wn.X, wn.Y, wn.Z, (float)i / (float)cuSegs, frac, 0.98f, 0.99f, 1.0f, 1.0f);
+            }
+        }
+        int cStride = cuSegs + 1;
+        for (int j = 0; j < cvSegs; j = j + 1) {
+            for (int i = 0; i < cuSegs; i = i + 1) {
+                int a = j * cStride + i;
+                int b = a + 1;
+                int c = a + cStride;
+                int d = c + 1;
+                if (j > 0) {
+                    corneaOut.Triangle(a, c, b);
+                }
+                corneaOut.Triangle(b, c, d);
+            }
+        }
+
+        // Prevent unused parameter warning while keeping clear left/right call clarity
+        if (isLeft && eye.VertexCount() == 0) { return eye; }
+        return eye;
+    }
+
+    private static Mesh3D BuildOralAndCaruncleMesh(MorphableContext ctx, bool clay) {
+        ushort[] tris = ctx.GroupTris[GrpOralSocket];
+        Mesh3D dst = new Mesh3D();
+        Dictionary<long, int> vmap = new Dictionary<long, int>();
+        float clayR = HumanoidHeadBuilder.LinearChannel(0xEA);
+        float clayG = HumanoidHeadBuilder.LinearChannel(0xE2);
+        float clayB = HumanoidHeadBuilder.LinearChannel(0xD8);
+
+        for (int t = 0; t + 5 < tris.Length; t = t + 6) {
+            int p0 = (int)tris[t]; int t0 = (int)tris[t + 1];
+            int p1 = (int)tris[t + 2]; int t1 = (int)tris[t + 3];
+            int p2 = (int)tris[t + 4]; int t2 = (int)tris[t + 5];
+
+            Vector3 v0 = ctx.PosedPos[p0];
+            Vector3 v1 = ctx.PosedPos[p1];
+            Vector3 v2 = ctx.PosedPos[p2];
+            Vector3 e1 = Vector3.Subtract(v1, v0);
+            Vector3 e2 = Vector3.Subtract(v2, v0);
+            Vector3 fc = Vector3.Cross(e1, e2);
+            double scale = (double)e1.LengthSquared() * (double)e2.LengthSquared();
+            double fc2 = (double)fc.X * fc.X + (double)fc.Y * fc.Y + (double)fc.Z * fc.Z;
+            if (fc2 <= scale * 1.0e-14 || fc2 <= 1.0e-22) { continue; }
+
+            Vector3 fn = Vector3.Divide(fc, (float)Math.Sqrt(fc2));
+            Vector3 n0 = ctx.BodyNormals[p0];
+            Vector3 n1 = ctx.BodyNormals[p1];
+            Vector3 n2 = ctx.BodyNormals[p2];
+            bool split = Vector3.Dot(fn, Vector3.Add(Vector3.Add(n0, n1), n2)) <= 0.35f;
+
+            // sub==0 -> deep dark-crimson oral bag; sub==1 -> wet pink lacrimal caruncle & orbital conjunctiva!
+            int sub = ctx.MetaBytes[p0 * 8 + 1] & 255;
+            int rgb = sub == 1 ? 0xCE7C7A : 0x280D11;
+            float cr = clay ? clayR : HumanoidHeadBuilder.LinearChannel(rgb >> 16);
+            float cg = clay ? clayG : HumanoidHeadBuilder.LinearChannel(rgb >> 8);
+            float cb = clay ? clayB : HumanoidHeadBuilder.LinearChannel(rgb);
+
+            int i0 = MorphableHuman.EmitSimpleVert(dst, vmap, p0, t0, v0, split ? MorphableHuman.SafeNormalBlend(n0, fn) : n0, ctx.Uvs[t0], cr, cg, cb, split);
+            int i1 = MorphableHuman.EmitSimpleVert(dst, vmap, p1, t1, v1, split ? MorphableHuman.SafeNormalBlend(n1, fn) : n1, ctx.Uvs[t1], cr, cg, cb, split);
+            int i2 = MorphableHuman.EmitSimpleVert(dst, vmap, p2, t2, v2, split ? MorphableHuman.SafeNormalBlend(n2, fn) : n2, ctx.Uvs[t2], cr, cg, cb, split);
+            dst.Triangle(i0, i1, i2);
+        }
+        return dst;
+    }
+
+    private static float SoftClampSkinLinear(float lin) {
+        if (lin <= 0.56f) { return lin; }
+        return 0.56f + (lin - 0.56f) * 0.38f;
+    }
+
+    // Remaps real CC0 GrpEyelashes geometry to [U = palpebral lid arc * 3.4, V = 0.03..0.99 root-to-tip] UVs
+    // so BakeFeatheredHairCard renders discrete, separated, tapered individual eyelashes instead of an opaque dark strip!
+    private static Mesh3D BuildAnatomicalFeatheredEyelashes(MorphableContext ctx, Quaternion headRot, int lashSrgb) {
+        ushort[] tris = ctx.GroupTris[GrpEyelashes];
+        if (tris == null || tris.Length < 6) { return new Mesh3D(); }
+
+        Quaternion invHead = Quaternion.Conjugate(headRot);
+        Vector3 eyeL = Quaternion.Rotate(MorphableHuman.GroupBoundsCenter(ctx, GrpLeftEyeRef), invHead);
+        Vector3 eyeR = Quaternion.Rotate(MorphableHuman.GroupBoundsCenter(ctx, GrpRightEyeRef), invHead);
+
+        float minDistL = float.MaxValue; float maxDistL = -float.MaxValue;
+        float minDistR = float.MaxValue; float maxDistR = -float.MaxValue;
+        Dictionary<int, Vector3> accN = new Dictionary<int, Vector3>();
+
+        for (int t = 0; t + 5 < tris.Length; t = t + 6) {
+            int p0 = (int)tris[t];
+            int p1 = (int)tris[t + 2];
+            int p2 = (int)tris[t + 4];
+            Vector3 fc = Vector3.Cross(
+                Vector3.Subtract(ctx.PosedPos[p1], ctx.PosedPos[p0]),
+                Vector3.Subtract(ctx.PosedPos[p2], ctx.PosedPos[p0]));
+            MorphableHuman.AccDictNormal(accN, p0, fc);
+            MorphableHuman.AccDictNormal(accN, p1, fc);
+            MorphableHuman.AccDictNormal(accN, p2, fc);
+
+            int[] pv = new int[] { p0, p1, p2 };
+            for (int k = 0; k < 3; k = k + 1) {
+                Vector3 loc = Quaternion.Rotate(ctx.PosedPos[pv[k]], invHead);
+                bool leftSide = Math.Abs(loc.X - eyeL.X) <= Math.Abs(loc.X - eyeR.X);
+                Vector3 ec = leftSide ? eyeL : eyeR;
+                float d = Vector3.Distance(loc, ec);
+                if (leftSide) {
+                    if (d < minDistL) { minDistL = d; }
+                    if (d > maxDistL) { maxDistL = d; }
+                } else {
+                    if (d < minDistR) { minDistR = d; }
+                    if (d > maxDistR) { maxDistR = d; }
+                }
+            }
+        }
+
+        float spanL = Math.Max(0.0012f, maxDistL - minDistL);
+        float spanR = Math.Max(0.0012f, maxDistR - minDistR);
+        float r = HumanoidHeadBuilder.LinearChannel(lashSrgb >> 16);
+        float g = HumanoidHeadBuilder.LinearChannel(lashSrgb >> 8);
+        float b = HumanoidHeadBuilder.LinearChannel(lashSrgb);
+
+        Mesh3D dst = new Mesh3D();
+        Dictionary<int, int> vmap = new Dictionary<int, int>();
+        for (int t = 0; t + 5 < tris.Length; t = t + 6) {
+            int p0 = (int)tris[t];
+            int p1 = (int)tris[t + 2];
+            int p2 = (int)tris[t + 4];
+            Vector3 v0 = ctx.PosedPos[p0];
+            Vector3 v1 = ctx.PosedPos[p1];
+            Vector3 v2 = ctx.PosedPos[p2];
+            Vector3 e1 = Vector3.Subtract(v1, v0);
+            Vector3 e2 = Vector3.Subtract(v2, v0);
+            Vector3 fc = Vector3.Cross(e1, e2);
+            double scale = (double)e1.LengthSquared() * (double)e2.LengthSquared();
+            double fc2 = (double)fc.X * fc.X + (double)fc.Y * fc.Y + (double)fc.Z * fc.Z;
+            if (fc2 <= scale * 1.0e-14 || fc2 <= 1.0e-22) { continue; }
+
+            Vector3 fn = Vector3.Divide(fc, (float)Math.Sqrt(fc2));
+            int[] pv = new int[] { p0, p1, p2 };
+            Vector3[] wv = new Vector3[] { v0, v1, v2 };
+            int[] outIdx = new int[3];
+            Vector3 n0 = MorphableHuman.GetDictNormal(accN, p0, fn);
+            Vector3 n1 = MorphableHuman.GetDictNormal(accN, p1, fn);
+            Vector3 n2 = MorphableHuman.GetDictNormal(accN, p2, fn);
+            Vector3[] nv = new Vector3[] { n0, n1, n2 };
+            bool split = Vector3.Dot(fn, Vector3.Add(Vector3.Add(n0, n1), n2)) <= 0.35f;
+
+            for (int k = 0; k < 3; k = k + 1) {
+                int ex = 0;
+                if (!split && vmap.TryGetValue(pv[k], out ex)) {
+                    outIdx[k] = ex;
+                    continue;
+                }
+                Vector3 loc = Quaternion.Rotate(wv[k], invHead);
+                bool leftSide = Math.Abs(loc.X - eyeL.X) <= Math.Abs(loc.X - eyeR.X);
+                Vector3 ec = leftSide ? eyeL : eyeR;
+                float d = Vector3.Distance(loc, ec);
+                float vTip = leftSide
+                    ? Math.Clamp((d - minDistL) / spanL, 0.04f, 0.98f)
+                    : Math.Clamp((d - minDistR) / spanR, 0.04f, 0.98f);
+                float dx = (loc.X - ec.X) * (leftSide ? 1.0f : -1.0f);
+                float dy = loc.Y - ec.Y;
+                float arcAng = (float)Math.Atan2((double)dy, (double)dx);
+                float uArc = 0.16f + 0.68f * ((arcAng + (float)Pi) / (2.0f * (float)Pi) * 3.4f - (float)Math.Floor((double)((arcAng + (float)Pi) / (2.0f * (float)Pi) * 3.4f)));
+                Vector3 un = split ? MorphableHuman.SafeNormalBlend(nv[k], fn) : MorphableHuman.UnitNormal(nv[k], fn);
+                int id = dst.VertexC(wv[k].X, wv[k].Y, wv[k].Z, un.X, un.Y, un.Z, uArc, vTip, r, g, b, 1.0f);
+                if (!split) { vmap[pv[k]] = id; }
+                outIdx[k] = id;
+            }
+            dst.Triangle(outIdx[0], outIdx[1], outIdx[2]);
+        }
+        return dst;
+    }
+
+    internal static Mesh3D BuildHelperGroupMesh(MorphableContext ctx, int grpIdx, int srgb, bool clay, bool dentalShade) {
+        ushort[] tris = ctx.GroupTris[grpIdx];
+        Dictionary<int, Vector3> accN = new Dictionary<int, Vector3>();
+        for (int t = 0; t + 5 < tris.Length; t = t + 6) {
+            int p0 = (int)tris[t];
+            int p1 = (int)tris[t + 2];
+            int p2 = (int)tris[t + 4];
+            Vector3 fc = Vector3.Cross(
+                Vector3.Subtract(ctx.PosedPos[p1], ctx.PosedPos[p0]),
+                Vector3.Subtract(ctx.PosedPos[p2], ctx.PosedPos[p0]));
+            MorphableHuman.AccDictNormal(accN, p0, fc);
+            MorphableHuman.AccDictNormal(accN, p1, fc);
+            MorphableHuman.AccDictNormal(accN, p2, fc);
+        }
+
+        int rgb = clay ? 0xEAE2D8 : srgb;
+        float r = HumanoidHeadBuilder.LinearChannel(rgb >> 16);
+        float g = HumanoidHeadBuilder.LinearChannel(rgb >> 8);
+        float b = HumanoidHeadBuilder.LinearChannel(rgb);
+
+        Mesh3D dst = new Mesh3D();
+        Dictionary<long, int> vmap = new Dictionary<long, int>();
+        for (int t = 0; t + 5 < tris.Length; t = t + 6) {
+            int p0 = (int)tris[t]; int t0 = (int)tris[t + 1];
+            int p1 = (int)tris[t + 2]; int t1 = (int)tris[t + 3];
+            int p2 = (int)tris[t + 4]; int t2 = (int)tris[t + 5];
+
+            Vector3 v0 = ctx.PosedPos[p0];
+            Vector3 v1 = ctx.PosedPos[p1];
+            Vector3 v2 = ctx.PosedPos[p2];
+            Vector3 e1 = Vector3.Subtract(v1, v0);
+            Vector3 e2 = Vector3.Subtract(v2, v0);
+            Vector3 fc = Vector3.Cross(e1, e2);
+            double scale = (double)e1.LengthSquared() * (double)e2.LengthSquared();
+            double fc2 = (double)fc.X * fc.X + (double)fc.Y * fc.Y + (double)fc.Z * fc.Z;
+            if (fc2 <= scale * 1.0e-14 || fc2 <= 1.0e-22) { continue; }
+
+            Vector3 fn = Vector3.Divide(fc, (float)Math.Sqrt(fc2));
+            Vector3 n0 = MorphableHuman.GetDictNormal(accN, p0, fn);
+            Vector3 n1 = MorphableHuman.GetDictNormal(accN, p1, fn);
+            Vector3 n2 = MorphableHuman.GetDictNormal(accN, p2, fn);
+            bool split = Vector3.Dot(fn, Vector3.Add(Vector3.Add(n0, n1), n2)) <= 0.35f;
+
+            float shade = (!clay && dentalShade) ? 0.94f : 1.0f;
+            int i0 = MorphableHuman.EmitSimpleVert(dst, vmap, p0, t0, v0, split ? MorphableHuman.SafeNormalBlend(n0, fn) : n0, ctx.Uvs[t0], r * shade, g * shade, b * shade, split);
+            int i1 = MorphableHuman.EmitSimpleVert(dst, vmap, p1, t1, v1, split ? MorphableHuman.SafeNormalBlend(n1, fn) : n1, ctx.Uvs[t1], r * shade, g * shade, b * shade, split);
+            int i2 = MorphableHuman.EmitSimpleVert(dst, vmap, p2, t2, v2, split ? MorphableHuman.SafeNormalBlend(n2, fn) : n2, ctx.Uvs[t2], r * shade, g * shade, b * shade, split);
+            dst.Triangle(i0, i1, i2);
+        }
+        return dst;
+    }
+
+    // Shades CC0 dental arches with warm pink gingiva, interproximal tooth grooves, upper-lip cast shadow & closed-lip recess!
+    private static Mesh3D BuildAnatomicalDentalArch(MorphableContext ctx, int grpIdx, bool isUpper,
+                                                    HumanoidParams p, Vector3 headPivot, Quaternion headRot) {
+        ushort[] tris = ctx.GroupTris[grpIdx];
+        Quaternion invHead = Quaternion.Conjugate(headRot);
+        Vector3 headFwd = Quaternion.Rotate(Vector3.UnitZ, headRot);
+        float closedRecess = p.MouthOpen < 0.04f ? (-0.0018f * ctx.FinalScale * (1.0f - p.MouthOpen / 0.04f)) : 0.0f;
+        Vector3 recessVec = Vector3.Multiply(headFwd, closedRecess);
+
+        Vector3 minL = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 maxL = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+        Dictionary<int, Vector3> accN = new Dictionary<int, Vector3>();
+        for (int t = 0; t + 5 < tris.Length; t = t + 6) {
+            int p0 = (int)tris[t]; int p1 = (int)tris[t + 2]; int p2 = (int)tris[t + 4];
+            Vector3 fc = Vector3.Cross(Vector3.Subtract(ctx.PosedPos[p1], ctx.PosedPos[p0]),
+                                       Vector3.Subtract(ctx.PosedPos[p2], ctx.PosedPos[p0]));
+            MorphableHuman.AccDictNormal(accN, p0, fc);
+            MorphableHuman.AccDictNormal(accN, p1, fc);
+            MorphableHuman.AccDictNormal(accN, p2, fc);
+            int[] pv = new int[] { p0, p1, p2 };
+            for (int k = 0; k < 3; k = k + 1) {
+                Vector3 loc = Quaternion.Rotate(Vector3.Subtract(ctx.PosedPos[pv[k]], headPivot), invHead);
+                minL = Vector3.Min(minL, loc);
+                maxL = Vector3.Max(maxL, loc);
+            }
+        }
+        float spanY = Math.Max(0.004f, maxL.Y - minL.Y);
+        float spanZ = Math.Max(0.008f, maxL.Z - minL.Z);
+        float halfW = Math.Max(0.012f, (maxL.X - minL.X) * 0.5f);
+
+        float er = HumanoidHeadBuilder.LinearChannel(0xED);
+        float eg = HumanoidHeadBuilder.LinearChannel(0xE6);
+        float eb = HumanoidHeadBuilder.LinearChannel(0xD8);
+        float gr = HumanoidHeadBuilder.LinearChannel(0xBA);
+        float gg = HumanoidHeadBuilder.LinearChannel(0x5E);
+        float gb = HumanoidHeadBuilder.LinearChannel(0x64);
+        float clayR = HumanoidHeadBuilder.LinearChannel(0xEA);
+        float clayG = HumanoidHeadBuilder.LinearChannel(0xE2);
+        float clayB = HumanoidHeadBuilder.LinearChannel(0xD8);
+
+        Mesh3D dst = new Mesh3D();
+        Dictionary<long, int> vmap = new Dictionary<long, int>();
+        for (int t = 0; t + 5 < tris.Length; t = t + 6) {
+            int p0 = (int)tris[t]; int t0 = (int)tris[t + 1];
+            int p1 = (int)tris[t + 2]; int t1 = (int)tris[t + 3];
+            int p2 = (int)tris[t + 4]; int t2 = (int)tris[t + 5];
+            Vector3 v0 = Vector3.Add(ctx.PosedPos[p0], recessVec);
+            Vector3 v1 = Vector3.Add(ctx.PosedPos[p1], recessVec);
+            Vector3 v2 = Vector3.Add(ctx.PosedPos[p2], recessVec);
+            Vector3 e1 = Vector3.Subtract(v1, v0);
+            Vector3 e2 = Vector3.Subtract(v2, v0);
+            Vector3 fc = Vector3.Cross(e1, e2);
+            double scale = (double)e1.LengthSquared() * (double)e2.LengthSquared();
+            double fc2 = (double)fc.X * fc.X + (double)fc.Y * fc.Y + (double)fc.Z * fc.Z;
+            if (fc2 <= scale * 1.0e-14 || fc2 <= 1.0e-22) { continue; }
+            Vector3 fn = Vector3.Divide(fc, (float)Math.Sqrt(fc2));
+
+            int[] pv = new int[] { p0, p1, p2 };
+            int[] tv = new int[] { t0, t1, t2 };
+            Vector3[] wv = new Vector3[] { v0, v1, v2 };
+            Vector3 n0 = MorphableHuman.GetDictNormal(accN, p0, fn);
+            Vector3 n1 = MorphableHuman.GetDictNormal(accN, p1, fn);
+            Vector3 n2 = MorphableHuman.GetDictNormal(accN, p2, fn);
+            Vector3[] nv = new Vector3[] { n0, n1, n2 };
+            bool split = Vector3.Dot(fn, Vector3.Add(Vector3.Add(n0, n1), n2)) <= 0.35f;
+            int[] idx = new int[3];
+            for (int k = 0; k < 3; k = k + 1) {
+                float cr = clayR; float cg = clayG; float cb = clayB;
+                if (!p.ClayMode) {
+                    Vector3 loc = Quaternion.Rotate(Vector3.Subtract(ctx.PosedPos[pv[k]], headPivot), invHead);
+                    float crownT = isUpper ? ((loc.Y - minL.Y) / spanY) : ((maxL.Y - loc.Y) / spanY);
+                    float gumMix = Math.Clamp((crownT - 0.42f) / 0.16f, 0.0f, 1.0f);
+                    gumMix = gumMix * gumMix * (3.0f - 2.0f * gumMix);
+                    float fwdT = Math.Clamp((loc.Z - minL.Z) / spanZ, 0.0f, 1.0f);
+                    float xNorm = Math.Abs(loc.X) / halfW;
+                    float groove = (float)Math.Pow(Math.Abs(Math.Sin((double)(loc.X / halfW) * Pi * 4.0)), 8.0);
+                    float interAo = 1.0f - 0.24f * (1.0f - groove) * (1.0f - gumMix);
+                    float oralAo = (0.24f + 0.72f * (float)Math.Pow((double)fwdT, 1.35)) * (1.0f - 0.30f * xNorm * xNorm);
+                    float lipShadow = isUpper ? (0.76f + 0.22f * (1.0f - crownT)) : 0.64f;
+                    float shade = interAo * oralAo * lipShadow;
+                    cr = (er * (1.0f - gumMix) + gr * gumMix) * shade;
+                    cg = (eg * (1.0f - gumMix) + gg * gumMix) * shade;
+                    cb = (eb * (1.0f - gumMix) + gb * gumMix) * shade;
+                }
+                idx[k] = MorphableHuman.EmitSimpleVert(dst, vmap, pv[k], tv[k], wv[k],
+                    split ? MorphableHuman.SafeNormalBlend(nv[k], fn) : nv[k], ctx.Uvs[tv[k]], cr, cg, cb, split);
+            }
+            dst.Triangle(idx[0], idx[1], idx[2]);
+        }
+        return dst;
+    }
+
+    private static void BuildSupraorbitalEyebrows(MorphableContext ctx, HumanoidParams p, Quaternion headRot,
+                                                  List<Mesh3D> coreList, List<Mesh3D> cardList) {
+        Vector3 headPivot = ctx.BoneHead[BoneHead];
+        Quaternion invHeadRot = Quaternion.Conjugate(headRot);
+        Vector3 headCenter = Vector3.Add(headPivot, Quaternion.Rotate(new Vector3(0.0f, 0.05f, -0.02f), headRot));
+        int rawBrow = ctx.ElderWeight > 0.5f
+            ? HumanoidDetailBuilder.ShiftSrgb(p.HairRgb, 0.82f)
+            : HumanoidDetailBuilder.ShiftSrgb(p.HairRgb, 1.04f);
+        // Blend 18% underlying skin warmth into eyebrow follicles so brows look naturally rooted rather than painted ink!
+        int browCol = ((((rawBrow >> 16) & 255) * 82 + ((p.SkinRgb >> 16) & 255) * 18) / 100 << 16)
+                    | ((((rawBrow >> 8) & 255) * 82 + ((p.SkinRgb >> 8) & 255) * 18) / 100 << 8)
+                    | ((((rawBrow & 255) * 82 + (p.SkinRgb & 255) * 18) / 100));
+
+        float scaleM = ctx.FinalScale;
+        float browThick = (0.0033f + 0.0014f * ctx.MaleWeight) * scaleM;
+
+        // Pre-collect unique front/temple HeadSkin vertices in head-local coordinates for convex-safe brow projection!
+        ushort[] headTris = ctx.GroupTris[GrpHeadSkin];
+        List<int> frontVerts = new List<int>(640);
+        HashSet<int> seenV = new HashSet<int>();
+        for (int i = 0; i < headTris.Length; i = i + 2) {
+            int vi = (int)headTris[i];
+            if (!seenV.Add(vi)) { continue; }
+            int sub = ctx.MetaBytes[vi * 8 + 1] & 255;
+            if (sub == 2) { continue; }
+            Vector3 loc = Quaternion.Rotate(Vector3.Subtract(ctx.PosedPos[vi], headPivot), invHeadRot);
+            if (loc.Z > 0.015f * scaleM) {
+                frontVerts.Add(vi);
+            }
+        }
+        float invSigma2 = 1.0f / Math.Max(1.0e-6f, (0.0022f * scaleM) * (0.0022f * scaleM));
+
+        for (int side = 0; side < 2; side = side + 1) {
+            float sx = side == 0 ? 1.0f : -1.0f; // +X = Left, -X = Right
+            int eyeGrp = side == 0 ? GrpLeftEyeRef : GrpRightEyeRef;
+            ushort[] eyeTris = ctx.GroupTris[eyeGrp];
+            Vector3 minE = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+            Vector3 maxE = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+            for (int i = 0; i < eyeTris.Length; i = i + 2) {
+                Vector3 ep = ctx.PosedPos[(int)eyeTris[i]];
+                minE = Vector3.Min(minE, ep);
+                maxE = Vector3.Max(maxE, ep);
+            }
+            Vector3 eyeCenter = Vector3.Multiply(Vector3.Add(minE, maxE), 0.5f);
+            float eyeR = Math.Max(0.009f, (maxE.X - minE.X + maxE.Y - minE.Y) * 0.25f);
+            Vector3 eyeLoc = Quaternion.Rotate(Vector3.Subtract(eyeCenter, headPivot), invHeadRot);
+
+            float[] archTx = new float[11];
+            float[] archTy = new float[11];
+            Vector3[] arch = new Vector3[11];
+            for (int i = 0; i < 11; i = i + 1) {
+                float t = (float)i / 10.0f;
+                float tx = eyeLoc.X + sx * eyeR * (-0.68f + 2.48f * t);
+                float baseH = eyeR * (0.88f + 0.07f * ctx.FemaleWeight + 0.12f * p.BrowLift * (1.0f - 0.35f * t));
+                float gentleArch = (float)Math.Sin(Math.Pow((double)t, 0.92) * Pi) * (0.14f + 0.06f * ctx.FemaleWeight);
+                float tailTaper = Math.Max(0.0f, (t - 0.62f) / 0.38f);
+                float ty = eyeLoc.Y + baseH + eyeR * (gentleArch - 0.14f * tailTaper * tailTaper);
+                archTx[i] = tx;
+                archTy[i] = ty;
+                arch[i] = MorphableHuman.ProjectBrowPointToSkin(ctx, frontVerts, headPivot, headRot, invHeadRot, tx, ty, eyeLoc.Z + eyeR, invSigma2, 0.0018f * scaleM);
+            }
+
+            if (p.ClayMode) {
+                Mesh3D clayBrow = MorphableHuman.BuildWorldHairCardOrRibbon(arch, headCenter, browThick * 0.48f, browThick * 0.14f, true);
+                coreList.Add(HumanoidDetailBuilder.ShadeHairCanonical(clayBrow, browCol, true));
+            } else {
+                // 13 interlocking convex-envelope-projected alpha-feathered micro-hair eyebrow strokes across full supraorbital arch!
+                int cardCount = ctx.MaleWeight > 0.45f ? 14 : 12;
+                for (int c = 0; c < cardCount; c = c + 1) {
+                    float cf = (float)c / (float)(cardCount - 1);
+                    float t0 = cf * 0.78f;
+                    float t1 = Math.Min(1.0f, t0 + (0.24f + 0.05f * (1.0f - cf)));
+                    Vector3[] cPath = new Vector3[7];
+                    float upBias = (1.0f - cf) * 0.46f - cf * 0.18f;
+                    float liftM = (0.00165f + 0.00022f * (float)(c % 3)) * scaleM;
+                    for (int j = 0; j < 7; j = j + 1) {
+                        float s = (float)j / 6.0f;
+                        float t = t0 + (t1 - t0) * s;
+                        float idxF = Math.Clamp(t * 10.0f, 0.0f, 10.0f);
+                        int k0 = Math.Min(9, (int)idxF);
+                        float kf = idxF - (float)k0;
+                        float tx = archTx[k0] + (archTx[k0 + 1] - archTx[k0]) * kf;
+                        float ty = archTy[k0] + (archTy[k0 + 1] - archTy[k0]) * kf + (-0.26f + 0.58f * s) * upBias * browThick;
+                        cPath[j] = MorphableHuman.ProjectBrowPointToSkin(ctx, frontVerts, headPivot, headRot, invHeadRot, tx, ty, eyeLoc.Z + eyeR, invSigma2, liftM);
+                    }
+                    float headSoft = 0.72f + 0.28f * Math.Clamp(cf / 0.22f, 0.0f, 1.0f);
+                    float tailSoft = 1.0f - 0.52f * Math.Max(0.0f, (cf - 0.54f) / 0.46f);
+                    float cw = browThick * (0.76f + 0.18f * (float)Math.Sin((double)cf * Pi)) * headSoft * tailSoft;
+                    Mesh3D card = MorphableHuman.BuildWorldHairCardOrRibbon(cPath, headCenter, cw, cw * 0.34f, false);
+                    int strokeCol = (c <= 1 || c >= cardCount - 2) ? HumanoidDetailBuilder.ShiftSrgb(browCol, 1.14f) : browCol;
+                    cardList.Add(HumanoidDetailBuilder.ShadeHairCanonical(card, strokeCol, false));
+                }
+            }
+        }
+    }
+
+    private static Vector3 ProjectBrowPointToSkin(MorphableContext ctx, List<int> frontVerts,
+                                                  Vector3 headPivot, Quaternion headRot, Quaternion invHeadRot,
+                                                  float tx, float ty, float fallbackZ, float invSigma2, float liftMeters) {
+        Vector3 sumP = Vector3.Zero;
+        Vector3 sumN = Vector3.Zero;
+        float sumW = 0.0f;
+        for (int k = 0; k < frontVerts.Count; k = k + 1) {
+            int vi = frontVerts[k];
+            Vector3 vp = ctx.PosedPos[vi];
+            Vector3 vLoc = Quaternion.Rotate(Vector3.Subtract(vp, headPivot), invHeadRot);
+            float dx = vLoc.X - tx;
+            float dy = vLoc.Y - ty;
+            float d2 = (dx * dx + dy * dy) * invSigma2;
+            if (d2 < 12.0f) {
+                float w = (float)Math.Exp((double)(-d2));
+                sumP = Vector3.Add(sumP, Vector3.Multiply(vp, w));
+                sumN = Vector3.Add(sumN, Vector3.Multiply(ctx.BodyNormals[vi], w));
+                sumW = sumW + w;
+            }
+        }
+        if (sumW > 1.0e-5f) {
+            Vector3 surfP = Vector3.Divide(sumP, sumW);
+            Vector3 surfN = MorphableHuman.UnitNormal(sumN, Vector3.UnitZ);
+            // Smooth analytical convex brow-ridge chordal compensation (+0.45mm) so cards stay smoothly above curved temples!
+            return Vector3.Add(surfP, Vector3.Multiply(surfN, liftMeters + 0.00045f * ctx.FinalScale));
+        }
+        return Vector3.Add(headPivot, Quaternion.Rotate(new Vector3(tx, ty, fallbackZ), headRot));
+    }
+
+    internal static Mesh3D BuildWorldHairCardOrRibbon(Vector3[] path, Vector3 centerRef,
+                                                      float rootHalfW, float tipHalfW, bool solidRibbon) {
+        int n = path.Length;
+        if (solidRibbon) {
+            // Scale by 1000x into mm before Strand3D / BuildCanonicalHairRibbon, then scale back to meters
+            Vector3[] mmPath = new Vector3[n];
+            for (int i = 0; i < n; i = i + 1) { mmPath[i] = Vector3.Multiply(path[i], 1000.0f); }
+            Mesh3D mm = HumanoidHeadBuilder.BuildCanonicalHairRibbon(
+                mmPath, Vector3.Multiply(centerRef, 1000.0f),
+                (double)rootHalfW * 1000.0, (double)tipHalfW * 1000.0, 0.24, 0.0, 8);
+            return MorphableHuman.ScaleMeshMeters(mm, 0.001f);
+        }
+        Vector3[] mmCard = new Vector3[n];
+        for (int i = 0; i < n; i = i + 1) { mmCard[i] = Vector3.Multiply(path[i], 1000.0f); }
+        Mesh3D cardMm = HumanoidHeadBuilder.BuildCanonicalHairCard(
+            mmCard, Vector3.Multiply(centerRef, 1000.0f),
+            (double)rootHalfW * 1000.0, (double)tipHalfW * 1000.0, 0.14);
+        return MorphableHuman.ScaleMeshMeters(cardMm, 0.001f);
+    }
+
+    internal static Mesh3D ScaleMeshMeters(Mesh3D mm, float scale) {
+        float[] a = mm.VertexArray();
+        ushort[] ix = mm.IndexArray();
+        int step = mm.StrideFloats();
+        bool hasCol = mm.Colored();
+        Mesh3D dst = new Mesh3D();
+        int vCount = a.Length / step;
+        Vector3[] unitN = new Vector3[vCount];
+        for (int vi = 0; vi < vCount; vi = vi + 1) {
+            int k = vi * step;
+            Vector3 un = MorphableHuman.UnitNormal(new Vector3(a[k + 3], a[k + 4], a[k + 5]), Vector3.UnitY);
+            unitN[vi] = un;
+            if (hasCol) {
+                dst.VertexC(a[k] * scale, a[k + 1] * scale, a[k + 2] * scale,
+                            un.X, un.Y, un.Z, a[k + 6], a[k + 7],
+                            a[k + 8], a[k + 9], a[k + 10], a[k + 11]);
+            } else {
+                dst.Vertex(a[k] * scale, a[k + 1] * scale, a[k + 2] * scale,
+                           un.X, un.Y, un.Z, a[k + 6], a[k + 7]);
+            }
+        }
+        for (int i = 0; i + 2 < ix.Length; i = i + 3) {
+            int i0 = (int)ix[i];
+            int i1 = (int)ix[i + 1];
+            int i2 = (int)ix[i + 2];
+            int o0 = i0 * step; int o1 = i1 * step; int o2 = i2 * step;
+            Vector3 p0 = new Vector3(a[o0] * scale, a[o0 + 1] * scale, a[o0 + 2] * scale);
+            Vector3 p1 = new Vector3(a[o1] * scale, a[o1 + 1] * scale, a[o1 + 2] * scale);
+            Vector3 p2 = new Vector3(a[o2] * scale, a[o2 + 1] * scale, a[o2 + 2] * scale);
+            Vector3 e1 = Vector3.Subtract(p1, p0);
+            Vector3 e2 = Vector3.Subtract(p2, p0);
+            Vector3 fc = Vector3.Cross(e1, e2);
+            double sc2 = (double)e1.LengthSquared() * (double)e2.LengthSquared();
+            double fc2 = (double)fc.X * fc.X + (double)fc.Y * fc.Y + (double)fc.Z * fc.Z;
+            if (fc2 <= sc2 * 1.0e-10 || fc2 <= 1.0e-19) { continue; }
+            Vector3 fn = Vector3.Divide(fc, (float)Math.Sqrt(fc2));
+            Vector3 nSum = Vector3.Add(Vector3.Add(unitN[i0], unitN[i1]), unitN[i2]);
+            float dot = Vector3.Dot(fn, nSum);
+            if (dot < 0.0f) {
+                int tmp = i1; i1 = i2; i2 = tmp;
+                fn = Vector3.Negate(fn);
+                dot = -dot;
+            }
+            if (dot >= 0.35f || dst.VertexCount() > 64800) {
+                dst.Triangle(i0, i1, i2);
+            } else {
+                int[] triV = new int[] { i0, i1, i2 };
+                int[] splitIdx = new int[3];
+                for (int c = 0; c < 3; c = c + 1) {
+                    int vk = triV[c];
+                    int ok = vk * step;
+                    Vector3 bn = MorphableHuman.SafeNormalBlend(unitN[vk], fn);
+                    if (hasCol) {
+                        splitIdx[c] = dst.VertexC(a[ok] * scale, a[ok + 1] * scale, a[ok + 2] * scale,
+                                                  bn.X, bn.Y, bn.Z, a[ok + 6], a[ok + 7],
+                                                  a[ok + 8], a[ok + 9], a[ok + 10], a[ok + 11]);
+                    } else {
+                        splitIdx[c] = dst.Vertex(a[ok] * scale, a[ok + 1] * scale, a[ok + 2] * scale,
+                                                 bn.X, bn.Y, bn.Z, a[ok + 6], a[ok + 7]);
+                    }
+                }
+                dst.Triangle(splitIdx[0], splitIdx[1], splitIdx[2]);
+            }
+        }
+        return dst;
+    }
+
+    private static Mesh3D BuildAnatomicalEyeglasses(MorphableContext ctx, HumanoidParams p, Quaternion headRot) {
+        Vector3 axX = Quaternion.Rotate(Vector3.UnitX, headRot);
+        Vector3 axY = Quaternion.Rotate(Vector3.UnitY, headRot);
+        Vector3 axZ = Quaternion.Rotate(Vector3.UnitZ, headRot);
+
+        Vector3 eyeL = MorphableHuman.GroupBoundsCenter(ctx, GrpLeftEyeRef);
+        Vector3 eyeR = MorphableHuman.GroupBoundsCenter(ctx, GrpRightEyeRef);
+        Vector3 bridge = ctx.PosedPos[(int)ctx.HeadAnchorVerts[2]];
+        Vector3 earTopL = ctx.PosedPos[(int)ctx.HeadAnchorVerts[5]];
+        Vector3 earTopR = ctx.PosedPos[(int)ctx.HeadAnchorVerts[6]];
+
+        float ipd = Math.Max(0.052f, Vector3.Distance(eyeL, eyeR));
+        float rx = ipd * 0.41f;
+        float ry = rx * 0.78f;
+        float rimWire = ipd * 0.022f;
+        Vector3 midEyes = Vector3.Multiply(Vector3.Add(eyeL, eyeR), 0.5f);
+        float fwdPush = Math.Max(ipd * 0.24f, Vector3.Dot(Vector3.Subtract(bridge, midEyes), axZ) + ipd * 0.075f);
+
+        List<Mesh3D> parts = new List<Mesh3D>();
+        List<int> cols = new List<int>();
+        int rimDark = 0x22262E;
+
+        for (int side = 0; side < 2; side = side + 1) {
+            float sx = side == 0 ? 1.0f : -1.0f;
+            Vector3 eyeC = side == 0 ? eyeL : eyeR;
+            Vector3 earTop = side == 0 ? earTopL : earTopR;
+            Vector3 lensCenter = Vector3.Add(Vector3.Add(eyeC, Vector3.Multiply(axZ, fwdPush)), Vector3.Multiply(axY, -ry * 0.08f));
+
+            Vector3[] upArc = new Vector3[17];
+            Vector3[] loArc = new Vector3[17];
+            for (int i = 0; i <= 16; i = i + 1) {
+                double aUp = Pi * (double)i / 16.0;
+                double aLo = Pi + Pi * (double)i / 16.0;
+                upArc[i] = Vector3.Add(lensCenter, Vector3.Add(
+                    Vector3.Multiply(axX, sx * (float)(-Math.Cos(aUp)) * rx),
+                    Vector3.Multiply(axY, (float)Math.Sin(aUp) * ry)));
+                loArc[i] = Vector3.Add(lensCenter, Vector3.Add(
+                    Vector3.Multiply(axX, sx * (float)(-Math.Cos(aLo)) * rx),
+                    Vector3.Multiply(axY, (float)Math.Sin(aLo) * ry)));
+            }
+            parts.Add(HumanoidDetailBuilder.BuildWorldStrand(upArc, rimWire * 1.15f, rimWire, axY, 8));
+            cols.Add(rimDark);
+            parts.Add(HumanoidDetailBuilder.BuildWorldStrand(loArc, rimWire * 0.85f, rimWire * 0.85f, axY, 8));
+            cols.Add(p.AccentRgb);
+
+            Vector3 hinge = Vector3.Add(lensCenter, Vector3.Multiply(axX, sx * (rx + rimWire * 0.8f)));
+            Vector3 earHook = Vector3.Add(earTop, Vector3.Add(Vector3.Multiply(axZ, -ipd * 0.25f), Vector3.Multiply(axY, -ipd * 0.14f)));
+            Vector3 templeMid = Vector3.Add(Vector3.Lerp(hinge, earTop, 0.55f), Vector3.Multiply(axY, ipd * 0.02f));
+            parts.Add(MorphableHuman.ScaleMeshMeters(
+                new SweepProfile(Vector3.Multiply(hinge, 1000.0f), Vector3.Multiply(templeMid, 1000.0f), Vector3.Multiply(earHook, 1000.0f),
+                                 rimWire * 950.0, rimWire * 850.0, rimWire * 750.0, 1.0).Build(12, 8), 0.001f));
+            cols.Add(p.AccentRgb);
+        }
+
+        Vector3 bL = Vector3.Add(Vector3.Add(eyeL, Vector3.Multiply(axZ, fwdPush)), Vector3.Multiply(axX, -rx));
+        Vector3 bR = Vector3.Add(Vector3.Add(eyeR, Vector3.Multiply(axZ, fwdPush)), Vector3.Multiply(axX, rx));
+        Vector3 bM = Vector3.Add(Vector3.Multiply(Vector3.Add(bL, bR), 0.5f), Vector3.Add(Vector3.Multiply(axY, ry * 0.18f), Vector3.Multiply(axZ, rimWire * 1.6f)));
+        parts.Add(MorphableHuman.ScaleMeshMeters(
+            new SweepProfile(Vector3.Multiply(bL, 1000.0f), Vector3.Multiply(bM, 1000.0f), Vector3.Multiply(bR, 1000.0f),
+                             rimWire * 900.0, rimWire * 950.0, rimWire * 900.0, 1.0).Build(9, 8), 0.001f));
+        cols.Add(p.AccentRgb);
+
+        return MorphableHuman.PackColoredMeshes(parts, cols, p.ClayMode);
+    }
+
+    private static Mesh3D BuildAnatomicalEarrings(MorphableContext ctx, HumanoidParams p, Quaternion headRot) {
+        Vector3 axY = Quaternion.Rotate(Vector3.UnitY, headRot);
+        Vector3 earTopL = ctx.PosedPos[(int)ctx.HeadAnchorVerts[5]];
+        Vector3 earTopR = ctx.PosedPos[(int)ctx.HeadAnchorVerts[6]];
+        float sc = ctx.FinalScale;
+        List<Mesh3D> list = new List<Mesh3D>();
+        List<int> cols = new List<int>();
+        for (int side = 0; side < 2; side = side + 1) {
+            Vector3 earTop = side == 0 ? earTopL : earTopR;
+            Vector3 studPos = Vector3.Add(earTop, Vector3.Multiply(axY, -0.044f * sc));
+            Vector3 dropPos = Vector3.Add(studPos, Vector3.Multiply(axY, -0.011f * sc));
+            list.Add(HumanoidHeadBuilder.BuildCanonicalOval(studPos, 0.0032 * sc, 0.0032 * sc, 0.0032 * sc, 0.0, 12));
+            cols.Add(p.AccentRgb);
+            list.Add(HumanoidHeadBuilder.BuildCanonicalOval(dropPos, 0.0030 * sc, 0.0062 * sc, 0.0030 * sc, 0.0, 14));
+            cols.Add(p.TopRgb);
+        }
+        return MorphableHuman.PackColoredMeshes(list, cols, p.ClayMode);
+    }
+
+    // Builds the standard 23-bone Humanoid Skeleton directly from the morphed & scaled CC0 skeletal joint positions!
+    private static Skeleton BuildStandard23Skeleton(MorphableContext ctx, HumanoidParams p) {
+        HumanoidBones names = new HumanoidBones();
+        Vector3 hips = ctx.BoneHead[BoneRoot];
+        Vector3 waist = ctx.BoneHead[BoneSpine03];
+        Vector3 chest = ctx.BoneHead[BoneSpine02];
+        Vector3 upperChest = ctx.BoneHead[BoneSpine01];
+        Vector3 neck = ctx.BoneHead[BoneNeck01];
+        Vector3 head = ctx.BoneHead[BoneHead];
+        Vector3 crown = ctx.PosedPos[(int)ctx.HeadAnchorVerts[0]];
+
+        float shoulderHalfX = 0.5f * (Math.Abs(ctx.BoneHead[BoneUpperArmL].X) + Math.Abs(ctx.BoneHead[BoneUpperArmR].X));
+        float upperArmLen = Vector3.Distance(ctx.BoneHead[BoneUpperArmL], ctx.BoneHead[BoneLowerArmL]);
+        float foreArmLen = Vector3.Distance(ctx.BoneHead[BoneLowerArmL], ctx.BoneHead[BoneWristL]);
+        float handLen = Vector3.Distance(ctx.BoneHead[BoneWristL], ctx.BoneTail[BoneFingerBaseL + 8]);
+
+        float hipHalfX = 0.5f * (Math.Abs(ctx.BoneHead[BoneUpperLegL].X) + Math.Abs(ctx.BoneHead[BoneUpperLegR].X));
+        float kneeY = 0.5f * (ctx.BoneHead[BoneLowerLegL].Y + ctx.BoneHead[BoneLowerLegR].Y);
+        float ankleY = 0.5f * (ctx.BoneHead[BoneFootL].Y + ctx.BoneHead[BoneFootR].Y);
+        float headH = Math.Max(0.16f, crown.Y - head.Y);
+
+        Skeleton skel = new Skeleton();
+        skel.AddBone(names.Hips, -1, MorphableHuman.LocalTrans(0.0f, hips.Y, 0.0f));
+        skel.AddBone(names.SpineLow, 0, MorphableHuman.LocalTrans(0.0f, waist.Y - hips.Y, 0.0f));
+        skel.AddBone(names.SpineMid, 1, MorphableHuman.LocalTrans(0.0f, chest.Y - waist.Y, 0.0f));
+        skel.AddBone(names.SpineHigh, 2, MorphableHuman.LocalTrans(0.0f, upperChest.Y - chest.Y, 0.0f));
+        skel.AddBone("Neck", 3, MorphableHuman.LocalTrans(0.0f, neck.Y - upperChest.Y, 0.0f));
+        skel.AddBone("Head", 4, MorphableHuman.LocalTrans(0.0f, head.Y - neck.Y, 0.0f));
+        skel.AddBone("HeadTop", 5, MorphableHuman.LocalTrans(0.0f, headH, 0.0f));
+
+        // Left (+X) & Right (-X) T-pose bind hierarchy
+        skel.AddBone(names.LeftArm, 3, MorphableHuman.LocalTrans(shoulderHalfX, 0.0f, 0.0f));
+        int lArm = skel.Count() - 1;
+        skel.AddBone(names.LeftForeArm, lArm, MorphableHuman.LocalTrans(upperArmLen, 0.0f, 0.0f));
+        int lFore = skel.Count() - 1;
+        skel.AddBone(names.LeftHand, lFore, MorphableHuman.LocalTrans(foreArmLen, 0.0f, 0.0f));
+        int lHand = skel.Count() - 1;
+        skel.AddBone("LeftHandTip", lHand, MorphableHuman.LocalTrans(handLen, 0.0f, 0.0f));
+
+        skel.AddBone(names.RightArm, 3, MorphableHuman.LocalTrans(-shoulderHalfX, 0.0f, 0.0f));
+        int rArm = skel.Count() - 1;
+        skel.AddBone(names.RightForeArm, rArm, MorphableHuman.LocalTrans(-upperArmLen, 0.0f, 0.0f));
+        int rFore = skel.Count() - 1;
+        skel.AddBone(names.RightHand, rFore, MorphableHuman.LocalTrans(-foreArmLen, 0.0f, 0.0f));
+        int rHand = skel.Count() - 1;
+        skel.AddBone("RightHandTip", rHand, MorphableHuman.LocalTrans(-handLen, 0.0f, 0.0f));
+
+        skel.AddBone(names.LeftUpLeg, 0, MorphableHuman.LocalTrans(hipHalfX, 0.0f, 0.0f));
+        int lUp = skel.Count() - 1;
+        skel.AddBone(names.LeftLeg, lUp, MorphableHuman.LocalTrans(0.0f, kneeY - hips.Y, 0.0f));
+        int lLeg = skel.Count() - 1;
+        skel.AddBone(names.LeftFoot, lLeg, MorphableHuman.LocalTrans(0.0f, ankleY - kneeY, 0.0f));
+        int lFoot = skel.Count() - 1;
+        skel.AddBone("LeftToe", lFoot, MorphableHuman.LocalTrans(0.0f, -ankleY * 0.65f, p.Height * 0.082f));
+
+        skel.AddBone(names.RightUpLeg, 0, MorphableHuman.LocalTrans(-hipHalfX, 0.0f, 0.0f));
+        int rUp = skel.Count() - 1;
+        skel.AddBone(names.RightLeg, rUp, MorphableHuman.LocalTrans(0.0f, kneeY - hips.Y, 0.0f));
+        int rLeg = skel.Count() - 1;
+        skel.AddBone(names.RightFoot, rLeg, MorphableHuman.LocalTrans(0.0f, ankleY - kneeY, 0.0f));
+        int rFoot = skel.Count() - 1;
+        skel.AddBone("RightToe", rFoot, MorphableHuman.LocalTrans(0.0f, -ankleY * 0.65f, p.Height * 0.082f));
+
+        skel.RefreshBind();
+        return skel;
+    }
+
+    private static SkinnedMesh3D BuildBindPoseSkinnedMesh(byte[] raw, HumanoidParams p, Skeleton rig) {
+        HumanoidModel bindModel = MorphableHuman.BuildFromBytes(raw, p, false, true);
+        Mesh3D unified = new Mesh3D();
+        for (int i = 0; i < bindModel.Parts.Count; i = i + 1) {
+            Mesh3D part = bindModel.Parts[i];
+            if (part == null || part.IndexCount() == 0) { continue; }
+            if (unified.VertexCount() + part.VertexCount() > 64500) { continue; }
+            int baseV = unified.VertexCount();
+            float[] v = part.VertexArray();
+            ushort[] ix = part.IndexArray();
+            int step = part.StrideFloats();
+            for (int k = 0; k < v.Length; k = k + step) {
+                unified.Vertex(v[k], v[k + 1], v[k + 2], v[k + 3], v[k + 4], v[k + 5], v[k + 6], v[k + 7]);
+            }
+            for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+                unified.Triangle(baseV + (int)ix[t], baseV + (int)ix[t + 1], baseV + (int)ix[t + 2]);
+            }
+        }
+
+        float h = p.Height;
+        float headH = h / 7.5f;
+        int[] tips = new int[] {
+            rig.IndexOf("Spine"), rig.IndexOf("Spine01"), rig.IndexOf("Spine02"),
+            rig.IndexOf("Neck"), rig.IndexOf("Head"), rig.IndexOf("HeadTop"),
+            rig.IndexOf("LeftForeArm"), rig.IndexOf("LeftHand"), rig.IndexOf("LeftHandTip"),
+            rig.IndexOf("RightForeArm"), rig.IndexOf("RightHand"), rig.IndexOf("RightHandTip"),
+            rig.IndexOf("LeftLeg"), rig.IndexOf("LeftFoot"), rig.IndexOf("LeftToe"),
+            rig.IndexOf("RightLeg"), rig.IndexOf("RightFoot"), rig.IndexOf("RightToe")
+        };
+        float rTorso = h * 0.14f;
+        float rHead = headH * 0.65f;
+        float rArm = h * 0.055f;
+        float rLeg = h * 0.075f;
+        float[] radii = new float[] {
+            rTorso, rTorso, rTorso, headH * 0.35f, headH * 0.45f, rHead,
+            rArm, rArm * 0.85f, rArm * 0.70f,
+            rArm, rArm * 0.85f, rArm * 0.70f,
+            rLeg, rLeg * 0.85f, rLeg * 0.75f,
+            rLeg, rLeg * 0.85f, rLeg * 0.75f
+        };
+        EnvelopeBinder3D binder = new EnvelopeBinder3D(rig, tips, radii);
+        return binder.Bind(unified);
+    }
+
+    private static Transform3D LocalTrans(float x, float y, float z) {
+        return new Transform3D(new Vector3(x, y, z), Quaternion.Identity, Vector3.One);
+    }
+
+    internal static Vector3 GroupBoundsCenter(MorphableContext ctx, int grpIdx) {
+        ushort[] tris = ctx.GroupTris[grpIdx];
+        Vector3 minP = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 maxP = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+        for (int i = 0; i < tris.Length; i = i + 2) {
+            Vector3 pt = ctx.PosedPos[(int)tris[i]];
+            minP = Vector3.Min(minP, pt);
+            maxP = Vector3.Max(maxP, pt);
+        }
+        return Vector3.Multiply(Vector3.Add(minP, maxP), 0.5f);
+    }
+
+    internal static Vector3 SafeNormalBlend(Vector3 vNorm, Vector3 faceNorm) {
+        Vector3 fn = MorphableHuman.UnitNormal(faceNorm, Vector3.UnitY);
+        Vector3 cand = Vector3.Add(MorphableHuman.UnitNormal(vNorm, fn), Vector3.Multiply(fn, 1.35f));
+        Vector3 n = MorphableHuman.UnitNormal(cand, fn);
+        if (Vector3.Dot(n, fn) > 0.05f) { return n; }
+        return fn;
+    }
+
+    internal static Mesh3D PackMeshes(List<Mesh3D> list) {
+        Mesh3D acc = new Mesh3D();
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i] != null && list[i].IndexCount() > 0) {
+                acc.AppendFrom(list[i]);
+            }
+        }
+        return acc;
+    }
+
+    internal static Mesh3D PackColoredMeshes(List<Mesh3D> list, List<int> cols, bool clay) {
+        Mesh3D acc = new Mesh3D();
+        for (int i = 0; i < list.Count; i = i + 1) {
+            int col = i < cols.Count ? cols[i] : 0xCCCCCC;
+            Mesh3D cm = HumanoidDetailBuilder.ColorizeWorldMesh(list[i], col, clay);
+            acc.AppendFrom(cm);
+        }
+        return acc;
+    }
+
+    internal static Vector3 SamplePolyline(Vector3[] pts, float t) {
+        int n = pts.Length;
+        float ft = Math.Clamp(t, 0.0f, 1.0f) * (float)(n - 1);
+        int i0 = Math.Clamp((int)ft, 0, n - 1);
+        int i1 = Math.Min(n - 1, i0 + 1);
+        return Vector3.Lerp(pts[i0], pts[i1], ft - (float)i0);
+    }
+
+    private static int EmitSimpleVert(Mesh3D dst, Dictionary<long, int> vmap, int pIdx, int tIdx,
+                                      Vector3 pt, Vector3 nrm, Vector2 uv, float r, float g, float b, bool forceUnique) {
+        long key = (((long)pIdx) << 20) | (long)tIdx;
+        int ex = 0;
+        if (!forceUnique && vmap.TryGetValue(key, out ex)) { return ex; }
+        Vector3 un = MorphableHuman.UnitNormal(nrm, Vector3.UnitY);
+        int id = dst.VertexC(pt.X, pt.Y, pt.Z, un.X, un.Y, un.Z, uv.X, uv.Y, r, g, b, 1.0f);
+        if (!forceUnique) { vmap[key] = id; }
+        return id;
+    }
+
+    private static void AccDictNormal(Dictionary<int, Vector3> dict, int key, Vector3 fc) {
+        Vector3 prev = Vector3.Zero;
+        if (dict.TryGetValue(key, out prev)) {
+            dict[key] = Vector3.Add(prev, fc);
+        } else {
+            dict[key] = fc;
+        }
+    }
+
+    private static Vector3 GetDictNormal(Dictionary<int, Vector3> dict, int key, Vector3 fallback) {
+        Vector3 n = Vector3.Zero;
+        if (dict.TryGetValue(key, out n)) {
+            return MorphableHuman.UnitNormal(n, fallback);
+        }
+        return MorphableHuman.UnitNormal(fallback, Vector3.UnitY);
+    }
+
+    private static Vector3 AverageVerts(float[] pos3, ushort[] indices) {
+        if (indices == null || indices.Length == 0) { return Vector3.Zero; }
+        float sx = 0.0f;
+        float sy = 0.0f;
+        float sz = 0.0f;
+        for (int i = 0; i < indices.Length; i = i + 1) {
+            int o = (int)indices[i] * 3;
+            sx = sx + pos3[o];
+            sy = sy + pos3[o + 1];
+            sz = sz + pos3[o + 2];
+        }
+        float inv = 1.0f / (float)indices.Length;
+        return new Vector3(sx * inv, sy * inv, sz * inv);
+    }
+
+    private static List<string> SplitWhitespace(string s) {
+        List<string> res = new List<string>(6);
+        int i = 0;
+        int n = s.Length;
+        while (i < n) {
+            while (i < n && (s[i] & 255) <= 32) { i = i + 1; }
+            if (i >= n) { break; }
+            int start = i;
+            while (i < n && (s[i] & 255) > 32) { i = i + 1; }
+            res.Add(s.Substring(start, i - start));
+        }
+        return res;
+    }
+
+    private static ushort ReadU16(byte[] b, ref int pos) {
+        ushort v = (ushort)(b[pos] | (b[pos + 1] << 8));
+        pos = pos + 2;
+        return v;
+    }
+
+    private static short ReadI16(byte[] b, ref int pos) {
+        short v = (short)(b[pos] | (b[pos + 1] << 8));
+        pos = pos + 2;
+        return v;
+    }
+
+    private static uint ReadU32(byte[] b, ref int pos) {
+        uint v = (uint)b[pos]
+               | ((uint)b[pos + 1] << 8)
+               | ((uint)b[pos + 2] << 16)
+               | ((uint)b[pos + 3] << 24);
+        pos = pos + 4;
+        return v;
+    }
+
+    private static float ReadF32(byte[] b, ref int pos) {
+        int bits = (int)MorphableHuman.ReadU32(b, ref pos);
+        return NativeMemory.AsF32(bits);
+    }
+
+    private static string ReadString(byte[] b, ref int pos) {
+        int len = (int)MorphableHuman.ReadU16(b, ref pos);
+        string s = len > 0 ? Encoding.UTF8.GetString(b, pos, len) : "";
+        pos = pos + len;
+        return s;
+    }
+
+    private static void SkipString(byte[] b, ref int pos) {
+        int len = (int)MorphableHuman.ReadU16(b, ref pos);
+        pos = pos + len;
+    }
+}

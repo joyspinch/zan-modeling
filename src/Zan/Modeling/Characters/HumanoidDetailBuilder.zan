@@ -1,0 +1,750 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Game.Render3D.Modeling;
+using Zan.Game.Render3D.Modeling.Strands;
+
+namespace Zan.Modeling.Characters;
+
+// High-density guide-surface overlapping shingle-ribbon hairstyle generator (60-150 multi-tone
+// flat elliptical StrandKnot3D locks with Kajiya-Kay-style dual anisotropic hair sheen)
+// and shared surface-conforming garment primitives.
+public static class HumanoidDetailBuilder {
+    private const double Pi = 3.141592653589793;
+
+    public static int ShiftSrgb(int rgb, float factor) {
+        int r = Math.Clamp((int)(((rgb >> 16) & 255) * factor), 0, 255);
+        int g = Math.Clamp((int)(((rgb >> 8) & 255) * factor), 0, 255);
+        int b = Math.Clamp((int)((rgb & 255) * factor), 0, 255);
+        return (r << 16) | (g << 8) | b;
+    }
+
+    public static Mesh3D ShadeHairCanonical(Mesh3D raw, int hairRgb, bool clay) {
+        float[] a = raw.VertexArray();
+        ushort[] ix = raw.IndexArray();
+        int step = raw.StrideFloats();
+        int rgb = clay ? 0xEAE2D8 : hairRgb;
+        float r = HumanoidHeadBuilder.LinearChannel(rgb >> 16);
+        float g = HumanoidHeadBuilder.LinearChannel(rgb >> 8);
+        float b = HumanoidHeadBuilder.LinearChannel(rgb);
+
+        Mesh3D dst = new Mesh3D();
+        for (int k = 0; k < a.Length; k = k + step) {
+            float sheen = 0.0f;
+            float rootTipShade = 1.0f;
+            if (!clay) {
+                double along = a[k + 7];
+                // Natural scalp-root follicular AO & soft mid-shaft depth without baked plastic stripe bands
+                rootTipShade = (float)(0.70 + 0.32 * Math.Sin(Math.Clamp(along, 0.0, 1.0) * Pi * 0.82));
+                double hDot1 = -0.26 * (double)a[k + 3] + 0.56 * (double)a[k + 4] + 0.78 * (double)a[k + 5];
+                sheen = (float)(0.016 * Math.Pow(Math.Max(0.0, hDot1), 8.0));
+            }
+            float cr = Math.Clamp(r * rootTipShade + sheen, 0.0f, 1.0f);
+            float cg = Math.Clamp(g * rootTipShade + sheen * 0.90f, 0.0f, 1.0f);
+            float cb = Math.Clamp(b * rootTipShade + sheen * 0.94f, 0.0f, 1.0f);
+            dst.VertexC(a[k], a[k + 1], a[k + 2], a[k + 3], a[k + 4], a[k + 5], a[k + 6], a[k + 7], cr, cg, cb, 1.0f);
+        }
+        for (int i = 0; i + 2 < ix.Length; i = i + 3) {
+            dst.Triangle((int)ix[i], (int)ix[i + 1], (int)ix[i + 2]);
+        }
+        return dst;
+    }
+
+    public static Mesh3D ColorizeWorldMesh(Mesh3D raw, int rgb, bool clay, float aoBottomY = -999.0f, float aoSpan = 1.0f) {
+        float[] a = raw.VertexArray();
+        ushort[] ix = raw.IndexArray();
+        int step = raw.StrideFloats();
+        int c = clay ? 0xEAE2D8 : rgb;
+        float r = HumanoidHeadBuilder.LinearChannel(c >> 16);
+        float g = HumanoidHeadBuilder.LinearChannel(c >> 8);
+        float b = HumanoidHeadBuilder.LinearChannel(c);
+
+        // Scale [0..1] garment/leather/body patch UVs by physical meter dimensions (~12cm per tile)
+        // so 512px silk damask, worsted twill, and calfskin micro-maps resolve sub-millimeter real-world grain!
+        Vector3 minP = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 maxP = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+        for (int k = 0; k < a.Length; k = k + step) {
+            Vector3 pt = new Vector3(a[k], a[k + 1], a[k + 2]);
+            minP = Vector3.Min(minP, pt);
+            maxP = Vector3.Max(maxP, pt);
+        }
+        Vector3 ext = Vector3.Max(Vector3.Subtract(maxP, minP), new Vector3(0.01f, 0.01f, 0.01f));
+        float horizSpan = Math.Max(ext.X, ext.Z) * 2.2f;
+        float tileU = Math.Clamp(horizSpan / 0.12f, 1.5f, 11.0f);
+        float tileV = Math.Clamp(ext.Y / 0.12f, 1.5f, 11.0f);
+
+        Mesh3D dst = new Mesh3D();
+        for (int k = 0; k < a.Length; k = k + step) {
+            float shade = 1.0f;
+            if (!clay && aoBottomY > -100.0f && aoSpan > 1.0e-4f) {
+                float t = Math.Clamp((a[k + 1] - aoBottomY) / aoSpan, 0.0f, 1.0f);
+                shade = 0.88f + 0.12f * t;
+            }
+            dst.VertexC(a[k], a[k + 1], a[k + 2], a[k + 3], a[k + 4], a[k + 5], a[k + 6] * tileU, a[k + 7] * tileV,
+                        Math.Clamp(r * shade, 0.0f, 1.0f),
+                        Math.Clamp(g * shade, 0.0f, 1.0f),
+                        Math.Clamp(b * shade, 0.0f, 1.0f), 1.0f);
+        }
+        for (int i = 0; i + 2 < ix.Length; i = i + 3) {
+            dst.Triangle((int)ix[i], (int)ix[i + 1], (int)ix[i + 2]);
+        }
+        return dst;
+    }
+
+    // Evaluates SurfacePatch3D in millimeter scale (1000x) before rescaling back to meters,
+    // avoiding Vector3.Normalize's absolute length-squared cutoff on fine garment patches.
+    public static Mesh3D BuildWorldPatch(int cols, Vector3[] worldNet, int divisions) {
+        Vector3[] mmNet = new Vector3[worldNet.Length];
+        for (int i = 0; i < worldNet.Length; i = i + 1) {
+            mmNet[i] = Vector3.Multiply(worldNet[i], 1000.0f);
+        }
+        Mesh3D mm = new SurfacePatch3D(cols, mmNet).Build(divisions, false);
+        float[] a = mm.VertexArray();
+        ushort[] ix = mm.IndexArray();
+        Mesh3D dst = new Mesh3D();
+        for (int k = 0; k < a.Length; k = k + 8) {
+            dst.Vertex(a[k] * 0.001f, a[k + 1] * 0.001f, a[k + 2] * 0.001f,
+                       a[k + 3], a[k + 4], a[k + 5], a[k + 6], a[k + 7]);
+        }
+        for (int i = 0; i + 2 < ix.Length; i = i + 3) {
+            dst.Triangle((int)ix[i], (int)ix[i + 1], (int)ix[i + 2]);
+        }
+        return dst;
+    }
+
+    public static Mesh3D BuildWorldStrand(Vector3[] path, float rootRadius, float tipRadius, Vector3 upHint, int sides = 8) {
+        int n = path.Length;
+        StrandKnot3D[] knots = new StrandKnot3D[n];
+        for (int i = 0; i < n; i = i + 1) {
+            float t = (float)i / (float)(n - 1);
+            float r = Math.Max(0.0004f, rootRadius + (tipRadius - rootRadius) * t);
+            knots[i] = new StrandKnot3D(path[i], r, r, 0.0f);
+        }
+        Strand3D strip = new Strand3D(knots, upHint, 1, sides);
+        int ringStride = sides + 1;
+        Mesh3D m = new Mesh3D();
+        for (int k = 0; k < strip.Positions.Length; k = k + 1) {
+            Vector3 p = strip.Positions[k];
+            Vector3 nm = Vector3.Normalize(strip.Normals[k]);
+            if (nm.LengthSquared() < 0.5f) { nm = Vector3.UnitY; }
+            m.Vertex(p.X, p.Y, p.Z, nm.X, nm.Y, nm.Z, (float)(k % ringStride) / (float)sides, strip.Along[k / ringStride]);
+            if (k >= ringStride && k % ringStride != 0) {
+                m.Quad(k - ringStride - 1, k - ringStride, k, k - 1);
+            }
+        }
+        Vector3 sCenter = path[0];
+        Vector3 sDir = Vector3.Normalize(Vector3.Subtract(path[0], path[1]));
+        if (sDir.LengthSquared() < 0.5f) { sDir = new Vector3(0.0f, -1.0f, 0.0f); }
+        int c0 = m.Vertex(sCenter.X, sCenter.Y, sCenter.Z, sDir.X, sDir.Y, sDir.Z, 0.5f, 0.0f);
+        for (int s = 0; s < sides; s = s + 1) {
+            Vector3 p0 = strip.Positions[s];
+            Vector3 p1 = strip.Positions[s + 1];
+            int v0 = m.Vertex(p0.X, p0.Y, p0.Z, sDir.X, sDir.Y, sDir.Z, 0.0f, 0.0f);
+            int v1 = m.Vertex(p1.X, p1.Y, p1.Z, sDir.X, sDir.Y, sDir.Z, 1.0f, 0.0f);
+            if (Vector3.Dot(Vector3.Cross(Vector3.Subtract(p0, sCenter), Vector3.Subtract(p1, sCenter)), sDir) >= 0.0f) {
+                m.Triangle(c0, v0, v1);
+            } else {
+                m.Triangle(c0, v1, v0);
+            }
+        }
+        int lastRing = strip.Positions.Length - ringStride;
+        Vector3 eCenter = path[n - 1];
+        Vector3 eDir = Vector3.Normalize(Vector3.Subtract(path[n - 1], path[n - 2]));
+        if (eDir.LengthSquared() < 0.5f) { eDir = Vector3.UnitY; }
+        int c1 = m.Vertex(eCenter.X, eCenter.Y, eCenter.Z, eDir.X, eDir.Y, eDir.Z, 0.5f, 1.0f);
+        for (int s = 0; s < sides; s = s + 1) {
+            Vector3 p0 = strip.Positions[lastRing + s];
+            Vector3 p1 = strip.Positions[lastRing + s + 1];
+            int v0 = m.Vertex(p0.X, p0.Y, p0.Z, eDir.X, eDir.Y, eDir.Z, 0.0f, 1.0f);
+            int v1 = m.Vertex(p1.X, p1.Y, p1.Z, eDir.X, eDir.Y, eDir.Z, 1.0f, 1.0f);
+            if (Vector3.Dot(Vector3.Cross(Vector3.Subtract(p0, eCenter), Vector3.Subtract(p1, eCenter)), eDir) >= 0.0f) {
+                m.Triangle(c1, v0, v1);
+            } else {
+                m.Triangle(c1, v1, v0);
+            }
+        }
+        return m;
+    }
+
+    public static void BuildHair(HumanoidModel model, HumanoidParams p,
+                                 Vector3 neckPivotWorld, float headH,
+                                 Quaternion headRot, bool lowPolyBind = false) {
+        if (p.HairStyle == HumanoidHairStyle.Bald) { return; }
+
+        float unitScale = headH / HumanoidHeadBuilder.CanonicalHeadSpan;
+        float detail = lowPolyBind ? 0.45f : Math.Clamp(p.Detail, 0.65f, 2.2f);
+        int baseCol = p.HairRgb;
+        int hiCol = HumanoidDetailBuilder.ShiftSrgb(baseCol, 1.10f);
+        int midCol = HumanoidDetailBuilder.ShiftSrgb(baseCol, 1.04f);
+        int darkCol = HumanoidDetailBuilder.ShiftSrgb(baseCol, 0.90f);
+
+        List<Mesh3D> baseMeshes = new List<Mesh3D>();
+        List<int> baseCols = new List<int>();
+        List<Mesh3D> strandMeshes = new List<Mesh3D>();
+        List<int> strandCols = new List<int>();
+
+        bool feminine = p.HairStyle == HumanoidHairStyle.HighBun
+                     || p.HairStyle == HumanoidHairStyle.LongFlowing
+                     || p.HairStyle == HumanoidHairStyle.Ponytail
+                     || p.HairStyle == HumanoidHairStyle.BobCut;
+
+        int scalpCol = HumanoidDetailBuilder.ShiftSrgb(baseCol, 0.72f);
+        double capShrink = (!lowPolyBind && p.StrandHair) ? 1.0 : 1.08;
+        if (feminine) {
+            baseMeshes.Add(HumanoidHeadBuilder.BuildCanonicalOval(
+                HumanoidHeadBuilder.CanV(0.0, 109.4, -4.6), 24.4 * capShrink, 25.0 * capShrink, 25.0 * capShrink, 0.0, lowPolyBind ? 20 : 44));
+            baseCols.Add(scalpCol);
+            for (int d = -1; d <= 1; d = d + 2) {
+                baseMeshes.Add(HumanoidHeadBuilder.BuildCanonicalOval(
+                    HumanoidHeadBuilder.CanV(21.4 * d, 116.2, 2.6), 3.6 * capShrink, 13.4 * capShrink, 8.2 * capShrink, (double)d * 0.16, lowPolyBind ? 14 : 24));
+                baseCols.Add(scalpCol);
+            }
+        } else {
+            // Menswear cranial scalp & temporal shadow-shell wrapping cleanly over ±24.0 male temporal bone
+            baseMeshes.Add(HumanoidHeadBuilder.BuildCanonicalOval(
+                HumanoidHeadBuilder.CanV(0.0, 110.8, -5.2), 24.4 * capShrink, 24.2 * capShrink, 24.8 * capShrink, 0.0, lowPolyBind ? 20 : 40));
+            baseCols.Add(scalpCol);
+            baseMeshes.Add(HumanoidHeadBuilder.BuildCanonicalOval(
+                HumanoidHeadBuilder.CanV(0.0, 121.5, -13.8), 21.8 * capShrink, 18.2 * capShrink, 17.2 * capShrink, 0.0, lowPolyBind ? 16 : 28));
+            baseCols.Add(scalpCol);
+            for (int d = -1; d <= 1; d = d + 2) {
+                baseMeshes.Add(HumanoidHeadBuilder.BuildCanonicalOval(
+                    HumanoidHeadBuilder.CanV(21.0 * d, 113.2, -0.6), 2.1 * capShrink, 9.4 * capShrink, 7.2 * capShrink, (double)d * 0.08, lowPolyBind ? 12 : 24));
+                baseCols.Add(scalpCol);
+            }
+        }
+
+        if (p.HairStyle == HumanoidHairStyle.HighBun) {
+            HumanoidDetailBuilder.BuildHighBunHair(p, detail, lowPolyBind, baseCol, midCol, hiCol, darkCol,
+                                                   baseMeshes, baseCols, strandMeshes, strandCols);
+        } else if (p.HairStyle == HumanoidHairStyle.LongFlowing) {
+            HumanoidDetailBuilder.BuildLongFlowingHair(p, detail, lowPolyBind, baseCol, midCol, hiCol, darkCol,
+                                                       baseMeshes, baseCols, strandMeshes, strandCols);
+        } else if (p.HairStyle == HumanoidHairStyle.Ponytail) {
+            HumanoidDetailBuilder.BuildPonytailHair(p, detail, lowPolyBind, baseCol, midCol, hiCol, darkCol,
+                                                    baseMeshes, baseCols, strandMeshes, strandCols);
+        } else if (p.HairStyle == HumanoidHairStyle.BobCut) {
+            HumanoidDetailBuilder.BuildBobCutHair(p, detail, lowPolyBind, baseCol, midCol, hiCol, darkCol,
+                                                  baseMeshes, baseCols, strandMeshes, strandCols);
+        } else if (p.HairStyle == HumanoidHairStyle.SidePart) {
+            HumanoidDetailBuilder.BuildSidePartHair(p, detail, lowPolyBind, baseCol, midCol, hiCol, darkCol,
+                                                    strandMeshes, strandCols);
+        } else {
+            HumanoidDetailBuilder.BuildShortCropHair(p, detail, lowPolyBind, baseCol, midCol, hiCol, darkCol,
+                                                     strandMeshes, strandCols);
+        }
+
+        List<Mesh3D> shadedBase = new List<Mesh3D>();
+        for (int i = 0; i < baseMeshes.Count; i = i + 1) {
+            shadedBase.Add(HumanoidDetailBuilder.ShadeHairCanonical(baseMeshes[i], baseCols[i], p.ClayMode));
+        }
+        HumanoidHeadBuilder.EmitPackedCanonical(model, "HairBase", shadedBase, baseCols,
+                                                neckPivotWorld, headRot, unitScale, p.ClayMode, 0.56f, 0.04f);
+
+        if (!lowPolyBind && p.StrandHair && strandMeshes.Count > 0) {
+            List<Mesh3D> shadedStrands = new List<Mesh3D>();
+            for (int i = 0; i < strandMeshes.Count; i = i + 1) {
+                shadedStrands.Add(HumanoidDetailBuilder.ShadeHairCanonical(strandMeshes[i], strandCols[i], p.ClayMode));
+            }
+            HumanoidHeadBuilder.EmitPackedCanonical(model, "HairStrand", shadedStrands, strandCols,
+                                                    neckPivotWorld, headRot, unitScale, p.ClayMode, 0.48f, 0.06f);
+
+            // Alpha-feathered baby-hair forehead hairline, temple/sideburn wisps & outer flyaway sheen cards!
+            if (!p.ClayMode) {
+                List<Mesh3D> cardMeshes = new List<Mesh3D>();
+                List<int> cardCols = new List<int>();
+                HumanoidDetailBuilder.AddFeatheredHairCards(p, feminine, baseCol, midCol, hiCol, cardMeshes, cardCols);
+                if (cardMeshes.Count > 0) {
+                    List<Mesh3D> shadedCards = new List<Mesh3D>();
+                    for (int i = 0; i < cardMeshes.Count; i = i + 1) {
+                        shadedCards.Add(HumanoidDetailBuilder.ShadeHairCanonical(cardMeshes[i], cardCols[i], false));
+                    }
+                    HumanoidHeadBuilder.EmitPackedCanonical(model, "HairCard", shadedCards, cardCols,
+                                                            neckPivotWorld, headRot, unitScale, false, 0.32f, 0.02f);
+                }
+            }
+        }
+    }
+
+    private static void AddFeatheredHairCards(HumanoidParams p, bool feminine,
+                                              int baseCol, int midCol, int hiCol,
+                                              List<Mesh3D> cards, List<int> cols) {
+        Vector3 skullCenter = HumanoidHeadBuilder.CanV(0.0, 113.0, -4.5);
+
+        if (feminine) {
+            for (int d = -1; d <= 1; d = d + 2) {
+                for (int k = 0; k < 9; k = k + 1) {
+                    double f = (double)k / 8.0;
+                    double jit = Math.Sin(2.7 * (double)k + 0.8 * (double)d);
+                    Vector3[] hairline = new Vector3[12];
+                    for (int j = 0; j < 12; j = j + 1) {
+                        double t = (double)j / 11.0;
+                        double x = (double)d * (-0.35 + f * 15.2 + t * (4.8 + 3.8 * f));
+                        double yImg = 93.2 + 4.8 * f * f + 0.5 * jit + t * (11.8 + 4.8 * f);
+                        double z = 24.4 + 4.4 * Math.Sin(t * 2.0) - 0.028 * x * x + 0.35;
+                        hairline[j] = HumanoidHeadBuilder.CanV(x, yImg, z);
+                    }
+                    cards.Add(HumanoidHeadBuilder.BuildCanonicalHairCard(hairline, skullCenter, 1.85, 0.55, 0.14));
+                    cols.Add(k % 3 == 0 ? hiCol : (k % 2 == 0 ? midCol : baseCol));
+                }
+
+                for (int k = 0; k < 4; k = k + 1) {
+                    double kf = (double)k / 3.0;
+                    Vector3[] templeWisp = new Vector3[14];
+                    for (int j = 0; j < 14; j = j + 1) {
+                        double t = (double)j / 13.0;
+                        double x = (double)d * (20.8 + 2.4 * Math.Sin(t * 2.5) + 0.55 * kf);
+                        double yImg = 109.5 + 3.0 * kf + t * (28.0 + 3.5 * kf);
+                        double z = 12.6 - 2.4 * kf + 1.8 * Math.Sin(5.2 * t + kf);
+                        templeWisp[j] = HumanoidHeadBuilder.CanV(x, yImg, z);
+                    }
+                    cards.Add(HumanoidHeadBuilder.BuildCanonicalHairCard(templeWisp, skullCenter, 1.15, 0.28, 0.12));
+                    cols.Add(k % 2 == 0 ? midCol : baseCol);
+                }
+            }
+        } else {
+            for (int k = 0; k < 14; k = k + 1) {
+                double u = (double)k / 13.0 * 2.0 - 1.0;
+                double jit = Math.Sin(3.1 * (double)k);
+                double sweepDir = p.HairStyle == HumanoidHairStyle.SidePart ? 1.0 : (u >= 0.0 ? 1.0 : -1.0);
+                Vector3[] babyHair = new Vector3[10];
+                for (int j = 0; j < 10; j = j + 1) {
+                    double t = (double)j / 9.0;
+                    double x = u * 15.6 + sweepDir * t * (4.2 + 1.8 * Math.Abs(u));
+                    double yImg = (p.HairStyle == HumanoidHairStyle.SidePart ? 97.6 : 94.8)
+                                + 3.4 * u * u + 0.75 * jit + t * (5.6 + 1.8 * Math.Abs(u));
+                    double z = 26.2 - 0.030 * x * x + 0.65 * Math.Sin(t * Pi);
+                    babyHair[j] = HumanoidHeadBuilder.CanV(x, yImg, z);
+                }
+                cards.Add(HumanoidHeadBuilder.BuildCanonicalHairCard(babyHair, skullCenter, 1.45, 0.40, 0.12));
+                cols.Add(k % 3 == 0 ? hiCol : (k % 2 == 0 ? midCol : baseCol));
+            }
+
+            for (int d = -1; d <= 1; d = d + 2) {
+                for (int s = 0; s < 5; s = s + 1) {
+                    double sf = (double)s / 4.0;
+                    Vector3[] sideCard = new Vector3[11];
+                    for (int j = 0; j < 11; j = j + 1) {
+                        double t = (double)j / 10.0;
+                        // Follow elliptical front-temple widening from z=+14 (x≈21.2) back toward ear root z=+4 (x≈23.2)
+                        double x = (double)d * (21.1 + 1.85 * t + 0.35 * sf);
+                        double yImg = 105.0 + 2.8 * sf + t * (22.0 - 1.5 * sf);
+                        double z = (14.4 - 3.0 * sf) - t * (7.2 - 1.4 * sf);
+                        sideCard[j] = HumanoidHeadBuilder.CanV(x, yImg, z);
+                    }
+                    cards.Add(HumanoidHeadBuilder.BuildCanonicalHairCard(sideCard, skullCenter, 1.32, 0.36, 0.10));
+                    cols.Add(s % 2 == 0 ? midCol : baseCol);
+                }
+            }
+        }
+    }
+
+    private static void AddPartedCrownStrands(float detail, int baseCol, int midCol, int hiCol, int darkCol,
+                                              List<Mesh3D> strands, List<int> cols,
+                                              bool addFringe, bool addWisps) {
+        Vector3 skullCenter = HumanoidHeadBuilder.CanV(0.0, 113.0, -4.0);
+        int lockCount = Math.Clamp((int)(54.0f * detail), 36, 76);
+        for (int d = -1; d <= 1; d = d + 2) {
+            // Smooth, natural cranial dome apex with staggered cross-part roots (zero artificial X=0 mirror seam!)
+            SurfacePatch3D guide = new SurfacePatch3D(6, new Vector3[] {
+                HumanoidHeadBuilder.CanV(-0.9, 93.4, 25.0), HumanoidHeadBuilder.CanV(7.4, 96.4, 25.8),
+                HumanoidHeadBuilder.CanV(15.0, 108.0, 22.8), HumanoidHeadBuilder.CanV(20.0, 118.0, 16.4),
+                HumanoidHeadBuilder.CanV(24.2, 122.0, 8.0),  HumanoidHeadBuilder.CanV(23.0, 126.0, -2.0),
+
+                HumanoidHeadBuilder.CanV(-0.7, 87.2, 19.6), HumanoidHeadBuilder.CanV(9.2, 90.0, 23.5),
+                HumanoidHeadBuilder.CanV(18.0, 102.0, 21.0), HumanoidHeadBuilder.CanV(23.4, 113.0, 15.2),
+                HumanoidHeadBuilder.CanV(26.0, 119.0, 4.0),  HumanoidHeadBuilder.CanV(23.0, 122.0, -11.0),
+
+                HumanoidHeadBuilder.CanV(-0.5, 84.2, 11.8), HumanoidHeadBuilder.CanV(10.0, 86.6, 17.8),
+                HumanoidHeadBuilder.CanV(20.0, 95.5, 17.2),  HumanoidHeadBuilder.CanV(26.0, 108.0, 10.8),
+                HumanoidHeadBuilder.CanV(27.0, 115.0, -1.0), HumanoidHeadBuilder.CanV(22.0, 122.0, -18.0),
+
+                HumanoidHeadBuilder.CanV(-0.4, 83.2, 3.5),  HumanoidHeadBuilder.CanV(10.0, 85.2, 9.6),
+                HumanoidHeadBuilder.CanV(21.0, 92.0, 10.6),  HumanoidHeadBuilder.CanV(27.6, 105.0, 4.8),
+                HumanoidHeadBuilder.CanV(27.6, 113.0, -7.0), HumanoidHeadBuilder.CanV(19.0, 127.0, -23.0),
+
+                HumanoidHeadBuilder.CanV(-0.4, 83.8, -5.5), HumanoidHeadBuilder.CanV(10.0, 85.8, -1.2),
+                HumanoidHeadBuilder.CanV(21.5, 93.0, -2.2),  HumanoidHeadBuilder.CanV(27.4, 106.0, -5.2),
+                HumanoidHeadBuilder.CanV(25.0, 117.0, -15.0), HumanoidHeadBuilder.CanV(16.0, 128.0, -26.0),
+
+                HumanoidHeadBuilder.CanV(-0.4, 85.6, -13.5), HumanoidHeadBuilder.CanV(10.0, 87.8, -10.4),
+                HumanoidHeadBuilder.CanV(20.8, 95.5, -12.2), HumanoidHeadBuilder.CanV(25.0, 107.0, -16.0),
+                HumanoidHeadBuilder.CanV(21.0, 119.0, -22.0), HumanoidHeadBuilder.CanV(12.0, 128.0, -29.0)
+            });
+
+            for (int k = 0; k < lockCount; k = k + 1) {
+                double f = (double)k / (double)(lockCount - 1);
+                double variation = Math.Sin(1.23 * (double)k + (double)d);
+                double partCross = 1.05 * Math.Sin(3.71 * (double)k + 0.85 * (double)d);
+                double layerLift = 0.16 * ((k % 3) - 1);
+                Vector3[] path = new Vector3[23];
+                for (int j = 0; j <= 22; j = j + 1) {
+                    double t = (double)j / 22.0;
+                    Vector3 q = guide.Point(t, f);
+                    double wave = Math.Sin(t * Pi) * (0.20 * variation + 0.24 * Math.Sin(23.0 * f + t * 2.8));
+                    double root = Math.Exp(-t * t * 110.0);
+                    double x = (double)d * ((double)q.X + wave + 0.12 * root) + partCross * (1.0 - t) * (1.0 - t) - 0.36 * (1.0 - t);
+                    double yImg = HumanoidHeadBuilder.CanonicalGround - (double)q.Y - wave * 0.35 + root * 0.18 - layerLift * Math.Sin(t * Pi);
+                    double z = (double)q.Z + wave * 0.32 - root * 0.22 + layerLift * 0.28 * Math.Sin(t * Pi);
+                    path[j] = HumanoidHeadBuilder.CanV(x, yImg, z);
+                }
+                double roll = (double)d * 0.06 * variation;
+                strands.Add(HumanoidHeadBuilder.BuildCanonicalHairRibbon(path, skullCenter, 2.35 + 0.22 * variation, 0.44, 0.11, roll, 8));
+                cols.Add(k % 8 == 0 ? hiCol : (k % 3 == 0 ? midCol : (k % 5 == 0 ? darkCol : baseCol)));
+            }
+
+            if (addFringe) {
+                int fringeCount = Math.Clamp((int)(16.0f * detail), 12, 22);
+                for (int k = 0; k < fringeCount; k = k + 1) {
+                    double f = (double)k / (double)(fringeCount - 1);
+                    double bend = Math.Sin(2.13 * (double)k + 0.6 * (double)d);
+                    Vector3[] fringe = new Vector3[18];
+                    for (int j = 0; j < 18; j = j + 1) {
+                        double t = (double)j / 17.0;
+                        double arc = Math.Sin(t * Pi);
+                        double x = -0.65 + 0.55 * bend * (1.0 - t) + (double)d * (-0.4 + f * 6.2 + t * (10.4 + 5.6 * f + 1.8 * (double)d) + arc * (0.9 + 0.6 * bend));
+                        double yImg = 92.2 + t * (20.4 + 5.6 * f + 1.4 * bend + 0.6 * (double)d);
+                        double z = 22.8 + 6.0 * Math.Sin(t * 2.05) - 0.028 * x * x + 0.26 * bend;
+                        fringe[j] = HumanoidHeadBuilder.CanV(x, yImg, z);
+                    }
+                    strands.Add(HumanoidHeadBuilder.BuildCanonicalHairRibbon(fringe, skullCenter, 1.65, 0.18, 0.11, (double)d * 0.06, 6));
+                    cols.Add(k % 4 == 0 ? midCol : baseCol);
+                }
+            }
+
+            if (addWisps) {
+                for (int k = 0; k < 4; k = k + 1) {
+                    Vector3[] wisp = new Vector3[22];
+                    for (int j = 0; j < 22; j = j + 1) {
+                        double t = (double)j / 21.0;
+                        double x = 21.0 + 3.6 * Math.Sin(t * 2.4) + 1.25 * Math.Sin(t * 10.5 + (double)k * 0.3 + (double)d) + 0.22 * (double)k;
+                        double yImg = 111.0 + t * (37.5 + (double)k + 1.8 * (double)d);
+                        double z = 11.4 + 2.3 * Math.Sin(6.0 * t + (double)k * 0.2);
+                        wisp[j] = HumanoidHeadBuilder.CanV((double)d * x, yImg, z);
+                    }
+                    strands.Add(HumanoidHeadBuilder.BuildCanonicalHairRibbon(wisp, skullCenter, 0.68, 0.06, 0.18, 0.0, 6));
+                    cols.Add(k % 2 == 0 ? midCol : baseCol);
+                }
+            }
+        }
+    }
+
+    private static void BuildHighBunHair(HumanoidParams p, float detail, bool lowPoly,
+                                         int baseCol, int midCol, int hiCol, int darkCol,
+                                         List<Mesh3D> bases, List<int> baseCols,
+                                         List<Mesh3D> strands, List<int> strandCols) {
+        bases.Add(HumanoidHeadBuilder.BuildCanonicalOval(
+            HumanoidHeadBuilder.CanV(0.0, 133.5, -28.0), 20.5, 16.5, 12.0, 0.0, lowPoly ? 16 : 36));
+        baseCols.Add(baseCol);
+
+        if (lowPoly) { return; }
+
+        HumanoidDetailBuilder.AddPartedCrownStrands(detail, baseCol, midCol, hiCol, darkCol, strands, strandCols, true, true);
+        for (int d = -1; d <= 1; d = d + 2) {
+            for (int k = 0; k < 6; k = k + 1) {
+                bases.Add(HumanoidHeadBuilder.BuildCanonicalOval(
+                    HumanoidHeadBuilder.CanV((double)d * ((double)k * 2.7), 134.5, -33.5),
+                    4.8, 12.6 - (double)k * 0.6, 6.8 - (double)k * 0.3, (double)d * 0.48, 18));
+                baseCols.Add(k % 2 == 0 ? midCol : darkCol);
+            }
+        }
+        for (int i = -2; i <= 2; i = i + 1) {
+            double x = (double)i * 8.5;
+            double y = 112.5 + (double)(i * i) * 1.3;
+            double z = -32.8 + (double)(i * i) * 1.05;
+            for (int k = 0; k < 5; k = k + 1) {
+                double a = (double)k * 2.0 * Pi / 5.0;
+                bases.Add(HumanoidHeadBuilder.BuildCanonicalOval(
+                    HumanoidHeadBuilder.CanV(x + 2.2 * Math.Sin(a), y + 2.2 * Math.Cos(a), z),
+                    1.45, 2.25, 1.5, a, 12));
+                baseCols.Add(0xFAF5EA);
+            }
+            bases.Add(HumanoidHeadBuilder.BuildCanonicalOval(
+                HumanoidHeadBuilder.CanV(x, y, z - 0.9), 1.45, 1.45, 1.45, 0.0, 12));
+            baseCols.Add(p.AccentRgb);
+        }
+    }
+
+    private static void BuildLongFlowingHair(HumanoidParams p, float detail, bool lowPoly,
+                                             int baseCol, int midCol, int hiCol, int darkCol,
+                                             List<Mesh3D> bases, List<int> baseCols,
+                                             List<Mesh3D> strands, List<int> strandCols) {
+        bases.Add(HumanoidHeadBuilder.BuildCanonicalOval(
+            HumanoidHeadBuilder.CanV(0.0, 156.0, -23.5), 22.8, 38.0, 10.5, 0.0, lowPoly ? 16 : 28));
+        baseCols.Add(darkCol);
+
+        if (lowPoly) { return; }
+
+        HumanoidDetailBuilder.AddPartedCrownStrands(detail, baseCol, midCol, hiCol, darkCol, strands, strandCols, true, true);
+
+        Vector3 drapeCenter = HumanoidHeadBuilder.CanV(0.0, 152.0, -2.0);
+        int backCount = Math.Clamp((int)(32.0f * detail), 22, 46);
+        for (int i = 0; i < backCount; i = i + 1) {
+            double u = (double)i / (double)(backCount - 1) * 2.0 - 1.0;
+            Vector3[] tress = new Vector3[24];
+            for (int j = 0; j < 24; j = j + 1) {
+                double t = (double)j / 23.0;
+                double spreadX = u * (21.5 + 6.5 * t) + 1.3 * Math.Sin(t * 5.0 + (double)i * 0.9);
+                double yImg = 112.0 + t * (126.0 - 12.0 * u * u);
+                double z = -22.2 - 8.2 * Math.Sin(t * 1.45) - (1.0 - u * u) * 3.4 + 1.2 * Math.Cos(t * 5.8 + (double)i);
+                tress[j] = HumanoidHeadBuilder.CanV(spreadX, yImg, z);
+            }
+            strands.Add(HumanoidHeadBuilder.BuildCanonicalHairRibbon(tress, drapeCenter, 3.25, 0.65, 0.17, u * 0.14, 8));
+            strandCols.Add(i % 6 == 0 ? hiCol : (i % 3 == 0 ? midCol : (i % 2 == 0 ? baseCol : darkCol)));
+        }
+    }
+
+    private static void BuildPonytailHair(HumanoidParams p, float detail, bool lowPoly,
+                                          int baseCol, int midCol, int hiCol, int darkCol,
+                                          List<Mesh3D> bases, List<int> baseCols,
+                                          List<Mesh3D> strands, List<int> strandCols) {
+        bases.Add(HumanoidHeadBuilder.BuildCanonicalOval(
+            HumanoidHeadBuilder.CanV(0.0, 114.0, -28.5), 5.6, 5.6, 4.2, 0.0, 16));
+        baseCols.Add(p.AccentRgb);
+
+        if (lowPoly) { return; }
+
+        HumanoidDetailBuilder.AddPartedCrownStrands(detail * 0.85f, baseCol, midCol, hiCol, darkCol, strands, strandCols, false, true);
+
+        Vector3 tailCore = HumanoidHeadBuilder.CanV(0.0, 145.0, -34.0);
+        int tailLocks = Math.Clamp((int)(24.0f * detail), 18, 34);
+        for (int i = 0; i < tailLocks; i = i + 1) {
+            double ang = 2.0 * Pi * (double)i / (double)tailLocks;
+            double ringR = 2.6 + (double)(i % 3) * 0.9;
+            Vector3[] path = new Vector3[22];
+            for (int j = 0; j < 22; j = j + 1) {
+                double t = (double)j / 21.0;
+                double flare = 1.0 + 2.4 * Math.Sin(t * 2.1);
+                double x = Math.Cos(ang) * ringR * flare;
+                double yImg = 113.5 - 6.5 * Math.Sin(t * 1.1) + t * t * 94.0 + Math.Sin(ang) * 2.0 * (1.0 - t);
+                double z = -29.0 - 13.5 * Math.Sin(t * 1.85) + Math.Sin(ang) * ringR * 0.7;
+                path[j] = HumanoidHeadBuilder.CanV(x, yImg, z);
+            }
+            strands.Add(HumanoidHeadBuilder.BuildCanonicalHairRibbon(path, tailCore, 2.35, 0.36, 0.19, 0.12, 8));
+            strandCols.Add(i % 4 == 0 ? hiCol : (i % 2 == 0 ? midCol : baseCol));
+        }
+    }
+
+    private static void BuildBobCutHair(HumanoidParams p, float detail, bool lowPoly,
+                                        int baseCol, int midCol, int hiCol, int darkCol,
+                                        List<Mesh3D> bases, List<int> baseCols,
+                                        List<Mesh3D> strands, List<int> strandCols) {
+        if (lowPoly) { return; }
+
+        Vector3 skullCenter = HumanoidHeadBuilder.CanV(0.0, 118.0, -5.0);
+        int sideLocks = Math.Clamp((int)(34.0f * detail), 26, 48);
+        for (int d = -1; d <= 1; d = d + 2) {
+            SurfacePatch3D bobGuide = new SurfacePatch3D(5, new Vector3[] {
+                HumanoidHeadBuilder.CanV(0.0, 86.0, 14.0),  HumanoidHeadBuilder.CanV(12.0, 91.0, 16.5),
+                HumanoidHeadBuilder.CanV(23.5, 108.0, 13.0), HumanoidHeadBuilder.CanV(25.0, 132.0, 10.5),
+                HumanoidHeadBuilder.CanV(19.5, 149.5, 8.5),
+
+                HumanoidHeadBuilder.CanV(0.0, 84.0, 3.0),   HumanoidHeadBuilder.CanV(13.0, 88.0, 6.0),
+                HumanoidHeadBuilder.CanV(25.5, 106.0, 3.5),  HumanoidHeadBuilder.CanV(26.8, 132.0, 1.5),
+                HumanoidHeadBuilder.CanV(21.5, 150.5, 0.5),
+
+                HumanoidHeadBuilder.CanV(0.0, 84.5, -8.0),  HumanoidHeadBuilder.CanV(13.5, 89.0, -7.0),
+                HumanoidHeadBuilder.CanV(26.0, 107.0, -9.0), HumanoidHeadBuilder.CanV(26.5, 133.0, -10.5),
+                HumanoidHeadBuilder.CanV(21.0, 150.5, -10.0),
+
+                HumanoidHeadBuilder.CanV(0.0, 87.0, -18.0), HumanoidHeadBuilder.CanV(12.0, 92.0, -21.0),
+                HumanoidHeadBuilder.CanV(21.0, 110.0, -25.0), HumanoidHeadBuilder.CanV(21.0, 134.0, -25.5),
+                HumanoidHeadBuilder.CanV(16.5, 149.5, -22.5),
+
+                HumanoidHeadBuilder.CanV(0.0, 90.0, -23.0), HumanoidHeadBuilder.CanV(5.5, 96.0, -27.5),
+                HumanoidHeadBuilder.CanV(9.0, 113.0, -31.0), HumanoidHeadBuilder.CanV(9.5, 135.0, -30.5),
+                HumanoidHeadBuilder.CanV(7.5, 149.0, -26.5)
+            });
+
+            for (int k = 0; k < sideLocks; k = k + 1) {
+                double f = (double)k / (double)(sideLocks - 1);
+                float rootCross = (float)(0.85 * Math.Sin(3.3 * (double)k + (double)d));
+                Vector3[] path = new Vector3[22];
+                for (int j = 0; j < 22; j = j + 1) {
+                    double t = (double)j / 21.0;
+                    Vector3 q = bobGuide.Point(t, f);
+                    float rx = (float)(1.0 - t) * (float)(1.0 - t) * rootCross;
+                    path[j] = new Vector3((float)d * q.X + rx, q.Y, q.Z);
+                }
+                strands.Add(HumanoidHeadBuilder.BuildCanonicalHairRibbon(path, skullCenter, 2.15, 0.58, 0.16, (double)d * 0.08, 8));
+                strandCols.Add(k % 5 == 0 ? hiCol : (k % 2 == 0 ? baseCol : darkCol));
+            }
+        }
+
+        int bangCount = 20;
+        for (int k = 0; k < bangCount; k = k + 1) {
+            double u = (double)k / (double)(bangCount - 1) * 2.0 - 1.0;
+            double jit = 0.65 * Math.Sin(2.7 * (double)k);
+            Vector3[] bang = new Vector3[16];
+            for (int j = 0; j < 16; j = j + 1) {
+                double t = (double)j / 15.0;
+                double x = u * (15.0 + 3.0 * t);
+                double yImg = 89.5 + t * (22.2 + 1.6 * u * u + jit);
+                double z = 18.2 + 7.5 * Math.Sin(t * 1.95) - 0.026 * x * x;
+                bang[j] = HumanoidHeadBuilder.CanV(x, yImg, z);
+            }
+            strands.Add(HumanoidHeadBuilder.BuildCanonicalHairRibbon(bang, skullCenter, 1.55, 0.22, 0.16, u * 0.06, 6));
+            strandCols.Add(k % 3 == 0 ? midCol : baseCol);
+        }
+    }
+
+    private static void BuildSidePartHair(HumanoidParams p, float detail, bool lowPoly,
+                                          int baseCol, int midCol, int hiCol, int darkCol,
+                                          List<Mesh3D> strands, List<int> strandCols) {
+        if (lowPoly) { return; }
+
+        Vector3 skullCenter = HumanoidHeadBuilder.CanV(0.0, 113.0, -4.5);
+        SurfacePatch3D rightSweep = new SurfacePatch3D(5, new Vector3[] {
+            HumanoidHeadBuilder.CanV(-11.4, 98.4, 24.8),  HumanoidHeadBuilder.CanV(-0.4, 96.2, 27.4),
+            HumanoidHeadBuilder.CanV(11.8, 99.0, 25.8),   HumanoidHeadBuilder.CanV(20.2, 108.5, 17.4),
+            HumanoidHeadBuilder.CanV(21.4, 123.0, 7.2),
+
+            HumanoidHeadBuilder.CanV(-11.4, 90.2, 14.8),  HumanoidHeadBuilder.CanV(0.6, 86.6, 20.0),
+            HumanoidHeadBuilder.CanV(14.2, 90.5, 18.2),   HumanoidHeadBuilder.CanV(22.8, 102.5, 9.8),
+            HumanoidHeadBuilder.CanV(22.4, 123.5, 0.8),
+
+            HumanoidHeadBuilder.CanV(-10.8, 85.0, 1.5),   HumanoidHeadBuilder.CanV(1.6, 82.8, 5.8),
+            HumanoidHeadBuilder.CanV(15.6, 86.6, 4.8),    HumanoidHeadBuilder.CanV(23.8, 100.0, -2.5),
+            HumanoidHeadBuilder.CanV(22.6, 124.0, -9.2),
+
+            HumanoidHeadBuilder.CanV(-9.8, 85.8, -11.0),  HumanoidHeadBuilder.CanV(2.0, 84.4, -9.5),
+            HumanoidHeadBuilder.CanV(15.2, 88.8, -11.2),  HumanoidHeadBuilder.CanV(22.8, 103.0, -16.2),
+            HumanoidHeadBuilder.CanV(21.2, 125.0, -20.5)
+        });
+
+        int rCount = Math.Clamp((int)(60.0f * detail), 42, 82);
+        for (int k = 0; k < rCount; k = k + 1) {
+            double f = (double)k / (double)(rCount - 1);
+            double waveAmp = 0.28 * Math.Sin(2.37 * (double)k);
+            double rootStagger = 0.90 * Math.Sin(3.71 * (double)k) * Math.Exp(-f * 3.8);
+            double tipStagger = 2.2 * Math.Sin(4.1 * (double)k);
+            Vector3[] path = new Vector3[20];
+            for (int j = 0; j < 20; j = j + 1) {
+                double t = (double)j / 19.0;
+                Vector3 q = rightSweep.Point(t, f);
+                double w = Math.Sin(t * Pi) * waveAmp;
+                double rootDrop = (1.0 - t) * (1.0 - t) * rootStagger;
+                path[j] = new Vector3(
+                    q.X + (float)(0.20 * Math.Sin(t * 4.2 + (double)k)),
+                    q.Y + (float)(w - rootDrop - t * t * tipStagger),
+                    q.Z + (float)(w * 0.65 + Math.Abs(rootDrop) * 0.25));
+            }
+            double lockW = 2.28 + 0.38 * (0.5 + 0.5 * Math.Cos(1.9 * (double)k));
+            strands.Add(HumanoidHeadBuilder.BuildCanonicalHairRibbon(path, skullCenter, lockW, 0.36, 0.11, 0.05 * Math.Sin((double)k), 8));
+            strandCols.Add(k % 7 == 0 ? hiCol : (k % 2 == 0 ? midCol : (k % 3 == 0 ? darkCol : baseCol)));
+        }
+
+        for (int k = 0; k < 16; k = k + 1) {
+            double u = (double)k / 15.0;
+            double jit = Math.Sin(2.9 * (double)k);
+            Vector3[] frontLock = new Vector3[14];
+            for (int j = 0; j < 14; j = j + 1) {
+                double t = (double)j / 13.0;
+                double x = -11.2 + u * 18.6 + t * (7.2 + 2.4 * u);
+                double yImg = 97.4 + 1.8 * u * u + 1.1 * jit + t * (4.5 + 3.4 * u);
+                double z = 25.4 + 2.6 * (1.0 - Math.Abs(u - 0.44)) - 0.030 * x * x + 0.45 * Math.Sin(t * Pi);
+                frontLock[j] = HumanoidHeadBuilder.CanV(x, yImg, z);
+            }
+            strands.Add(HumanoidHeadBuilder.BuildCanonicalHairRibbon(frontLock, skullCenter, 1.32, 0.16, 0.16, 0.08 * jit, 6));
+            strandCols.Add(k % 3 == 0 ? hiCol : (k % 2 == 0 ? midCol : baseCol));
+        }
+
+        SurfacePatch3D leftSweep = new SurfacePatch3D(4, new Vector3[] {
+            HumanoidHeadBuilder.CanV(-10.8, 98.4, 25.0),   HumanoidHeadBuilder.CanV(-18.0, 104.2, 19.6),
+            HumanoidHeadBuilder.CanV(-21.6, 113.8, 11.4),  HumanoidHeadBuilder.CanV(-21.2, 123.8, 4.8),
+
+            HumanoidHeadBuilder.CanV(-10.8, 90.4, 13.8),   HumanoidHeadBuilder.CanV(-19.4, 96.4, 10.2),
+            HumanoidHeadBuilder.CanV(-23.0, 109.0, 2.8),   HumanoidHeadBuilder.CanV(-22.0, 124.2, -2.8),
+
+            HumanoidHeadBuilder.CanV(-10.2, 85.4, -2.8),   HumanoidHeadBuilder.CanV(-20.4, 92.0, -5.4),
+            HumanoidHeadBuilder.CanV(-23.8, 108.0, -10.6), HumanoidHeadBuilder.CanV(-21.8, 125.0, -14.2),
+
+            HumanoidHeadBuilder.CanV(-9.4, 87.2, -15.6),   HumanoidHeadBuilder.CanV(-18.6, 95.0, -18.8),
+            HumanoidHeadBuilder.CanV(-22.0, 111.0, -22.8), HumanoidHeadBuilder.CanV(-19.8, 126.0, -23.8)
+        });
+
+        int lCount = Math.Clamp((int)(38.0f * detail), 26, 48);
+        for (int k = 0; k < lCount; k = k + 1) {
+            double f = (double)k / (double)(lCount - 1);
+            double jit = 0.25 * Math.Sin(2.5 * (double)k);
+            double tipTaper = 2.4 * Math.Sin(3.7 * (double)k);
+            Vector3[] path = new Vector3[18];
+            for (int j = 0; j < 18; j = j + 1) {
+                double t = (double)j / 17.0;
+                Vector3 q = leftSweep.Point(t, f);
+                path[j] = new Vector3(q.X, q.Y + (float)(Math.Sin(t * Pi) * jit - t * t * tipTaper), q.Z);
+            }
+            strands.Add(HumanoidHeadBuilder.BuildCanonicalHairRibbon(path, skullCenter, 2.30, 0.34, 0.11, -0.05, 8));
+            strandCols.Add(k % 5 == 0 ? hiCol : (k % 2 == 0 ? baseCol : darkCol));
+        }
+
+        for (int d = -1; d <= 1; d = d + 2) {
+            for (int s = 0; s < 7; s = s + 1) {
+                double sf = (double)s / 6.0;
+                Vector3[] sideburn = new Vector3[14];
+                for (int j = 0; j < 14; j = j + 1) {
+                    double t = (double)j / 13.0;
+                    double x = (double)d * (20.8 + 1.45 * t + 0.28 * sf);
+                    double yImg = 104.5 + 2.4 * sf + t * (23.5 - 1.6 * sf);
+                    double z = (14.2 - 3.2 * sf) - t * (8.0 - 1.5 * sf);
+                    sideburn[j] = HumanoidHeadBuilder.CanV(x, yImg, z);
+                }
+                strands.Add(HumanoidHeadBuilder.BuildCanonicalHairRibbon(sideburn, skullCenter, 1.40, 0.22, 0.16, (double)d * 0.05, 6));
+                strandCols.Add(s % 3 == 0 ? midCol : (s % 2 == 0 ? darkCol : baseCol));
+            }
+        }
+
+        int napeLocks = 18;
+        for (int i = 0; i < napeLocks; i = i + 1) {
+            double u = (double)i / (double)(napeLocks - 1) * 2.0 - 1.0;
+            Vector3[] nape = new Vector3[14];
+            for (int j = 0; j < 14; j = j + 1) {
+                double t = (double)j / 13.0;
+                double x = u * (18.5 - 4.8 * t);
+                double yImg = 96.0 + t * 37.5;
+                double z = -24.8 - 5.4 * Math.Sin(t * 1.5) + 2.6 * u * u + 7.4 * t * t;
+                nape[j] = HumanoidHeadBuilder.CanV(x, yImg, z);
+            }
+            strands.Add(HumanoidHeadBuilder.BuildCanonicalHairRibbon(nape, skullCenter, 2.20, 0.48, 0.18, u * 0.05, 6));
+            strandCols.Add(i % 3 == 0 ? midCol : darkCol);
+        }
+    }
+
+    private static void BuildShortCropHair(HumanoidParams p, float detail, bool lowPoly,
+                                           int baseCol, int midCol, int hiCol, int darkCol,
+                                           List<Mesh3D> strands, List<int> strandCols) {
+        if (lowPoly) { return; }
+
+        Vector3 skullCenter = HumanoidHeadBuilder.CanV(0.0, 113.0, -4.5);
+        int count = Math.Clamp((int)(42.0f * detail), 30, 56);
+        for (int d = -1; d <= 1; d = d + 2) {
+            SurfacePatch3D cropGuide = new SurfacePatch3D(4, new Vector3[] {
+                HumanoidHeadBuilder.CanV(0.0, 89.5, 16.0), HumanoidHeadBuilder.CanV(6.5, 93.8, 24.0),
+                HumanoidHeadBuilder.CanV(13.5, 99.8, 26.2), HumanoidHeadBuilder.CanV(19.5, 107.0, 22.8),
+
+                HumanoidHeadBuilder.CanV(0.0, 85.0, 3.0),  HumanoidHeadBuilder.CanV(12.0, 88.2, 11.8),
+                HumanoidHeadBuilder.CanV(22.5, 98.5, 14.2), HumanoidHeadBuilder.CanV(25.8, 121.0, 8.2),
+
+                HumanoidHeadBuilder.CanV(0.0, 84.8, -8.5), HumanoidHeadBuilder.CanV(13.0, 88.0, -5.0),
+                HumanoidHeadBuilder.CanV(23.8, 99.0, -4.5), HumanoidHeadBuilder.CanV(25.8, 122.5, -6.8),
+
+                HumanoidHeadBuilder.CanV(0.0, 87.2, -18.5), HumanoidHeadBuilder.CanV(12.0, 92.5, -20.0),
+                HumanoidHeadBuilder.CanV(21.5, 105.5, -22.5), HumanoidHeadBuilder.CanV(22.2, 126.0, -23.2)
+            });
+
+            for (int k = 0; k < count; k = k + 1) {
+                double f = (double)k / (double)(count - 1);
+                float rootCross = (float)(0.90 * Math.Sin(3.1 * (double)k + (double)d));
+                Vector3[] path = new Vector3[16];
+                for (int j = 0; j < 16; j = j + 1) {
+                    double t = (double)j / 15.0;
+                    Vector3 q = cropGuide.Point(t, f);
+                    path[j] = new Vector3((float)d * q.X + rootCross * (float)((1.0 - t) * (1.0 - t)), q.Y, q.Z);
+                }
+                strands.Add(HumanoidHeadBuilder.BuildCanonicalHairRibbon(path, skullCenter, 2.45, 0.52, 0.11, (double)d * 0.06, 6));
+                strandCols.Add(k % 4 == 0 ? hiCol : (k % 2 == 0 ? midCol : baseCol));
+            }
+        }
+    }
+}

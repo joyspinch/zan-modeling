@@ -1,0 +1,873 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.Characters;
+using Zan.Modeling.MeshOps;
+
+namespace Zan.Modeling.Architecture;
+
+// Reusable high-detail architectural & urban courtyard kit in pure Zan:
+// - 20-flute Vitruvian entasis stone columns with Attic bases & Ionic volute capitals
+// - Rusticated ashlar piers, radial-voussoir archivolts, projecting keystones & dentil cornices
+// - Deep coffered rear gallery loggias with mullioned windows & paneled oak doors
+// - Turned vase-baluster balustrades, bullnose grand staircases & ashlar compass-medallion paving
+// - Fenestrated 12-window drum + 16-ribbed cupola domes, timber/wrought-iron benches, topiary urns & hexagonal glass streetlamps.
+public static class ClassicalArchitecture {
+    private const float Pi = 3.14159265f;
+
+    // 1. Classical 20-Flute Entasis Column with Stepped Plinth, Turned Attic Base & Ionic Volute Capital
+    public static List<Mesh3D> FlutedColumn(Vector3 baseCenter, float totalHeight, float shaftRadius,
+                                            int fluteCount = 20,
+                                            int stoneRgb = 0xE4DDD0, int trimRgb = 0xD6CCBC) {
+        List<Mesh3D> parts = new List<Mesh3D>();
+        float h = Math.Max(1.2f, totalHeight);
+        float r = Math.Max(0.10f, shaftRadius);
+        int flutes = Math.Clamp(fluteCount, 8, 32);
+
+        float plinthH = h * 0.055f;
+        float atticH = h * 0.058f;
+        float capH = h * 0.092f;
+        float shaftY0 = plinthH + atticH;
+        float shaftY1 = h - capH;
+
+        // Square plinth block
+        ClassicalArchitecture.AddBox(parts,
+            new Vector3(baseCenter.X, baseCenter.Y + plinthH * 0.5f, baseCenter.Z),
+            new Vector3(r * 2.86f, plinthH, r * 2.86f), r * 0.06f, trimRgb);
+
+        // Turned Attic base (lower torus -> scotia concave throat -> upper torus -> fillet)
+        Vector2[] atticProf = new Vector2[] {
+            new Vector2(r * 1.38f, 0.000f),
+            new Vector2(r * 1.42f, atticH * 0.16f),
+            new Vector2(r * 1.35f, atticH * 0.34f),
+            new Vector2(r * 1.18f, atticH * 0.52f),
+            new Vector2(r * 1.28f, atticH * 0.72f),
+            new Vector2(r * 1.24f, atticH * 0.88f),
+            new Vector2(r * 1.05f, atticH)
+        };
+        Mesh3D attic = Shapes.Revolve(atticProf, 40, true);
+        ClassicalArchitecture.AddPlaced(parts, attic,
+            new Vector3(baseCenter.X, baseCenter.Y + plinthH, baseCenter.Z), Quaternion.Identity, stoneRgb);
+
+        // 20-flute Vitruvian entasis shaft with semicircular concave flutes & flat fillets
+        int seg = flutes * 6;
+        int rows = 26;
+        Vector3[] pts = new Vector3[rows * seg];
+        Vector3[] centers = new Vector3[rows];
+        float shaftSpan = Math.Max(0.2f, shaftY1 - shaftY0);
+        for (int j = 0; j < rows; j = j + 1) {
+            float u = (float)j / (float)(rows - 1);
+            float y = baseCenter.Y + shaftY0 + shaftSpan * u;
+            centers[j] = new Vector3(baseCenter.X, y, baseCenter.Z);
+            float entasisT = u <= 0.32f ? 0.0f : (u - 0.32f) / 0.68f;
+            float baseR = r * (1.0f - 0.145f * (float)Math.Pow((double)entasisT, 1.42));
+            // Apophyge termination: flutes round smoothly out near shaft base and necking collar
+            float fluteFade = Math.Clamp(Math.Min(u / 0.045f, (1.0f - u) / 0.045f), 0.0f, 1.0f);
+            float fluteDepth = baseR * 0.088f * fluteFade;
+
+            for (int i = 0; i < seg; i = i + 1) {
+                double ang = 2.0 * Math.PI * (double)i / (double)seg;
+                double phase = (double)(i % 6) / 6.0;
+                float groove = 0.0f;
+                if (phase > 0.08 && phase < 0.92) {
+                    double s = (phase - 0.08) / 0.84;
+                    groove = fluteDepth * (float)Math.Sin(s * Math.PI);
+                }
+                float rad = baseR - groove;
+                pts[j * seg + i] = new Vector3(
+                    baseCenter.X + (float)Math.Sin(ang) * rad,
+                    y,
+                    baseCenter.Z + (float)Math.Cos(ang) * rad);
+            }
+        }
+        Mesh3D shaftRaw = HumanoidHandBuilder.EmitTubeWithSplitCaps(
+            pts, centers, rows, seg, new Vector3(0.0f, -1.0f, 0.0f), Vector3.UnitY);
+        parts.Add(HumanoidDetailBuilder.ColorizeWorldMesh(shaftRaw, stoneRgb, false, baseCenter.Y, h * 0.55f));
+
+        // Necking astragal + carved echinus capital cushion
+        float topR = r * 0.855f;
+        float echH = capH * 0.56f;
+        Vector2[] echProf = new Vector2[] {
+            new Vector2(topR * 0.98f, 0.000f),
+            new Vector2(topR * 1.09f, echH * 0.16f),
+            new Vector2(topR * 1.02f, echH * 0.30f),
+            new Vector2(topR * 1.24f, echH * 0.68f),
+            new Vector2(topR * 1.38f, echH * 0.92f),
+            new Vector2(topR * 1.34f, echH)
+        };
+        ClassicalArchitecture.AddPlaced(parts, Shapes.Revolve(echProf, 40, true),
+            new Vector3(baseCenter.X, baseCenter.Y + shaftY1, baseCenter.Z), Quaternion.Identity, trimRgb);
+
+        // Twin Ionic spiral volute bolsters (front/back scrolls) + molded square abacus slab
+        float volY = baseCenter.Y + shaftY1 + echH * 0.80f;
+        float volX = topR * 1.18f;
+        float bolsterLen = topR * 2.16f;
+        Quaternion rollZ90 = Quaternion.FromAxisAngle(Vector3.UnitX, Pi * 0.5f);
+        Vector2[] scrollCyl = new Vector2[] {
+            new Vector2(topR * 0.30f, 0.0f),
+            new Vector2(topR * 0.33f, bolsterLen * 0.15f),
+            new Vector2(topR * 0.33f, bolsterLen * 0.85f),
+            new Vector2(topR * 0.30f, bolsterLen)
+        };
+        for (int s = -1; s <= 1; s = s + 2) {
+            ClassicalArchitecture.AddPlaced(parts, Shapes.Revolve(scrollCyl, 24, true),
+                new Vector3(baseCenter.X + (float)s * volX, volY, baseCenter.Z - bolsterLen * 0.5f),
+                rollZ90, stoneRgb);
+            // Concentric carved volute eye buttons on front & back scroll faces
+            for (int fz = -1; fz <= 1; fz = fz + 2) {
+                ClassicalArchitecture.AddBox(parts,
+                    new Vector3(baseCenter.X + (float)s * volX, volY, baseCenter.Z + (float)fz * (bolsterLen * 0.51f)),
+                    new Vector3(topR * 0.32f, topR * 0.32f, topR * 0.09f), topR * 0.04f, trimRgb);
+            }
+        }
+
+        float abacusH = capH * 0.30f;
+        ClassicalArchitecture.AddBox(parts,
+            new Vector3(baseCenter.X, baseCenter.Y + h - abacusH * 0.5f, baseCenter.Z),
+            new Vector3(r * 2.66f, abacusH, r * 2.66f), r * 0.05f, trimRgb);
+
+        return parts;
+    }
+
+    // 2. Rusticated Ashlar Archway Bay with Radial Voussoirs, Projecting Keystone, Frieze & Dentil Cornice
+    public static List<Mesh3D> MoldedArchwayBay(Vector3 baseCenter, float bayWidth, float bayHeight,
+                                                float wallDepth, float openingHalfWidth, float springHeight,
+                                                int wallRgb = 0xE1D8C9, int trimRgb = 0xEEE7DA) {
+        List<Mesh3D> parts = new List<Mesh3D>();
+        float bw = Math.Max(1.6f, bayWidth);
+        float bh = Math.Max(2.6f, bayHeight);
+        float wd = Math.Max(0.35f, wallDepth);
+        float archR = Math.Clamp(openingHalfWidth, 0.45f, bw * 0.42f);
+        float springY = Math.Clamp(springHeight, 1.0f, bh - archR - 0.45f);
+        float pierW = bw * 0.5f - archR;
+
+        float entabH = Math.Min(0.58f, (bh - (springY + archR)) * 0.62f);
+        float spandrelTopY = bh - entabH;
+
+        // Left & right piers built from coursed rusticated ashlar stone blocks (real beveled mortar joints)
+        int courses = Math.Max(4, (int)(springY / 0.34f));
+        float courseH = springY / (float)courses;
+        int[] stonePalette = new int[] {
+            wallRgb,
+            HumanoidDetailBuilder.ShiftSrgb(wallRgb, 0.96f),
+            HumanoidDetailBuilder.ShiftSrgb(wallRgb, 1.03f)
+        };
+
+        for (int side = -1; side <= 1; side = side + 2) {
+            float pierCx = baseCenter.X + (float)side * (archR + pierW * 0.5f);
+            // Pier base plinth
+            ClassicalArchitecture.AddBox(parts,
+                new Vector3(pierCx, baseCenter.Y + courseH * 0.45f, baseCenter.Z),
+                new Vector3(pierW + 0.06f, courseH * 0.90f, wd + 0.08f), 0.018f, trimRgb);
+
+            for (int c = 1; c < courses; c = c + 1) {
+                float cy = baseCenter.Y + ((float)c + 0.5f) * courseH;
+                int col = stonePalette[(c + (side > 0 ? 1 : 0)) % 3];
+                ClassicalArchitecture.AddBox(parts,
+                    new Vector3(pierCx, cy, baseCenter.Z),
+                    new Vector3(pierW, courseH * 0.95f, wd), 0.014f, col);
+            }
+
+            // Molded impost capital block at arch spring line
+            ClassicalArchitecture.AddBox(parts,
+                new Vector3(pierCx, baseCenter.Y + springY - 0.04f, baseCenter.Z),
+                new Vector3(pierW + 0.10f, 0.11f, wd + 0.10f), 0.020f, trimRgb);
+        }
+
+        // Single-piece extruded stone arch spandrel wall above springY with clean 24-segment semicircular arch opening
+        int arcSeg = 24;
+        float spandrelH = Math.Max(archR + 0.14f, spandrelTopY - springY);
+        Vector2[] spandrelPoly = new Vector2[arcSeg + 5];
+        int pIdx = 0;
+        spandrelPoly[pIdx] = new Vector2(-bw * 0.5f, 0.0f); pIdx = pIdx + 1;
+        spandrelPoly[pIdx] = new Vector2(-bw * 0.5f, spandrelH); pIdx = pIdx + 1;
+        spandrelPoly[pIdx] = new Vector2(bw * 0.5f, spandrelH); pIdx = pIdx + 1;
+        spandrelPoly[pIdx] = new Vector2(bw * 0.5f, 0.0f); pIdx = pIdx + 1;
+        for (int a = 0; a <= arcSeg; a = a + 1) {
+            double theta = Math.PI * (double)a / (double)arcSeg;
+            spandrelPoly[pIdx] = new Vector2(
+                archR * (float)Math.Cos(theta),
+                archR * (float)Math.Sin(theta));
+            pIdx = pIdx + 1;
+        }
+        Mesh3D spandrelExtruded = Shapes.Extrude(spandrelPoly, wd);
+        Quaternion standUp = Quaternion.FromAxisAngle(Vector3.UnitX, -Pi * 0.5f);
+        ClassicalArchitecture.AddPlaced(parts, spandrelExtruded,
+            new Vector3(baseCenter.X, baseCenter.Y + springY, baseCenter.Z + wd * 0.5f),
+            standUp, wallRgb);
+
+        // Radial stone voussoirs & tall projecting carved keystone along front & back archivolts
+        int voussoirs = 13;
+        float ringInner = archR + 0.005f;
+        float ringOuter = archR + 0.20f;
+        for (int v = 0; v < voussoirs; v = v + 1) {
+            bool isKeystone = (v == voussoirs / 2);
+            double a0 = Math.PI * ((double)v + 0.06) / (double)voussoirs;
+            double a1 = Math.PI * ((double)(v + 1) - 0.06) / (double)voussoirs;
+            double aMid = 0.5 * (a0 + a1);
+            float rIn = isKeystone ? (ringInner - 0.03f) : ringInner;
+            float rOut = isKeystone ? (ringOuter + 0.11f) : ringOuter;
+            float thick = isKeystone ? (wd + 0.16f) : (wd + 0.08f);
+
+            Vector2[] vPoly = new Vector2[] {
+                new Vector2(rIn * (float)Math.Cos(a0), rIn * (float)Math.Sin(a0)),
+                new Vector2(rOut * (float)Math.Cos(a0), rOut * (float)Math.Sin(a0)),
+                new Vector2(rOut * (float)Math.Cos(aMid), rOut * (float)Math.Sin(aMid)),
+                new Vector2(rOut * (float)Math.Cos(a1), rOut * (float)Math.Sin(a1)),
+                new Vector2(rIn * (float)Math.Cos(a1), rIn * (float)Math.Sin(a1))
+            };
+            int vCol = isKeystone ? trimRgb : ((v % 2 == 0) ? trimRgb : stonePalette[1]);
+            ClassicalArchitecture.AddPlaced(parts, Shapes.Extrude(vPoly, thick),
+                new Vector3(baseCenter.X, baseCenter.Y + springY, baseCenter.Z + thick * 0.5f),
+                standUp, vCol);
+        }
+
+        // Classical Entablature: Architrave molding + Frieze panel + Rhythmically spaced Dentil blocks + Overhanging Cornice
+        float archiH = entabH * 0.22f;
+        float friezeH = entabH * 0.42f;
+        float corniceH = entabH * 0.36f;
+        float yCursor = baseCenter.Y + spandrelTopY;
+
+        ClassicalArchitecture.AddBox(parts,
+            new Vector3(baseCenter.X, yCursor + archiH * 0.5f, baseCenter.Z),
+            new Vector3(bw + 0.04f, archiH, wd + 0.10f), 0.015f, trimRgb);
+        yCursor = yCursor + archiH;
+
+        ClassicalArchitecture.AddBox(parts,
+            new Vector3(baseCenter.X, yCursor + friezeH * 0.5f, baseCenter.Z),
+            new Vector3(bw, friezeH, wd + 0.04f), 0.012f, stonePalette[1]);
+        yCursor = yCursor + friezeH;
+
+        // Row of carved dentil blocks under the cornice overhang (casts crisp architectural shadow rhythm!)
+        int dentilCount = Math.Max(6, (int)(bw / 0.22f));
+        float dentilStep = bw / (float)dentilCount;
+        float dentilH = corniceH * 0.36f;
+        for (int d = 0; d < dentilCount; d = d + 1) {
+            float dx = baseCenter.X - bw * 0.5f + ((float)d + 0.5f) * dentilStep;
+            ClassicalArchitecture.AddBox(parts,
+                new Vector3(dx, yCursor + dentilH * 0.5f, baseCenter.Z),
+                new Vector3(dentilStep * 0.56f, dentilH, wd + 0.18f), 0.008f, trimRgb);
+        }
+
+        ClassicalArchitecture.AddBox(parts,
+            new Vector3(baseCenter.X, yCursor + dentilH + (corniceH - dentilH) * 0.5f, baseCenter.Z),
+            new Vector3(bw + 0.10f, corniceH - dentilH, wd + 0.32f), 0.022f, trimRgb);
+
+        return parts;
+    }
+
+    // 3. Deep Recessed Coffered Loggia Gallery Wall with Mullioned Windows & Paneled Double Doors
+    public static List<Mesh3D> RecessedGalleryFacade(Vector3 arcadeCenter, int bayCount, float bayWidth,
+                                                     float wallHeight, float galleryDepth,
+                                                     int wallRgb = 0xD2C7B6, int trimRgb = 0xE6DEC0,
+                                                     int woodRgb = 0x4E392B, int glassRgb = 0x456078) {
+        List<Mesh3D> parts = new List<Mesh3D>();
+        int bays = Math.Max(1, bayCount);
+        float totalW = (float)bays * bayWidth;
+        float rearZ = arcadeCenter.Z - galleryDepth;
+        float wh = Math.Max(2.8f, wallHeight);
+
+        // Rear masonry wall closing the loggia corridor so arches frame real architectural interior depth
+        ClassicalArchitecture.AddBox(parts,
+            new Vector3(arcadeCenter.X, arcadeCenter.Y + wh * 0.5f, rearZ - 0.18f),
+            new Vector3(totalW + 0.8f, wh, 0.36f), 0.03f, wallRgb);
+
+        // Side return walls enclosing left & right ends of the loggia
+        for (int s = -1; s <= 1; s = s + 2) {
+            ClassicalArchitecture.AddBox(parts,
+                new Vector3(arcadeCenter.X + (float)s * (totalW * 0.5f + 0.22f), arcadeCenter.Y + wh * 0.5f, arcadeCenter.Z - galleryDepth * 0.5f),
+                new Vector3(0.44f, wh, galleryDepth + 0.4f), 0.03f, wallRgb);
+        }
+
+        // Coffered loggia ceiling slab + transverse coffer beams
+        ClassicalArchitecture.AddBox(parts,
+            new Vector3(arcadeCenter.X, arcadeCenter.Y + wh - 0.16f, arcadeCenter.Z - galleryDepth * 0.5f),
+            new Vector3(totalW + 0.8f, 0.32f, galleryDepth + 0.3f), 0.03f, HumanoidDetailBuilder.ShiftSrgb(wallRgb, 0.92f));
+
+        for (int b = 0; b <= bays; b = b + 1) {
+            float bx = arcadeCenter.X - totalW * 0.5f + (float)b * bayWidth;
+            ClassicalArchitecture.AddBox(parts,
+                new Vector3(bx, arcadeCenter.Y + wh - 0.36f, arcadeCenter.Z - galleryDepth * 0.5f),
+                new Vector3(0.32f, 0.24f, galleryDepth), 0.02f, trimRgb);
+        }
+
+        // Center bay oak paneled double portal + flanking bays tall mullioned gallery windows
+        for (int b = 0; b < bays; b = b + 1) {
+            float cx = arcadeCenter.X - totalW * 0.5f + ((float)b + 0.5f) * bayWidth;
+            bool centerPortal = (b == bays / 2);
+
+            if (centerPortal) {
+                float doorW = Math.Min(1.75f, bayWidth * 0.52f);
+                float doorH = Math.Min(2.85f, wh * 0.66f);
+                // Stone portal surround & pediment lintel
+                ClassicalArchitecture.AddBox(parts,
+                    new Vector3(cx, arcadeCenter.Y + doorH * 0.5f + 0.06f, rearZ + 0.05f),
+                    new Vector3(doorW + 0.28f, doorH + 0.12f, 0.12f), 0.02f, trimRgb);
+                ClassicalArchitecture.AddBox(parts,
+                    new Vector3(cx, arcadeCenter.Y + doorH + 0.20f, rearZ + 0.11f),
+                    new Vector3(doorW + 0.52f, 0.18f, 0.22f), 0.025f, trimRgb);
+                // Recessed oak double door leaves + 6 raised coffers + brass handles
+                ClassicalArchitecture.AddBox(parts,
+                    new Vector3(cx, arcadeCenter.Y + doorH * 0.5f, rearZ + 0.08f),
+                    new Vector3(doorW, doorH, 0.08f), 0.012f, woodRgb);
+                for (int leaf = -1; leaf <= 1; leaf = leaf + 2) {
+                    float lx = cx + (float)leaf * (doorW * 0.24f);
+                    for (int row = 0; row < 3; row = row + 1) {
+                        float py = arcadeCenter.Y + doorH * (0.20f + 0.28f * (float)row);
+                        ClassicalArchitecture.AddBox(parts,
+                            new Vector3(lx, py, rearZ + 0.12f),
+                            new Vector3(doorW * 0.34f, doorH * 0.20f, 0.04f), 0.008f,
+                            HumanoidDetailBuilder.ShiftSrgb(woodRgb, 1.16f));
+                    }
+                    ClassicalArchitecture.AddBox(parts,
+                        new Vector3(cx + (float)leaf * 0.08f, arcadeCenter.Y + 1.05f, rearZ + 0.15f),
+                        new Vector3(0.035f, 0.16f, 0.04f), 0.006f, 0xD4AF5A);
+                }
+            } else {
+                float winW = Math.Min(1.36f, bayWidth * 0.42f);
+                float winH = Math.Min(2.05f, wh * 0.48f);
+                float sillY = arcadeCenter.Y + 0.92f;
+                // Stone window casing, bracketed sill, and upper cornice hood
+                ClassicalArchitecture.AddBox(parts,
+                    new Vector3(cx, sillY + winH * 0.5f, rearZ + 0.05f),
+                    new Vector3(winW + 0.24f, winH + 0.20f, 0.10f), 0.018f, trimRgb);
+                ClassicalArchitecture.AddBox(parts,
+                    new Vector3(cx, sillY - 0.08f, rearZ + 0.11f),
+                    new Vector3(winW + 0.38f, 0.12f, 0.20f), 0.020f, trimRgb);
+                ClassicalArchitecture.AddBox(parts,
+                    new Vector3(cx, sillY + winH + 0.14f, rearZ + 0.11f),
+                    new Vector3(winW + 0.42f, 0.14f, 0.22f), 0.020f, trimRgb);
+                // Reflective dark slate glass pane + grid of wood/bronze mullions
+                ClassicalArchitecture.AddBox(parts,
+                    new Vector3(cx, sillY + winH * 0.5f, rearZ + 0.085f),
+                    new Vector3(winW, winH, 0.04f), 0.005f, glassRgb);
+                ClassicalArchitecture.AddBox(parts,
+                    new Vector3(cx, sillY + winH * 0.5f, rearZ + 0.11f),
+                    new Vector3(0.045f, winH, 0.04f), 0.006f, woodRgb);
+                for (int r = 1; r <= 2; r = r + 1) {
+                    ClassicalArchitecture.AddBox(parts,
+                        new Vector3(cx, sillY + winH * ((float)r / 3.0f), rearZ + 0.11f),
+                        new Vector3(winW, 0.040f, 0.04f), 0.006f, woodRgb);
+                }
+            }
+        }
+
+        return parts;
+    }
+
+    // 4. Fenestrated 12-Window Drum + 16-Ribbed Patinated Cupola Dome & Colonnaded Lantern Spire
+    public static List<Mesh3D> RibbedCupolaDome(Vector3 baseCenter, float drumRadius, float drumHeight,
+                                                float domeHeight, int windowCount = 12, int ribCount = 16,
+                                                int stoneRgb = 0xE7DFD2, int domeRgb = 0x5E7A75, int goldRgb = 0xD8B25C) {
+        List<Mesh3D> parts = new List<Mesh3D>();
+        float dr = Math.Max(1.0f, drumRadius);
+        float dh = Math.Max(0.8f, drumHeight);
+        float ch = Math.Max(0.9f, domeHeight);
+        int wins = Math.Clamp(windowCount, 6, 24);
+        int ribs = Math.Clamp(ribCount, 8, 32);
+
+        // Stepped drum podium + main cylindrical drum + cornice ring
+        float podH = dh * 0.20f;
+        Vector2[] drumProf = new Vector2[] {
+            new Vector2(dr * 1.14f, 0.00f),
+            new Vector2(dr * 1.14f, podH * 0.78f),
+            new Vector2(dr * 1.04f, podH),
+            new Vector2(dr * 1.00f, podH + 0.02f),
+            new Vector2(dr * 1.00f, dh * 0.86f),
+            new Vector2(dr * 1.10f, dh * 0.93f),
+            new Vector2(dr * 1.12f, dh),
+            new Vector2(dr * 0.98f, dh + 0.03f)
+        };
+        ClassicalArchitecture.AddPlaced(parts, Shapes.Revolve(drumProf, 48, true), baseCenter, Quaternion.Identity, stoneRgb);
+
+        // 12 recessed clerestory windows + engaged pilaster buttresses around the drum
+        float winMidY = baseCenter.Y + podH + (dh * 0.86f - podH) * 0.50f;
+        float winH = (dh * 0.86f - podH) * 0.64f;
+        float winW = (2.0f * Pi * dr / (float)wins) * 0.38f;
+        for (int w = 0; w < wins; w = w + 1) {
+            float ang = 2.0f * Pi * (float)w / (float)wins;
+            Quaternion qYaw = Quaternion.FromAxisAngle(Vector3.UnitY, ang);
+            Vector3 radial = new Vector3((float)Math.Sin((double)ang), 0.0f, (float)Math.Cos((double)ang));
+
+            // Window stone surround + dark glazed pane
+            Vector3 framePos = Vector3.Add(new Vector3(baseCenter.X, winMidY, baseCenter.Z), Vector3.Multiply(radial, dr * 1.01f));
+            ClassicalArchitecture.AddPlaced(parts, Shapes.BeveledBox(winW + 0.10f, winH + 0.10f, 0.10f, 0.015f),
+                framePos, qYaw, HumanoidDetailBuilder.ShiftSrgb(stoneRgb, 1.04f));
+            Vector3 panePos = Vector3.Add(new Vector3(baseCenter.X, winMidY, baseCenter.Z), Vector3.Multiply(radial, dr * 1.035f));
+            ClassicalArchitecture.AddPlaced(parts, Shapes.BeveledBox(winW, winH, 0.06f, 0.008f),
+                panePos, qYaw, 0x3A4F63);
+
+            // Engaged pilaster column between each pair of drum windows
+            float pilAng = ang + Pi / (float)wins;
+            Quaternion qPil = Quaternion.FromAxisAngle(Vector3.UnitY, pilAng);
+            Vector3 pilRad = new Vector3((float)Math.Sin((double)pilAng), 0.0f, (float)Math.Cos((double)pilAng));
+            Vector3 pilPos = Vector3.Add(new Vector3(baseCenter.X, winMidY, baseCenter.Z), Vector3.Multiply(pilRad, dr * 1.03f));
+            ClassicalArchitecture.AddPlaced(parts, Shapes.BeveledBox(winW * 0.42f, (dh * 0.86f - podH) * 0.94f, 0.14f, 0.018f),
+                pilPos, qPil, stoneRgb);
+        }
+
+        // Ribbed dome shell (custom surface with 16 raised structural meridian ribs!)
+        int domeRows = 22;
+        int domeSeg = ribs * 6;
+        Vector3[] dPts = new Vector3[domeRows * domeSeg];
+        Vector3[] dCenters = new Vector3[domeRows];
+        float domeY0 = baseCenter.Y + dh;
+        for (int j = 0; j < domeRows; j = j + 1) {
+            float u = (float)j / (float)(domeRows - 1);
+            // Renaissance pointed-ovoid cupola curve (stronger silhouette than flat hemisphere)
+            double phi = (double)u * Math.PI * 0.46;
+            float baseRad = dr * 0.99f * (float)Math.Cos(phi);
+            float y = domeY0 + ch * (float)Math.Sin(phi * 1.05);
+            dCenters[j] = new Vector3(baseCenter.X, y, baseCenter.Z);
+            for (int i = 0; i < domeSeg; i = i + 1) {
+                double ang = 2.0 * Math.PI * (double)i / (double)domeSeg;
+                double ribPhase = (double)(i % 6) / 6.0;
+                // Raised structural stone/copper rib occupying 26% of each gore sector
+                float ribLift = (ribPhase < 0.13 || ribPhase > 0.87) ? (dr * 0.032f * (1.0f - 0.35f * u)) : 0.0f;
+                float rad = Math.Max(0.05f, baseRad + ribLift);
+                dPts[j * domeSeg + i] = new Vector3(
+                    baseCenter.X + (float)Math.Sin(ang) * rad,
+                    y,
+                    baseCenter.Z + (float)Math.Cos(ang) * rad);
+            }
+        }
+        Mesh3D domeRaw = HumanoidHandBuilder.EmitTubeWithSplitCaps(
+            dPts, dCenters, domeRows, domeSeg, new Vector3(0.0f, -1.0f, 0.0f), Vector3.UnitY);
+        parts.Add(HumanoidDetailBuilder.ColorizeWorldMesh(domeRaw, domeRgb, false, domeY0, ch));
+
+        // Colonnaded roof lantern + miniature cupola + gilded orb & finial spire
+        float lanternBaseY = dCenters[domeRows - 1].Y - 0.04f;
+        float lanR = dr * 0.24f;
+        float lanH = ch * 0.42f;
+        Vector2[] lanPod = new Vector2[] {
+            new Vector2(lanR * 1.18f, 0.0f),
+            new Vector2(lanR * 1.12f, lanH * 0.18f),
+            new Vector2(lanR * 0.72f, lanH * 0.22f),
+            new Vector2(lanR * 0.72f, lanH * 0.82f),
+            new Vector2(lanR * 1.14f, lanH * 0.90f),
+            new Vector2(lanR * 1.06f, lanH)
+        };
+        ClassicalArchitecture.AddPlaced(parts, Shapes.Revolve(lanPod, 28, true),
+            new Vector3(baseCenter.X, lanternBaseY, baseCenter.Z), Quaternion.Identity, stoneRgb);
+
+        // 8 slender colonnettes around the lantern
+        for (int c = 0; c < 8; c = c + 1) {
+            double ang = 2.0 * Math.PI * (double)c / 8.0;
+            Vector3 colBase = new Vector3(
+                baseCenter.X + (float)Math.Sin(ang) * lanR * 0.96f,
+                lanternBaseY + lanH * 0.18f,
+                baseCenter.Z + (float)Math.Cos(ang) * lanR * 0.96f);
+            Vector2[] colProf = new Vector2[] {
+                new Vector2(lanR * 0.11f, 0.0f),
+                new Vector2(lanR * 0.09f, lanH * 0.66f)
+            };
+            ClassicalArchitecture.AddPlaced(parts, Shapes.Revolve(colProf, 12, true), colBase, Quaternion.Identity, stoneRgb);
+        }
+
+        // Gilded lantern cap, orb & spire
+        Vector2[] finialProf = new Vector2[] {
+            new Vector2(lanR * 1.04f, 0.00f),
+            new Vector2(lanR * 0.76f, lanH * 0.22f),
+            new Vector2(lanR * 0.20f, lanH * 0.42f),
+            new Vector2(lanR * 0.28f, lanH * 0.54f),
+            new Vector2(lanR * 0.10f, lanH * 0.66f),
+            new Vector2(0.00f,        lanH * 0.98f)
+        };
+        ClassicalArchitecture.AddPlaced(parts, Shapes.Revolve(finialProf, 24, true),
+            new Vector3(baseCenter.X, lanternBaseY + lanH, baseCenter.Z), Quaternion.Identity, goldRgb);
+
+        return parts;
+    }
+
+    // 5. Turned Classical Vase-Baluster Stone Balustrade with Molded Rails & Terminal Newel Piers
+    public static List<Mesh3D> BalustradeSpan(Vector3 start, Vector3 end, float height = 0.94f,
+                                              int balusterCount = 7, bool startPier = true, bool endPier = true,
+                                              int stoneRgb = 0xE6DED2) {
+        List<Mesh3D> parts = new List<Mesh3D>();
+        Vector3 delta = Vector3.Subtract(end, start);
+        float len = delta.Length();
+        if (len < 0.25f) { return parts; }
+        float yaw = (float)Math.Atan2((double)delta.X, (double)delta.Z);
+        Quaternion qRot = Quaternion.FromAxisAngle(Vector3.UnitY, yaw - Pi * 0.5f);
+        Vector3 mid = Vector3.Lerp(start, end, 0.5f);
+        float h = Math.Max(0.55f, height);
+
+        float botRailH = h * 0.17f;
+        float topRailH = h * 0.16f;
+        float balH = h - botRailH - topRailH;
+
+        ClassicalArchitecture.AddPlaced(parts, Shapes.BeveledBox(len, botRailH, 0.24f, 0.018f),
+            new Vector3(mid.X, mid.Y + botRailH * 0.5f, mid.Z), qRot, stoneRgb);
+        ClassicalArchitecture.AddPlaced(parts, Shapes.BeveledBox(len + 0.04f, topRailH, 0.28f, 0.022f),
+            new Vector3(mid.X, mid.Y + h - topRailH * 0.5f, mid.Z), qRot, HumanoidDetailBuilder.ShiftSrgb(stoneRgb, 1.03f));
+
+        // Authentic classical double-curve vase baluster profile
+        Vector2[] vaseProf = new Vector2[] {
+            new Vector2(0.072f, 0.00f),
+            new Vector2(0.074f, balH * 0.10f),
+            new Vector2(0.044f, balH * 0.20f),
+            new Vector2(0.084f, balH * 0.40f),
+            new Vector2(0.076f, balH * 0.56f),
+            new Vector2(0.038f, balH * 0.76f),
+            new Vector2(0.064f, balH * 0.90f),
+            new Vector2(0.068f, balH)
+        };
+        Mesh3D balusterTemplate = Shapes.Revolve(vaseProf, 20, true);
+        int count = Math.Max(2, balusterCount);
+        for (int i = 0; i < count; i = i + 1) {
+            float t = ((float)i + 0.5f) / (float)count;
+            Vector3 bp = Vector3.Lerp(start, end, t);
+            ClassicalArchitecture.AddPlaced(parts, balusterTemplate,
+                new Vector3(bp.X, bp.Y + botRailH, bp.Z), Quaternion.Identity, stoneRgb);
+        }
+
+        if (startPier) { ClassicalArchitecture.AddNewelPier(parts, start, h, qRot, stoneRgb); }
+        if (endPier) { ClassicalArchitecture.AddNewelPier(parts, end, h, qRot, stoneRgb); }
+        return parts;
+    }
+
+    private static void AddNewelPier(List<Mesh3D> parts, Vector3 pos, float h, Quaternion qRot, int stoneRgb) {
+        float pierH = h * 1.08f;
+        ClassicalArchitecture.AddPlaced(parts, Shapes.BeveledBox(0.38f, pierH, 0.38f, 0.024f),
+            new Vector3(pos.X, pos.Y + pierH * 0.5f, pos.Z), qRot, stoneRgb);
+        ClassicalArchitecture.AddPlaced(parts, Shapes.BeveledBox(0.44f, 0.09f, 0.44f, 0.018f),
+            new Vector3(pos.X, pos.Y + pierH + 0.045f, pos.Z), qRot, HumanoidDetailBuilder.ShiftSrgb(stoneRgb, 1.04f));
+        // Carved stone sphere finial atop pier
+        Vector2[] orbProf = new Vector2[] {
+            new Vector2(0.00f,  0.00f),
+            new Vector2(0.08f,  0.03f),
+            new Vector2(0.06f,  0.06f),
+            new Vector2(0.115f, 0.13f),
+            new Vector2(0.115f, 0.19f),
+            new Vector2(0.075f, 0.25f),
+            new Vector2(0.00f,  0.275f)
+        };
+        ClassicalArchitecture.AddPlaced(parts, Shapes.Revolve(orbProf, 20, true),
+            new Vector3(pos.X, pos.Y + pierH + 0.09f, pos.Z), Quaternion.Identity, stoneRgb);
+    }
+
+    // 6. Grand Bullnose Stone Staircase with Recessed Shadow Risers & Flanking Cheek Walls
+    public static List<Mesh3D> GrandStaircase(Vector3 frontBottomCenter, float width, int stepCount,
+                                              float stepRise = 0.15f, float stepRun = 0.34f,
+                                              int treadRgb = 0xE2D9CB, int riserRgb = 0xCCC2B2) {
+        List<Mesh3D> parts = new List<Mesh3D>();
+        int steps = Math.Max(1, stepCount);
+        float w = Math.Max(1.0f, width);
+        float totalRise = (float)steps * stepRise;
+        float totalRun = (float)steps * stepRun;
+
+        for (int s = 0; s < steps; s = s + 1) {
+            float topY = frontBottomCenter.Y + (float)(s + 1) * stepRise;
+            float frontZ = frontBottomCenter.Z - (float)s * stepRun;
+            float rearDepth = totalRun - (float)s * stepRun + 0.20f;
+            // Solid riser core
+            ClassicalArchitecture.AddBox(parts,
+                new Vector3(frontBottomCenter.X, topY - stepRise * 0.52f, frontZ - rearDepth * 0.5f),
+                new Vector3(w, stepRise * 0.96f, rearDepth), 0.010f, riserRgb);
+            // Overhanging bullnose stone tread slab (casts a sharp horizontal shadow under every step!)
+            ClassicalArchitecture.AddBox(parts,
+                new Vector3(frontBottomCenter.X, topY - 0.020f, frontZ - (stepRun + 0.05f) * 0.5f + 0.032f),
+                new Vector3(w + 0.04f, 0.042f, stepRun + 0.06f), 0.012f,
+                (s % 2 == 0) ? treadRgb : HumanoidDetailBuilder.ShiftSrgb(treadRgb, 0.98f));
+        }
+
+        // Flanking low stepped stone cheek stringers
+        for (int side = -1; side <= 1; side = side + 2) {
+            float cx = frontBottomCenter.X + (float)side * (w * 0.5f + 0.18f);
+            ClassicalArchitecture.AddBox(parts,
+                new Vector3(cx, frontBottomCenter.Y + totalRise * 0.56f, frontBottomCenter.Z - totalRun * 0.5f),
+                new Vector3(0.34f, totalRise + 0.16f, totalRun + 0.24f), 0.024f, treadRgb);
+        }
+
+        return parts;
+    }
+
+    // 7. Coursed Multi-Tone Ashlar Courtyard Stone Paving with Recessed Mortar Base & Compass Medallion Inlay
+    public static List<Mesh3D> AshlarCourtyardPaving(Vector3 center, float width, float depth,
+                                                     int cols = 14, int rows = 12,
+                                                     float medallionRadius = 2.15f) {
+        List<Mesh3D> parts = new List<Mesh3D>();
+        float w = Math.Max(4.0f, width);
+        float d = Math.Max(4.0f, depth);
+        int nx = Math.Clamp(cols, 4, 32);
+        int nz = Math.Clamp(rows, 4, 32);
+
+        // Dark mortar sub-bed
+        ClassicalArchitecture.AddBox(parts,
+            new Vector3(center.X, center.Y - 0.055f, center.Z),
+            new Vector3(w + 0.2f, 0.09f, d + 0.2f), 0.015f, 0x5A5651);
+
+        int[] paverTones = new int[] { 0xCFC8BD, 0xC6BFB4, 0xD5CEC3, 0xBEB7AC, 0xCAC3B8 };
+        float cellW = w / (float)nx;
+        float cellD = d / (float)nz;
+        float gap = 0.018f;
+
+        List<Mesh3D> packedPavers = new List<Mesh3D>();
+        for (int rz = 0; rz < nz; rz = rz + 1) {
+            float stagger = (rz % 2 == 1) ? (cellW * 0.5f) : 0.0f;
+            float pz = center.Z - d * 0.5f + ((float)rz + 0.5f) * cellD;
+            for (int cx = 0; cx < nx; cx = cx + 1) {
+                float rawX = -w * 0.5f + ((float)cx + 0.5f) * cellW + stagger;
+                if (rawX > w * 0.5f) { rawX = rawX - w; }
+                float px = center.X + rawX;
+                int hash = ((cx * 73 + rz * 37 + 11) & 0x7FFFFFFF) % paverTones.Length;
+                Mesh3D tile = HumanoidDetailBuilder.ColorizeWorldMesh(
+                    MeshRefiner.TransformMesh(
+                        Shapes.BeveledBox(Math.Max(0.1f, cellW - gap), 0.036f, Math.Max(0.1f, cellD - gap), 0.008f),
+                        new Vector3(px, center.Y - 0.014f, pz), Quaternion.Identity, Vector3.One),
+                    paverTones[hash], false);
+                if (packedPavers.Count == 0 || !packedPavers[packedPavers.Count - 1].AppendFrom(tile)) {
+                    packedPavers.Add(tile);
+                }
+            }
+        }
+        for (int i = 0; i < packedPavers.Count; i = i + 1) { parts.Add(packedPavers[i]); }
+
+        // Central flush stone compass medallion (outer porphyry ring + inner travertine disc + 8-point star inlay)
+        if (medallionRadius > 0.35f) {
+            float mr = medallionRadius;
+            Vector2[] outerRing = new Vector2[] {
+                new Vector2(0.0f, 0.0f),
+                new Vector2(mr, 0.002f),
+                new Vector2(mr, 0.010f),
+                new Vector2(0.0f, 0.011f)
+            };
+            ClassicalArchitecture.AddPlaced(parts, Shapes.Revolve(outerRing, 48, false),
+                new Vector3(center.X, center.Y - 0.004f, center.Z), Quaternion.Identity, 0x8A7668);
+
+            Vector2[] innerDisc = new Vector2[] {
+                new Vector2(0.0f, 0.0f),
+                new Vector2(mr * 0.84f, 0.002f),
+                new Vector2(mr * 0.84f, 0.012f),
+                new Vector2(0.0f, 0.013f)
+            };
+            ClassicalArchitecture.AddPlaced(parts, Shapes.Revolve(innerDisc, 48, false),
+                new Vector3(center.X, center.Y - 0.003f, center.Z), Quaternion.Identity, 0xE2DACB);
+
+            for (int ray = 0; ray < 8; ray = ray + 1) {
+                float ang = (float)ray * Pi * 0.25f;
+                float rayLen = (ray % 2 == 0) ? (mr * 0.78f) : (mr * 0.54f);
+                Quaternion qRay = Quaternion.FromAxisAngle(Vector3.UnitY, ang);
+                Vector3 rayDir = new Vector3((float)Math.Sin((double)ang), 0.0f, (float)Math.Cos((double)ang));
+                ClassicalArchitecture.AddPlaced(parts,
+                    Shapes.BeveledBox(0.11f, 0.014f, rayLen, 0.004f),
+                    Vector3.Add(new Vector3(center.X, center.Y + 0.004f, center.Z), Vector3.Multiply(rayDir, rayLen * 0.5f)),
+                    qRay, (ray % 2 == 0) ? 0x6D5A4E : 0xB89B67);
+            }
+        }
+
+        return parts;
+    }
+
+    // 8. Wrought-Iron & Oiled Teak Park Bench
+    public static List<Mesh3D> ParkBench(Vector3 baseCenter, float yawDeg, float length = 1.68f,
+                                         int woodRgb = 0x7A4B2E, int ironRgb = 0x262A30) {
+        List<Mesh3D> parts = new List<Mesh3D>();
+        Quaternion qYaw = Quaternion.FromAxisAngle(Vector3.UnitY, yawDeg * Pi / 180.0f);
+        float seatY = 0.44f;
+
+        // 5 contoured teak seat slats + 4 angled backrest slats
+        for (int s = 0; s < 5; s = s + 1) {
+            float sz = -0.18f + (float)s * 0.092f;
+            ClassicalArchitecture.AddLocalBox(parts, baseCenter, qYaw,
+                new Vector3(0.0f, seatY, sz), new Vector3(length, 0.032f, 0.074f), 0.007f,
+                (s % 2 == 0) ? woodRgb : HumanoidDetailBuilder.ShiftSrgb(woodRgb, 1.08f));
+        }
+        for (int b = 0; b < 4; b = b + 1) {
+            float by = seatY + 0.13f + (float)b * 0.095f;
+            float bz = -0.22f - (float)b * 0.022f;
+            ClassicalArchitecture.AddLocalBox(parts, baseCenter, qYaw,
+                new Vector3(0.0f, by, bz), new Vector3(length, 0.072f, 0.028f), 0.006f,
+                (b % 2 == 0) ? woodRgb : HumanoidDetailBuilder.ShiftSrgb(woodRgb, 0.94f));
+        }
+
+        // Cast-iron side frames, legs & curved armrests
+        for (int side = -1; side <= 1; side = side + 2) {
+            float lx = (float)side * (length * 0.42f);
+            ClassicalArchitecture.AddLocalBox(parts, baseCenter, qYaw,
+                new Vector3(lx, seatY * 0.5f, 0.15f), new Vector3(0.055f, seatY, 0.065f), 0.010f, ironRgb);
+            ClassicalArchitecture.AddLocalBox(parts, baseCenter, qYaw,
+                new Vector3(lx, (seatY + 0.42f) * 0.5f, -0.22f), new Vector3(0.055f, seatY + 0.42f, 0.065f), 0.010f, ironRgb);
+            ClassicalArchitecture.AddLocalBox(parts, baseCenter, qYaw,
+                new Vector3(lx, seatY - 0.03f, -0.03f), new Vector3(0.055f, 0.05f, 0.46f), 0.010f, ironRgb);
+            // Curved armrest bar
+            ClassicalArchitecture.AddLocalBox(parts, baseCenter, qYaw,
+                new Vector3(lx, seatY + 0.19f, -0.03f), new Vector3(0.052f, 0.042f, 0.44f), 0.010f, ironRgb);
+            ClassicalArchitecture.AddLocalBox(parts, baseCenter, qYaw,
+                new Vector3(lx, seatY + 0.09f, 0.16f), new Vector3(0.046f, 0.18f, 0.046f), 0.008f, ironRgb);
+        }
+        return parts;
+    }
+
+    // 9. Carved Stone Pedestal Urn Planter with Multi-Cluster Organic Boxwood Topiary & Blossoms
+    public static List<Mesh3D> TopiaryUrnPlanter(Vector3 baseCenter, float scale = 1.0f,
+                                                 int stoneRgb = 0xE2D9CA, int leafRgb = 0x3D633A) {
+        List<Mesh3D> parts = new List<Mesh3D>();
+        float sc = Math.Max(0.4f, scale);
+
+        // Square pedestal + turned classical stone urn bowl
+        float pedH = 0.34f * sc;
+        ClassicalArchitecture.AddBox(parts,
+            new Vector3(baseCenter.X, baseCenter.Y + pedH * 0.5f, baseCenter.Z),
+            new Vector3(0.56f * sc, pedH, 0.56f * sc), 0.025f * sc, stoneRgb);
+
+        Vector2[] urnProf = new Vector2[] {
+            new Vector2(0.20f * sc, 0.00f),
+            new Vector2(0.22f * sc, 0.06f * sc),
+            new Vector2(0.11f * sc, 0.14f * sc),
+            new Vector2(0.15f * sc, 0.22f * sc),
+            new Vector2(0.33f * sc, 0.38f * sc),
+            new Vector2(0.36f * sc, 0.48f * sc),
+            new Vector2(0.41f * sc, 0.54f * sc),
+            new Vector2(0.35f * sc, 0.56f * sc)
+        };
+        float urnY = baseCenter.Y + pedH;
+        ClassicalArchitecture.AddPlaced(parts, Shapes.Revolve(urnProf, 32, true),
+            new Vector3(baseCenter.X, urnY, baseCenter.Z), Quaternion.Identity, stoneRgb);
+
+        // Dark soil bed
+        Vector2[] soilProf = new Vector2[] {
+            new Vector2(0.0f, 0.0f),
+            new Vector2(0.33f * sc, 0.01f * sc),
+            new Vector2(0.0f, 0.04f * sc)
+        };
+        ClassicalArchitecture.AddPlaced(parts, Shapes.Revolve(soilProf, 24, false),
+            new Vector3(baseCenter.X, urnY + 0.53f * sc, baseCenter.Z), Quaternion.Identity, 0x3D2E24);
+
+        // Layered multi-cluster organic foliage (core crown + 14 varied outer leaf tufts + warm cream blossoms)
+        List<Mesh3D> foliage = new List<Mesh3D>();
+        List<int> folCols = new List<int>();
+        float bushY = urnY + 0.80f * sc;
+        foliage.Add(HumanoidHeadBuilder.BuildCanonicalOval(
+            new Vector3(baseCenter.X, bushY, baseCenter.Z), 0.34 * sc, 0.32 * sc, 0.34 * sc, 0.0, 20));
+        folCols.Add(leafRgb);
+
+        int darkLeaf = HumanoidDetailBuilder.ShiftSrgb(leafRgb, 0.80f);
+        int sunLeaf = HumanoidDetailBuilder.ShiftSrgb(leafRgb, 1.24f);
+        for (int k = 0; k < 14; k = k + 1) {
+            double phi = (double)k * 2.39996; // Golden-angle phyllotaxis spiral!
+            double hFrac = (double)k / 13.0;
+            double ringR = 0.24 * sc * Math.Sin(Math.PI * (0.18 + 0.68 * hFrac));
+            Vector3 tuftPos = new Vector3(
+                baseCenter.X + (float)(Math.Cos(phi) * ringR),
+                urnY + (float)(0.62 + 0.38 * hFrac) * sc,
+                baseCenter.Z + (float)(Math.Sin(phi) * ringR));
+            double tr = (0.13 + 0.03 * (k % 3)) * sc;
+            foliage.Add(HumanoidHeadBuilder.BuildCanonicalOval(tuftPos, tr, tr * 0.90, tr, 0.0, 14));
+            folCols.Add(hFrac > 0.58 ? sunLeaf : (k % 2 == 0 ? leafRgb : darkLeaf));
+        }
+        // Upper topiary finial tuft
+        foliage.Add(HumanoidHeadBuilder.BuildCanonicalOval(
+            new Vector3(baseCenter.X, urnY + 1.14f * sc, baseCenter.Z), 0.16 * sc, 0.18 * sc, 0.16 * sc, 0.0, 16));
+        folCols.Add(sunLeaf);
+
+        ClassicalArchitecture.AppendPackedColored(parts, foliage, folCols);
+        return parts;
+    }
+
+    // 10. Cast-Iron Fluted Streetlamp with Hexagonal Wrought-Iron Glass Lantern Cage
+    public static List<Mesh3D> HexLanternStreetLamp(Vector3 baseCenter, float totalHeight = 3.35f,
+                                                    int ironRgb = 0x23282E, int glassRgb = 0xF5DFA6) {
+        List<Mesh3D> parts = new List<Mesh3D>();
+        float h = Math.Max(2.0f, totalHeight);
+        float postTopH = h * 0.78f;
+
+        // Cast-iron stepped pedestal + tapered lamppost + Ladder rest cross-arm
+        Vector2[] postProf = new Vector2[] {
+            new Vector2(0.22f, 0.00f),
+            new Vector2(0.22f, 0.12f),
+            new Vector2(0.16f, 0.22f),
+            new Vector2(0.14f, 0.56f),
+            new Vector2(0.085f, 0.66f),
+            new Vector2(0.068f, postTopH * 0.55f),
+            new Vector2(0.052f, postTopH * 0.94f),
+            new Vector2(0.105f, postTopH)
+        };
+        ClassicalArchitecture.AddPlaced(parts, Shapes.Revolve(postProf, 24, true), baseCenter, Quaternion.Identity, ironRgb);
+
+        // Decorative ladder-rest crossbar below lantern
+        ClassicalArchitecture.AddBox(parts,
+            new Vector3(baseCenter.X, baseCenter.Y + postTopH - 0.16f, baseCenter.Z),
+            new Vector3(0.54f, 0.036f, 0.036f), 0.008f, ironRgb);
+        for (int s = -1; s <= 1; s = s + 2) {
+            Vector2[] knob = new Vector2[] {
+                new Vector2(0.0f, 0.0f), new Vector2(0.036f, 0.03f), new Vector2(0.0f, 0.06f)
+            };
+            ClassicalArchitecture.AddPlaced(parts, Shapes.Revolve(knob, 12, false),
+                new Vector3(baseCenter.X + (float)s * 0.27f, baseCenter.Y + postTopH - 0.19f, baseCenter.Z),
+                Quaternion.Identity, 0xC8A252);
+        }
+
+        // 6-sided hexagonal warm glowing lantern glass core + 6 wrought-iron corner Mullion bars + tiered pagoda cap
+        float lanY0 = baseCenter.Y + postTopH;
+        float lanH = h * 0.14f;
+        Vector2[] glassCore = new Vector2[] {
+            new Vector2(0.10f, 0.00f),
+            new Vector2(0.17f, lanH * 0.88f),
+            new Vector2(0.15f, lanH)
+        };
+        ClassicalArchitecture.AddPlaced(parts, Shapes.Revolve(glassCore, 6, true),
+            new Vector3(baseCenter.X, lanY0, baseCenter.Z), Quaternion.Identity, glassRgb);
+
+        for (int c = 0; c < 6; c = c + 1) {
+            double ang = 2.0 * Math.PI * (double)c / 6.0;
+            Vector3 p0 = new Vector3(
+                baseCenter.X + (float)Math.Cos(ang) * 0.108f,
+                lanY0,
+                baseCenter.Z + (float)Math.Sin(ang) * 0.108f);
+            Vector3 p1 = new Vector3(
+                baseCenter.X + (float)Math.Cos(ang) * 0.180f,
+                lanY0 + lanH,
+                baseCenter.Z + (float)Math.Sin(ang) * 0.180f);
+            Mesh3D strut = Shapes.SweepTube(new Vector3[] { p0, p1 }, 0.013f, 8, true);
+            parts.Add(HumanoidDetailBuilder.ColorizeWorldMesh(strut, ironRgb, false));
+        }
+
+        Vector2[] capProf = new Vector2[] {
+            new Vector2(0.22f, 0.00f),
+            new Vector2(0.19f, h * 0.025f),
+            new Vector2(0.08f, h * 0.055f),
+            new Vector2(0.05f, h * 0.070f),
+            new Vector2(0.00f, h * 0.095f)
+        };
+        ClassicalArchitecture.AddPlaced(parts, Shapes.Revolve(capProf, 6, true),
+            new Vector3(baseCenter.X, lanY0 + lanH, baseCenter.Z), Quaternion.Identity, ironRgb);
+
+        return parts;
+    }
+
+    private static void AddBox(List<Mesh3D> parts, Vector3 center, Vector3 size, float bevel, int srgb) {
+        float safeBevel = Math.Min(bevel, Math.Min(size.X, Math.Min(size.Y, size.Z)) * 0.35f);
+        Mesh3D box = Shapes.BeveledBox(size.X, size.Y, size.Z, Math.Max(0.0f, safeBevel));
+        ClassicalArchitecture.AddPlaced(parts, box, center, Quaternion.Identity, srgb);
+    }
+
+    private static void AddLocalBox(List<Mesh3D> parts, Vector3 origin, Quaternion rot,
+                                    Vector3 localCenter, Vector3 size, float bevel, int srgb) {
+        float safeBevel = Math.Min(bevel, Math.Min(size.X, Math.Min(size.Y, size.Z)) * 0.35f);
+        Mesh3D box = Shapes.BeveledBox(size.X, size.Y, size.Z, Math.Max(0.0f, safeBevel));
+        Vector3 worldPos = Vector3.Add(origin, Quaternion.Rotate(localCenter, rot));
+        ClassicalArchitecture.AddPlaced(parts, box, worldPos, rot, srgb);
+    }
+
+    private static void AddPlaced(List<Mesh3D> parts, Mesh3D localMesh, Vector3 pos, Quaternion rot, int srgb) {
+        Mesh3D moved = MeshRefiner.TransformMesh(localMesh, pos, rot, Vector3.One);
+        Mesh3D colored = HumanoidDetailBuilder.ColorizeWorldMesh(moved, srgb, false);
+        if (parts.Count > 0 && parts[parts.Count - 1].Colored() && parts[parts.Count - 1].AppendFrom(colored)) {
+            return;
+        }
+        parts.Add(colored);
+    }
+
+    private static void AppendPackedColored(List<Mesh3D> parts, List<Mesh3D> list, List<int> cols) {
+        for (int i = 0; i < list.Count; i = i + 1) {
+            int col = i < cols.Count ? cols[i] : 0xCCCCCC;
+            Mesh3D colored = HumanoidDetailBuilder.ColorizeWorldMesh(list[i], col, false);
+            if (parts.Count == 0 || !parts[parts.Count - 1].AppendFrom(colored)) {
+                parts.Add(colored);
+            }
+        }
+    }
+}

@@ -1,0 +1,21 @@
+CC0 1.0 Universal (CC0 1.0) Public Domain Dedication — Anatomical Human Mesh & Morph Targets
+==============================================================================================
+
+The packed binary asset `cc0_hm08.zhm` in this directory is compiled exclusively from the
+MakeHuman / MPFB2 `hm08` graphical data files (`data/3dobjs/base.obj`, `data/rigs/default.mhskel`,
+`data/rigs/default_weights.mhw`, and `data/targets/**/*.target`), which were explicitly dedicated
+to the public domain under **CC0 1.0 Universal** in September 2020.
+
+Original copyright holders at the time of the CC0 1.0 release:
+- Copyright (C) 2020 Data Collection AB (https://www.datacollection.se)
+- Copyright (C) 2020 Joel Palmius
+- Copyright (C) 2020 Jonas Hauquier
+- MakeHuman Community (http://www.makehumancommunity.org)
+
+No GPL/AGPL Python source code from MakeHuman or MPFB2 is included or derived. All runtime binary
+decoding, multi-linear morph target blending, linear-blend skeletal posing, garment pattern clipping,
+XPBD cloth draping, hair generation, and PBR rendering are implemented 100% natively in pure Zan.
+
+Reference license statement:
+https://static.makehumancommunity.org/about/license.html
+https://creativecommons.org/publicdomain/zero/1.0/

@@ -1,0 +1,630 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Game.Render3D.Modeling;
+
+namespace Zan.Modeling.Characters;
+
+// Continuous parallel-transported elliptical limb lofter (shoulder->elbow->wrist, hip->knee->ankle)
+// and high-detail articulated 5-finger anatomical hand builder with dorsal metacarpal tendon ridges,
+// MCP/PIP/DIP bony knuckle swells, palmar pulp pads, and oriented dorsal fingernail plates.
+public static class HumanoidHandBuilder {
+    private const double Pi = 3.141592653589793;
+
+    // Evaluates a smooth C1 joint-filleted 3-point limb centerline and its unit tangent.
+    public static void SampleThreeJointSpine(Vector3 p0, Vector3 p1, Vector3 p2, float t,
+                                             out Vector3 pos, out Vector3 tangent) {
+        float tc = Math.Clamp(t, 0.0f, 1.0f);
+        Vector3 u01 = Vector3.Normalize(Vector3.Subtract(p1, p0));
+        Vector3 u12 = Vector3.Normalize(Vector3.Subtract(p2, p1));
+        float bendCos = Math.Clamp(Vector3.Dot(u01, u12), -1.0f, 1.0f);
+        // Widen joint fillet smoothly on high-flexion (>75 deg) bends so outer sleeves never fold back on inner creases
+        float halfSpan = bendCos < 0.25f ? Math.Clamp(0.16f + (0.25f - bendCos) * 0.20f, 0.16f, 0.34f) : 0.16f;
+        float f0 = 0.50f - halfSpan;
+        float f1 = 0.50f + halfSpan;
+        Vector3 qA = Vector3.Lerp(p0, p1, f0 / 0.5f);
+        Vector3 qB = Vector3.Lerp(p1, p2, (f1 - 0.5f) / 0.5f);
+
+        if (tc <= f0) {
+            float u = tc / f0;
+            pos = Vector3.Lerp(p0, qA, u);
+            tangent = u01;
+        } else if (tc >= f1) {
+            float u = (tc - f1) / (1.0f - f1);
+            pos = Vector3.Lerp(qB, p2, u);
+            tangent = u12;
+        } else {
+            float u = (tc - f0) / (f1 - f0);
+            float om = 1.0f - u;
+            pos = Vector3.Add(
+                Vector3.Add(Vector3.Multiply(qA, om * om), Vector3.Multiply(p1, 2.0f * om * u)),
+                Vector3.Multiply(qB, u * u));
+            Vector3 deriv = Vector3.Add(
+                Vector3.Multiply(Vector3.Subtract(p1, qA), 2.0f * om),
+                Vector3.Multiply(Vector3.Subtract(qB, p1), 2.0f * u));
+            if (deriv.LengthSquared() < 1.0e-10f) {
+                deriv = Vector3.Subtract(p2, p0);
+            }
+            tangent = Vector3.Normalize(deriv);
+        }
+        if (tangent.LengthSquared() < 0.5f) { tangent = new Vector3(0.0f, -1.0f, 0.0f); }
+    }
+
+    public static Mesh3D BuildArticulatedLimb(Vector3 p0, Vector3 p1, Vector3 p2,
+                                              Vector3 frontHint,
+                                              double[] profileStations,
+                                              float tStart, float tEnd,
+                                              int rings, int sides) {
+        int seg = Math.Max(8, (sides / 2) * 2);
+        int rows = Math.Max(3, rings);
+        int stationCount = profileStations.Length / 3;
+        double[] knots = new double[stationCount * 5];
+        for (int i = 0; i < stationCount; i = i + 1) {
+            knots[i * 5] = profileStations[i * 3];
+            knots[i * 5 + 1] = profileStations[i * 3 + 1];
+            knots[i * 5 + 2] = profileStations[i * 3 + 2];
+            knots[i * 5 + 3] = -profileStations[i * 3 + 2];
+            knots[i * 5 + 4] = 0.0;
+        }
+        LoftProfile prof = new LoftProfile(knots);
+
+        int transportSteps = Math.Max(32, rows * 2);
+        Vector3 prevPos = Vector3.Zero;
+        Vector3 prevTan = Vector3.Zero;
+        HumanoidHandBuilder.SampleThreeJointSpine(p0, p1, p2, 0.0f, out prevPos, out prevTan);
+
+        Vector3 front = Vector3.Subtract(frontHint, Vector3.Multiply(prevTan, Vector3.Dot(frontHint, prevTan)));
+        if (front.LengthSquared() < 1.0e-6f) {
+            Vector3 fallback = Math.Abs(prevTan.Z) < 0.9f ? Vector3.UnitZ : Vector3.UnitX;
+            front = Vector3.Subtract(fallback, Vector3.Multiply(prevTan, Vector3.Dot(fallback, prevTan)));
+        }
+        front = Vector3.Normalize(front);
+        Vector3 side = Vector3.Normalize(Vector3.Cross(prevTan, front));
+
+        Vector3[] cachedCenter = new Vector3[transportSteps + 1];
+        Vector3[] cachedTan = new Vector3[transportSteps + 1];
+        Vector3[] cachedSide = new Vector3[transportSteps + 1];
+        Vector3[] cachedFront = new Vector3[transportSteps + 1];
+        cachedCenter[0] = prevPos;
+        cachedTan[0] = prevTan;
+        cachedSide[0] = side;
+        cachedFront[0] = front;
+
+        for (int step = 1; step <= transportSteps; step = step + 1) {
+            float ts = (float)step / (float)transportSteps;
+            Vector3 curPos = Vector3.Zero;
+            Vector3 curTan = Vector3.Zero;
+            HumanoidHandBuilder.SampleThreeJointSpine(p0, p1, p2, ts, out curPos, out curTan);
+            Vector3 rotAxis = Vector3.Cross(prevTan, curTan);
+            float sinA = rotAxis.Length();
+            if (sinA > 1.0e-6f) {
+                float cosA = Math.Clamp(Vector3.Dot(prevTan, curTan), -1.0f, 1.0f);
+                float angle = (float)Math.Atan2((double)sinA, (double)cosA);
+                Quaternion dq = Quaternion.FromAxisAngle(Vector3.Divide(rotAxis, sinA), angle);
+                front = Quaternion.Rotate(front, dq);
+            }
+            front = Vector3.Subtract(front, Vector3.Multiply(curTan, Vector3.Dot(front, curTan)));
+            front = Vector3.Normalize(front);
+            side = Vector3.Normalize(Vector3.Cross(curTan, front));
+
+            cachedCenter[step] = curPos;
+            cachedTan[step] = curTan;
+            cachedSide[step] = side;
+            cachedFront[step] = front;
+            prevTan = curTan;
+        }
+
+        Vector3[] ringPts = new Vector3[rows * seg];
+        Vector3[] ringCenters = new Vector3[rows];
+        Vector3 startTan = Vector3.UnitY;
+        Vector3 endTan = Vector3.UnitY;
+        double[] q = new double[5];
+
+        for (int j = 0; j < rows; j = j + 1) {
+            float u = (float)j / (float)(rows - 1);
+            float t = Math.Clamp(tStart + (tEnd - tStart) * u, 0.0f, 1.0f);
+            float fIdx = t * (float)transportSteps;
+            int idx0 = Math.Min((int)fIdx, transportSteps - 1);
+            float frac = fIdx - (float)idx0;
+
+            Vector3 cPos = Vector3.Lerp(cachedCenter[idx0], cachedCenter[idx0 + 1], frac);
+            Vector3 cTan = Vector3.Normalize(Vector3.Lerp(cachedTan[idx0], cachedTan[idx0 + 1], frac));
+            Vector3 cFront = Vector3.Lerp(cachedFront[idx0], cachedFront[idx0 + 1], frac);
+            cFront = Vector3.Normalize(Vector3.Subtract(cFront, Vector3.Multiply(cTan, Vector3.Dot(cFront, cTan))));
+            Vector3 cSide = Vector3.Normalize(Vector3.Cross(cTan, cFront));
+
+            if (j == 0) { startTan = cTan; }
+            if (j == rows - 1) { endTan = cTan; }
+            ringCenters[j] = cPos;
+
+            prof.Sample((double)t, q);
+            float rx = (float)q[1];
+            float rz = (float)q[2];
+
+            for (int i = 0; i < seg; i = i + 1) {
+                double ang = 2.0 * Pi * (double)i / (double)seg;
+                float sx = (float)Math.Sin(ang) * rx;
+                float cz = (float)Math.Cos(ang) * rz;
+                ringPts[j * seg + i] = Vector3.Add(
+                    cPos,
+                    Vector3.Add(Vector3.Multiply(cSide, sx), Vector3.Multiply(cFront, cz)));
+            }
+        }
+
+        return HumanoidHandBuilder.EmitTubeWithSplitCaps(ringPts, ringCenters, rows, seg, Vector3.Multiply(startTan, -1.0f), endTan);
+    }
+
+    private static void EmitAlignedTri(Mesh3D mesh, Vector3[] pts, Vector3[] unitNorms, int a, int b, int c) {
+        double ux = (double)pts[b].X - pts[a].X;
+        double uy = (double)pts[b].Y - pts[a].Y;
+        double uz = (double)pts[b].Z - pts[a].Z;
+        double vx = (double)pts[c].X - pts[a].X;
+        double vy = (double)pts[c].Y - pts[a].Y;
+        double vz = (double)pts[c].Z - pts[a].Z;
+        double cx = uy * vz - uz * vy;
+        double cy = uz * vx - ux * vz;
+        double cz = ux * vy - uy * vx;
+        double scale = (ux * ux + uy * uy + uz * uz) * (vx * vx + vy * vy + vz * vz);
+        if (cx * cx + cy * cy + cz * cz <= scale * 1.0e-15) { return; }
+        double dot = cx * ((double)unitNorms[a].X + unitNorms[b].X + unitNorms[c].X)
+                   + cy * ((double)unitNorms[a].Y + unitNorms[b].Y + unitNorms[c].Y)
+                   + cz * ((double)unitNorms[a].Z + unitNorms[b].Z + unitNorms[c].Z);
+        if (dot < 0.0) {
+            mesh.Triangle(a, c, b);
+        } else {
+            mesh.Triangle(a, b, c);
+        }
+    }
+
+    public static Mesh3D EmitTubeWithSplitCaps(Vector3[] pts, Vector3[] centers, int rows, int seg,
+                                               Vector3 startCapNormal, Vector3 endCapNormal) {
+        Mesh3D mesh = new Mesh3D();
+        Vector3 testRadial = Vector3.Subtract(pts[0], centers[0]);
+        Vector3 testCircum = Vector3.Subtract(pts[1], pts[seg - 1]);
+        Vector3 testAlong = Vector3.Subtract(pts[seg], pts[0]);
+        bool flipWinding = Vector3.Dot(Vector3.Cross(testCircum, testAlong), testRadial) < 0.0f;
+
+        Vector3[] unitNorms = new Vector3[rows * seg];
+        for (int j = 0; j < rows; j = j + 1) {
+            for (int i = 0; i < seg; i = i + 1) {
+                int k = j * seg + i;
+                Vector3 circum = Vector3.Normalize(Vector3.Subtract(pts[j * seg + (i + 1) % seg], pts[j * seg + (i + seg - 1) % seg]));
+                Vector3 along = Vector3.Normalize(Vector3.Subtract(pts[j == rows - 1 ? k : k + seg], pts[j == 0 ? k : k - seg]));
+                Vector3 n = flipWinding ? Vector3.Cross(along, circum) : Vector3.Cross(circum, along);
+                Vector3 radial = Vector3.Subtract(pts[k], centers[j]);
+                if (Vector3.Dot(n, radial) < 0.0f) { n = Vector3.Multiply(n, -1.0f); }
+                n = Vector3.Normalize(n);
+                if (n.LengthSquared() < 0.5f) { n = Vector3.Normalize(radial); }
+                if (n.LengthSquared() < 0.5f) { n = Vector3.UnitY; }
+                unitNorms[k] = n;
+                mesh.Vertex(pts[k].X, pts[k].Y, pts[k].Z, n.X, n.Y, n.Z,
+                            (float)i / (float)seg, (float)j / (float)(rows - 1));
+            }
+        }
+        for (int j = 1; j < rows; j = j + 1) {
+            for (int i = 0; i < seg; i = i + 1) {
+                int k = j * seg + i;
+                int next = j * seg + (i + 1) % seg;
+                int q0 = k - seg;
+                int q1 = flipWinding ? k : (next - seg);
+                int q2 = next;
+                int q3 = flipWinding ? (next - seg) : k;
+                HumanoidHandBuilder.EmitAlignedTri(mesh, pts, unitNorms, q0, q1, q2);
+                HumanoidHandBuilder.EmitAlignedTri(mesh, pts, unitNorms, q0, q2, q3);
+            }
+        }
+
+        Vector3 n0 = Vector3.Normalize(startCapNormal);
+        if (n0.LengthSquared() < 0.5f) { n0 = new Vector3(0.0f, -1.0f, 0.0f); }
+        int c0 = mesh.Vertex(centers[0].X, centers[0].Y, centers[0].Z, n0.X, n0.Y, n0.Z, 0.5f, 0.5f);
+        int rim0 = mesh.VertexCount();
+        for (int i = 0; i < seg; i = i + 1) {
+            Vector3 p = pts[i];
+            mesh.Vertex(p.X, p.Y, p.Z, n0.X, n0.Y, n0.Z, 0.5f, 0.5f);
+        }
+        for (int i = 0; i < seg; i = i + 1) {
+            int a = rim0 + i;
+            int b = rim0 + (i + 1) % seg;
+            Vector3 pa = Vector3.Subtract(pts[i], centers[0]);
+            Vector3 pb = Vector3.Subtract(pts[(i + 1) % seg], centers[0]);
+            if (Vector3.Dot(Vector3.Cross(pa, pb), n0) >= 0.0f) {
+                mesh.Triangle(c0, a, b);
+            } else {
+                mesh.Triangle(c0, b, a);
+            }
+        }
+
+        Vector3 n1 = Vector3.Normalize(endCapNormal);
+        if (n1.LengthSquared() < 0.5f) { n1 = Vector3.UnitY; }
+        int lastBase = (rows - 1) * seg;
+        int c1 = mesh.Vertex(centers[rows - 1].X, centers[rows - 1].Y, centers[rows - 1].Z, n1.X, n1.Y, n1.Z, 0.5f, 0.5f);
+        int rim1 = mesh.VertexCount();
+        for (int i = 0; i < seg; i = i + 1) {
+            Vector3 p = pts[lastBase + i];
+            mesh.Vertex(p.X, p.Y, p.Z, n1.X, n1.Y, n1.Z, 0.5f, 0.5f);
+        }
+        for (int i = 0; i < seg; i = i + 1) {
+            int a = rim1 + i;
+            int b = rim1 + (i + 1) % seg;
+            Vector3 pa = Vector3.Subtract(pts[lastBase + i], centers[rows - 1]);
+            Vector3 pb = Vector3.Subtract(pts[lastBase + (i + 1) % seg], centers[rows - 1]);
+            if (Vector3.Dot(Vector3.Cross(pa, pb), n1) >= 0.0f) {
+                mesh.Triangle(c1, a, b);
+            } else {
+                mesh.Triangle(c1, b, a);
+            }
+        }
+
+        return mesh;
+    }
+
+    public static void ComputeHandFrame(float sx, Vector3 along, float rollDeg,
+                                        out Vector3 radial, out Vector3 palmar) {
+        Vector3 naturalPalmIn = Vector3.Normalize(new Vector3(-sx * 0.88f, -0.10f, -0.46f));
+        palmar = Vector3.Subtract(naturalPalmIn, Vector3.Multiply(along, Vector3.Dot(naturalPalmIn, along)));
+        if (palmar.LengthSquared() < 1.0e-5f) {
+            palmar = Vector3.Subtract(new Vector3(0.0f, 0.0f, -1.0f), Vector3.Multiply(along, -along.Z));
+        }
+        palmar = Vector3.Normalize(palmar);
+
+        if (Math.Abs(rollDeg) > 0.01f) {
+            Quaternion rollQ = Quaternion.FromAxisAngle(along, rollDeg * (float)Pi / 180.0f);
+            palmar = Vector3.Normalize(Quaternion.Rotate(palmar, rollQ));
+        }
+        radial = Vector3.Multiply(Vector3.Normalize(Vector3.Cross(palmar, along)), -sx);
+        if (radial.Z < -0.2f && Math.Abs(rollDeg) < 1.0f) {
+            radial = Vector3.Multiply(radial, -1.0f);
+        }
+    }
+
+    // Builds articulated anatomical hands with dorsal metacarpal contours, thenar/hypothenar pads,
+    // 3-phalange MCP/PIP/DIP knuckle swells, and subtle fingernail plates.
+    public static List<Mesh3D> BuildHands(HumanoidParams p, float h, float build,
+                                          Vector3[] elbowJoints, Vector3[] wristJoints, Vector3[] handTips,
+                                          float wristRx, float wristRz, bool lowPolyBind = false) {
+        List<Mesh3D> packed = new List<Mesh3D>();
+        int ringSeg = lowPolyBind ? 12 : 28;
+        int fingerSeg = lowPolyBind ? 8 : 16;
+        int fingerRows = lowPolyBind ? 8 : 17;
+        int nailRgb = (p.OutfitStyle == HumanoidOutfitStyle.QipaoDress)
+            ? HumanoidDetailBuilder.ShiftSrgb(p.LipRgb, 1.16f)
+            : HumanoidDetailBuilder.ShiftSrgb(p.SkinRgb, 1.11f);
+        int knuckleShadeRgb = HumanoidDetailBuilder.ShiftSrgb(p.SkinRgb, 0.94f);
+
+        for (int side = 0; side < 2; side = side + 1) {
+            float sx = side == 0 ? -1.0f : 1.0f;
+            Vector3 wr = wristJoints[side];
+            Vector3 ht = handTips[side];
+            Vector3 handVec = Vector3.Subtract(ht, wr);
+            float handLen = Math.Max(0.04f, handVec.Length());
+            Vector3 along = Vector3.Divide(handVec, handLen);
+
+            float rollDeg = side == 0 ? p.LeftWristRollDeg : p.RightWristRollDeg;
+            Vector3 radial = Vector3.Zero;
+            Vector3 palmar = Vector3.Zero;
+            HumanoidHandBuilder.ComputeHandFrame(sx, along, rollDeg, out radial, out palmar);
+            Vector3 dorsal = Vector3.Multiply(palmar, -1.0f);
+
+            float palmLen = handLen * 0.48f;
+            float palmHalfW = wristRx * 1.24f;
+            float palmHalfT = wristRz * 0.80f;
+            Vector3 palmStart = Vector3.Add(wr, Vector3.Multiply(along, -wristRx * 0.42f));
+            Vector3 palmMid = Vector3.Add(wr, Vector3.Multiply(along, palmLen * 0.48f));
+            Vector3 palmEnd = Vector3.Add(wr, Vector3.Multiply(along, palmLen * 1.02f));
+
+            Mesh3D palmRaw = HumanoidHandBuilder.BuildOrientedPalm(
+                palmStart, palmMid, palmEnd, along, radial, palmar,
+                new double[] {
+                    0.00, wristRx * 0.54,  wristRz * 0.54,
+                    0.16, wristRx * 0.99,  wristRz * 0.98,
+                    0.54, palmHalfW * 0.98, palmHalfT * 0.98,
+                    0.82, palmHalfW,       palmHalfT * 0.84,
+                    0.93, palmHalfW * 0.86, palmHalfT * 0.58,
+                    1.00, palmHalfW * 0.20, palmHalfT * 0.14
+                },
+                lowPolyBind ? 9 : 20, ringSeg);
+            HumanoidHandBuilder.PackColored(packed, palmRaw, p.SkinRgb, p.ClayMode);
+
+            if (!p.ArticulatedFingers) {
+                continue;
+            }
+
+            float[] latFrac = new float[] { 0.72f, 0.24f, -0.24f, -0.72f };
+            float[] lenScale = new float[] { 0.89f, 1.00f, 0.94f, 0.75f };
+            float[] archDrop = new float[] { 0.03f, 0.00f, 0.025f, 0.075f };
+            float[] splayRad = new float[] { 0.048f, 0.012f, -0.016f, -0.050f };
+            float fingerBaseLen = handLen * 0.53f;
+            float baseR = palmHalfW * 0.252f;
+            float curl = Math.Clamp(p.FingerCurl, 0.05f, 1.15f);
+
+            for (int f = 0; f < 4; f = f + 1) {
+                float fl = fingerBaseLen * lenScale[f];
+                float r0 = baseR * (f == 3 ? 0.83f : (f == 1 ? 1.04f : 0.96f));
+                float fCurl = curl * (0.88f + 0.09f * (float)f);
+
+                Vector3 knuckle = Vector3.Add(
+                    Vector3.Add(wr, Vector3.Multiply(along, palmLen * (0.94f - archDrop[f]))),
+                    Vector3.Multiply(radial, latFrac[f] * palmHalfW));
+
+                // Subtle dorsal MCP knuckle prominence at the metacarpophalangeal head
+                if (!lowPolyBind) {
+                    Vector3 mcpBump = Vector3.Add(
+                        Vector3.Add(knuckle, Vector3.Multiply(along, -r0 * 0.22f)),
+                        Vector3.Multiply(dorsal, palmHalfT * 0.24f));
+                    Mesh3D mcpOval = HumanoidHandBuilder.BuildOrientedEllipsoid(
+                        mcpBump, radial, dorsal, along, r0 * 0.88f, r0 * 0.44f, r0 * 0.95f, 10);
+                    HumanoidHandBuilder.PackColored(packed, mcpOval, knuckleShadeRgb, p.ClayMode);
+                }
+
+                Vector3 fDir = Vector3.Normalize(Vector3.Add(
+                    Vector3.Add(along, Vector3.Multiply(radial, splayRad[f])),
+                    Vector3.Multiply(palmar, 0.14f * fCurl)));
+
+                Vector3 pipJoint = Vector3.Add(
+                    knuckle,
+                    Vector3.Add(Vector3.Multiply(fDir, fl * 0.46f), Vector3.Multiply(palmar, fl * 0.06f * fCurl)));
+
+                Vector3 midDir = Vector3.Normalize(Vector3.Add(
+                    fDir, Vector3.Multiply(palmar, 0.36f * fCurl)));
+                Vector3 dipJoint = Vector3.Add(pipJoint, Vector3.Multiply(midDir, fl * 0.29f));
+
+                Vector3 distDir = Vector3.Normalize(Vector3.Add(
+                    midDir, Vector3.Multiply(palmar, 0.28f * fCurl)));
+                Vector3 tip = Vector3.Add(dipJoint, Vector3.Multiply(distDir, fl * 0.25f));
+
+                Vector3 nailCenter = Vector3.Zero;
+                Vector3 nailUp = Vector3.Zero;
+                Vector3 nailForward = Vector3.Zero;
+                Mesh3D fingerMesh = HumanoidHandBuilder.BuildPhalangeFinger(
+                    knuckle, pipJoint, dipJoint, tip, radial, palmar,
+                    r0, fingerRows, fingerSeg, out nailCenter, out nailUp, out nailForward);
+                HumanoidHandBuilder.PackColored(packed, fingerMesh, p.SkinRgb, p.ClayMode);
+
+                if (!lowPolyBind) {
+                    Vector3 nailLat = Vector3.Normalize(Vector3.Cross(nailUp, nailForward));
+                    Mesh3D nailMesh = HumanoidHandBuilder.BuildOrientedEllipsoid(
+                        nailCenter, nailLat, nailUp, nailForward,
+                        r0 * 0.52f, r0 * 0.15f, fl * 0.082f, 12);
+                    HumanoidHandBuilder.PackColored(packed, nailMesh, nailRgb, p.ClayMode);
+                }
+            }
+
+            // Opposable 3-segment thumb emerging smoothly from radial-palmar thenar eminence
+            Vector3 thenarOrigin = Vector3.Add(
+                Vector3.Add(wr, Vector3.Multiply(along, palmLen * 0.22f)),
+                Vector3.Add(Vector3.Multiply(radial, palmHalfW * 0.48f), Vector3.Multiply(palmar, palmHalfT * 0.18f)));
+            float thumbLen = fingerBaseLen * 0.80f;
+            float tr0 = baseR * 1.28f;
+
+            Vector3 tMcp = Vector3.Add(
+                thenarOrigin,
+                Vector3.Add(Vector3.Multiply(along, thumbLen * 0.40f),
+                            Vector3.Add(Vector3.Multiply(radial, thumbLen * 0.32f),
+                                        Vector3.Multiply(palmar, thumbLen * 0.14f))));
+            Vector3 tIp = Vector3.Add(
+                tMcp,
+                Vector3.Add(Vector3.Multiply(along, thumbLen * 0.32f),
+                            Vector3.Add(Vector3.Multiply(radial, thumbLen * (0.14f - 0.08f * curl)),
+                                        Vector3.Multiply(palmar, thumbLen * (0.08f + 0.08f * curl)))));
+            Vector3 thumbTip = Vector3.Add(
+                tIp,
+                Vector3.Add(Vector3.Multiply(along, thumbLen * (0.26f - 0.06f * curl)),
+                            Vector3.Add(Vector3.Multiply(radial, thumbLen * (0.04f - 0.08f * curl)),
+                                        Vector3.Multiply(palmar, thumbLen * (0.05f + 0.10f * curl)))));
+
+            Vector3 tPalmar = Vector3.Normalize(Vector3.Add(Vector3.Multiply(palmar, 0.72f), Vector3.Multiply(radial, -0.68f)));
+            Vector3 tLat = Vector3.Normalize(Vector3.Cross(tPalmar, Vector3.Normalize(Vector3.Subtract(thumbTip, thenarOrigin))));
+            Vector3 tNailPos = Vector3.Zero;
+            Vector3 tNailUp = Vector3.Zero;
+            Vector3 tNailFwd = Vector3.Zero;
+            Mesh3D thumbMesh = HumanoidHandBuilder.BuildPhalangeFinger(
+                thenarOrigin, tMcp, tIp, thumbTip, tLat, tPalmar,
+                tr0, fingerRows, fingerSeg, out tNailPos, out tNailUp, out tNailFwd);
+            HumanoidHandBuilder.PackColored(packed, thumbMesh, p.SkinRgb, p.ClayMode);
+
+            if (!lowPolyBind) {
+                Vector3 tNailSide = Vector3.Normalize(Vector3.Cross(tNailUp, tNailFwd));
+                Mesh3D tNail = HumanoidHandBuilder.BuildOrientedEllipsoid(
+                    tNailPos, tNailSide, tNailUp, tNailFwd,
+                    tr0 * 0.48f, tr0 * 0.10f, thumbLen * 0.095f, 12);
+                HumanoidHandBuilder.PackColored(packed, tNail, nailRgb, p.ClayMode);
+            }
+        }
+
+        return packed;
+    }
+
+    // Builds an articulated 3-phalange finger loft with PIP & DIP joint swells, flat dorsal bone plane,
+    // plump palmar finger pads, and smooth rounded fingertip dome.
+    private static Mesh3D BuildPhalangeFinger(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3,
+                                              Vector3 latHint, Vector3 palmarHint,
+                                              float r0, int rows, int seg,
+                                              out Vector3 nailCenter, out Vector3 nailDorsal, out Vector3 nailForward) {
+        // Anatomy profile [u, lateralRxRatio, dorsoPalmarRzRatio]:
+        // Clear proximal shaft taper -> PIP joint knuckle swell (u=0.46) -> middle shaft waist -> DIP joint swell (u=0.75) -> rounded tip
+        double[] stations = new double[] {
+            0.00, 1.02, 0.94,
+            0.14, 0.98, 0.90,
+            0.30, 0.87, 0.82,
+            0.46, 0.94, 0.87,
+            0.61, 0.80, 0.75,
+            0.75, 0.83, 0.78,
+            0.89, 0.73, 0.70,
+            0.96, 0.56, 0.54,
+            1.00, 0.24, 0.23
+        };
+        int stCount = stations.Length / 3;
+        double[] knots = new double[stCount * 5];
+        for (int i = 0; i < stCount; i = i + 1) {
+            knots[i * 5] = stations[i * 3];
+            knots[i * 5 + 1] = stations[i * 3 + 1] * (double)r0;
+            knots[i * 5 + 2] = stations[i * 3 + 2] * (double)r0;
+            knots[i * 5 + 3] = -stations[i * 3 + 2] * (double)r0;
+            knots[i * 5 + 4] = 0.0;
+        }
+        LoftProfile prof = new LoftProfile(knots);
+
+        Vector3[] pts = new Vector3[rows * seg];
+        Vector3[] centers = new Vector3[rows];
+        Vector3 startTan = Vector3.UnitY;
+        Vector3 endTan = Vector3.UnitY;
+        nailCenter = p3;
+        nailDorsal = Vector3.Multiply(palmarHint, -1.0f);
+        nailForward = Vector3.Normalize(Vector3.Subtract(p3, p2));
+        double[] q = new double[5];
+
+        for (int j = 0; j < rows; j = j + 1) {
+            float u = (float)j / (float)(rows - 1);
+            float om = 1.0f - u;
+            // Cubic Bezier evaluation across (knuckle p0, PIP p1, DIP p2, tip p3)
+            Vector3 c = Vector3.Add(
+                Vector3.Add(Vector3.Multiply(p0, om * om * om), Vector3.Multiply(p1, 3.0f * om * om * u)),
+                Vector3.Add(Vector3.Multiply(p2, 3.0f * om * u * u), Vector3.Multiply(p3, u * u * u)));
+            Vector3 tan = Vector3.Add(
+                Vector3.Add(Vector3.Multiply(Vector3.Subtract(p1, p0), 3.0f * om * om),
+                            Vector3.Multiply(Vector3.Subtract(p2, p1), 6.0f * om * u)),
+                Vector3.Multiply(Vector3.Subtract(p3, p2), 3.0f * u * u));
+            if (tan.LengthSquared() < 1.0e-10f) { tan = Vector3.Subtract(p3, p0); }
+            tan = Vector3.Normalize(tan);
+
+            if (j == 0) { startTan = tan; }
+            if (j == rows - 1) { endTan = tan; }
+            centers[j] = c;
+
+            Vector3 palm = Vector3.Subtract(palmarHint, Vector3.Multiply(tan, Vector3.Dot(palmarHint, tan)));
+            if (palm.LengthSquared() < 1.0e-6f) { palm = palmarHint; }
+            palm = Vector3.Normalize(palm);
+            Vector3 lat = Vector3.Normalize(Vector3.Cross(tan, palm));
+            if (Vector3.Dot(lat, latHint) < 0.0f) { lat = Vector3.Multiply(lat, -1.0f); }
+
+            prof.Sample((double)u, q);
+            float rx = (float)q[1];
+            float rz = (float)q[2];
+
+            if (u >= 0.78f && u <= 0.85f) {
+                nailDorsal = Vector3.Multiply(palm, -1.0f);
+                nailForward = tan;
+                nailCenter = Vector3.Add(c, Vector3.Multiply(nailDorsal, rz * 0.91f));
+            }
+
+            // Bony dorsal ridge subtly peaks at PIP (0.46) and DIP (0.75); palmar pad swells between joints
+            float jointPeak = (float)(Math.Exp(-Math.Pow(((double)u - 0.46) / 0.08, 2.0))
+                                    + 0.75 * Math.Exp(-Math.Pow(((double)u - 0.75) / 0.07, 2.0)));
+            for (int i = 0; i < seg; i = i + 1) {
+                double ang = 2.0 * Pi * (double)i / (double)seg;
+                float s = (float)Math.Sin(ang);
+                float cs = (float)Math.Cos(ang);
+                // cs > 0 is palmar side, cs < 0 is dorsal side
+                float dorsalBone = (cs < 0.0f) ? (-cs * rz * 0.11f * jointPeak) : 0.0f;
+                pts[j * seg + i] = Vector3.Add(
+                    c,
+                    Vector3.Add(Vector3.Multiply(lat, s * rx),
+                                Vector3.Multiply(palm, cs * rz - dorsalBone)));
+            }
+        }
+
+        return HumanoidHandBuilder.EmitTubeWithSplitCaps(pts, centers, rows, seg, Vector3.Multiply(startTan, -1.0f), endTan);
+    }
+
+    private static Mesh3D BuildOrientedPalm(Vector3 pStart, Vector3 pMid, Vector3 pEnd,
+                                            Vector3 along, Vector3 radial, Vector3 palmar,
+                                            double[] stations, int rows, int seg) {
+        int count = stations.Length / 3;
+        double[] knots = new double[count * 5];
+        for (int i = 0; i < count; i = i + 1) {
+            knots[i * 5] = stations[i * 3];
+            knots[i * 5 + 1] = stations[i * 3 + 1];
+            knots[i * 5 + 2] = stations[i * 3 + 2];
+            knots[i * 5 + 3] = -stations[i * 3 + 2];
+            knots[i * 5 + 4] = 0.0;
+        }
+        LoftProfile prof = new LoftProfile(knots);
+        Vector3[] pts = new Vector3[rows * seg];
+        Vector3[] centers = new Vector3[rows];
+        double[] q = new double[5];
+
+        for (int j = 0; j < rows; j = j + 1) {
+            float t = (float)j / (float)(rows - 1);
+            float om = 1.0f - t;
+            Vector3 c = Vector3.Add(
+                Vector3.Add(Vector3.Multiply(pStart, om * om), Vector3.Multiply(pMid, 2.0f * om * t)),
+                Vector3.Multiply(pEnd, t * t));
+            centers[j] = c;
+            prof.Sample((double)t, q);
+            float rx = (float)q[1];
+            float rz = (float)q[2];
+            for (int i = 0; i < seg; i = i + 1) {
+                double ang = 2.0 * Pi * (double)i / (double)seg;
+                float s = (float)Math.Sin(ang);
+                float cs = (float)Math.Cos(ang);
+                // Palmar cup hollow (cs > 0) + 4 subtle dorsal extensor tendon ridges (cs < 0)
+                float arch = (1.0f - s * s) * rz * 0.14f * t;
+                float tendon = (cs < -0.25f)
+                    ? ((float)Math.Cos((double)s * Pi * 4.0) * 0.045f * rz * t * (-cs))
+                    : 0.0f;
+                pts[j * seg + i] = Vector3.Add(
+                    c,
+                    Vector3.Add(Vector3.Multiply(radial, s * rx),
+                                Vector3.Multiply(palmar, cs * rz - arch - tendon)));
+            }
+        }
+        return HumanoidHandBuilder.EmitTubeWithSplitCaps(pts, centers, rows, seg, Vector3.Multiply(along, -1.0f), along);
+    }
+
+    public static Mesh3D BuildOrientedEllipsoid(Vector3 center, Vector3 axisX, Vector3 axisY, Vector3 axisZ,
+                                                float rx, float ry, float rz, int n = 14) {
+        int seg = Math.Max(8, (n / 2) * 2);
+        int rows = seg / 2;
+        Mesh3D mesh = new Mesh3D();
+        for (int j = 0; j <= rows; j = j + 1) {
+            double t = Pi * ((double)j / (double)rows - 0.5);
+            float sy = (float)Math.Sin(t);
+            float ct = (float)Math.Cos(t);
+            int count = (j == 0 || j == rows) ? 1 : seg;
+            for (int i = 0; i < count; i = i + 1) {
+                double phi = 2.0 * Pi * (double)i / (double)seg;
+                float sx = (float)Math.Sin(phi) * ct;
+                float sz = (float)Math.Cos(phi) * ct;
+                Vector3 pos = Vector3.Add(
+                    center,
+                    Vector3.Add(
+                        Vector3.Add(Vector3.Multiply(axisX, sx * rx), Vector3.Multiply(axisY, sy * ry)),
+                        Vector3.Multiply(axisZ, sz * rz)));
+                Vector3 norm = Vector3.Normalize(Vector3.Add(
+                    Vector3.Add(Vector3.Multiply(axisX, sx / Math.Max(1.0e-5f, rx)),
+                                Vector3.Multiply(axisY, sy / Math.Max(1.0e-5f, ry))),
+                    Vector3.Multiply(axisZ, sz / Math.Max(1.0e-5f, rz))));
+                if (norm.LengthSquared() < 0.5f) { norm = axisY; }
+                mesh.Vertex(pos.X, pos.Y, pos.Z, norm.X, norm.Y, norm.Z,
+                            (float)i / (float)seg, (float)j / (float)rows);
+            }
+        }
+        int last = mesh.VertexCount() - 1;
+        // Ensure axis frame is right-handed for outward winding
+        bool flip = Vector3.Dot(Vector3.Cross(axisX, axisY), axisZ) < 0.0f;
+        for (int i = 0; i < seg; i = i + 1) {
+            int a = i + 1;
+            int b = 1 + (i + 1) % seg;
+            if (flip) { mesh.Triangle(0, a, b); } else { mesh.Triangle(0, b, a); }
+            for (int j = 1; j < rows - 1; j = j + 1) {
+                if (flip) {
+                    mesh.Quad(a, a + seg, b + seg, b);
+                } else {
+                    mesh.Quad(a, b, b + seg, a + seg);
+                }
+                a = a + seg;
+                b = b + seg;
+            }
+            if (flip) { mesh.Triangle(last, b, a); } else { mesh.Triangle(last, a, b); }
+        }
+        return mesh;
+    }
+
+    private static void PackColored(List<Mesh3D> list, Mesh3D raw, int rgb, bool clay) {
+        Mesh3D c = HumanoidDetailBuilder.ColorizeWorldMesh(raw, rgb, clay);
+        if (list.Count == 0 || !list[list.Count - 1].AppendFrom(c)) {
+            list.Add(c);
+        }
+    }
+}

@@ -1,0 +1,1384 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Animation;
+using Zan.Game.Render3D;
+using Zan.Game.Render3D.Characters;
+using Zan.Game.Render3D.Modeling;
+using Zan.Modeling.MeshOps;
+
+namespace Zan.Modeling.Characters;
+
+// High-precision parametric 3D human character generator in pure Zan:
+// - Sexually dimorphic & age-differentiated RegisteredLoft3D + SurfacePatch3D portrait head, eyes, lips, ears & glasses
+// - Overlapping flat-ribbon StrandKnot3D hairstyles (60-150 multi-tone shingle locks with dual anisotropic sheen)
+// - Bespoke tailored garments: turned-down dress shirt collar points, Windsor tie knot, jacket collar band, buttons,
+//   welt pockets & pocket square, Qipao silk bamboo & blossom embroidery + side slit piping, handheld silk purse/folio
+// - Parallel-transported elliptical limb lofts + articulated MCP/PIP/DIP knuckled & nailed 5-finger hands
+// - Standard 23-bone Humanoid Skeleton + SkinnedMesh3D envelope binding & QEM multi-LOD support.
+public static class HumanoidBuilder {
+    private const double Pi = 3.141592653589793;
+
+    public static HumanoidModel Build(HumanoidParams p, bool buildRigAndSkin = true) {
+        if (p == null) { throw new ArgumentNullException("p"); }
+        p.Validate();
+        if (p.UseAnatomicalBase && MorphableHuman.IsAvailable()) {
+            return MorphableHuman.Build(p, buildRigAndSkin);
+        }
+        return HumanoidBuilder.BuildInternal(p, buildRigAndSkin, false);
+    }
+
+    private static HumanoidModel BuildInternal(HumanoidParams p, bool buildRigAndSkin, bool lowPolyBind) {
+        HumanoidModel model = new HumanoidModel();
+        model.Name = p.Name != null && p.Name != "" ? p.Name : "Character";
+
+        float h = p.Height;
+        float headH = (h / 7.55f) * p.HeadScale;
+        float headUnit = headH / HumanoidHeadBuilder.CanonicalHeadSpan;
+        float neckPivotY = h - 1.07f * headH;
+        float headCenterY = neckPivotY + 34.0f * headUnit;
+        float neckBaseY = neckPivotY - 9.0f * headUnit;
+        float shoulderY = neckPivotY - 22.0f * headUnit;
+        float hipY = h * p.LegRatio;
+        float kneeY = hipY * 0.525f;
+        float ankleY = h * 0.045f;
+        float chestY = hipY + (shoulderY - hipY) * 0.65f;
+        float waistY = hipY + (shoulderY - hipY) * 0.34f;
+
+        float shoulderHalfX = h * 0.088f * p.ShoulderWidth;
+        float hipHalfX = h * 0.046f * p.HipWidth;
+        float build = p.MuscleBuild;
+
+        Quaternion headRot = lowPolyBind
+            ? Quaternion.Identity
+            : Quaternion.FromEulerDegrees(p.HeadPitchDeg, p.HeadYawDeg, p.HeadRollDeg);
+        Vector3 neckPivot = new Vector3(0.0f, neckPivotY, 0.0f);
+
+        // 1. Portrait Head, Face, Eyes, Lips, Ears, Neck & Eyeglasses
+        HumanoidHeadBuilder.BuildHeadAndNeck(model, p, neckPivot, headH, headRot, lowPolyBind);
+
+        // 2. Guide-Surface Overlapping Ribbon Hair
+        HumanoidDetailBuilder.BuildHair(model, p, neckPivot, headH, headRot, lowPolyBind);
+
+        // 3. Articulated Asymmetric Limb Joint Kinematics
+        float armLen = h * 0.318f * p.ArmScale;
+        float upperArmLen = armLen * 0.46f;
+        float foreArmLen = armLen * 0.42f;
+        float handLen = armLen * 0.195f;
+
+        Vector3[] shoulderJoints = new Vector3[2];
+        Vector3[] elbowJoints = new Vector3[2];
+        Vector3[] wristJoints = new Vector3[2];
+        Vector3[] handTips = new Vector3[2];
+        Vector3[] hipJoints = new Vector3[2];
+        Vector3[] kneeJoints = new Vector3[2];
+        Vector3[] ankleJoints = new Vector3[2];
+        Vector3[] toeTips = new Vector3[2];
+
+        for (int side = 0; side < 2; side = side + 1) {
+            float sx = side == 0 ? -1.0f : 1.0f;
+            if (lowPolyBind) {
+                shoulderJoints[side] = new Vector3(sx * shoulderHalfX, shoulderY, 0.0f);
+                elbowJoints[side] = new Vector3(sx * (shoulderHalfX + upperArmLen), shoulderY, 0.0f);
+                wristJoints[side] = new Vector3(sx * (shoulderHalfX + upperArmLen + foreArmLen), shoulderY, 0.0f);
+                handTips[side] = new Vector3(sx * (shoulderHalfX + upperArmLen + foreArmLen + handLen), shoulderY, 0.0f);
+                hipJoints[side] = new Vector3(sx * hipHalfX, hipY, 0.0f);
+                kneeJoints[side] = new Vector3(sx * hipHalfX, kneeY, 0.0f);
+                ankleJoints[side] = new Vector3(sx * hipHalfX, ankleY, 0.0f);
+                toeTips[side] = new Vector3(sx * hipHalfX, ankleY * 0.35f, h * 0.082f);
+            } else {
+                Vector3 sh = new Vector3(sx * shoulderHalfX, shoulderY, -h * 0.005f);
+                float sideSpread = p.ArmSpreadDeg + (side == 0 ? p.LeftArmSpreadAddDeg : p.RightArmSpreadAddDeg);
+                float spreadRad = (sideSpread * (float)Pi / 180.0f) * sx;
+                float armPitch = ((side == 0 ? p.LeftArmPitchDeg : p.RightArmPitchDeg) * (float)Pi / 180.0f);
+                Vector3 upperDir = Vector3.Normalize(new Vector3(
+                    (float)Math.Sin((double)spreadRad) * (float)Math.Cos((double)armPitch),
+                    -(float)Math.Cos((double)spreadRad) * (float)Math.Cos((double)armPitch),
+                    -(float)Math.Sin((double)armPitch)));
+                Vector3 el = Vector3.Add(sh, Vector3.Multiply(upperDir, upperArmLen));
+
+                float elbowBend = ((side == 0 ? p.LeftElbowBendDeg : p.RightElbowBendDeg) * (float)Pi / 180.0f);
+                float inwardRad = ((side == 0 ? p.LeftForearmInwardDeg : p.RightForearmInwardDeg) * (float)Pi / 180.0f);
+                Quaternion bendQ = Quaternion.Multiply(
+                    Quaternion.FromAxisAngle(Vector3.UnitZ, -sx * (elbowBend * 0.16f + inwardRad)),
+                    Quaternion.FromAxisAngle(Vector3.UnitX, -elbowBend));
+                Vector3 foreDir = Vector3.Normalize(Quaternion.Rotate(upperDir, bendQ));
+                Vector3 wr = Vector3.Add(el, Vector3.Multiply(foreDir, foreArmLen));
+                Vector3 ht = Vector3.Add(wr, Vector3.Multiply(foreDir, handLen));
+
+                shoulderJoints[side] = sh;
+                elbowJoints[side] = el;
+                wristJoints[side] = wr;
+                handTips[side] = ht;
+
+                float stride = ((side == 0 ? p.StrideDeg : -p.StrideDeg) * (float)Pi / 180.0f);
+                Vector3 hp = new Vector3(sx * hipHalfX, hipY, 0.0f);
+                float thighLen = hipY - kneeY;
+                float calfLen = kneeY - ankleY;
+                Vector3 thighDir = Vector3.Normalize(new Vector3(-sx * 0.014f, -(float)Math.Cos((double)stride), (float)Math.Sin((double)stride)));
+                Vector3 kn = Vector3.Add(hp, Vector3.Multiply(thighDir, thighLen));
+                float kneeBack = stride > 0.0f ? stride * 0.35f : -stride * 0.62f;
+                Vector3 calfDir = Vector3.Normalize(new Vector3(-sx * 0.008f, -(float)Math.Cos((double)kneeBack), (float)Math.Sin((double)kneeBack)));
+                Vector3 ak = Vector3.Add(kn, Vector3.Multiply(calfDir, calfLen));
+                if (Math.Abs(p.StrideDeg) < 0.01f) {
+                    kn = new Vector3(sx * hipHalfX * 0.90f, kneeY, h * 0.004f);
+                    ak = new Vector3(sx * hipHalfX * 0.84f, ankleY, -h * 0.006f);
+                }
+                hipJoints[side] = hp;
+                kneeJoints[side] = kn;
+                ankleJoints[side] = ak;
+                toeTips[side] = new Vector3(ak.X, ak.Y * 0.36f, ak.Z + h * 0.082f);
+            }
+        }
+
+        // 4. Anatomical Torso & Bespoke Tailored Garments (with XPBD physical cloth draping)
+        HumanoidBuilder.BuildTorsoAndGarments(
+            model, p, h, build, neckBaseY, shoulderY, chestY, waistY, hipY, kneeY, ankleY,
+            shoulderHalfX, hipHalfX, hipJoints, kneeJoints, lowPolyBind);
+
+        // 5. Rounded-Shoulder Sleeves, Bare Arms, Knuckled/Nailed 5-Finger Hands & Handheld Accessories
+        HumanoidBuilder.BuildArmsAndHands(
+            model, p, h, build, shoulderHalfX, shoulderJoints, elbowJoints, wristJoints, handTips, lowPolyBind);
+
+        // 6. Articulated Trousers / Shorts / Bare Sculpted Legs & Contoured Footwear
+        HumanoidBuilder.BuildLegsAndFootwear(
+            model, p, h, build, hipY, kneeY, ankleY, hipHalfX,
+            hipJoints, kneeJoints, ankleJoints, toeTips, lowPolyBind);
+
+        // 7. Standard 23-Bone Humanoid Skeleton + Clean Anatomical SkinnedMesh3D
+        if (buildRigAndSkin && !lowPolyBind) {
+            Skeleton rig = HumanoidBuilder.BuildSkeleton(
+                h, headH, hipY, waistY, chestY, neckBaseY, headCenterY,
+                shoulderY, shoulderHalfX, hipHalfX, kneeY, ankleY,
+                upperArmLen, foreArmLen, handLen);
+            model.Rig = rig;
+            model.SkinnedBody = HumanoidBuilder.BuildBindPoseSkinnedMesh(p, rig, h, headH);
+        }
+
+        return model;
+    }
+
+    private static RegisteredLoft3D CreateWorldLoft(double[] stations, double[] reliefs) {
+        int count = stations.Length / 5;
+        double[] imgRows = new double[stations.Length];
+        double ground = 10.0;
+        for (int i = 0; i < count; i = i + 1) {
+            int src = (count - 1 - i) * 5;
+            int dst = i * 5;
+            double wy = stations[src];
+            double hw = stations[src + 1];
+            double fz = stations[src + 2];
+            double bz = stations[src + 3];
+            double cx = stations[src + 4];
+            imgRows[dst] = ground - wy;
+            imgRows[dst + 1] = cx - hw;
+            imgRows[dst + 2] = cx + hw;
+            imgRows[dst + 3] = -fz;
+            imgRows[dst + 4] = -bz;
+        }
+        return new RegisteredLoft3D(imgRows, ground, 0.0, 0.0, 1.0, 1.0, reliefs);
+    }
+
+    private static Vector3 ClothPoint(RegisteredLoft3D loft, double y, double angle, double lift) {
+        Vector3 p = loft.Point(y, angle);
+        return new Vector3(
+            p.X + (float)(lift * Math.Sin(angle)),
+            p.Y,
+            p.Z + (float)(lift * Math.Cos(angle)));
+    }
+
+    private static double CollarDrop(double angle) {
+        double half = Math.Sin(angle * 0.5);
+        return 0.0155 * Math.Exp(-6.5 * Math.Abs(half));
+    }
+
+    private static void BuildTorsoAndGarments(HumanoidModel model, HumanoidParams p,
+                                              float h, float build,
+                                              float neckBaseY, float shoulderY, float chestY,
+                                              float waistY, float hipY, float kneeY, float ankleY,
+                                              float shoulderHalfX, float hipHalfX,
+                                              Vector3[] hipJoints, Vector3[] kneeJoints, bool lowPoly) {
+        float detail = lowPoly ? 0.45f : Math.Clamp(p.Detail, 0.70f, 2.2f);
+        float fem = Math.Clamp(p.ChestCurve, 0.0f, 1.0f);
+        bool isQipao = p.OutfitStyle == HumanoidOutfitStyle.QipaoDress;
+        bool isFittedDress = p.OutfitStyle == HumanoidOutfitStyle.FittedDress;
+        bool isDress = isQipao || isFittedDress;
+        bool isLayeredCoat = p.OutfitStyle == HumanoidOutfitStyle.FormalSuit || p.OutfitStyle == HumanoidOutfitStyle.JacketAndJeans;
+        bool isAthletic = p.OutfitStyle == HumanoidOutfitStyle.AthleticWear;
+
+        double neckW = (double)h * 0.0325 * (0.94 + 0.10 * build) * (1.02 - 0.08 * fem);
+        double shW = (double)shoulderHalfX * 1.04;
+        double chestW = (double)h * 0.076 * (0.38 + 0.62 * (double)p.ShoulderWidth) * (0.35 + 0.65 * (double)p.ChestScale);
+        double upperChestW = 0.56 * chestW + 0.44 * shW;
+        double waistBase = 0.066 + 0.006 * (1.0 - (double)fem);
+        double waistCurve = 0.36 + 0.14 * (1.0 - (double)fem);
+        double waistW = (double)h * waistBase * (waistCurve + (1.0 - waistCurve) * (double)p.WaistScale);
+        double ribW = 0.54 * chestW + 0.46 * waistW;
+        double highHipW = (double)h * 0.076 * p.HipWidth;
+        double hipW = (double)h * 0.082 * p.HipWidth;
+
+        double depthScale = (double)h * (0.92 + 0.10 * build);
+        double bustDz = (double)h * (0.0035 + 0.0115 * fem);
+        double bustX = chestW * 0.42;
+        double[] bustRelief = new double[] {
+            -bustX, chestY - h * 0.012, chestW * 0.36, h * 0.054, bustDz,
+             bustX, chestY - h * 0.012, chestW * 0.36, h * 0.054, bustDz,
+             0.0,   chestY - h * 0.015, chestW * 0.18, h * 0.048, -bustDz * 0.32
+        };
+
+        if (isDress) {
+            double hemY = isQipao
+                ? ((double)ankleY + ((double)kneeY - (double)ankleY) * 0.44)
+                : ((double)kneeY * 0.96);
+            double flare = isFittedDress ? 1.18 : 1.02;
+            double coreTopY = (double)neckBaseY + (double)h * 0.008;
+            double underCollarY = coreTopY + (double)h * 0.006;
+            double topCollarY = coreTopY + (double)h * 0.030;
+            double neckSlopeY = coreTopY - (coreTopY - (double)shoulderY) * 0.26;
+            double trapMidY = coreTopY - (coreTopY - (double)shoulderY) * 0.58;
+            double upperChestY = (double)chestY + ((double)shoulderY - (double)chestY) * 0.38;
+            double clavicleY = (double)chestY + ((double)shoulderY - (double)chestY) * 0.74;
+            double ribY = 0.5 * ((double)chestY + (double)waistY);
+            double highHipY = 0.5 * ((double)waistY + (double)hipY);
+            double midSkirtY = 0.5 * (((double)hipY - (double)h * 0.025) + hemY);
+
+            // C2-continuous sternum -> clavicle -> neck taper (eliminates ΔY station jump & horizontal highlight kink at shoulderY!)
+            double[] coreStations = new double[] {
+                hemY,                        hipW * 0.95 * flare,          depthScale * 0.055 * flare, -depthScale * 0.058 * flare, 0.0,
+                midSkirtY,                   hipW * 0.97 * (0.5 + 0.5 * flare), depthScale * 0.055,    -depthScale * 0.058,         0.0,
+                (double)hipY - h * 0.025,    hipW * 1.01,                  depthScale * 0.056,         -depthScale * 0.064,         0.0,
+                (double)hipY + h * 0.018,    hipW * 0.99,                  depthScale * 0.055,         -depthScale * 0.062,         0.0,
+                highHipY,                    highHipW,                     depthScale * 0.051,         -depthScale * 0.054,         0.0,
+                (double)waistY,              waistW,                       depthScale * 0.049,         -depthScale * 0.047,         0.0,
+                ribY,                        ribW,                         depthScale * 0.053,         -depthScale * 0.050,         0.0,
+                (double)chestY,              chestW,                       depthScale * 0.056,         -depthScale * 0.052,         0.0,
+                upperChestY,                 0.72 * chestW + 0.28 * shW,   depthScale * 0.052,         -depthScale * 0.050,         0.0,
+                clavicleY,                   0.38 * chestW + 0.58 * shW,   depthScale * 0.047,         -depthScale * 0.048,         0.0,
+                (double)shoulderY,           shW * 0.90,                   depthScale * 0.042,         -depthScale * 0.045,         0.0,
+                trapMidY,                    neckW * 0.42 + shW * 0.52,    depthScale * 0.038,         -depthScale * 0.041,         0.0,
+                neckSlopeY,                  neckW * 0.76 + shW * 0.22,    depthScale * 0.035,         -depthScale * 0.038,         0.0,
+                coreTopY,                    neckW * 1.02,                 depthScale * 0.033,         -depthScale * 0.036,         0.0,
+                underCollarY,                neckW * 1.00,                 depthScale * 0.031,         -depthScale * 0.035,         0.0
+            };
+            RegisteredLoft3D coreLoft = HumanoidBuilder.CreateWorldLoft(coreStations, bustRelief);
+            int coreRings = lowPoly ? 28 : Math.Clamp((int)(72.0f * detail), 54, 108);
+            int coreSides = lowPoly ? 28 : 60;
+            Mesh3D coreRaw = SurfaceCheck3D.SplitLoftCaps(coreLoft.Build(coreRings, coreSides), coreSides);
+
+            float[] dressCaps = null;
+            if (!lowPoly) {
+                List<float> dc = new List<float>(32);
+                float legS = (0.86f + 0.15f * build) * (1.01f - 0.07f * fem);
+                float thR = h * 0.044f * legS * p.HipWidth;
+                float knR = h * 0.031f * legS;
+                ClothDraper.AddCapsule(dc, new Vector3(0.0f, waistY, 0.0f), new Vector3(0.0f, hipY, -h * 0.004f), (float)waistW * 0.72f, (float)hipW * 0.74f);
+                ClothDraper.AddCapsule(dc, hipJoints[0], kneeJoints[0], thR, knR);
+                ClothDraper.AddCapsule(dc, hipJoints[1], kneeJoints[1], thR, knR);
+                dressCaps = dc.ToArray();
+                if (isQipao) {
+                    coreRaw = ClothDraper.DrapeMesh(coreRaw, dressCaps, 14, h * 0.0065f, 0.50f, 1.008f, 0.52f);
+                }
+            }
+            HumanoidHeadBuilder.EmitPart(model, "UpperGarment",
+                HumanoidDetailBuilder.ColorizeWorldMesh(coreRaw, p.TopRgb, p.ClayMode, (float)hemY, h * 0.35f),
+                p.TopRgb, isQipao ? 0.44f : 0.66f, 0.02f);
+
+            if (!lowPoly && p.GarmentMicroDetails) {
+                double[] guideStations = new double[coreStations.Length + 5];
+                for (int i = 0; i < coreStations.Length; i = i + 1) { guideStations[i] = coreStations[i]; }
+                int gOff = coreStations.Length;
+                guideStations[gOff] = topCollarY;
+                guideStations[gOff + 1] = neckW * 1.03;
+                guideStations[gOff + 2] = depthScale * 0.028;
+                guideStations[gOff + 3] = -depthScale * 0.035;
+                guideStations[gOff + 4] = 0.0;
+                RegisteredLoft3D dressLoft = HumanoidBuilder.CreateWorldLoft(guideStations, bustRelief);
+
+                // Outer pleated skirt overlay below waistY relaxed via XPBD cloth solver over thigh capsules!
+                if (isFittedDress) {
+                    int cols = 73;
+                    int rows = 32;
+                    Vector3[] shell = new Vector3[cols * (rows + 1)];
+                    double yTop = (double)waistY + (double)h * 0.015;
+                    double yBot = hemY + 0.002;
+                    double foldAmp = (double)h * 0.0030;
+                    double foldFreq = 14.0;
+
+                    for (int j = 0; j <= rows; j = j + 1) {
+                        double v = (double)j / (double)rows;
+                        double y = yBot + (yTop - yBot) * v;
+                        double skirtWeight = Math.Clamp(((double)waistY - y) / Math.Max(0.05, (double)waistY - yBot), 0.0, 1.0);
+                        double topTuck = v > 0.85 ? (-0.0015 * ((v - 0.85) / 0.15)) : 0.0007;
+                        for (int i = 0; i < cols; i = i + 1) {
+                            double a = ((double)i / (double)(cols - 1) * 2.0 - 1.0) * Pi;
+                            double folds = topTuck + foldAmp * skirtWeight * (0.68 * Math.Sin(a * foldFreq + y * 6.0) + 0.32 * Math.Sin(a * (foldFreq + 7.0) - y * 8.0));
+                            shell[j * cols + i] = HumanoidBuilder.ClothPoint(dressLoft, y, a, folds);
+                        }
+                    }
+                    Mesh3D shellRaw = HumanoidDetailBuilder.BuildWorldPatch(cols, shell, 2);
+                    shellRaw = ClothDraper.DrapeMesh(shellRaw, dressCaps, 16, h * 0.011f, 0.14f, 1.015f, 0.40f);
+                    HumanoidHeadBuilder.EmitPart(model, "SkirtPleats",
+                        HumanoidDetailBuilder.ColorizeWorldMesh(shellRaw, p.TopRgb, p.ClayMode, (float)hemY, h * 0.35f),
+                        p.TopRgb, 0.64f, 0.02f);
+                }
+
+                List<Mesh3D> trims = new List<Mesh3D>();
+                List<int> trimCols = new List<int>();
+                int pipingRgb = p.AccentRgb;
+
+                if (isQipao) {
+                    int cCols = 65;
+                    int cRows = 6;
+                    Vector3[] colNet = new Vector3[cCols * (cRows + 1)];
+                    Vector3[] colTrim = new Vector3[cCols];
+                    double cBot = coreTopY - (double)h * 0.002;
+                    double collarH = (double)h * 0.024;
+                    for (int i = 0; i < cCols; i = i + 1) {
+                        double a = ((double)i / (double)(cCols - 1) * 2.0 - 1.0) * Pi;
+                        double drop = HumanoidBuilder.CollarDrop(a) * ((double)h / 1.66);
+                        double localTop = cBot + Math.Max(0.004, collarH - drop);
+                        for (int j = 0; j <= cRows; j = j + 1) {
+                            double y = cBot + (localTop - cBot) * ((double)j / (double)cRows);
+                            colNet[j * cCols + i] = HumanoidBuilder.ClothPoint(dressLoft, Math.Min(topCollarY - 1.0e-4, y), a, 0.0012);
+                        }
+                        colTrim[i] = HumanoidBuilder.ClothPoint(dressLoft, Math.Min(topCollarY - 1.0e-4, localTop), a, 0.0020);
+                    }
+                    Mesh3D collarMesh = HumanoidDetailBuilder.BuildWorldPatch(cCols, colNet, 2);
+                    HumanoidHeadBuilder.EmitPart(model, "MandarinCollar",
+                        HumanoidDetailBuilder.ColorizeWorldMesh(collarMesh, p.TopRgb, p.ClayMode),
+                        p.TopRgb, 0.42f, 0.02f);
+
+                    trims.Add(HumanoidDetailBuilder.BuildWorldStrand(colTrim, h * 0.0017f, h * 0.0017f, Vector3.UnitY, 8));
+                    trimCols.Add(pipingRgb);
+
+                    Vector3[] placket = new Vector3[37];
+                    double pSpan = coreTopY - ((double)chestY - (double)h * 0.035);
+                    for (int i = 0; i < 37; i = i + 1) {
+                        double t = (double)i / 36.0;
+                        double y = coreTopY - pSpan * t;
+                        double a = -1.42 * Math.Pow(t, 0.82);
+                        placket[i] = HumanoidBuilder.ClothPoint(dressLoft, y, a, 0.0022);
+                    }
+                    trims.Add(HumanoidDetailBuilder.BuildWorldStrand(placket, h * 0.0018f, h * 0.0015f, Vector3.UnitY, 8));
+                    trimCols.Add(pipingRgb);
+
+                    for (int b = 0; b < 3; b = b + 1) {
+                        double t = 0.08 + (double)b * 0.34;
+                        double y = coreTopY - pSpan * t;
+                        double a = -1.42 * Math.Pow(t, 0.82);
+                        Vector3 knot = HumanoidBuilder.ClothPoint(dressLoft, y, a, 0.0038);
+                        for (int d = -1; d <= 1; d = d + 2) {
+                            Vector3 wingEnd = HumanoidBuilder.ClothPoint(dressLoft, y + (double)d * h * 0.004, a + (double)d * 0.16, 0.0032);
+                            Vector3 wingMid = HumanoidBuilder.ClothPoint(dressLoft, y + (double)d * h * 0.002 + h * 0.004, a + (double)d * 0.09, 0.0048);
+                            trims.Add(new SweepProfile(knot, wingMid, wingEnd, h * 0.0012, h * 0.0012, h * 0.0010, 1.0).Build(9, 8));
+                            trimCols.Add(pipingRgb);
+                        }
+                        trims.Add(HumanoidHeadBuilder.BuildCanonicalOval(knot, h * 0.0032, h * 0.0028, h * 0.0030, 0.0, 14));
+                        trimCols.Add(p.AccentRgb);
+                    }
+
+                    // Lateral high side-slit gold piping along left & right Qipao skirt hem
+                    double slitTopY = hemY + (double)h * 0.16;
+                    for (int side = -1; side <= 1; side = side + 2) {
+                        Vector3[] slitEdge = new Vector3[18];
+                        for (int i = 0; i < 18; i = i + 1) {
+                            double t = (double)i / 17.0;
+                            double y = hemY + 0.002 + (slitTopY - hemY) * t;
+                            double a = (double)side * (1.46 + 0.06 * (1.0 - t));
+                            slitEdge[i] = HumanoidBuilder.ClothPoint(dressLoft, y, a, 0.0020);
+                        }
+                        trims.Add(HumanoidDetailBuilder.BuildWorldStrand(slitEdge, h * 0.0015f, h * 0.0013f, Vector3.UnitY, 8));
+                        trimCols.Add(pipingRgb);
+                    }
+
+                    // Surface-conforming silk bamboo stalk, sweeping leaves & plum blossom embroidery across Qipao front
+                    HumanoidBuilder.AddQipaoEmbroidery(dressLoft, h, hemY, waistY, chestY, p.AccentRgb, trims, trimCols);
+                } else {
+                    Vector3[] beltRing = new Vector3[65];
+                    for (int i = 0; i < 65; i = i + 1) {
+                        double a = ((double)i / 64.0 * 2.0 - 1.0) * Pi;
+                        beltRing[i] = HumanoidBuilder.ClothPoint(dressLoft, waistY, a, 0.0030);
+                    }
+                    HumanoidHeadBuilder.EmitPart(model, "Belt",
+                        HumanoidDetailBuilder.ColorizeWorldMesh(
+                            HumanoidDetailBuilder.BuildWorldStrand(beltRing, h * 0.0062f, h * 0.0062f, Vector3.UnitY, 10),
+                            p.BeltRgb, p.ClayMode),
+                        p.BeltRgb, 0.42f, 0.08f);
+                    Vector3 bucklePos = HumanoidBuilder.ClothPoint(dressLoft, waistY, 0.0, 0.0072);
+                    HumanoidHeadBuilder.EmitPart(model, "BeltBuckle",
+                        HumanoidDetailBuilder.ColorizeWorldMesh(
+                            HumanoidHeadBuilder.BuildCanonicalOval(bucklePos, h * 0.011, h * 0.008, h * 0.004, 0.0, 16),
+                            p.AccentRgb, p.ClayMode),
+                        p.AccentRgb, 0.22f, 0.85f);
+                }
+
+                Vector3[] botTrim = new Vector3[65];
+                for (int i = 0; i < 65; i = i + 1) {
+                    double a = ((double)i / 64.0 * 2.0 - 1.0) * Pi;
+                    botTrim[i] = HumanoidBuilder.ClothPoint(dressLoft, hemY + 0.002, a, 0.0018);
+                }
+                trims.Add(HumanoidDetailBuilder.BuildWorldStrand(botTrim, h * 0.0017f, h * 0.0017f, Vector3.UnitY, 8));
+                trimCols.Add(pipingRgb);
+
+                HumanoidBuilder.EmitPackedWorld(model, "DressTrim", trims, trimCols, p.ClayMode, 0.34f, 0.30f);
+            }
+            return;
+        }
+
+        double torsoBotY = (double)hipY + (double)h * 0.004;
+        double coreTorsoTopY = (double)neckBaseY + (double)h * 0.006;
+        double torsoTopY = coreTorsoTopY + (double)h * 0.024;
+        double neckSlopeTorsoY = coreTorsoTopY - (coreTorsoTopY - (double)shoulderY) * 0.26;
+        double trapY = coreTorsoTopY - (coreTorsoTopY - (double)shoulderY) * 0.58;
+        double upChestY = (double)chestY + ((double)shoulderY - (double)chestY) * 0.38;
+        double clavTorsoY = (double)chestY + ((double)shoulderY - (double)chestY) * 0.74;
+        double ribMidY = 0.5 * ((double)chestY + (double)waistY);
+        double hiHipY = 0.5 * ((double)waistY + (double)hipY + (double)h * 0.012);
+
+        double[] torsoStations = new double[] {
+            torsoBotY,          hipW * 0.86,                depthScale * 0.048, -depthScale * 0.052, 0.0,
+            hiHipY,             highHipW * 0.96,            depthScale * 0.050, -depthScale * 0.053, 0.0,
+            (double)waistY,     waistW,                     depthScale * 0.049, -depthScale * 0.048, 0.0,
+            ribMidY,            ribW,                       depthScale * 0.054, -depthScale * 0.051, 0.0,
+            (double)chestY,     chestW,                     depthScale * 0.057, -depthScale * 0.054, 0.0,
+            upChestY,           0.72 * chestW + 0.28 * shW, depthScale * 0.053, -depthScale * 0.052, 0.0,
+            clavTorsoY,         0.38 * chestW + 0.58 * shW, depthScale * 0.048, -depthScale * 0.049, 0.0,
+            (double)shoulderY,  shW * 0.90,                 depthScale * 0.043, -depthScale * 0.046, 0.0,
+            trapY,              neckW * 0.42 + shW * 0.52,  depthScale * 0.039, -depthScale * 0.042, 0.0,
+            neckSlopeTorsoY,    neckW * 0.76 + shW * 0.22,  depthScale * 0.036, -depthScale * 0.039, 0.0,
+            coreTorsoTopY,      neckW * 1.04,               depthScale * 0.034, -depthScale * 0.036, 0.0
+        };
+
+        RegisteredLoft3D torsoLoft = HumanoidBuilder.CreateWorldLoft(torsoStations, bustRelief);
+        int tRings = lowPoly ? 22 : Math.Clamp((int)(56.0f * detail), 42, 84);
+        int tSides = lowPoly ? 28 : 56;
+
+        if (isLayeredCoat) {
+            double[] shirtStations = new double[torsoStations.Length];
+            for (int i = 0; i < torsoStations.Length; i = i + 5) {
+                double wy = torsoStations[i];
+                double shShrink = (wy >= upChestY && wy <= neckSlopeTorsoY) ? 0.94 : 0.97;
+                shirtStations[i] = wy;
+                shirtStations[i + 1] = torsoStations[i + 1] * shShrink;
+                shirtStations[i + 2] = torsoStations[i + 2] * 0.98;
+                shirtStations[i + 3] = torsoStations[i + 3] * 0.98;
+                shirtStations[i + 4] = 0.0;
+            }
+            RegisteredLoft3D shirtLoft = HumanoidBuilder.CreateWorldLoft(shirtStations, bustRelief);
+            Mesh3D shirtRaw = SurfaceCheck3D.SplitLoftCaps(shirtLoft.Build(tRings, tSides), tSides);
+            HumanoidHeadBuilder.EmitPart(model, "InnerShirt",
+                HumanoidDetailBuilder.ColorizeWorldMesh(shirtRaw, p.InnerTopRgb, p.ClayMode, (float)torsoBotY, h * 0.25f),
+                p.InnerTopRgb, 0.70f, 0.0f);
+
+            // Extended coat guide loft reaching below hipY so tailored suit/blazer skirts drape cleanly over the hips & seat!
+            double coatSkirtBotY = (double)hipY - (double)h * 0.052;
+            double[] coatStations = new double[torsoStations.Length + 5];
+            coatStations[0] = coatSkirtBotY;
+            coatStations[1] = hipW * 1.03;
+            coatStations[2] = depthScale * 0.057;
+            coatStations[3] = -depthScale * 0.064;
+            coatStations[4] = 0.0;
+            coatStations[5] = (double)hipY;
+            coatStations[6] = hipW * 1.04;
+            coatStations[7] = depthScale * 0.058;
+            coatStations[8] = -depthScale * 0.065;
+            coatStations[9] = 0.0;
+            for (int i = 5; i < torsoStations.Length; i = i + 1) {
+                coatStations[i + 5] = torsoStations[i];
+            }
+            RegisteredLoft3D coatLoft = HumanoidBuilder.CreateWorldLoft(coatStations, bustRelief);
+
+            int cCols = lowPoly ? 25 : 57;
+            int cRows = lowPoly ? 16 : 32;
+            Vector3[] coatNet = new Vector3[cCols * (cRows + 1)];
+            double coatBotY = (double)hipY - (double)h * 0.046;
+            double coatTopY = coreTorsoTopY - 0.0005;
+            bool isSuit = p.OutfitStyle == HumanoidOutfitStyle.FormalSuit;
+
+            for (int j = 0; j <= cRows; j = j + 1) {
+                double v = (double)j / (double)cRows;
+                double y = coatBotY + (coatTopY - coatBotY) * v;
+                // Authentic menswear V-gorge above waist button (v > 0.42) + rounded cutaway front quarters below waist button (v < 0.42)!
+                double vGorge = Math.Max(0.0, (v - 0.42) / 0.58);
+                double vCutaway = Math.Max(0.0, (0.40 - v) / 0.40);
+                double openHalfAngle = isSuit
+                    ? (0.045 + 0.52 * Math.Pow(vGorge, 1.15) + 0.34 * vCutaway * vCutaway)
+                    : (0.150 + 0.45 * Math.Pow(vGorge, 1.05) + 0.28 * vCutaway * vCutaway);
+                double spanAngle = 2.0 * (Pi - openHalfAngle);
+                for (int i = 0; i < cCols; i = i + 1) {
+                    double u = (double)i / (double)(cCols - 1);
+                    double a = openHalfAngle + spanAngle * u;
+                    double fold = 0.0006 * Math.Sin(a * 9.0 + y * 14.0) * (1.0 - 0.45 * v);
+                    double lift = (double)h * (0.0052 + 0.0022 * (1.0 - v)) + fold;
+                    coatNet[j * cCols + i] = HumanoidBuilder.ClothPoint(coatLoft, y, a, lift);
+                }
+            }
+            Mesh3D coatMesh = HumanoidDetailBuilder.BuildWorldPatch(cCols, coatNet, lowPoly ? 1 : 2);
+            if (!lowPoly) {
+                List<float> coatCaps = new List<float>(32);
+                float cRadChest = (float)Math.Max(chestW * 0.80, depthScale * 0.058);
+                float cRadWaist = (float)Math.Max(waistW * 0.80, depthScale * 0.053);
+                float cRadHip = (float)Math.Max(hipW * 0.88, depthScale * 0.062);
+                ClothDraper.AddCapsule(coatCaps, new Vector3(0.0f, shoulderY, -h * 0.002f), new Vector3(0.0f, chestY, h * 0.002f), cRadChest * 0.94f, cRadChest);
+                ClothDraper.AddCapsule(coatCaps, new Vector3(0.0f, chestY, h * 0.002f), new Vector3(0.0f, waistY, 0.0f), cRadChest, cRadWaist);
+                ClothDraper.AddCapsule(coatCaps, new Vector3(0.0f, waistY, 0.0f), new Vector3(0.0f, (float)coatBotY, -h * 0.004f), cRadWaist, cRadHip);
+                coatMesh = ClothDraper.DrapeMesh(coatMesh, coatCaps.ToArray(), 14, h * 0.0085f, 0.26f, isSuit ? 1.012f : 1.017f, 0.46f);
+            }
+            HumanoidHeadBuilder.EmitPart(model, "UpperGarment",
+                HumanoidDetailBuilder.ColorizeWorldMesh(coatMesh, p.TopRgb, p.ClayMode, (float)coatBotY, h * 0.34f),
+                p.TopRgb, isSuit ? 0.66f : 0.74f, 0.02f);
+
+            if (!lowPoly && p.GarmentMicroDetails) {
+                // Extended neck guide loft up to torsoTopY for turned-down dress shirt collar & jacket back-collar band
+                double[] collarGuideStations = new double[coatStations.Length + 5];
+                for (int i = 0; i < coatStations.Length; i = i + 1) { collarGuideStations[i] = coatStations[i]; }
+                int cg = coatStations.Length;
+                collarGuideStations[cg] = torsoTopY;
+                collarGuideStations[cg + 1] = neckW * 1.04;
+                collarGuideStations[cg + 2] = depthScale * 0.028;
+                collarGuideStations[cg + 3] = -depthScale * 0.035;
+                collarGuideStations[cg + 4] = 0.0;
+                RegisteredLoft3D collarLoft = HumanoidBuilder.CreateWorldLoft(collarGuideStations, bustRelief);
+
+                // 1) Compact Bespoke Spread Dress-Shirt Collar tucked INSIDE the jacket lapels (never flaring over lapels!)
+                List<Mesh3D> shirtDetails = new List<Mesh3D>();
+                List<int> shirtCols = new List<int>();
+                int collarShadeRgb = HumanoidDetailBuilder.ShiftSrgb(p.InnerTopRgb, 0.94f);
+
+                for (int side = 0; side < 2; side = side + 1) {
+                    double sgn = side == 0 ? -1.0 : 1.0;
+                    int wCols = 17;
+                    int wRows = 5;
+                    Vector3[] wingNet = new Vector3[wCols * (wRows + 1)];
+                    // Spread shirt collar wings part cleanly at ±0.22 rad (~1.4cm) to frame a full 3.2cm 3D Windsor tie knot!
+                    double startColA = isSuit ? 0.22 : 0.14;
+                    for (int i = 0; i < wCols; i = i + 1) {
+                        double u = (double)i / (double)(wCols - 1);
+                        double a = sgn * (startColA + (Pi - startColA) * u);
+                        // Turned-down spread collar: hugs neck closely at top fold (v=1) and flares downward to crisp point at u≈0.075
+                        double tipProfile = Math.Max(0.0, 1.0 - Math.Abs(u - 0.075) / 0.085);
+                        double frontDip = 0.0030 * Math.Exp(-18.0 * u * u);
+                        double topY = coreTorsoTopY + (double)h * (0.0074 - frontDip);
+                        double botY = coreTorsoTopY - (double)h * (0.0040 + 0.0185 * tipProfile);
+                        for (int j = 0; j <= wRows; j = j + 1) {
+                            double v = (double)j / (double)wRows;
+                            double y = botY + (topY - botY) * v;
+                            double lift = (double)h * (0.0006 + (0.0018 + 0.0012 * tipProfile) * (1.0 - v));
+                            wingNet[j * wCols + i] = HumanoidBuilder.ClothPoint(collarLoft, Math.Min(torsoTopY - 1.0e-4, y), a, lift);
+                        }
+                    }
+                    shirtDetails.Add(HumanoidDetailBuilder.BuildWorldPatch(wCols, wingNet, 2));
+                    shirtCols.Add(side == 0 ? p.InnerTopRgb : collarShadeRgb);
+                }
+
+                // Subtle center shirt placket seam when wearing open blazer
+                if (!isSuit) {
+                    Vector3[] placketStrip = new Vector3[16];
+                    for (int i = 0; i < 16; i = i + 1) {
+                        double t = (double)i / 15.0;
+                        double y = torsoBotY + 0.02 + (coreTorsoTopY - (double)h * 0.010 - torsoBotY - 0.02) * t;
+                        placketStrip[i] = HumanoidBuilder.ClothPoint(torsoLoft, y, 0.0, (double)h * 0.0010);
+                    }
+                    shirtDetails.Add(HumanoidDetailBuilder.BuildWorldStrand(placketStrip, h * 0.0022f, h * 0.0022f, Vector3.UnitY, 8));
+                    shirtCols.Add(collarShadeRgb);
+                }
+                HumanoidBuilder.EmitPackedWorld(model, "ShirtCollar", shirtDetails, shirtCols, p.ClayMode, 0.62f, 0.0f);
+
+                // 2) Notched Suit/Blazer Lapels cleanly framing the V-gorge over the outer shirt collar edge
+                int topLum = (((p.TopRgb >> 16) & 255) * 77 + ((p.TopRgb >> 8) & 255) * 150 + (p.TopRgb & 255) * 29) >> 8;
+                int lapelRgb = HumanoidDetailBuilder.ShiftSrgb(p.TopRgb, topLum < 95 ? 1.22f : 0.85f);
+                for (int side = 0; side < 2; side = side + 1) {
+                    double sgn = side == 0 ? -1.0 : 1.0;
+                    int lCols = 6;
+                    int lRows = 14;
+                    Vector3[] lapNet = new Vector3[lCols * (lRows + 1)];
+                    double lapBot = (double)waistY + (double)h * 0.018;
+                    double lapTop = coatTopY - (double)h * 0.001;
+                    for (int j = 0; j <= lRows; j = j + 1) {
+                        double v = (double)j / (double)lRows;
+                        double y = lapBot + (lapTop - lapBot) * v;
+                        double coatV = (y - coatBotY) / (coatTopY - coatBotY);
+                        double vGorge = Math.Max(0.0, (coatV - 0.42) / 0.58);
+                        double innerA = sgn * (isSuit
+                            ? (0.045 + 0.52 * Math.Pow(vGorge, 1.15))
+                            : (0.150 + 0.45 * Math.Pow(vGorge, 1.05)));
+                        double notch = 1.0 - 0.38 * Math.Exp(-Math.Pow((v - 0.80) / 0.055, 2.0));
+                        double lapelWidthA = (0.14 + 0.16 * Math.Sin(v * Pi * 0.88)) * notch;
+                        for (int i = 0; i < lCols; i = i + 1) {
+                            double u = (double)i / (double)(lCols - 1);
+                            double a0 = sgn < 0.0 ? (innerA - lapelWidthA) : innerA;
+                            double a1 = sgn < 0.0 ? innerA : (innerA + lapelWidthA);
+                            double a = a0 + (a1 - a0) * u;
+                            lapNet[j * lCols + i] = HumanoidBuilder.ClothPoint(collarLoft, y, a, (double)h * (0.0068 + 0.0008 * u));
+                        }
+                    }
+                    Mesh3D lapMesh = HumanoidDetailBuilder.BuildWorldPatch(lCols, lapNet, 2);
+                    HumanoidHeadBuilder.EmitPart(model, side == 0 ? "LeftLapel" : "RightLapel",
+                        HumanoidDetailBuilder.ColorizeWorldMesh(lapMesh, lapelRgb, p.ClayMode),
+                        lapelRgb, 0.54f, 0.02f);
+                }
+
+                // Low tailored back-neck jacket collar band wrapping behind neck
+                List<Mesh3D> coatCraft = new List<Mesh3D>();
+                List<int> coatCraftCols = new List<int>();
+                int bCols = 25;
+                int bRows = 4;
+                Vector3[] backColNet = new Vector3[bCols * (bRows + 1)];
+                double startA = 0.58;
+                double endA = 2.0 * Pi - startA;
+                for (int i = 0; i < bCols; i = i + 1) {
+                    double a = startA + (endA - startA) * ((double)i / (double)(bCols - 1));
+                    for (int j = 0; j <= bRows; j = j + 1) {
+                        double v = (double)j / (double)bRows;
+                        double y = coreTorsoTopY - (double)h * 0.004 + (double)h * 0.0096 * v;
+                        double lift = (double)h * (0.0060 - 0.0022 * v);
+                        backColNet[j * bCols + i] = HumanoidBuilder.ClothPoint(collarLoft, Math.Min(torsoTopY - 1.0e-4, y), a, lift);
+                    }
+                }
+                coatCraft.Add(HumanoidDetailBuilder.BuildWorldPatch(bCols, backColNet, 2));
+                coatCraftCols.Add(lapelRgb);
+
+                // Welt Hip Pockets (at true hip height!) + Front Buttons + Breast Pocket & Folded Silk Pocket Square
+                int buttonRgb = isSuit ? HumanoidDetailBuilder.ShiftSrgb(p.AccentRgb, 0.85f) : 0x22262E;
+                double pocketY = (double)hipY + (double)h * 0.018;
+                for (int side = -1; side <= 1; side = side + 2) {
+                    int pCols = 9;
+                    int pRows = 3;
+                    Vector3[] flapNet = new Vector3[pCols * (pRows + 1)];
+                    for (int j = 0; j <= pRows; j = j + 1) {
+                        double y = pocketY + (double)h * 0.018 * ((double)j / (double)pRows);
+                        for (int i = 0; i < pCols; i = i + 1) {
+                            double a = (double)side * (0.38 + 0.36 * ((double)i / (double)(pCols - 1)));
+                            flapNet[j * pCols + i] = HumanoidBuilder.ClothPoint(coatLoft, y, a, (double)h * 0.0076);
+                        }
+                    }
+                    coatCraft.Add(HumanoidDetailBuilder.BuildWorldPatch(pCols, flapNet, 2));
+                    coatCraftCols.Add(lapelRgb);
+                }
+
+                for (int b = 0; b < 2; b = b + 1) {
+                    double by = (double)waistY + (double)h * (0.010 - 0.044 * (double)b);
+                    Vector3 btnPos = HumanoidBuilder.ClothPoint(coatLoft, by, isSuit ? 0.08 : 0.20, (double)h * 0.0076);
+                    coatCraft.Add(HumanoidHeadBuilder.BuildCanonicalOval(btnPos, h * 0.0046, h * 0.0046, h * 0.0020, 0.0, 12));
+                    coatCraftCols.Add(buttonRgb);
+                }
+
+                if (isSuit) {
+                    double breastY = (double)chestY + (double)h * 0.006;
+                    int wCols = 7;
+                    Vector3[] welt = new Vector3[wCols * 3];
+                    Vector3[] sqNet = new Vector3[wCols * 3];
+                    for (int i = 0; i < wCols; i = i + 1) {
+                        double u = (double)i / (double)(wCols - 1);
+                        double a = -(0.46 + 0.22 * u);
+                        for (int j = 0; j <= 2; j = j + 1) {
+                            double v = (double)j / 2.0;
+                            welt[j * wCols + i] = HumanoidBuilder.ClothPoint(coatLoft, breastY + (double)h * 0.009 * v, a, (double)h * 0.0074);
+                            double peak = (double)h * (0.005 + 0.016 * Math.Sin(u * Pi));
+                            sqNet[j * wCols + i] = HumanoidBuilder.ClothPoint(coatLoft, breastY + (double)h * 0.008 + peak * v, a, (double)h * 0.0070);
+                        }
+                    }
+                    coatCraft.Add(HumanoidDetailBuilder.BuildWorldPatch(wCols, welt, 1));
+                    coatCraftCols.Add(lapelRgb);
+                    coatCraft.Add(HumanoidDetailBuilder.BuildWorldPatch(wCols, sqNet, 2));
+                    coatCraftCols.Add(p.InnerTopRgb);
+                }
+                HumanoidBuilder.EmitPackedWorld(model, "CoatDetails", coatCraft, coatCraftCols, p.ClayMode, 0.52f, 0.15f);
+
+                if (isSuit) {
+                    // Authentic ~3.8cm Silk Necktie Blade + Full ~3.2cm Trapezoidal 3D Windsor Tie Knot with Center Dimple!
+                    int tCols = 7;
+                    int tRows = 16;
+                    Vector3[] tieNet = new Vector3[tCols * (tRows + 1)];
+                    double tieBot = (double)waistY + (double)h * 0.015;
+                    double tieTop = coreTorsoTopY - (double)h * 0.016;
+                    for (int j = 0; j <= tRows; j = j + 1) {
+                        double v = (double)j / (double)tRows;
+                        double y = tieBot + (tieTop - tieBot) * v;
+                        double halfA = v < 0.12 ? (0.015 + 0.185 * (v / 0.12))
+                                                : (0.200 - 0.075 * ((v - 0.12) / 0.88));
+                        double dimpleZone = Math.Exp(-Math.Pow((1.0 - v) / 0.14, 2.0));
+                        for (int i = 0; i < tCols; i = i + 1) {
+                            double u = (double)i / (double)(tCols - 1) * 2.0 - 1.0;
+                            double dimple = dimpleZone * Math.Exp(-u * u * 7.0) * (double)h * 0.0011;
+                            double crown = (1.0 - u * u) * (double)h * 0.0018 - dimple;
+                            tieNet[j * tCols + i] = HumanoidBuilder.ClothPoint(torsoLoft, y, u * halfA, (double)h * 0.0028 + crown);
+                        }
+                    }
+                    int kCols = 7;
+                    int kRows = 6;
+                    Vector3[] knotNet = new Vector3[kCols * (kRows + 1)];
+                    double knotBot = tieTop - (double)h * 0.002;
+                    double knotTop = coreTorsoTopY + (double)h * 0.0045;
+                    for (int j = 0; j <= kRows; j = j + 1) {
+                        double v = (double)j / (double)kRows;
+                        double y = knotBot + (knotTop - knotBot) * v;
+                        // Trapezoidal Windsor knot: ~1.6cm wide at base (0.14 rad) flaring to ~3.2cm at collar gorge (0.27 rad)
+                        double halfA = 0.135 + 0.135 * Math.Pow(v, 0.85);
+                        for (int i = 0; i < kCols; i = i + 1) {
+                            double u = (double)i / (double)(kCols - 1) * 2.0 - 1.0;
+                            double pillow = (1.0 - 0.45 * u * u) * (0.68 + 0.32 * Math.Sin(v * Pi)) * (double)h * 0.0034;
+                            knotNet[j * kCols + i] = HumanoidBuilder.ClothPoint(collarLoft, y, u * halfA, (double)h * 0.0036 + pillow);
+                        }
+                    }
+                    List<Mesh3D> tieParts = new List<Mesh3D>();
+                    List<int> tieCols = new List<int>();
+                    tieParts.Add(HumanoidDetailBuilder.BuildWorldPatch(tCols, tieNet, 2));
+                    tieCols.Add(p.AccentRgb);
+                    tieParts.Add(HumanoidDetailBuilder.BuildWorldPatch(kCols, knotNet, 2));
+                    tieCols.Add(HumanoidDetailBuilder.ShiftSrgb(p.AccentRgb, 0.88f));
+                    HumanoidBuilder.EmitPackedWorld(model, "Necktie", tieParts, tieCols, p.ClayMode, 0.36f, 0.08f);
+                }
+            }
+        } else if (isAthletic) {
+            Mesh3D torsoRaw = SurfaceCheck3D.SplitLoftCaps(torsoLoft.Build(tRings, tSides), tSides);
+            HumanoidHeadBuilder.EmitPart(model, "TorsoSkin",
+                HumanoidDetailBuilder.ColorizeWorldMesh(torsoRaw, p.SkinRgb, p.ClayMode),
+                p.SkinRgb, 0.52f, 0.0f);
+
+            int aCols = lowPoly ? 33 : 65;
+            int aRows = lowPoly ? 14 : 28;
+            Vector3[] tankNet = new Vector3[aCols * (aRows + 1)];
+            double tankBot = torsoBotY + 0.002;
+            for (int j = 0; j <= aRows; j = j + 1) {
+                double v = (double)j / (double)aRows;
+                for (int i = 0; i < aCols; i = i + 1) {
+                    double a = ((double)i / (double)(aCols - 1) * 2.0 - 1.0) * Pi;
+                    // Authentic athletic singlet: shoulder straps peak at |a|≈0.72 & 2.42 rad while U-neck & lateral armhole cut cleanly
+                    double frontScoop = 0.088 * Math.Exp(-Math.Pow(a / 0.44, 2.0));
+                    double backDist = (Pi - Math.Abs(a)) / 0.46;
+                    double backScoop = 0.068 * Math.Exp(-backDist * backDist);
+                    double armDist = (Math.Abs(a) - Pi * 0.5) / 0.40;
+                    double armCut = 0.128 * Math.Exp(-armDist * armDist);
+                    double localTop = coreTorsoTopY - (double)h * (0.008 + frontScoop + backScoop + armCut);
+                    double y = tankBot + (localTop - tankBot) * v;
+                    tankNet[j * aCols + i] = HumanoidBuilder.ClothPoint(torsoLoft, y, a, (double)h * 0.0022);
+                }
+            }
+            Mesh3D tankMesh = HumanoidDetailBuilder.BuildWorldPatch(aCols, tankNet, lowPoly ? 1 : 2);
+            HumanoidHeadBuilder.EmitPart(model, "UpperGarment",
+                HumanoidDetailBuilder.ColorizeWorldMesh(tankMesh, p.TopRgb, p.ClayMode, (float)tankBot, h * 0.24f),
+                p.TopRgb, 0.65f, 0.02f);
+        } else {
+            Mesh3D torsoRaw = SurfaceCheck3D.SplitLoftCaps(torsoLoft.Build(tRings, tSides), tSides);
+            HumanoidHeadBuilder.EmitPart(model, "UpperGarment",
+                HumanoidDetailBuilder.ColorizeWorldMesh(torsoRaw, p.TopRgb, p.ClayMode, (float)torsoBotY, h * 0.26f),
+                p.TopRgb, 0.78f, 0.02f);
+
+            if (!lowPoly && p.GarmentMicroDetails) {
+                Vector3[] crewCollar = new Vector3[49];
+                for (int i = 0; i < 49; i = i + 1) {
+                    double a = ((double)i / 48.0 * 2.0 - 1.0) * Pi;
+                    double drop = 0.0006 + 0.011 * Math.Exp(-4.5 * Math.Sin(a * 0.5) * Math.Sin(a * 0.5));
+                    crewCollar[i] = HumanoidBuilder.ClothPoint(torsoLoft, coreTorsoTopY - drop, a, 0.0020);
+                }
+                HumanoidHeadBuilder.EmitPart(model, "CollarTrim",
+                    HumanoidDetailBuilder.ColorizeWorldMesh(
+                        HumanoidDetailBuilder.BuildWorldStrand(crewCollar, h * 0.0028f, h * 0.0028f, Vector3.UnitY, 8),
+                        HumanoidDetailBuilder.ShiftSrgb(p.TopRgb, 0.85f), p.ClayMode),
+                    p.TopRgb, 0.78f, 0.0f);
+            }
+        }
+
+        if (!lowPoly && p.GarmentMicroDetails && !isAthletic) {
+            // Under a suit/blazer (`isLayeredCoat`), the leather belt wraps the trousers *inside* the jacket skirt,
+            // peeking naturally only through the front cutaway V-opening rather than strapping over the outside of the coat!
+            double beltY = (double)hipY + (double)h * (isLayeredCoat ? 0.020 : 0.026);
+            int beltPts = isLayeredCoat ? 19 : 57;
+            double beltMaxA = isLayeredCoat ? 0.30 : Pi;
+            double beltLift = isLayeredCoat ? 0.0016 : 0.0046;
+            Vector3[] beltPath = new Vector3[beltPts];
+            for (int i = 0; i < beltPts; i = i + 1) {
+                double a = ((double)i / (double)(beltPts - 1) * 2.0 - 1.0) * beltMaxA;
+                beltPath[i] = HumanoidBuilder.ClothPoint(torsoLoft, beltY, a, beltLift);
+            }
+            HumanoidHeadBuilder.EmitPart(model, "Belt",
+                HumanoidDetailBuilder.ColorizeWorldMesh(
+                    HumanoidDetailBuilder.BuildWorldStrand(beltPath, h * (isLayeredCoat ? 0.0052f : 0.0062f), h * (isLayeredCoat ? 0.0052f : 0.0062f), Vector3.UnitY, 10),
+                    p.BeltRgb, p.ClayMode),
+                p.BeltRgb, 0.44f, 0.08f);
+
+            Vector3 bPos = HumanoidBuilder.ClothPoint(torsoLoft, beltY, 0.0, isLayeredCoat ? 0.0042 : 0.0092);
+            HumanoidHeadBuilder.EmitPart(model, "BeltBuckle",
+                HumanoidDetailBuilder.ColorizeWorldMesh(
+                    HumanoidHeadBuilder.BuildCanonicalOval(bPos, h * 0.0105, h * 0.0076, h * 0.0036, 0.0, 16),
+                    p.AccentRgb, p.ClayMode),
+                p.AccentRgb, 0.22f, 0.86f);
+        }
+    }
+
+    // Surface-conforming silk bamboo stalk, sweeping bamboo leaves, and five-petal plum blossoms across Qipao front
+    private static void AddQipaoEmbroidery(RegisteredLoft3D dressLoft, float h,
+                                           double hemY, double waistY, double chestY,
+                                           int accentRgb, List<Mesh3D> trims, List<int> trimCols) {
+        int goldSilk = HumanoidDetailBuilder.ShiftSrgb(accentRgb, 1.10f);
+        int jadeLeaf = 0xBFD4B8;
+        int ivoryPetal = 0xFAF3E6;
+
+        // Curved bamboo stalk rising gracefully from lower-right skirt across left waist
+        Vector3[] stalk = new Vector3[25];
+        double y0 = hemY + (double)h * 0.06;
+        double y1 = chestY - (double)h * 0.04;
+        for (int i = 0; i < 25; i = i + 1) {
+            double t = (double)i / 24.0;
+            double y = y0 + (y1 - y0) * t;
+            double a = 0.56 - 0.92 * t + 0.14 * Math.Sin(t * Pi * 1.4);
+            stalk[i] = HumanoidBuilder.ClothPoint(dressLoft, y, a, 0.0019);
+        }
+        trims.Add(HumanoidDetailBuilder.BuildWorldStrand(stalk, h * 0.0014f, h * 0.0008f, Vector3.UnitY, 6));
+        trimCols.Add(goldSilk);
+
+        // Sweeping bamboo leaf clusters branching from stalk nodes
+        double[] nodeTs = new double[] { 0.22, 0.48, 0.74, 0.92 };
+        for (int n = 0; n < nodeTs.Length; n = n + 1) {
+            double nt = nodeTs[n];
+            double ny = y0 + (y1 - y0) * nt;
+            double na = 0.56 - 0.92 * nt + 0.14 * Math.Sin(nt * Pi * 1.4);
+            for (int l = -1; l <= 1; l = l + 2) {
+                Vector3 pA = HumanoidBuilder.ClothPoint(dressLoft, ny, na, 0.0020);
+                Vector3 pB = HumanoidBuilder.ClothPoint(dressLoft, ny + (double)h * 0.020, na + (double)l * 0.18, 0.0023);
+                Vector3 pC = HumanoidBuilder.ClothPoint(dressLoft, ny + (double)h * (0.012 + 0.014 * n * 0.2), na + (double)l * 0.36, 0.0019);
+                trims.Add(new SweepProfile(pA, pB, pC, h * 0.0008, h * 0.0022, h * 0.0003, 0.42).Build(8, 8));
+                trimCols.Add(l < 0 ? goldSilk : jadeLeaf);
+            }
+        }
+
+        // Two delicate 5-petal embroidered blossoms on chest & hip
+        double[] flY = new double[] { waistY + (double)h * 0.075, waistY - (double)h * 0.085 };
+        double[] flA = new double[] { -0.26, 0.22 };
+        for (int f = 0; f < 2; f = f + 1) {
+            for (int k = 0; k < 5; k = k + 1) {
+                double ang = 2.0 * Pi * (double)k / 5.0;
+                double py = flY[f] + Math.Cos(ang) * (double)h * 0.0075;
+                double pa = flA[f] + Math.Sin(ang) * 0.065;
+                Vector3 pPos = HumanoidBuilder.ClothPoint(dressLoft, py, pa, 0.0024);
+                trims.Add(HumanoidHeadBuilder.BuildCanonicalOval(pPos, h * 0.0036, h * 0.0046, h * 0.0014, ang, 10));
+                trimCols.Add(ivoryPetal);
+            }
+            Vector3 cPos = HumanoidBuilder.ClothPoint(dressLoft, flY[f], flA[f], 0.0029);
+            trims.Add(HumanoidHeadBuilder.BuildCanonicalOval(cPos, h * 0.0024, h * 0.0024, h * 0.0016, 0.0, 10));
+            trimCols.Add(goldSilk);
+        }
+    }
+
+    private static void BuildArmsAndHands(HumanoidModel model, HumanoidParams p,
+                                          float h, float build, float shoulderHalfX,
+                                          Vector3[] sh, Vector3[] el, Vector3[] wr, Vector3[] ht,
+                                          bool lowPoly) {
+        float fem = Math.Clamp(p.ChestCurve, 0.0f, 1.0f);
+        float armScale = (0.86f + 0.18f * build) * (1.02f - 0.12f * fem);
+        double shR = (double)h * 0.0305 * armScale;
+        double bicR = (double)h * 0.0262 * armScale;
+        double elbR = (double)h * 0.0225 * armScale;
+        double foreR = (double)h * 0.0238 * armScale;
+        float wristRx = h * 0.0158f * (0.88f + 0.12f * armScale);
+        float wristRz = h * 0.0126f * (0.88f + 0.12f * armScale);
+
+        double[] skinArmProfile = new double[] {
+            0.00, shR * 0.72,         shR * 0.74,
+            0.05, shR * 0.96,         shR * 0.97,
+            0.14, shR * 0.99,         shR * 1.00,
+            0.24, shR * 0.97,         shR * 0.98,
+            0.38, bicR,               bicR * 1.02,
+            0.52, elbR * 1.03,        elbR * 0.92,
+            0.66, foreR,              foreR * 0.95,
+            0.86, wristRx * 1.08,     wristRz * 1.10,
+            0.96, wristRx * 1.02,     wristRz * 1.02,
+            1.00, wristRx * 1.00,     wristRz * 1.00
+        };
+
+        float sleeveEnd = 0.0f;
+        if (p.OutfitStyle == HumanoidOutfitStyle.FormalSuit || p.OutfitStyle == HumanoidOutfitStyle.JacketAndJeans) {
+            sleeveEnd = 0.93f;
+        } else if (p.OutfitStyle == HumanoidOutfitStyle.QipaoDress) {
+            sleeveEnd = 0.64f;
+        } else if (p.OutfitStyle == HumanoidOutfitStyle.CasualTeeAndPants) {
+            sleeveEnd = 0.36f;
+        } else if (p.OutfitStyle == HumanoidOutfitStyle.FittedDress) {
+            sleeveEnd = 0.22f;
+        } else {
+            sleeveEnd = 0.0f;
+        }
+
+        double clothGrow = (p.OutfitStyle == HumanoidOutfitStyle.FormalSuit || p.OutfitStyle == HumanoidOutfitStyle.JacketAndJeans)
+            ? 1.085 : 1.055;
+        double[] sleeveProfile = new double[skinArmProfile.Length];
+        double[] shirtCuffProfile = new double[skinArmProfile.Length];
+        double[] jadeCuffProfile = new double[skinArmProfile.Length];
+        for (int i = 0; i < skinArmProfile.Length; i = i + 3) {
+            sleeveProfile[i] = skinArmProfile[i];
+            sleeveProfile[i + 1] = skinArmProfile[i + 1] * clothGrow;
+            sleeveProfile[i + 2] = skinArmProfile[i + 2] * clothGrow;
+
+            shirtCuffProfile[i] = skinArmProfile[i];
+            shirtCuffProfile[i + 1] = skinArmProfile[i + 1] * 1.042;
+            shirtCuffProfile[i + 2] = skinArmProfile[i + 2] * 1.042;
+
+            jadeCuffProfile[i] = skinArmProfile[i];
+            jadeCuffProfile[i + 1] = sleeveProfile[i + 1] * 1.035;
+            jadeCuffProfile[i + 2] = sleeveProfile[i + 2] * 1.035;
+        }
+
+        int armSeg = lowPoly ? 14 : 28;
+        List<Mesh3D> sleeveList = new List<Mesh3D>();
+        List<int> sleeveCols = new List<int>();
+        List<Mesh3D> skinList = new List<Mesh3D>();
+        List<int> skinCols = new List<int>();
+        List<Mesh3D> cuffTrims = new List<Mesh3D>();
+        List<int> cuffCols = new List<int>();
+
+        for (int side = 0; side < 2; side = side + 1) {
+            float sx = side == 0 ? -1.0f : 1.0f;
+            Vector3 shRoot = lowPoly
+                ? sh[side]
+                : Vector3.Add(sh[side], new Vector3(-sx * shoulderHalfX * 0.34f, -h * 0.003f, 0.0f));
+
+            Vector3 alongHand = Vector3.Normalize(Vector3.Subtract(ht[side], wr[side]));
+            float rollDeg = side == 0 ? p.LeftWristRollDeg : p.RightWristRollDeg;
+            Vector3 handRadial = Vector3.Zero;
+            Vector3 handPalmar = Vector3.Zero;
+            HumanoidHandBuilder.ComputeHandFrame(sx, alongHand, rollDeg, out handRadial, out handPalmar);
+
+            if (sleeveEnd > 0.05f) {
+                int sRings = lowPoly ? 12 : Math.Max(16, (int)(38.0f * sleeveEnd));
+                Mesh3D slv = HumanoidHandBuilder.BuildArticulatedLimb(
+                    shRoot, el[side], wr[side], handPalmar,
+                    sleeveProfile, 0.0f, sleeveEnd, sRings, armSeg);
+                if (!lowPoly && sleeveEnd > 0.48f) {
+                    List<float> armCaps = new List<float>(16);
+                    ClothDraper.AddCapsule(armCaps, shRoot, el[side], (float)shR * 1.01f, (float)elbR * 1.01f);
+                    ClothDraper.AddCapsule(armCaps, el[side], wr[side], (float)elbR * 1.01f, wristRx * 1.03f);
+                    slv = ClothDraper.DrapeArticulatedGarmentTube(slv, shRoot, el[side], wr[side], armCaps.ToArray(), h * 0.0040f, h * 0.0036f, false);
+                }
+                sleeveList.Add(slv);
+                sleeveCols.Add(p.TopRgb);
+
+                if (!lowPoly && p.GarmentMicroDetails && (p.OutfitStyle == HumanoidOutfitStyle.FormalSuit || p.OutfitStyle == HumanoidOutfitStyle.JacketAndJeans)) {
+                    Mesh3D shirtCuff = HumanoidHandBuilder.BuildArticulatedLimb(
+                        shRoot, el[side], wr[side], handPalmar,
+                        shirtCuffProfile, sleeveEnd - 0.02f, 0.968f, 6, armSeg);
+                    sleeveList.Add(shirtCuff);
+                    sleeveCols.Add(p.InnerTopRgb);
+                } else if (!lowPoly && p.GarmentMicroDetails && p.OutfitStyle == HumanoidOutfitStyle.QipaoDress) {
+                    Mesh3D jadeCuff = HumanoidHandBuilder.BuildArticulatedLimb(
+                        shRoot, el[side], wr[side], handPalmar,
+                        jadeCuffProfile, sleeveEnd - 0.028f, sleeveEnd + 0.004f, 5, armSeg);
+                    cuffTrims.Add(jadeCuff);
+                    cuffCols.Add(p.AccentRgb);
+                }
+            }
+
+            float skinStart = sleeveEnd > 0.05f ? Math.Max(0.0f, sleeveEnd - 0.03f) : 0.0f;
+            if (skinStart < 0.985f) {
+                int kRings = lowPoly ? 10 : Math.Max(10, (int)(34.0f * (1.0f - skinStart)));
+                Mesh3D bareArm = HumanoidHandBuilder.BuildArticulatedLimb(
+                    shRoot, el[side], wr[side], handPalmar,
+                    skinArmProfile, skinStart, 1.0f, kRings, armSeg);
+                skinList.Add(bareArm);
+                skinCols.Add(p.SkinRgb);
+            }
+        }
+
+        if (sleeveList.Count > 0) {
+            HumanoidBuilder.EmitPackedWorld(model, "Sleeves", sleeveList, sleeveCols, p.ClayMode, 0.68f, 0.02f);
+        }
+        if (cuffTrims.Count > 0) {
+            HumanoidBuilder.EmitPackedWorld(model, "DressTrim", cuffTrims, cuffCols, p.ClayMode, 0.38f, 0.20f);
+        }
+        if (skinList.Count > 0) {
+            HumanoidBuilder.EmitPackedWorld(model, "LimbSkin", skinList, skinCols, p.ClayMode, 0.52f, 0.0f);
+        }
+
+        List<Mesh3D> handMeshes = HumanoidHandBuilder.BuildHands(
+            p, h, build, el, wr, ht, wristRx, wristRz, lowPoly);
+        for (int i = 0; i < handMeshes.Count; i = i + 1) {
+            string label = handMeshes.Count == 1 ? "Hands" : ("Hands_" + i.ToString());
+            HumanoidHeadBuilder.EmitPart(model, label, handMeshes[i], p.SkinRgb, 0.50f, 0.0f);
+        }
+
+        if (!lowPoly && p.CarryAccessory) {
+            HumanoidBuilder.BuildHandheldAccessory(model, p, h, wr[1], ht[1]);
+        }
+    }
+
+    private static void BuildHandheldAccessory(HumanoidModel model, HumanoidParams p,
+                                               float h, Vector3 wristR, Vector3 handTipR) {
+        Vector3 handVec = Vector3.Subtract(handTipR, wristR);
+        float handLen = Math.Max(0.04f, handVec.Length());
+        Vector3 along = Vector3.Divide(handVec, handLen);
+        Vector3 radial = Vector3.Zero;
+        Vector3 palmar = Vector3.Zero;
+        HumanoidHandBuilder.ComputeHandFrame(1.0f, along, p.RightWristRollDeg, out radial, out palmar);
+
+        // Exact curled finger hook point in right hand so purse handle / folio rests cleanly inside the fingers!
+        Vector3 fingerHook = Vector3.Add(
+            Vector3.Add(wristR, Vector3.Multiply(along, handLen * 0.74f)),
+            Vector3.Multiply(palmar, handLen * 0.16f * Math.Clamp(p.FingerCurl, 0.15f, 1.0f)));
+
+        List<Mesh3D> propParts = new List<Mesh3D>();
+        List<int> propCols = new List<int>();
+        bool isDress = p.OutfitStyle == HumanoidOutfitStyle.QipaoDress || p.OutfitStyle == HumanoidOutfitStyle.FittedDress;
+
+        if (isDress) {
+            Vector3 gripTop = fingerHook;
+            Vector3 bagCenter = Vector3.Add(gripTop, new Vector3(0.0f, -h * 0.088f, 0.0f));
+            int bagCol = HumanoidDetailBuilder.ShiftSrgb(p.TopRgb, 0.82f);
+            propParts.Add(HumanoidHeadBuilder.BuildCanonicalOval(bagCenter, h * 0.018, h * 0.048, h * 0.068, 0.0, 22));
+            propCols.Add(bagCol);
+
+            Vector3 frameA = Vector3.Add(bagCenter, new Vector3(0.0f, h * 0.045f, -h * 0.050f));
+            Vector3 frameM = Vector3.Add(bagCenter, new Vector3(0.0f, h * 0.050f, 0.0f));
+            Vector3 frameB = Vector3.Add(bagCenter, new Vector3(0.0f, h * 0.045f, h * 0.050f));
+            propParts.Add(new SweepProfile(frameA, frameM, frameB, h * 0.0028, h * 0.0032, h * 0.0028, 1.0).Build(12, 8));
+            propCols.Add(p.AccentRgb);
+
+            for (int d = -1; d <= 1; d = d + 2) {
+                Vector3 bead = Vector3.Add(frameM, new Vector3(0.0f, h * 0.005f, (float)d * h * 0.006f));
+                propParts.Add(HumanoidHeadBuilder.BuildCanonicalOval(bead, h * 0.0038, h * 0.0038, h * 0.0038, 0.0, 12));
+                propCols.Add(p.AccentRgb);
+            }
+
+            // Curved golden handle arch passing right through fingerHook
+            Vector3 archApex = Vector3.Add(gripTop, new Vector3(0.0f, h * 0.022f, 0.0f));
+            propParts.Add(new SweepProfile(frameA, archApex, frameB, h * 0.0020, h * 0.0022, h * 0.0020, 1.0).Build(18, 8));
+            propCols.Add(p.AccentRgb);
+        } else {
+            Vector3 gripPos = Vector3.Lerp(wristR, handTipR, 0.52f);
+            Vector3 bookCenter = Vector3.Add(gripPos, Vector3.Add(Vector3.Multiply(palmar, h * 0.020f), Vector3.Multiply(along, h * 0.025f)));
+            int leatherCol = 0x4A2E22;
+            int pageCol = 0xF3EDE0;
+            propParts.Add(HumanoidHandBuilder.BuildOrientedEllipsoid(
+                bookCenter, palmar, along, radial, h * 0.014f, h * 0.072f, h * 0.054f, 18));
+            propCols.Add(leatherCol);
+            propParts.Add(HumanoidHandBuilder.BuildOrientedEllipsoid(
+                Vector3.Add(bookCenter, Vector3.Multiply(radial, h * 0.004f)), palmar, along, radial, h * 0.011f, h * 0.068f, h * 0.051f, 16));
+            propCols.Add(pageCol);
+        }
+
+        HumanoidBuilder.EmitPackedWorld(model, "HandheldAccessory", propParts, propCols, p.ClayMode, 0.35f, 0.35f);
+    }
+
+    private static void BuildLegsAndFootwear(HumanoidModel model, HumanoidParams p,
+                                             float h, float build,
+                                             float hipY, float kneeY, float ankleY, float hipHalfX,
+                                             Vector3[] hp, Vector3[] kn, Vector3[] ak, Vector3[] toes,
+                                             bool lowPoly) {
+        float fem = Math.Clamp(p.ChestCurve, 0.0f, 1.0f);
+        bool isQipao = p.OutfitStyle == HumanoidOutfitStyle.QipaoDress;
+        bool isFittedDress = p.OutfitStyle == HumanoidOutfitStyle.FittedDress;
+        bool isDress = isQipao || isFittedDress;
+        bool isShorts = p.OutfitStyle == HumanoidOutfitStyle.AthleticWear;
+
+        double legScale = (0.86 + 0.15 * build) * (1.01 - 0.07 * fem);
+        double thighRx = (double)h * 0.041 * legScale * p.HipWidth;
+        double thighRz = (double)h * 0.045 * legScale * p.HipWidth;
+        double kneeRx = (double)h * 0.028 * legScale;
+        double kneeRz = (double)h * 0.030 * legScale;
+        double calfRx = (double)h * 0.030 * legScale;
+        double calfRz = (double)h * 0.033 * legScale;
+        double ankleRx = (double)h * (isDress ? 0.0165 : 0.0185) * (0.90 + 0.10 * legScale);
+        double ankleRz = (double)h * (isDress ? 0.0190 : 0.0215) * (0.90 + 0.10 * legScale);
+
+        double[] skinLegProfile = new double[] {
+            0.00, thighRx * 0.80,   thighRz * 0.82,
+            0.12, thighRx,          thighRz,
+            0.28, thighRx * 0.90,   thighRz * 0.90,
+            0.48, kneeRx,           kneeRz,
+            0.65, calfRx,           calfRz,
+            0.86, ankleRx * 1.14,   ankleRz * 1.12,
+            1.00, ankleRx,          ankleRz
+        };
+
+        int legSeg = lowPoly ? 14 : 28;
+        List<Mesh3D> pantList = new List<Mesh3D>();
+        List<int> pantCols = new List<int>();
+        List<Mesh3D> bareLegList = new List<Mesh3D>();
+        List<int> bareLegCols = new List<int>();
+
+        if (!isDress) {
+            double pelBot = (double)hipY - (double)h * 0.045;
+            double pelTop = (double)hipY + (double)h * 0.028;
+            double pelW = (double)h * 0.084 * p.HipWidth;
+            double pelD = (double)h * (0.92 + 0.10 * build);
+            double[] pelvisStations = new double[] {
+                pelBot,         pelW * 0.82, pelD * 0.046, -pelD * 0.052, 0.0,
+                (double)hipY,   pelW * 1.01, pelD * 0.056, -pelD * 0.063, 0.0,
+                pelTop,         pelW * 0.95, pelD * 0.053, -pelD * 0.056, 0.0
+            };
+            RegisteredLoft3D pelvisLoft = HumanoidBuilder.CreateWorldLoft(pelvisStations, null);
+            Mesh3D pelvisMesh = SurfaceCheck3D.SplitLoftCaps(pelvisLoft.Build(lowPoly ? 8 : 16, lowPoly ? 24 : 44), lowPoly ? 24 : 44);
+            pantList.Add(pelvisMesh);
+            pantCols.Add(p.BottomRgb);
+
+            double pantEnd = isShorts ? 0.30 : 1.00;
+            double[] pantProfile = new double[] {
+                0.00, thighRx * 0.72, thighRz * 0.74,
+                0.10, thighRx * 1.04, thighRz * 1.04,
+                0.28, thighRx * 0.98, thighRz * 0.98,
+                0.50, kneeRx * 1.20,  kneeRz * 1.18,
+                0.76, calfRx * 1.08,  calfRz * 1.08,
+                0.96, ankleRx * 1.38, ankleRz * 1.34,
+                1.00, ankleRx * 1.34, ankleRz * 1.30
+            };
+
+            for (int side = 0; side < 2; side = side + 1) {
+                float sx = side == 0 ? -1.0f : 1.0f;
+                Vector3 hipRoot = lowPoly
+                    ? hp[side]
+                    : new Vector3(sx * hipHalfX * 0.86f, hipY + h * 0.010f, 0.0f);
+                int pRings = lowPoly ? 10 : (isShorts ? 12 : 34);
+                Mesh3D pantLeg = HumanoidHandBuilder.BuildArticulatedLimb(
+                    hipRoot, kn[side], ak[side], Vector3.UnitZ,
+                    pantProfile, 0.0f, (float)pantEnd, pRings, legSeg);
+                if (!lowPoly && !isShorts) {
+                    List<float> legCaps = new List<float>(24);
+                    ClothDraper.AddCapsule(legCaps, hipRoot, kn[side], (float)thighRx * 1.01f, (float)kneeRx * 1.02f);
+                    ClothDraper.AddCapsule(legCaps, kn[side], ak[side], (float)kneeRx * 1.02f, (float)ankleRx * 1.06f);
+                    Vector3 vampCenter = new Vector3(ak[side].X, ankleY + h * 0.006f, ak[side].Z + h * 0.036f);
+                    ClothDraper.AddCapsule(legCaps, vampCenter, vampCenter, (float)ankleRz * 1.18f, (float)ankleRz * 1.18f);
+                    pantLeg = ClothDraper.DrapeArticulatedGarmentTube(pantLeg, hipRoot, kn[side], ak[side], legCaps.ToArray(), h * 0.0052f, h * 0.0040f, true);
+                }
+                pantList.Add(pantLeg);
+                pantCols.Add(p.BottomRgb);
+
+                if (isShorts) {
+                    bareLegList.Add(HumanoidHandBuilder.BuildArticulatedLimb(
+                        hipRoot, kn[side], ak[side], Vector3.UnitZ,
+                        skinLegProfile, 0.25f, 1.0f, lowPoly ? 10 : 24, legSeg));
+                    bareLegCols.Add(p.SkinRgb);
+                } else {
+                    pantList.Add(HumanoidHandBuilder.BuildArticulatedLimb(
+                        hipRoot, kn[side], ak[side], Vector3.UnitZ,
+                        skinLegProfile, 0.90f, 1.0f, 5, legSeg));
+                    pantCols.Add(HumanoidDetailBuilder.ShiftSrgb(p.BottomRgb, 0.72f));
+                }
+            }
+            HumanoidBuilder.EmitPackedWorld(model, "LowerGarment", pantList, pantCols, p.ClayMode, 0.78f, 0.02f);
+        } else {
+            float legStart = isQipao ? 0.58f : 0.42f;
+            for (int side = 0; side < 2; side = side + 1) {
+                bareLegList.Add(HumanoidHandBuilder.BuildArticulatedLimb(
+                    hp[side], kn[side], ak[side], Vector3.UnitZ,
+                    skinLegProfile, legStart, 1.0f, lowPoly ? 10 : 22, legSeg));
+                bareLegCols.Add(p.SkinRgb);
+            }
+        }
+
+        if (bareLegList.Count > 0) {
+            HumanoidBuilder.EmitPackedWorld(model, "LegSkin", bareLegList, bareLegCols, p.ClayMode, 0.52f, 0.0f);
+        }
+
+        List<Mesh3D> shoeList = new List<Mesh3D>();
+        List<int> shoeCols = new List<int>();
+        int soleRgb = isShorts ? 0xF4F6FA : HumanoidDetailBuilder.ShiftSrgb(p.ShoeRgb, 0.54f);
+        int weltRgb = isShorts ? HumanoidDetailBuilder.ShiftSrgb(p.TopRgb, 0.95f) : HumanoidDetailBuilder.ShiftSrgb(p.ShoeRgb, 0.72f);
+        int shoeSeg = lowPoly ? 16 : 32;
+
+        for (int side = 0; side < 2; side = side + 1) {
+            double ax = ak[side].X;
+            double az = ak[side].Z;
+            double footW = (double)h * (isDress ? 0.0225 : 0.0275);
+            double toeZ = az + (double)h * (isDress ? 0.092 : 0.108);
+            double heelZ = az - (double)h * 0.030;
+            double collarY = isDress ? ((double)ankleY * 0.80) : ((double)ankleY + (double)h * 0.010);
+            double soleTopY = (double)h * (isShorts ? 0.011 : 0.0075);
+
+            if (isDress && !lowPoly) {
+                double[] instepSkin = new double[] {
+                    collarY - (double)h * 0.008, ankleRx * 0.96, az + ankleRz * 1.15, az - ankleRz * 0.96, ax,
+                    (double)ankleY + (double)h * 0.004, ankleRx, az + ankleRz,        az - ankleRz,        ax
+                };
+                shoeList.Add(SurfaceCheck3D.SplitLoftCaps(new LoftProfile(instepSkin).Build(5, 24), 24));
+                shoeCols.Add(p.SkinRgb);
+            }
+
+            double midY1 = soleTopY + (collarY - soleTopY) * 0.42;
+            double midY2 = soleTopY + (collarY - soleTopY) * 0.76;
+            double[] shoeKnots = new double[] {
+                soleTopY, footW * 1.02,   toeZ,                                heelZ + (isDress ? h * 0.022 : 0.0), ax,
+                midY1,    footW * 0.98,   toeZ - (double)h * 0.005,            heelZ - (double)h * 0.002,           ax,
+                midY2,    footW * 0.88,   az + (double)h * (isDress ? 0.042 : 0.056), heelZ,                        ax,
+                collarY,  ankleRx * 1.14, az + ankleRz * (isDress ? 1.06 : 1.18),     az - ankleRz * 1.16,          ax
+            };
+            shoeList.Add(SurfaceCheck3D.SplitLoftCaps(new LoftProfile(shoeKnots).Build(lowPoly ? 8 : 16, shoeSeg), shoeSeg));
+            shoeCols.Add(p.ShoeRgb);
+
+            double[] soleKnots = new double[] {
+                0.0,              footW * 1.05, toeZ + (double)h * 0.002, isDress ? (az + h * 0.010) : (heelZ - h * 0.002), ax,
+                soleTopY + 0.001, footW * 1.04, toeZ + (double)h * 0.001, isDress ? (az + h * 0.008) : (heelZ - h * 0.001), ax
+            };
+            shoeList.Add(SurfaceCheck3D.SplitLoftCaps(new LoftProfile(soleKnots).Build(4, shoeSeg), shoeSeg));
+            shoeCols.Add(soleRgb);
+
+            // Oxford/sneaker heel block & cross-laces so men's/children's shoes look crafted rather than blobbed
+            if (!isDress && !lowPoly) {
+                double[] heelBlock = new double[] {
+                    0.0,              footW * 0.92, az + (double)h * 0.010, heelZ - (double)h * 0.002, ax,
+                    soleTopY * 1.35,  footW * 0.92, az + (double)h * 0.008, heelZ - (double)h * 0.001, ax
+                };
+                shoeList.Add(SurfaceCheck3D.SplitLoftCaps(new LoftProfile(heelBlock).Build(4, 20), 20));
+                shoeCols.Add(soleRgb);
+
+                for (int lc = 0; lc < 3; lc = lc + 1) {
+                    double lt = (double)lc / 2.0;
+                    double ly = midY1 + (midY2 - midY1) * (0.25 + 0.75 * lt) + (double)h * 0.003;
+                    double lz = az + (double)h * (0.056 - 0.018 * lt);
+                    Vector3 lA = new Vector3((float)(ax - footW * 0.42), (float)ly, (float)lz);
+                    Vector3 lM = new Vector3((float)ax, (float)(ly + (double)h * 0.003), (float)(lz + (double)h * 0.003));
+                    Vector3 lB = new Vector3((float)(ax + footW * 0.42), (float)ly, (float)lz);
+                    shoeList.Add(new SweepProfile(lA, lM, lB, h * 0.0016, h * 0.0018, h * 0.0016, 1.0).Build(7, 6));
+                    shoeCols.Add(weltRgb);
+                }
+            }
+
+            if (isDress) {
+                double[] heelKnots = new double[] {
+                    0.0,               footW * 0.62, az + (double)h * 0.004, heelZ + (double)h * 0.002, ax,
+                    (double)h * 0.022, footW * 0.68, az + (double)h * 0.006, heelZ,                     ax
+                };
+                shoeList.Add(SurfaceCheck3D.SplitLoftCaps(new LoftProfile(heelKnots).Build(5, 20), 20));
+                shoeCols.Add(soleRgb);
+
+                if (!lowPoly) {
+                    Vector3 ornPos = new Vector3((float)ax, (float)(soleTopY + (double)h * 0.013), (float)(toeZ - (double)h * 0.018));
+                    shoeList.Add(HumanoidHeadBuilder.BuildCanonicalOval(ornPos, h * 0.0038, h * 0.0038, h * 0.0038, 0.0, 12));
+                    shoeCols.Add(p.AccentRgb);
+                }
+            }
+        }
+        HumanoidBuilder.EmitPackedWorld(model, "Footwear", shoeList, shoeCols, p.ClayMode, 0.40f, 0.06f);
+    }
+
+    private static void EmitPackedWorld(HumanoidModel model, string baseName,
+                                        List<Mesh3D> meshes, List<int> cols,
+                                        bool clay, float roughness, float metallic) {
+        List<Mesh3D> packed = new List<Mesh3D>();
+        for (int i = 0; i < meshes.Count; i = i + 1) {
+            int col = i < cols.Count ? cols[i] : 0xCCCCCC;
+            Mesh3D cm = HumanoidDetailBuilder.ColorizeWorldMesh(meshes[i], col, clay);
+            if (packed.Count == 0 || !packed[packed.Count - 1].AppendFrom(cm)) {
+                packed.Add(cm);
+            }
+        }
+        int primaryCol = cols.Count > 0 ? cols[0] : 0xCCCCCC;
+        for (int i = 0; i < packed.Count; i = i + 1) {
+            string label = packed.Count == 1 ? baseName : (baseName + "_" + i.ToString());
+            HumanoidHeadBuilder.EmitPart(model, label, packed[i], primaryCol, roughness, metallic);
+        }
+    }
+
+    private static Transform3D LocalTranslation(float x, float y, float z) {
+        return new Transform3D(new Vector3(x, y, z), Quaternion.Identity, Vector3.One);
+    }
+
+    private static Skeleton BuildSkeleton(float h, float headH, float hipY, float waistY, float chestY,
+                                          float neckBaseY, float headCenterY,
+                                          float shoulderY, float shoulderHalfX, float hipHalfX,
+                                          float kneeY, float ankleY,
+                                          float upperArmLen, float foreArmLen, float handLen) {
+        HumanoidBones names = new HumanoidBones();
+        Skeleton skel = new Skeleton();
+        skel.AddBone(names.Hips, -1, HumanoidBuilder.LocalTranslation(0.0f, hipY, 0.0f));
+        int hips = 0;
+        skel.AddBone(names.SpineLow, hips, HumanoidBuilder.LocalTranslation(0.0f, waistY - hipY, 0.0f));
+        int spine0 = 1;
+        skel.AddBone(names.SpineMid, spine0, HumanoidBuilder.LocalTranslation(0.0f, chestY - waistY, 0.0f));
+        int spine1 = 2;
+        skel.AddBone(names.SpineHigh, spine1, HumanoidBuilder.LocalTranslation(0.0f, shoulderY - chestY, 0.0f));
+        int spine2 = 3;
+        skel.AddBone("Neck", spine2, HumanoidBuilder.LocalTranslation(0.0f, neckBaseY - shoulderY, 0.0f));
+        int neck = 4;
+        skel.AddBone("Head", neck, HumanoidBuilder.LocalTranslation(0.0f, headCenterY - neckBaseY, 0.0f));
+        int head = 5;
+        skel.AddBone("HeadTop", head, HumanoidBuilder.LocalTranslation(0.0f, headH * 0.50f, 0.0f));
+
+        skel.AddBone(names.LeftArm, spine2, HumanoidBuilder.LocalTranslation(-shoulderHalfX, 0.0f, 0.0f));
+        int lArm = skel.Count() - 1;
+        skel.AddBone(names.LeftForeArm, lArm, HumanoidBuilder.LocalTranslation(-upperArmLen, 0.0f, 0.0f));
+        int lFore = skel.Count() - 1;
+        skel.AddBone(names.LeftHand, lFore, HumanoidBuilder.LocalTranslation(-foreArmLen, 0.0f, 0.0f));
+        int lHand = skel.Count() - 1;
+        skel.AddBone("LeftHandTip", lHand, HumanoidBuilder.LocalTranslation(-handLen, 0.0f, 0.0f));
+
+        skel.AddBone(names.RightArm, spine2, HumanoidBuilder.LocalTranslation(shoulderHalfX, 0.0f, 0.0f));
+        int rArm = skel.Count() - 1;
+        skel.AddBone(names.RightForeArm, rArm, HumanoidBuilder.LocalTranslation(upperArmLen, 0.0f, 0.0f));
+        int rFore = skel.Count() - 1;
+        skel.AddBone(names.RightHand, rFore, HumanoidBuilder.LocalTranslation(foreArmLen, 0.0f, 0.0f));
+        int rHand = skel.Count() - 1;
+        skel.AddBone("RightHandTip", rHand, HumanoidBuilder.LocalTranslation(handLen, 0.0f, 0.0f));
+
+        skel.AddBone(names.LeftUpLeg, hips, HumanoidBuilder.LocalTranslation(-hipHalfX, 0.0f, 0.0f));
+        int lUp = skel.Count() - 1;
+        skel.AddBone(names.LeftLeg, lUp, HumanoidBuilder.LocalTranslation(0.0f, kneeY - hipY, 0.0f));
+        int lLeg = skel.Count() - 1;
+        skel.AddBone(names.LeftFoot, lLeg, HumanoidBuilder.LocalTranslation(0.0f, ankleY - kneeY, 0.0f));
+        int lFoot = skel.Count() - 1;
+        skel.AddBone("LeftToe", lFoot, HumanoidBuilder.LocalTranslation(0.0f, -ankleY * 0.65f, h * 0.082f));
+
+        skel.AddBone(names.RightUpLeg, hips, HumanoidBuilder.LocalTranslation(hipHalfX, 0.0f, 0.0f));
+        int rUp = skel.Count() - 1;
+        skel.AddBone(names.RightLeg, rUp, HumanoidBuilder.LocalTranslation(0.0f, kneeY - hipY, 0.0f));
+        int rLeg = skel.Count() - 1;
+        skel.AddBone(names.RightFoot, rLeg, HumanoidBuilder.LocalTranslation(0.0f, ankleY - kneeY, 0.0f));
+        int rFoot = skel.Count() - 1;
+        skel.AddBone("RightToe", rFoot, HumanoidBuilder.LocalTranslation(0.0f, -ankleY * 0.65f, h * 0.082f));
+
+        skel.RefreshBind();
+        return skel;
+    }
+
+    private static SkinnedMesh3D BuildBindPoseSkinnedMesh(HumanoidParams p, Skeleton rig, float h, float headH) {
+        HumanoidModel bindModel = HumanoidBuilder.BuildInternal(p, false, true);
+        Mesh3D unified = new Mesh3D();
+        for (int i = 0; i < bindModel.Parts.Count; i = i + 1) {
+            Mesh3D part = bindModel.Parts[i];
+            if (part == null || part.IndexCount() == 0) { continue; }
+            if (unified.VertexCount() + part.VertexCount() > 65000) { break; }
+            int baseV = unified.VertexCount();
+            float[] v = part.VertexArray();
+            ushort[] ix = part.IndexArray();
+            int step = part.StrideFloats();
+            for (int k = 0; k < v.Length; k = k + step) {
+                unified.Vertex(v[k], v[k + 1], v[k + 2], v[k + 3], v[k + 4], v[k + 5], v[k + 6], v[k + 7]);
+            }
+            for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+                unified.Triangle(baseV + (int)ix[t], baseV + (int)ix[t + 1], baseV + (int)ix[t + 2]);
+            }
+        }
+
+        int[] tips = new int[] {
+            rig.IndexOf("Spine"),
+            rig.IndexOf("Spine01"),
+            rig.IndexOf("Spine02"),
+            rig.IndexOf("Neck"),
+            rig.IndexOf("Head"),
+            rig.IndexOf("HeadTop"),
+            rig.IndexOf("LeftForeArm"),
+            rig.IndexOf("LeftHand"),
+            rig.IndexOf("LeftHandTip"),
+            rig.IndexOf("RightForeArm"),
+            rig.IndexOf("RightHand"),
+            rig.IndexOf("RightHandTip"),
+            rig.IndexOf("LeftLeg"),
+            rig.IndexOf("LeftFoot"),
+            rig.IndexOf("LeftToe"),
+            rig.IndexOf("RightLeg"),
+            rig.IndexOf("RightFoot"),
+            rig.IndexOf("RightToe")
+        };
+        float rTorso = h * 0.14f;
+        float rHead = headH * 0.65f;
+        float rArm = h * 0.055f;
+        float rLeg = h * 0.075f;
+        float[] radii = new float[] {
+            rTorso, rTorso, rTorso, headH * 0.35f, headH * 0.45f, rHead,
+            rArm, rArm * 0.85f, rArm * 0.70f,
+            rArm, rArm * 0.85f, rArm * 0.70f,
+            rLeg, rLeg * 0.85f, rLeg * 0.75f,
+            rLeg, rLeg * 0.85f, rLeg * 0.75f
+        };
+        EnvelopeBinder3D binder = new EnvelopeBinder3D(rig, tips, radii);
+        return binder.Bind(unified);
+    }
+}

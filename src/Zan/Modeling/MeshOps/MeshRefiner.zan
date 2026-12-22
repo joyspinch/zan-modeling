@@ -1,0 +1,838 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Game.Render3D.Modeling.Strands;
+
+namespace Zan.Modeling.MeshOps;
+
+// High-precision mesh finishing & topology operators: zero-shrinkage Taubin smoothing,
+// crease-preserving Loop subdivision, thin-wall miter shelling, crease-angle normal rebuilding,
+// and Strand3D / SurfacePatch3D colored Mesh3D conversion.
+public static class MeshRefiner {
+    private const int MaxUshortVertices = 65535;
+
+    public static Vector3 SrgbToLinear(int rgb) {
+        return new Vector3(
+            MeshRefiner.ChannelToLinear((rgb >> 16) & 255),
+            MeshRefiner.ChannelToLinear((rgb >> 8) & 255),
+            MeshRefiner.ChannelToLinear(rgb & 255));
+    }
+
+    private static float ChannelToLinear(int byteVal) {
+        double s = (double)byteVal / 255.0;
+        if (s <= 0.04045) { return (float)(s / 12.92); }
+        return (float)Math.Pow((s + 0.055) / 1.055, 2.4);
+    }
+
+    public static Mesh3D TintMesh(Mesh3D src, int srgb) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        Vector3 lin = MeshRefiner.SrgbToLinear(srgb);
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        Mesh3D dst = new Mesh3D();
+        for (int i = 0; i < v.Length; i = i + step) {
+            Vector3 n = MeshRefiner.SafeUnit(new Vector3(v[i + 3], v[i + 4], v[i + 5]));
+            dst.VertexC(v[i], v[i + 1], v[i + 2], n.X, n.Y, n.Z, v[i + 6], v[i + 7],
+                        lin.X, lin.Y, lin.Z, 1.0f);
+        }
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            dst.Triangle((int)ix[t], (int)ix[t + 1], (int)ix[t + 2]);
+        }
+        return dst;
+    }
+
+    public static Mesh3D TransformMesh(Mesh3D src, Vector3 translate, Quaternion rotation, Vector3 scale) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        Quaternion q = Quaternion.Normalize(rotation);
+        bool flip = (scale.X * scale.Y * scale.Z) < 0.0f;
+        Vector3 invScale = new Vector3(
+            Math.Abs(scale.X) > 1.0e-7f ? 1.0f / scale.X : 1.0f,
+            Math.Abs(scale.Y) > 1.0e-7f ? 1.0f / scale.Y : 1.0f,
+            Math.Abs(scale.Z) > 1.0e-7f ? 1.0f / scale.Z : 1.0f);
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        bool colored = src.Colored();
+        Mesh3D dst = new Mesh3D();
+        for (int i = 0; i < v.Length; i = i + step) {
+            Vector3 p = new Vector3(v[i] * scale.X, v[i + 1] * scale.Y, v[i + 2] * scale.Z);
+            p = Vector3.Add(Quaternion.Rotate(p, q), translate);
+            Vector3 n = new Vector3(v[i + 3] * invScale.X, v[i + 4] * invScale.Y, v[i + 5] * invScale.Z);
+            if (flip) { n = Vector3.Negate(n); }
+            n = MeshRefiner.SafeUnit(Quaternion.Rotate(n, q));
+            if (colored) {
+                dst.VertexC(p.X, p.Y, p.Z, n.X, n.Y, n.Z, v[i + 6], v[i + 7],
+                            v[i + 8], v[i + 9], v[i + 10], v[i + 11]);
+            } else {
+                dst.Vertex(p.X, p.Y, p.Z, n.X, n.Y, n.Z, v[i + 6], v[i + 7]);
+            }
+        }
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            if (flip) {
+                dst.Triangle((int)ix[t], (int)ix[t + 2], (int)ix[t + 1]);
+            } else {
+                dst.Triangle((int)ix[t], (int)ix[t + 1], (int)ix[t + 2]);
+            }
+        }
+        return dst;
+    }
+
+    // Converts a swept Strand3D curve (hair lock, cable, ribbon, brow, trim) into a closed colored Mesh3D.
+    public static Mesh3D StrandToMesh(Strand3D strand, int rootSrgb, int tipSrgb, bool capEnds = true) {
+        if (strand == null) { throw new ArgumentNullException("strand"); }
+        Vector3 cRoot = MeshRefiner.SrgbToLinear(rootSrgb);
+        Vector3 cTip = MeshRefiner.SrgbToLinear(tipSrgb);
+        int sides = strand.Sides;
+        int rows = strand.Rows;
+        int pitch = sides + 1;
+        Mesh3D mesh = new Mesh3D();
+
+        for (int r = 0; r <= rows; r = r + 1) {
+            float along = Math.Clamp(strand.Along[r], 0.0f, 1.0f);
+            Vector3 col = Vector3.Lerp(cRoot, cTip, along);
+            for (int j = 0; j <= sides; j = j + 1) {
+                int k = r * pitch + j;
+                Vector3 p = strand.Positions[k];
+                Vector3 n = MeshRefiner.SafeUnit(strand.Normals[k]);
+                mesh.VertexC(p.X, p.Y, p.Z, n.X, n.Y, n.Z, (float)j / (float)sides, along,
+                             col.X, col.Y, col.Z, 1.0f);
+            }
+        }
+
+        for (int r = 0; r < rows; r = r + 1) {
+            int r0 = r * pitch;
+            int r1 = (r + 1) * pitch;
+            for (int j = 0; j < sides; j = j + 1) {
+                MeshRefiner.EmitCheckedTri(mesh, strand.Positions, strand.Normals, r0 + j, r0 + j + 1, r1 + j + 1);
+                MeshRefiner.EmitCheckedTri(mesh, strand.Positions, strand.Normals, r0 + j, r1 + j + 1, r1 + j);
+            }
+        }
+
+        if (capEnds && rows >= 1) {
+            Vector3 rootTan = MeshRefiner.SafeUnit(Vector3.Negate(Vector3.Subtract(strand.Centers[1], strand.Centers[0])));
+            int rootCenter = mesh.VertexC(
+                strand.Centers[0].X, strand.Centers[0].Y, strand.Centers[0].Z,
+                rootTan.X, rootTan.Y, rootTan.Z, 0.5f, 0.0f, cRoot.X, cRoot.Y, cRoot.Z, 1.0f);
+            int[] rootRing = new int[sides];
+            for (int j = 0; j < sides; j = j + 1) {
+                Vector3 rp = strand.Positions[j];
+                rootRing[j] = mesh.VertexC(rp.X, rp.Y, rp.Z, rootTan.X, rootTan.Y, rootTan.Z,
+                                           (float)j / (float)sides, 0.0f, cRoot.X, cRoot.Y, cRoot.Z, 1.0f);
+            }
+            for (int j = 0; j < sides; j = j + 1) {
+                int jn = (j + 1) % sides;
+                MeshRefiner.EmitCapTri(mesh, strand.Centers[0], strand.Positions[j], strand.Positions[jn],
+                                       rootTan, rootCenter, rootRing[j], rootRing[jn]);
+            }
+
+            Vector3 tipTan = MeshRefiner.SafeUnit(Vector3.Subtract(strand.Centers[rows], strand.Centers[rows - 1]));
+            int tipCenter = mesh.VertexC(
+                strand.Centers[rows].X, strand.Centers[rows].Y, strand.Centers[rows].Z,
+                tipTan.X, tipTan.Y, tipTan.Z, 0.5f, 1.0f, cTip.X, cTip.Y, cTip.Z, 1.0f);
+            int[] tipRing = new int[sides];
+            int tipBase = rows * pitch;
+            for (int j = 0; j < sides; j = j + 1) {
+                Vector3 tp = strand.Positions[tipBase + j];
+                tipRing[j] = mesh.VertexC(tp.X, tp.Y, tp.Z, tipTan.X, tipTan.Y, tipTan.Z,
+                                          (float)j / (float)sides, 1.0f, cTip.X, cTip.Y, cTip.Z, 1.0f);
+            }
+            for (int j = 0; j < sides; j = j + 1) {
+                int jn = (j + 1) % sides;
+                MeshRefiner.EmitCapTri(mesh, strand.Centers[rows], strand.Positions[tipBase + j], strand.Positions[tipBase + jn],
+                                       tipTan, tipCenter, tipRing[j], tipRing[jn]);
+            }
+        }
+        return mesh;
+    }
+
+    // Zero-shrinkage volume-preserving Taubin (lambda/mu) smoothing across welded spatial positions.
+    public static Mesh3D TaubinSmooth(Mesh3D src, int passes, float lambda = 0.48f, float mu = -0.51f,
+                                      float creaseAngleDeg = 55.0f) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        if (passes <= 0 || src.VertexCount() < 4 || src.IndexCount() < 3) { return src; }
+
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        bool colored = src.Colored();
+
+        int[] vToWelded;
+        List<Vector3> weldedPos = MeshRefiner.WeldPositions(v, step, vCount, out vToWelded);
+        int wCount = weldedPos.Count;
+
+        // Detect open boundary welded vertices so boundary rims do not curl inward.
+        Dictionary<long, int> dirEdges = new Dictionary<long, int>();
+        int triCount = ix.Length / 3;
+        for (int t = 0; t < triCount; t = t + 1) {
+            int w0 = vToWelded[(int)ix[t * 3 + 0]];
+            int w1 = vToWelded[(int)ix[t * 3 + 1]];
+            int w2 = vToWelded[(int)ix[t * 3 + 2]];
+            if (w0 == w1 || w1 == w2 || w2 == w0) { continue; }
+            MeshRefiner.IncEdge(dirEdges, w0, w1);
+            MeshRefiner.IncEdge(dirEdges, w1, w2);
+            MeshRefiner.IncEdge(dirEdges, w2, w0);
+        }
+        bool[] onBoundary = new bool[wCount];
+        for (int t = 0; t < triCount; t = t + 1) {
+            int w0 = vToWelded[(int)ix[t * 3 + 0]];
+            int w1 = vToWelded[(int)ix[t * 3 + 1]];
+            int w2 = vToWelded[(int)ix[t * 3 + 2]];
+            if (w0 == w1 || w1 == w2 || w2 == w0) { continue; }
+            if (!MeshRefiner.HasEdge(dirEdges, w1, w0)) { onBoundary[w0] = true; onBoundary[w1] = true; }
+            if (!MeshRefiner.HasEdge(dirEdges, w2, w1)) { onBoundary[w1] = true; onBoundary[w2] = true; }
+            if (!MeshRefiner.HasEdge(dirEdges, w0, w2)) { onBoundary[w2] = true; onBoundary[w0] = true; }
+        }
+
+        Vector3[] sum = new Vector3[wCount];
+        int[] deg = new int[wCount];
+        for (int p = 0; p < passes; p = p + 1) {
+            for (int phase = 0; phase < 2; phase = phase + 1) {
+                float factor = phase == 0 ? lambda : mu;
+                for (int i = 0; i < wCount; i = i + 1) { sum[i] = Vector3.Zero; deg[i] = 0; }
+                for (int t = 0; t < triCount; t = t + 1) {
+                    int w0 = vToWelded[(int)ix[t * 3 + 0]];
+                    int w1 = vToWelded[(int)ix[t * 3 + 1]];
+                    int w2 = vToWelded[(int)ix[t * 3 + 2]];
+                    if (w0 == w1 || w1 == w2 || w2 == w0) { continue; }
+                    Vector3 p0 = weldedPos[w0];
+                    Vector3 p1 = weldedPos[w1];
+                    Vector3 p2 = weldedPos[w2];
+                    sum[w0] = Vector3.Add(sum[w0], Vector3.Add(p1, p2)); deg[w0] = deg[w0] + 2;
+                    sum[w1] = Vector3.Add(sum[w1], Vector3.Add(p2, p0)); deg[w1] = deg[w1] + 2;
+                    sum[w2] = Vector3.Add(sum[w2], Vector3.Add(p0, p1)); deg[w2] = deg[w2] + 2;
+                }
+                for (int i = 0; i < wCount; i = i + 1) {
+                    if (!onBoundary[i] && deg[i] > 0) {
+                        Vector3 avg = Vector3.Multiply(sum[i], 1.0f / (float)deg[i]);
+                        weldedPos[i] = Vector3.Add(weldedPos[i], Vector3.Multiply(Vector3.Subtract(avg, weldedPos[i]), factor));
+                    }
+                }
+            }
+        }
+
+        float[] updated = new float[v.Length];
+        for (int i = 0; i < v.Length; i = i + 1) { updated[i] = v[i]; }
+        for (int vi = 0; vi < vCount; vi = vi + 1) {
+            Vector3 wp = weldedPos[vToWelded[vi]];
+            int o = vi * step;
+            updated[o + 0] = wp.X;
+            updated[o + 1] = wp.Y;
+            updated[o + 2] = wp.Z;
+        }
+        int[] unusedTags;
+        return MeshRefiner.BuildWithCreaseNormals(updated, step, vCount, colored, ix, creaseAngleDeg, null, out unusedTags);
+    }
+
+    public static Mesh3D RecomputeNormals(Mesh3D src, float creaseAngleDeg = 45.0f) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        int[] unusedTags;
+        return MeshRefiner.BuildWithCreaseNormals(
+            src.VertexArray(), src.StrideFloats(), src.VertexCount(), src.Colored(), src.IndexArray(),
+            creaseAngleDeg, null, out unusedTags);
+    }
+
+    public static Mesh3D RecomputeNormalsTagged(Mesh3D src, int[] srcTriPayloads, out int[] dstTriPayloads,
+                                                float creaseAngleDeg = 45.0f) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        return MeshRefiner.BuildWithCreaseNormals(
+            src.VertexArray(), src.StrideFloats(), src.VertexCount(), src.Colored(), src.IndexArray(),
+            creaseAngleDeg, srcTriPayloads, out dstTriPayloads);
+    }
+
+    // Piecewise-smooth Loop subdivision with sharp crease & boundary preservation.
+    public static Mesh3D SubdivideLoop(Mesh3D src, int levels, float creaseAngleDeg = 42.0f) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        if (levels <= 0) { return src; }
+        Mesh3D cur = src;
+        for (int lv = 0; lv < levels; lv = lv + 1) {
+            cur = MeshRefiner.SubdivideLoopOnce(cur, creaseAngleDeg);
+        }
+        return cur;
+    }
+
+    // Thin-wall miter shelling: removes faces aligned with openDir (>= openCosThreshold; pass >1.1f for closed hollow)
+    // and stitches inner offset wall + rim.
+    public static Mesh3D Shell(Mesh3D src, float thickness, Vector3 openDir, float openCosThreshold = 0.72f) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        if (!float.IsFinite(thickness) || thickness <= 1.0e-5f) {
+            throw new ArgumentException("Shell thickness must be positive and finite.");
+        }
+
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        bool colored = src.Colored();
+        Vector3 dirUnit = openDir.LengthSquared() > 1.0e-12f ? Vector3.Normalize(openDir) : Vector3.UnitY;
+
+        int[] vToW;
+        List<Vector3> welded = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
+        int wCount = welded.Count;
+
+        Vector3 minB = welded[0];
+        Vector3 maxB = welded[0];
+        for (int i = 1; i < wCount; i = i + 1) {
+            minB = Vector3.Min(minB, welded[i]);
+            maxB = Vector3.Max(maxB, welded[i]);
+        }
+        Vector3 boxSpan = Vector3.Subtract(maxB, minB);
+        float maxOff = Math.Min(thickness * 2.2f, Math.Min(boxSpan.X, Math.Min(boxSpan.Y, boxSpan.Z)) * 0.44f);
+        if (maxOff <= 1.0e-6f) { maxOff = thickness; }
+
+        Vector3[] normAcc = new Vector3[wCount];
+        List<List<Vector3>> uniqFaceNorms = new List<List<Vector3>>(wCount);
+        for (int i = 0; i < wCount; i = i + 1) { uniqFaceNorms.Add(new List<Vector3>()); }
+
+        List<int> keptTris = new List<int>(ix.Length);
+        int triCount = ix.Length / 3;
+        for (int t = 0; t < triCount; t = t + 1) {
+            int i0 = (int)ix[t * 3 + 0];
+            int i1 = (int)ix[t * 3 + 1];
+            int i2 = (int)ix[t * 3 + 2];
+            int w0 = vToW[i0];
+            int w1 = vToW[i1];
+            int w2 = vToW[i2];
+            if (w0 == w1 || w1 == w2 || w2 == w0) { continue; }
+
+            Vector3 p0 = welded[w0];
+            Vector3 p1 = welded[w1];
+            Vector3 p2 = welded[w2];
+            Vector3 cross = Vector3.Cross(Vector3.Subtract(p1, p0), Vector3.Subtract(p2, p0));
+            float len = cross.Length();
+            if (len <= 1.0e-12f) { continue; }
+            Vector3 fn = Vector3.Multiply(cross, 1.0f / len);
+            if (Vector3.Dot(fn, dirUnit) >= openCosThreshold) { continue; }
+
+            keptTris.Add(i0);
+            keptTris.Add(i1);
+            keptTris.Add(i2);
+            normAcc[w0] = Vector3.Add(normAcc[w0], cross);
+            normAcc[w1] = Vector3.Add(normAcc[w1], cross);
+            normAcc[w2] = Vector3.Add(normAcc[w2], cross);
+            MeshRefiner.AddUniqueNormal(uniqFaceNorms[w0], fn);
+            MeshRefiner.AddUniqueNormal(uniqFaceNorms[w1], fn);
+            MeshRefiner.AddUniqueNormal(uniqFaceNorms[w2], fn);
+        }
+        if (keptTris.Count < 3) { return src; }
+
+        Vector3[] innerWelded = new Vector3[wCount];
+        for (int i = 0; i < wCount; i = i + 1) {
+            Vector3 miter = MeshRefiner.ComputeMiterOffset(uniqFaceNorms[i], normAcc[i], thickness, maxOff);
+            innerWelded[i] = Vector3.Add(welded[i], miter);
+        }
+
+        Mesh3D dst = new Mesh3D();
+        int keptTriCount = keptTris.Count / 3;
+        Dictionary<long, int> dirCounts = new Dictionary<long, int>();
+        List<int> edgeOrigA = new List<int>();
+        List<int> edgeOrigB = new List<int>();
+
+        for (int t = 0; t < keptTriCount; t = t + 1) {
+            int i0 = keptTris[t * 3 + 0];
+            int i1 = keptTris[t * 3 + 1];
+            int i2 = keptTris[t * 3 + 2];
+            int w0 = vToW[i0];
+            int w1 = vToW[i1];
+            int w2 = vToW[i2];
+
+            Vector3 o0 = welded[w0]; Vector3 o1 = welded[w1]; Vector3 o2 = welded[w2];
+            Vector3 fnOut = MeshRefiner.SafeUnit(Vector3.Cross(Vector3.Subtract(o1, o0), Vector3.Subtract(o2, o0)));
+            int vo0 = MeshRefiner.CopyVertAt(dst, v, step, colored, i0, o0, fnOut);
+            int vo1 = MeshRefiner.CopyVertAt(dst, v, step, colored, i1, o1, fnOut);
+            int vo2 = MeshRefiner.CopyVertAt(dst, v, step, colored, i2, o2, fnOut);
+            dst.Triangle(vo0, vo1, vo2);
+
+            Vector3 q0 = innerWelded[w0]; Vector3 q1 = innerWelded[w2]; Vector3 q2 = innerWelded[w1];
+            Vector3 fnIn = MeshRefiner.SafeUnit(Vector3.Cross(Vector3.Subtract(q1, q0), Vector3.Subtract(q2, q0)));
+            int vi0 = MeshRefiner.CopyVertAt(dst, v, step, colored, i0, q0, fnIn);
+            int vi1 = MeshRefiner.CopyVertAt(dst, v, step, colored, i2, q1, fnIn);
+            int vi2 = MeshRefiner.CopyVertAt(dst, v, step, colored, i1, q2, fnIn);
+            dst.Triangle(vi0, vi1, vi2);
+
+            MeshRefiner.RecordShellEdge(dirCounts, edgeOrigA, edgeOrigB, w0, w1, i0, i1);
+            MeshRefiner.RecordShellEdge(dirCounts, edgeOrigA, edgeOrigB, w1, w2, i1, i2);
+            MeshRefiner.RecordShellEdge(dirCounts, edgeOrigA, edgeOrigB, w2, w0, i2, i0);
+        }
+
+        for (int e = 0; e < edgeOrigA.Count; e = e + 1) {
+            int ia = edgeOrigA[e];
+            int ib = edgeOrigB[e];
+            int wa = vToW[ia];
+            int wb = vToW[ib];
+            if (!MeshRefiner.HasEdge(dirCounts, wb, wa)) {
+                Vector3 p0 = welded[wa];
+                Vector3 p1 = innerWelded[wa];
+                Vector3 p2 = innerWelded[wb];
+                Vector3 p3 = welded[wb];
+                Vector3 fnRim = MeshRefiner.SafeUnit(Vector3.Cross(Vector3.Subtract(p1, p0), Vector3.Subtract(p2, p0)));
+                int r0 = MeshRefiner.CopyVertAt(dst, v, step, colored, ia, p0, fnRim);
+                int r1 = MeshRefiner.CopyVertAt(dst, v, step, colored, ia, p1, fnRim);
+                int r2 = MeshRefiner.CopyVertAt(dst, v, step, colored, ib, p2, fnRim);
+                int r3 = MeshRefiner.CopyVertAt(dst, v, step, colored, ib, p3, fnRim);
+                dst.Triangle(r0, r1, r2);
+                dst.Triangle(r0, r2, r3);
+            }
+        }
+        return MeshRefiner.RecomputeNormals(dst, 38.0f);
+    }
+
+    private static Mesh3D SubdivideLoopOnce(Mesh3D src, float creaseAngleDeg) {
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        bool colored = src.Colored();
+        int triCount = ix.Length / 3;
+        if (triCount * 4 * 3 > MaxUshortVertices * 3 || vCount + triCount * 3 > MaxUshortVertices) {
+            throw new InvalidOperationException("Loop subdivision exceeds single-Mesh3D 65535-vertex budget.");
+        }
+
+        int[] vToW;
+        List<Vector3> wPos = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
+        int wCount = wPos.Count;
+        float cosCrease = (float)Math.Cos((double)creaseAngleDeg * Math.PI / 180.0);
+
+        Vector3[] triNormals = new Vector3[triCount];
+        Dictionary<long, int> edgeFirstTri = new Dictionary<long, int>();
+        Dictionary<long, int> edgeSecondTri = new Dictionary<long, int>();
+        Dictionary<long, int> edgeOppA = new Dictionary<long, int>();
+        Dictionary<long, int> edgeOppB = new Dictionary<long, int>();
+
+        for (int t = 0; t < triCount; t = t + 1) {
+            int w0 = vToW[(int)ix[t * 3 + 0]];
+            int w1 = vToW[(int)ix[t * 3 + 1]];
+            int w2 = vToW[(int)ix[t * 3 + 2]];
+            Vector3 fn = MeshRefiner.SafeUnit(Vector3.Cross(
+                Vector3.Subtract(wPos[w1], wPos[w0]),
+                Vector3.Subtract(wPos[w2], wPos[w0])));
+            triNormals[t] = fn;
+            MeshRefiner.RegisterLoopEdge(edgeFirstTri, edgeSecondTri, edgeOppA, edgeOppB, w0, w1, w2, t);
+            MeshRefiner.RegisterLoopEdge(edgeFirstTri, edgeSecondTri, edgeOppA, edgeOppB, w1, w2, w0, t);
+            MeshRefiner.RegisterLoopEdge(edgeFirstTri, edgeSecondTri, edgeOppA, edgeOppB, w2, w0, w1, t);
+        }
+
+        List<HashSet<int>> smoothNbrs = new List<HashSet<int>>(wCount);
+        List<List<int>> creaseNbrs = new List<List<int>>(wCount);
+        for (int i = 0; i < wCount; i = i + 1) {
+            smoothNbrs.Add(new HashSet<int>());
+            creaseNbrs.Add(new List<int>());
+        }
+
+        Dictionary<long, Vector3> edgeMidPos = new Dictionary<long, Vector3>();
+        foreach (long ek in edgeFirstTri) {
+            int wa = (int)(ek >> 32);
+            int wb = (int)(ek & 0xFFFFFFFFL);
+            smoothNbrs[wa].Add(wb);
+            smoothNbrs[wb].Add(wa);
+
+            int t1 = 0;
+            edgeFirstTri.TryGetValue(ek, out t1);
+            int t2 = -1;
+            bool hasSecond = edgeSecondTri.TryGetValue(ek, out t2) && t2 >= 0;
+            bool isSharp = !hasSecond || Vector3.Dot(triNormals[t1], triNormals[t2]) < cosCrease;
+            if (isSharp) {
+                creaseNbrs[wa].Add(wb);
+                creaseNbrs[wb].Add(wa);
+                edgeMidPos[ek] = Vector3.Multiply(Vector3.Add(wPos[wa], wPos[wb]), 0.5f);
+            } else {
+                int oa = 0; int ob = 0;
+                edgeOppA.TryGetValue(ek, out oa);
+                edgeOppB.TryGetValue(ek, out ob);
+                Vector3 mid = Vector3.Add(
+                    Vector3.Multiply(Vector3.Add(wPos[wa], wPos[wb]), 0.375f),
+                    Vector3.Multiply(Vector3.Add(wPos[oa], wPos[ob]), 0.125f));
+                edgeMidPos[ek] = mid;
+            }
+        }
+
+        Vector3[] evenPos = new Vector3[wCount];
+        for (int i = 0; i < wCount; i = i + 1) {
+            int cDeg = creaseNbrs[i].Count;
+            if (cDeg == 0) {
+                int k = smoothNbrs[i].Count();
+                if (k < 3) {
+                    evenPos[i] = wPos[i];
+                } else {
+                    float beta = k == 3 ? 0.1875f : (3.0f / (8.0f * (float)k));
+                    Vector3 acc = Vector3.Zero;
+                    foreach (int nb in smoothNbrs[i]) {
+                        acc = Vector3.Add(acc, wPos[nb]);
+                    }
+                    evenPos[i] = Vector3.Add(
+                        Vector3.Multiply(wPos[i], 1.0f - (float)k * beta),
+                        Vector3.Multiply(acc, beta));
+                }
+            } else if (cDeg == 2) {
+                Vector3 c0 = wPos[creaseNbrs[i][0]];
+                Vector3 c1 = wPos[creaseNbrs[i][1]];
+                evenPos[i] = Vector3.Add(
+                    Vector3.Multiply(wPos[i], 0.75f),
+                    Vector3.Multiply(Vector3.Add(c0, c1), 0.125f));
+            } else {
+                evenPos[i] = wPos[i];
+            }
+        }
+
+        Mesh3D dst = new Mesh3D();
+        for (int vi = 0; vi < vCount; vi = vi + 1) {
+            Vector3 ep = evenPos[vToW[vi]];
+            int o = vi * step;
+            if (colored) {
+                dst.VertexC(ep.X, ep.Y, ep.Z, v[o + 3], v[o + 4], v[o + 5], v[o + 6], v[o + 7],
+                            v[o + 8], v[o + 9], v[o + 10], v[o + 11]);
+            } else {
+                dst.Vertex(ep.X, ep.Y, ep.Z, v[o + 3], v[o + 4], v[o + 5], v[o + 6], v[o + 7]);
+            }
+        }
+
+        Dictionary<long, int> origEdgeVert = new Dictionary<long, int>();
+        for (int t = 0; t < triCount; t = t + 1) {
+            int i0 = (int)ix[t * 3 + 0];
+            int i1 = (int)ix[t * 3 + 1];
+            int i2 = (int)ix[t * 3 + 2];
+            int e01 = MeshRefiner.GetOrEmitLoopEdgeVert(dst, origEdgeVert, edgeMidPos, v, step, colored, vToW, i0, i1);
+            int e12 = MeshRefiner.GetOrEmitLoopEdgeVert(dst, origEdgeVert, edgeMidPos, v, step, colored, vToW, i1, i2);
+            int e20 = MeshRefiner.GetOrEmitLoopEdgeVert(dst, origEdgeVert, edgeMidPos, v, step, colored, vToW, i2, i0);
+            dst.Triangle(i0, e01, e20);
+            dst.Triangle(i1, e12, e01);
+            dst.Triangle(i2, e20, e12);
+            dst.Triangle(e01, e12, e20);
+        }
+
+        return MeshRefiner.RecomputeNormals(dst, creaseAngleDeg);
+    }
+
+    private static int GetOrEmitLoopEdgeVert(Mesh3D dst, Dictionary<long, int> cache,
+                                             Dictionary<long, Vector3> edgeMidPos, float[] v, int step,
+                                             bool colored, int[] vToW, int ia, int ib) {
+        int lo = Math.Min(ia, ib);
+        int hi = Math.Max(ia, ib);
+        long vKey = ((long)lo << 32) | (long)(uint)hi;
+        int existing = 0;
+        if (cache.TryGetValue(vKey, out existing)) { return existing; }
+
+        int wa = vToW[ia];
+        int wb = vToW[ib];
+        long wKey = MeshRefiner.UndirectedKey(wa, wb);
+        Vector3 mp = Vector3.Zero;
+        if (!edgeMidPos.TryGetValue(wKey, out mp)) {
+            int oa0 = ia * step;
+            int ob0 = ib * step;
+            mp = new Vector3(
+                0.5f * (v[oa0] + v[ob0]),
+                0.5f * (v[oa0 + 1] + v[ob0 + 1]),
+                0.5f * (v[oa0 + 2] + v[ob0 + 2]));
+        }
+
+        int oa = ia * step;
+        int ob = ib * step;
+        Vector3 n = MeshRefiner.SafeUnit(new Vector3(
+            v[oa + 3] + v[ob + 3],
+            v[oa + 4] + v[ob + 4],
+            v[oa + 5] + v[ob + 5]));
+        float u = 0.5f * (v[oa + 6] + v[ob + 6]);
+        float vv = 0.5f * (v[oa + 7] + v[ob + 7]);
+
+        int id;
+        if (colored) {
+            id = dst.VertexC(mp.X, mp.Y, mp.Z, n.X, n.Y, n.Z, u, vv,
+                             0.5f * (v[oa + 8] + v[ob + 8]),
+                             0.5f * (v[oa + 9] + v[ob + 9]),
+                             0.5f * (v[oa + 10] + v[ob + 10]),
+                             0.5f * (v[oa + 11] + v[ob + 11]));
+        } else {
+            id = dst.Vertex(mp.X, mp.Y, mp.Z, n.X, n.Y, n.Z, u, vv);
+        }
+        cache[vKey] = id;
+        return id;
+    }
+
+    private static void RegisterLoopEdge(Dictionary<long, int> firstTri, Dictionary<long, int> secondTri,
+                                         Dictionary<long, int> oppA, Dictionary<long, int> oppB,
+                                         int wa, int wb, int opp, int triIdx) {
+        if (wa == wb) { return; }
+        long key = MeshRefiner.UndirectedKey(wa, wb);
+        if (!firstTri.ContainsKey(key)) {
+            firstTri[key] = triIdx;
+            oppA[key] = opp;
+        } else if (!secondTri.ContainsKey(key)) {
+            secondTri[key] = triIdx;
+            oppB[key] = opp;
+        } else {
+            secondTri[key] = -2;
+        }
+    }
+
+    private static Mesh3D BuildWithCreaseNormals(float[] v, int step, int vCount, bool colored,
+                                                 ushort[] ix, float creaseAngleDeg,
+                                                 int[] srcTriTags, out int[] dstTriTags) {
+        int[] vToW;
+        List<Vector3> welded = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
+        int wCount = welded.Count;
+        int triCount = ix.Length / 3;
+        bool trackTags = srcTriTags != null && srcTriTags.Length == triCount;
+        List<int> outTags = trackTags ? new List<int>(triCount) : null;
+
+        Vector3[] faceCross = new Vector3[triCount];
+        Vector3[] faceUnit = new Vector3[triCount];
+        bool[] validTri = new bool[triCount];
+        List<List<int>> incidentTris = new List<List<int>>(wCount);
+        for (int i = 0; i < wCount; i = i + 1) { incidentTris.Add(new List<int>()); }
+
+        for (int t = 0; t < triCount; t = t + 1) {
+            int i0 = (int)ix[t * 3 + 0];
+            int i1 = (int)ix[t * 3 + 1];
+            int i2 = (int)ix[t * 3 + 2];
+            Vector3 p0 = new Vector3(v[i0 * step], v[i0 * step + 1], v[i0 * step + 2]);
+            Vector3 p1 = new Vector3(v[i1 * step], v[i1 * step + 1], v[i1 * step + 2]);
+            Vector3 p2 = new Vector3(v[i2 * step], v[i2 * step + 1], v[i2 * step + 2]);
+            double ux = (double)p1.X - p0.X; double uy = (double)p1.Y - p0.Y; double uz = (double)p1.Z - p0.Z;
+            double vx = (double)p2.X - p0.X; double vy = (double)p2.Y - p0.Y; double vz = (double)p2.Z - p0.Z;
+            double cx = uy * vz - uz * vy;
+            double cy = uz * vx - ux * vz;
+            double cz = ux * vy - uy * vx;
+            double scale = (ux * ux + uy * uy + uz * uz) * (vx * vx + vy * vy + vz * vz);
+            double c2 = cx * cx + cy * cy + cz * cz;
+            if (scale <= 0.0 || c2 <= scale * 1.0e-13) { continue; }
+            validTri[t] = true;
+            double invLen = 1.0 / Math.Sqrt(c2);
+            faceCross[t] = new Vector3((float)cx, (float)cy, (float)cz);
+            faceUnit[t] = new Vector3((float)(cx * invLen), (float)(cy * invLen), (float)(cz * invLen));
+            incidentTris[vToW[i0]].Add(t);
+            incidentTris[vToW[i1]].Add(t);
+            incidentTris[vToW[i2]].Add(t);
+        }
+
+        float cosCrease = (float)Math.Cos((double)creaseAngleDeg * Math.PI / 180.0);
+        Mesh3D dst = new Mesh3D();
+
+        bool canSplitCorners = triCount * 3 <= MaxUshortVertices;
+        if (!canSplitCorners) {
+            Vector3[] smoothW = new Vector3[wCount];
+            for (int w = 0; w < wCount; w = w + 1) {
+                Vector3 acc = Vector3.Zero;
+                List<int> inc = incidentTris[w];
+                for (int k = 0; k < inc.Count; k = k + 1) { acc = Vector3.Add(acc, faceCross[inc[k]]); }
+                smoothW[w] = MeshRefiner.SafeUnit(acc);
+            }
+            for (int vi = 0; vi < vCount; vi = vi + 1) {
+                int o = vi * step;
+                Vector3 n = smoothW[vToW[vi]];
+                if (colored) {
+                    dst.VertexC(v[o], v[o + 1], v[o + 2], n.X, n.Y, n.Z, v[o + 6], v[o + 7],
+                                v[o + 8], v[o + 9], v[o + 10], v[o + 11]);
+                } else {
+                    dst.Vertex(v[o], v[o + 1], v[o + 2], n.X, n.Y, n.Z, v[o + 6], v[o + 7]);
+                }
+            }
+            for (int t = 0; t < triCount; t = t + 1) {
+                if (!validTri[t]) { continue; }
+                int i0 = (int)ix[t * 3 + 0];
+                int i1 = (int)ix[t * 3 + 1];
+                int i2 = (int)ix[t * 3 + 2];
+                Vector3 avgN = Vector3.Add(Vector3.Add(smoothW[vToW[i0]], smoothW[vToW[i1]]), smoothW[vToW[i2]]);
+                if (Vector3.Dot(faceCross[t], avgN) < 0.0f) {
+                    dst.Triangle(i0, i2, i1);
+                } else {
+                    dst.Triangle(i0, i1, i2);
+                }
+                if (trackTags) { outTags.Add(srcTriTags[t]); }
+            }
+            dstTriTags = trackTags ? outTags.ToArray() : null;
+            return dst;
+        }
+
+        Dictionary<long, int> emitted = new Dictionary<long, int>();
+        for (int t = 0; t < triCount; t = t + 1) {
+            if (!validTri[t]) { continue; }
+            Vector3 fn = faceUnit[t];
+            int[] outCorner = new int[3];
+            for (int c = 0; c < 3; c = c + 1) {
+                int origV = (int)ix[t * 3 + c];
+                int w = vToW[origV];
+                List<int> inc = incidentTris[w];
+                Vector3 acc = Vector3.Zero;
+                for (int k = 0; k < inc.Count; k = k + 1) {
+                    int ot = inc[k];
+                    if (Vector3.Dot(fn, faceUnit[ot]) >= cosCrease) {
+                        acc = Vector3.Add(acc, faceCross[ot]);
+                    }
+                }
+                Vector3 cn = acc.LengthSquared() > 1.0e-18f ? MeshRefiner.SafeUnit(acc) : fn;
+                if (Vector3.Dot(cn, fn) <= 0.02f) { cn = fn; }
+
+                int qnx = (int)Math.Round((double)cn.X * 500.0) + 512;
+                int qny = (int)Math.Round((double)cn.Y * 500.0) + 512;
+                int qnz = (int)Math.Round((double)cn.Z * 500.0) + 512;
+                long key = ((long)origV << 33) | ((long)(qnx & 1023) << 22) | ((long)(qny & 1023) << 11) | (long)(qnz & 1023);
+                int idx = 0;
+                if (!emitted.TryGetValue(key, out idx)) {
+                    int o = origV * step;
+                    if (colored) {
+                        idx = dst.VertexC(v[o], v[o + 1], v[o + 2], cn.X, cn.Y, cn.Z, v[o + 6], v[o + 7],
+                                          v[o + 8], v[o + 9], v[o + 10], v[o + 11]);
+                    } else {
+                        idx = dst.Vertex(v[o], v[o + 1], v[o + 2], cn.X, cn.Y, cn.Z, v[o + 6], v[o + 7]);
+                    }
+                    emitted[key] = idx;
+                }
+                outCorner[c] = idx;
+            }
+            if (outCorner[0] != outCorner[1] && outCorner[1] != outCorner[2] && outCorner[2] != outCorner[0]) {
+                dst.Triangle(outCorner[0], outCorner[1], outCorner[2]);
+                if (trackTags) { outTags.Add(srcTriTags[t]); }
+            }
+        }
+        dstTriTags = trackTags ? outTags.ToArray() : null;
+        return dst;
+    }
+
+    internal static List<Vector3> WeldPositions(float[] v, int step, int vCount, out int[] vToWelded) {
+        vToWelded = new int[vCount];
+        List<Vector3> welded = new List<Vector3>(vCount);
+        if (vCount == 0) { return welded; }
+
+        float minX = v[0]; float minY = v[1]; float minZ = v[2];
+        float maxX = minX; float maxY = minY; float maxZ = minZ;
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            if (v[o] < minX) { minX = v[o]; } if (v[o] > maxX) { maxX = v[o]; }
+            if (v[o + 1] < minY) { minY = v[o + 1]; } if (v[o + 1] > maxY) { maxY = v[o + 1]; }
+            if (v[o + 2] < minZ) { minZ = v[o + 2]; } if (v[o + 2] > maxZ) { maxZ = v[o + 2]; }
+        }
+        float diag = new Vector3(maxX - minX, maxY - minY, maxZ - minZ).Length();
+        double invTol = diag > 1.0e-6f ? (100000.0 / (double)diag) : 100000.0;
+
+        Dictionary<string, int> map = new Dictionary<string, int>();
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            Vector3 p = new Vector3(v[o], v[o + 1], v[o + 2]);
+            long qx = (long)Math.Round(((double)p.X - (double)minX) * invTol);
+            long qy = (long)Math.Round(((double)p.Y - (double)minY) * invTol);
+            long qz = (long)Math.Round(((double)p.Z - (double)minZ) * invTol);
+            string key = qx.ToString() + "," + qy.ToString() + "," + qz.ToString();
+            int idx = 0;
+            if (!map.TryGetValue(key, out idx)) {
+                idx = welded.Count;
+                welded.Add(p);
+                map[key] = idx;
+            }
+            vToWelded[i] = idx;
+        }
+        return welded;
+    }
+
+    private static int CopyVertAt(Mesh3D dst, float[] v, int step, bool colored, int srcIdx, Vector3 pos, Vector3 nrm) {
+        int o = srcIdx * step;
+        if (colored) {
+            return dst.VertexC(pos.X, pos.Y, pos.Z, nrm.X, nrm.Y, nrm.Z, v[o + 6], v[o + 7],
+                               v[o + 8], v[o + 9], v[o + 10], v[o + 11]);
+        }
+        return dst.Vertex(pos.X, pos.Y, pos.Z, nrm.X, nrm.Y, nrm.Z, v[o + 6], v[o + 7]);
+    }
+
+    private static void RecordShellEdge(Dictionary<long, int> dirCounts, List<int> origA, List<int> origB,
+                                        int wa, int wb, int ia, int ib) {
+        long key = ((long)wa << 32) | (long)(uint)wb;
+        int c = 0;
+        if (dirCounts.TryGetValue(key, out c)) {
+            dirCounts[key] = c + 1;
+        } else {
+            dirCounts[key] = 1;
+            origA.Add(ia);
+            origB.Add(ib);
+        }
+    }
+
+    private static void AddUniqueNormal(List<Vector3> list, Vector3 n) {
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (Vector3.Dot(list[i], n) > 0.998f) { return; }
+        }
+        list.Add(n);
+    }
+
+    private static Vector3 ComputeMiterOffset(List<Vector3> fns, Vector3 accN, float thickness, float maxOff) {
+        if (fns.Count == 0) { return Vector3.Zero; }
+        if (fns.Count == 1) { return Vector3.Multiply(fns[0], -thickness); }
+        if (fns.Count == 2) {
+            float denom = 1.0f + Vector3.Dot(fns[0], fns[1]);
+            if (denom > 0.15f) {
+                Vector3 off = Vector3.Multiply(Vector3.Add(fns[0], fns[1]), -thickness / denom);
+                float len = off.Length();
+                return len > maxOff ? Vector3.Multiply(off, maxOff / len) : off;
+            }
+        }
+        if (fns.Count == 3) {
+            float det = Vector3.Dot(fns[0], Vector3.Cross(fns[1], fns[2]));
+            if (Math.Abs(det) > 0.08f) {
+                Vector3 sumCross = Vector3.Add(
+                    Vector3.Add(Vector3.Cross(fns[1], fns[2]), Vector3.Cross(fns[2], fns[0])),
+                    Vector3.Cross(fns[0], fns[1]));
+                Vector3 off = Vector3.Multiply(sumCross, -thickness / det);
+                float len = off.Length();
+                return len > maxOff ? Vector3.Multiply(off, maxOff / len) : off;
+            }
+        }
+        Vector3 avg = accN.LengthSquared() > 1.0e-18f ? Vector3.Normalize(accN) : fns[0];
+        float minDot = 1.0f;
+        for (int i = 0; i < fns.Count; i = i + 1) {
+            float d = Vector3.Dot(avg, fns[i]);
+            if (d < minDot) { minDot = d; }
+        }
+        float scale = minDot > 0.35f ? Math.Min(maxOff, thickness / minDot) : maxOff;
+        return Vector3.Multiply(avg, -scale);
+    }
+
+    private static void IncEdge(Dictionary<long, int> edges, int a, int b) {
+        long k = ((long)a << 32) | (long)(uint)b;
+        int c = 0;
+        if (edges.TryGetValue(k, out c)) { edges[k] = c + 1; } else { edges[k] = 1; }
+    }
+
+    private static bool HasEdge(Dictionary<long, int> edges, int a, int b) {
+        long k = ((long)a << 32) | (long)(uint)b;
+        return edges.ContainsKey(k);
+    }
+
+    private static long UndirectedKey(int a, int b) {
+        int lo = Math.Min(a, b);
+        int hi = Math.Max(a, b);
+        return ((long)lo << 32) | (long)(uint)hi;
+    }
+
+    private static void EmitCheckedTri(Mesh3D mesh, Vector3[] pos, Vector3[] nrm, int a, int b, int c) {
+        Vector3 pa = pos[a]; Vector3 pb = pos[b]; Vector3 pc = pos[c];
+        double ux = (double)pb.X - pa.X; double uy = (double)pb.Y - pa.Y; double uz = (double)pb.Z - pa.Z;
+        double vx = (double)pc.X - pa.X; double vy = (double)pc.Y - pa.Y; double vz = (double)pc.Z - pa.Z;
+        double cx = uy * vz - uz * vy;
+        double cy = uz * vx - ux * vz;
+        double cz = ux * vy - uy * vx;
+        double scale = (ux * ux + uy * uy + uz * uz) * (vx * vx + vy * vy + vz * vz);
+        if (scale <= 0.0 || (cx * cx + cy * cy + cz * cz) <= scale * 1.0e-13) { return; }
+        Vector3 avgN = Vector3.Add(Vector3.Add(nrm[a], nrm[b]), nrm[c]);
+        double dot = cx * avgN.X + cy * avgN.Y + cz * avgN.Z;
+        if (dot < 0.0) { mesh.Triangle(a, c, b); } else { mesh.Triangle(a, b, c); }
+    }
+
+    private static void EmitCapTri(Mesh3D mesh, Vector3 pa, Vector3 pb, Vector3 pc,
+                                   Vector3 nrm, int ia, int ib, int ic) {
+        double ux = (double)pb.X - pa.X; double uy = (double)pb.Y - pa.Y; double uz = (double)pb.Z - pa.Z;
+        double vx = (double)pc.X - pa.X; double vy = (double)pc.Y - pa.Y; double vz = (double)pc.Z - pa.Z;
+        double cx = uy * vz - uz * vy;
+        double cy = uz * vx - ux * vz;
+        double cz = ux * vy - uy * vx;
+        double scale = (ux * ux + uy * uy + uz * uz) * (vx * vx + vy * vy + vz * vz);
+        if (scale <= 0.0 || (cx * cx + cy * cy + cz * cz) <= scale * 1.0e-13) { return; }
+        double dot = cx * nrm.X + cy * nrm.Y + cz * nrm.Z;
+        if (dot < 0.0) { mesh.Triangle(ia, ic, ib); } else { mesh.Triangle(ia, ib, ic); }
+    }
+
+    internal static Vector3 SafeUnit(Vector3 v) {
+        float lenSq = v.LengthSquared();
+        if (lenSq <= 1.0e-18f || !float.IsFinite(lenSq)) { return Vector3.UnitY; }
+        return Vector3.Multiply(v, 1.0f / (float)Math.Sqrt((double)lenSq));
+    }
+}

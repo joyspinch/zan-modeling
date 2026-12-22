@@ -1,0 +1,393 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.Scene;
+using Zan.Modeling.Textures;
+
+namespace Zan.Modeling.Vehicles;
+
+// High-speed railway infrastructure kit (1,435 mm standard gauge, Y = 0.000 m at rail running surface):
+//   - CRTS III ballastless precast concrete track slabs, mortar cushion, drainage cable troughs & granite embankment
+//   - True Vignoles UIC60 I-profile steel rails with mirror-brushed running head & Vossloh WJ-8 fastener assemblies
+//   - 25 kV AC galvanized H-beam steel catenary portal masts, ribbed porcelain shed insulators, messenger wire,
+//     dropper hangers, and taut contact wire at Y = 5.300 m.
+public static class RailwayEnvironment {
+    public const float RailCenterX = 0.750f;       // 1.435 m inner gauge + 0.065 m head = 1.500 m center-to-center
+    public const float ContactWireHeight = 5.300f; // Standard high-speed contact wire height above rail top
+
+    public static void AddTrackAndCatenary(SceneBuilder scene, float zMin, float zMax,
+                                           int mastCount = 3, PbrTextureSet brushedSteel = null) {
+        if (scene == null) { throw new ArgumentNullException("scene"); }
+        if (zMax <= zMin + 1.0f) { throw new ArgumentException("zMax must exceed zMin by at least 1.0 m."); }
+
+        PbrTextureSet steelTex = brushedSteel != null
+            ? brushedSteel
+            : PbrTextureBaker.BakeBrushedMetal(512, 512, 0xD4DCE4, false);
+
+        int matBallast = scene.AddSrgbMaterial("HSR_GraniteEmbankment", 0x5E6064, 0.90f, 0.02f, false);
+        int matConcrete = scene.AddSrgbMaterial("HSR_Crts3SlabConcrete", 0x9FA4AA, 0.78f, 0.03f, false);
+        int matDarkConcrete = scene.AddSrgbMaterial("HSR_MortarBase", 0x767B82, 0.84f, 0.02f, false);
+        int matRailBody = scene.AddSrgbMaterial("HSR_Uic60RailWeb", 0x3D3A39, 0.56f, 0.78f, false);
+        int matRailHead = scene.AddMaterial(new ScenePbrMaterial {
+            Name = "HSR_Uic60RunningHead",
+            BaseColorR = 0.92f, BaseColorG = 0.94f, BaseColorB = 0.96f, BaseColorA = 1.0f,
+            Roughness = 0.17f, Metallic = 0.96f, NormalScale = 0.55f,
+            Textures = steelTex
+        });
+        int matFastener = scene.AddSrgbMaterial("HSR_VosslohClip", 0x23272E, 0.48f, 0.65f, false);
+        int matGalvSteel = scene.AddSrgbMaterial("HSR_CatenaryMastSteel", 0x7D8792, 0.40f, 0.84f, false);
+        int matPorcelain = scene.AddMaterial(ScenePbrMaterial.FromClearcoat(
+            "HSR_PorcelainInsulator", 0x6A2E26, 0.25f, 0.04f, 0.90f, 0.06f, null));
+        int matCopperWire = scene.AddSrgbMaterial("HSR_ContactWire", 0x46525A, 0.34f, 0.88f, false);
+
+        int root = scene.AddEmptyNode("CRTS3_TrackAndCatenary", Transform3D.Identity, -1);
+        float span = zMax - zMin;
+        float zMid = (zMin + zMax) * 0.5f;
+
+        // 1. Trapezoidal sub-grade embankment + concrete cable troughs
+        Vector2[] embankmentProf = new Vector2[] {
+            new Vector2(-3.35f, -0.56f),
+            new Vector2( 3.35f, -0.56f),
+            new Vector2( 2.65f, -0.25f),
+            new Vector2(-2.65f, -0.25f)
+        };
+        scene.AddMesh("Track_Embankment", RailwayEnvironment.ExtrudeAlongZ(embankmentProf, zMin, zMax, 0.25f),
+                      Transform3D.Identity, matBallast, root);
+
+        for (int side = -1; side <= 1; side = side + 2) {
+            float tx = (float)side * 2.18f;
+            Mesh3D trough = Shapes.BeveledBox(0.42f, 0.16f, span, 0.012f);
+            scene.AddMeshAt("CableTrough_" + (side > 0 ? "R" : "L"), trough,
+                            new Vector3(tx, -0.21f, zMid), 0.0f, 1.0f, matDarkConcrete, root);
+        }
+
+        // 2. Modular CRTS III precast concrete track slabs (5.60 m modules with 4 cm expansion joints)
+        Mesh3D baseLayer = Shapes.BeveledBox(2.92f, 0.08f, span, 0.010f);
+        scene.AddMeshAt("CRTS3_HydraulicBase", baseLayer, new Vector3(0.0f, -0.23f, zMid), 0.0f, 1.0f, matDarkConcrete, root);
+
+        float modLen = 5.60f;
+        int modCount = Math.Max(1, (int)Math.Ceiling((double)(span / modLen)));
+        float actualMod = span / (float)modCount;
+        Mesh3D slabProto = Shapes.BeveledBox(2.54f, 0.135f, Math.Max(0.4f, actualMod - 0.045f), 0.014f);
+        for (int m = 0; m < modCount; m = m + 1) {
+            float mz = zMin + ((float)m + 0.5f) * actualMod;
+            scene.AddMeshAt("CRTS3_Slab_" + m.ToString(), slabProto,
+                            new Vector3(0.0f, -0.135f, mz), 0.0f, 1.0f, matConcrete, root);
+        }
+
+        // 3. UIC60 Vignoles I-profile steel rails (lower weathered web/foot + bright running crown reaching Y = 0.000 m)
+        Vector2[] uic60WebFoot = new Vector2[] {
+            new Vector2(-0.075f, -0.172f),
+            new Vector2( 0.075f, -0.172f),
+            new Vector2( 0.075f, -0.158f),
+            new Vector2( 0.014f, -0.142f),
+            new Vector2( 0.009f, -0.045f),
+            new Vector2( 0.035f, -0.034f),
+            new Vector2( 0.036f, -0.010f),
+            new Vector2(-0.036f, -0.010f),
+            new Vector2(-0.035f, -0.034f),
+            new Vector2(-0.009f, -0.045f),
+            new Vector2(-0.014f, -0.142f),
+            new Vector2(-0.075f, -0.158f)
+        };
+        Vector2[] uic60Crown = new Vector2[] {
+            new Vector2(-0.035f, -0.012f),
+            new Vector2( 0.035f, -0.012f),
+            new Vector2( 0.033f, -0.002f),
+            new Vector2( 0.022f,  0.000f),
+            new Vector2(-0.022f,  0.000f),
+            new Vector2(-0.033f, -0.002f)
+        };
+        Mesh3D railBodyMesh = RailwayEnvironment.ExtrudeAlongZ(uic60WebFoot, zMin, zMax, 0.8f);
+        Mesh3D railCrownMesh = RailwayEnvironment.ExtrudeAlongZ(uic60Crown, zMin, zMax, 1.2f);
+
+        for (int side = -1; side <= 1; side = side + 2) {
+            float rx = (float)side * RailCenterX;
+            string tag = side > 0 ? "R" : "L";
+            scene.AddMeshAt("UIC60_WebFoot_" + tag, railBodyMesh, new Vector3(rx, 0.0f, 0.0f), 0.0f, 1.0f, matRailBody, root);
+            scene.AddMeshAt("UIC60_RunningHead_" + tag, railCrownMesh, new Vector3(rx, 0.0f, 0.0f), 0.0f, 1.0f, matRailHead, root);
+        }
+
+        // 4. Batched Vossloh WJ-8 fastener baseplates & rail seat pads every 0.65 m
+        Mesh3D fastenerBatch = RailwayEnvironment.BuildBatchedFasteners(zMin, zMax, 0.65f, false);
+        Mesh3D seatBatch = RailwayEnvironment.BuildBatchedFasteners(zMin, zMax, 0.65f, true);
+        scene.AddMesh("WJ8_RailSeats", seatBatch, Transform3D.Identity, matConcrete, root);
+        scene.AddMesh("WJ8_FastenerClips", fastenerBatch, Transform3D.Identity, matFastener, root);
+
+        // 5. Electrified catenary portal masts, insulators & overhead wires
+        if (mastCount > 0) {
+            Mesh3D insulatorMesh = RailwayEnvironment.BuildRibbedInsulator(0.62f, 0.068f, 7);
+            int actualMasts = Math.Max(2, mastCount);
+            float margin = Math.Min(3.5f, span * 0.10f);
+            float zFirst = zMin + margin;
+            float zLast = zMax - margin;
+            float mastStep = actualMasts > 1 ? (zLast - zFirst) / (float)(actualMasts - 1) : 0.0f;
+
+            for (int i = 0; i < actualMasts; i = i + 1) {
+                float mz = zFirst + (float)i * mastStep;
+                RailwayEnvironment.AddCatenaryCantileverMast(
+                    scene, root, mz, i, insulatorMesh, matConcrete, matGalvSteel, matPorcelain);
+            }
+
+            // Continuous taut contact wire at Y = 5.30 m + parabolic messenger catenary wire & droppers
+            Mesh3D contactWire = Shapes.SweepTube(
+                new Vector3[] {
+                    new Vector3(0.0f, ContactWireHeight, zMin),
+                    new Vector3(0.0f, ContactWireHeight, zMax)
+                }, 0.0085f, 8, true);
+            scene.AddMesh("Catenary_ContactWire", contactWire, Transform3D.Identity, matCopperWire, root);
+
+            for (int s = 0; s + 1 < actualMasts; s = s + 1) {
+                float za = zFirst + (float)s * mastStep;
+                float zb = zFirst + (float)(s + 1) * mastStep;
+                int segs = 14;
+                Vector3[] msgPts = new Vector3[segs + 1];
+                for (int k = 0; k <= segs; k = k + 1) {
+                    float t = (float)k / (float)segs;
+                    float sag = 4.0f * t * (1.0f - t) * 0.36f;
+                    msgPts[k] = new Vector3(0.0f, 6.26f - sag, za + (zb - za) * t);
+                }
+                scene.AddMesh("Catenary_Messenger_" + s.ToString(),
+                              Shapes.SweepTube(msgPts, 0.0095f, 8, true),
+                              Transform3D.Identity, matCopperWire, root);
+
+                int droppers = 5;
+                for (int d = 1; d <= droppers; d = d + 1) {
+                    float t = (float)d / (float)(droppers + 1);
+                    float sag = 4.0f * t * (1.0f - t) * 0.36f;
+                    float dz = za + (zb - za) * t;
+                    Mesh3D drop = Shapes.SweepTube(
+                        new Vector3[] {
+                            new Vector3(0.0f, ContactWireHeight, dz),
+                            new Vector3(0.0f, 6.26f - sag, dz)
+                        }, 0.0045f, 6, false);
+                    scene.AddMesh("Catenary_Dropper_" + s.ToString() + "_" + d.ToString(),
+                                  drop, Transform3D.Identity, matCopperWire, root);
+                }
+            }
+        }
+    }
+
+    // Standalone mesh-list export for .pipe & CLI preview
+    public static List<Mesh3D> BuildTrackSpanMeshes(float length = 28.0f, int mastCount = 2) {
+        SceneBuilder sb = new SceneBuilder();
+        float half = Math.Max(4.0f, length * 0.5f);
+        RailwayEnvironment.AddTrackAndCatenary(sb, -half, half, mastCount, null);
+        return sb.BakeWorldMeshes();
+    }
+
+    private static void AddCatenaryCantileverMast(SceneBuilder scene, int parent, float zPos, int idx,
+                                                  Mesh3D insulatorMesh, int matConcrete, int matSteel, int matPorcelain) {
+        // Place mast column on far (-X) trackside so hero (+X) camera view of the train stays completely unobstructed!
+        float mastX = -2.42f;
+        int mastNode = scene.AddEmptyNode("CatenaryMast_" + idx.ToString(), new Transform3D(
+            new Vector3(0.0f, 0.0f, zPos), Quaternion.Identity, Vector3.One), parent);
+
+        scene.AddMeshAt("Plinth", Shapes.BeveledBox(0.56f, 0.62f, 0.56f, 0.024f),
+                        new Vector3(mastX, -0.26f, 0.0f), 0.0f, 1.0f, matConcrete, mastNode);
+
+        float colH = 6.90f;
+        float colMidY = 3.50f;
+        scene.AddMeshAt("HBeam_FlangeOut", Shapes.BeveledBox(0.028f, colH, 0.24f, 0.004f),
+                        new Vector3(mastX - 0.12f, colMidY, 0.0f), 0.0f, 1.0f, matSteel, mastNode);
+        scene.AddMeshAt("HBeam_FlangeIn", Shapes.BeveledBox(0.028f, colH, 0.24f, 0.004f),
+                        new Vector3(mastX + 0.12f, colMidY, 0.0f), 0.0f, 1.0f, matSteel, mastNode);
+        scene.AddMeshAt("HBeam_Web", Shapes.BeveledBox(0.22f, colH, 0.024f, 0.004f),
+                        new Vector3(mastX, colMidY, 0.0f), 0.0f, 1.0f, matSteel, mastNode);
+
+        Mesh3D upperStay = Shapes.SweepTube(new Vector3[] {
+            new Vector3(mastX + 0.76f, 6.62f, 0.0f),
+            new Vector3(0.32f, 6.28f, 0.0f)
+        }, 0.026f, 10, true);
+        Mesh3D lowerCantilever = Shapes.SweepTube(new Vector3[] {
+            new Vector3(mastX + 0.76f, 5.62f, 0.0f),
+            new Vector3(0.26f, 5.56f, 0.0f),
+            new Vector3(0.0f, ContactWireHeight + 0.02f, 0.0f)
+        }, 0.024f, 10, true);
+        Mesh3D diagBrace = Shapes.SweepTube(new Vector3[] {
+            new Vector3(mastX + 0.78f, 5.63f, 0.0f),
+            new Vector3(-0.35f, 6.38f, 0.0f)
+        }, 0.018f, 8, true);
+
+        scene.AddMesh("UpperStayArm", upperStay, Transform3D.Identity, matSteel, mastNode);
+        scene.AddMesh("LowerRegArm", lowerCantilever, Transform3D.Identity, matSteel, mastNode);
+        scene.AddMesh("DiagBrace", diagBrace, Transform3D.Identity, matSteel, mastNode);
+
+        Transform3D insUpper = new Transform3D(
+            new Vector3(mastX + 0.44f, 6.66f, 0.0f),
+            Quaternion.FromEulerDegrees(0.0f, 0.0f, -90.0f),
+            Vector3.One);
+        Transform3D insLower = new Transform3D(
+            new Vector3(mastX + 0.44f, 5.62f, 0.0f),
+            Quaternion.FromEulerDegrees(0.0f, 0.0f, -90.0f),
+            Vector3.One);
+        scene.AddMesh("Insulator_Upper", insulatorMesh, insUpper, matPorcelain, mastNode);
+        scene.AddMesh("Insulator_Lower", insulatorMesh, insLower, matPorcelain, mastNode);
+    }
+
+    public static Mesh3D BuildRibbedInsulator(float height, float maxRadius, int shedCount) {
+        int sheds = Math.Max(3, shedCount);
+        int samplesPerShed = 5;
+        int total = 2 + sheds * samplesPerShed;
+        Vector2[] prof = new Vector2[total];
+        float coreR = maxRadius * 0.44f;
+        prof[0] = new Vector2(coreR * 0.92f, 0.0f);
+        int idx = 1;
+        float bodyH = height - 0.04f;
+        for (int s = 0; s < sheds; s = s + 1) {
+            float yBase = 0.02f + ((float)s / (float)sheds) * bodyH;
+            float dy = bodyH / (float)sheds;
+            prof[idx + 0] = new Vector2(coreR, yBase + dy * 0.08f);
+            prof[idx + 1] = new Vector2(maxRadius * 0.86f, yBase + dy * 0.30f);
+            prof[idx + 2] = new Vector2(maxRadius, yBase + dy * 0.50f);
+            prof[idx + 3] = new Vector2(maxRadius * 0.84f, yBase + dy * 0.70f);
+            prof[idx + 4] = new Vector2(coreR, yBase + dy * 0.90f);
+            idx = idx + 5;
+        }
+        prof[total - 1] = new Vector2(coreR * 0.92f, height);
+        return Shapes.Revolve(prof, 18, true);
+    }
+
+    private static Mesh3D BuildBatchedFasteners(float zMin, float zMax, float pitch, bool buildConcreteSeats) {
+        Mesh3D acc = new Mesh3D();
+        Mesh3D proto = buildConcreteSeats
+            ? Shapes.BeveledBox(0.32f, 0.036f, 0.22f, 0.006f)
+            : Shapes.BeveledBox(0.28f, 0.026f, 0.14f, 0.004f);
+        float yPos = buildConcreteSeats ? -0.186f : -0.166f;
+
+        int count = Math.Max(1, (int)Math.Floor((double)((zMax - zMin - 0.4f) / pitch)));
+        float startZ = zMin + 0.32f;
+        for (int i = 0; i <= count; i = i + 1) {
+            float z = startZ + (float)i * pitch;
+            if (z > zMax - 0.2f) { break; }
+            for (int side = -1; side <= 1; side = side + 2) {
+                if (acc.VertexCount() + proto.VertexCount() > 62000) { return acc; }
+                RailwayEnvironment.AppendTranslated(acc, proto, new Vector3((float)side * RailCenterX, yPos, z));
+            }
+        }
+        return acc;
+    }
+
+    internal static void AppendTranslated(Mesh3D dst, Mesh3D src, Vector3 offset) {
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int baseV = dst.VertexCount();
+        for (int i = 0; i < v.Length; i = i + step) {
+            dst.Vertex(v[i] + offset.X, v[i + 1] + offset.Y, v[i + 2] + offset.Z,
+                       v[i + 3], v[i + 4], v[i + 5], v[i + 6], v[i + 7]);
+        }
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            dst.Triangle(baseV + (int)ix[t], baseV + (int)ix[t + 1], baseV + (int)ix[t + 2]);
+        }
+    }
+
+    // Extrudes a closed 2D XY cross-section along Z in [z0, z1] with outward normals & ear-clipped end caps.
+    internal static Mesh3D ExtrudeAlongZ(Vector2[] xyLoop, float z0, float z1, float vTilePerMeter = 0.5f) {
+        int n = xyLoop.Length;
+        double area2 = 0.0;
+        for (int i = 0; i < n; i = i + 1) {
+            Vector2 a = xyLoop[i];
+            Vector2 b = xyLoop[(i + 1) % n];
+            area2 = area2 + ((double)a.X * b.Y - (double)b.X * a.Y);
+        }
+        bool isCcw = area2 > 0.0;
+
+        Mesh3D m = new Mesh3D();
+        float vSpan = (z1 - z0) * vTilePerMeter;
+        float perim = 0.0f;
+        float[] cumU = new float[n + 1];
+        for (int i = 0; i < n; i = i + 1) {
+            perim = perim + Vector2.Subtract(xyLoop[(i + 1) % n], xyLoop[i]).Length();
+            cumU[i + 1] = perim;
+        }
+        float invP = perim > 1.0e-5f ? (1.0f / perim) : 1.0f;
+
+        Vector2[] ccw = new Vector2[n];
+        for (int i = 0; i < n; i = i + 1) {
+            ccw[i] = isCcw ? xyLoop[i] : xyLoop[n - 1 - i];
+        }
+
+        for (int i = 0; i < n; i = i + 1) {
+            Vector2 a = ccw[i];
+            Vector2 b = ccw[(i + 1) % n];
+            Vector2 edge = Vector2.Subtract(b, a);
+            Vector2 out2 = Vector2.Normalize(new Vector2(edge.Y, -edge.X));
+            float u0 = cumU[i] * invP;
+            float u1 = cumU[i + 1] * invP;
+
+            int v0 = m.Vertex(a.X, a.Y, z0, out2.X, out2.Y, 0.0f, u0, 0.0f);
+            int v1 = m.Vertex(b.X, b.Y, z0, out2.X, out2.Y, 0.0f, u1, 0.0f);
+            int v2 = m.Vertex(b.X, b.Y, z1, out2.X, out2.Y, 0.0f, u1, vSpan);
+            int v3 = m.Vertex(a.X, a.Y, z1, out2.X, out2.Y, 0.0f, u0, vSpan);
+            m.Triangle(v0, v1, v2);
+            m.Triangle(v0, v2, v3);
+        }
+
+        List<int> capTris = RailwayEnvironment.EarClipCcw(ccw);
+        int backBase = m.VertexCount();
+        for (int i = 0; i < n; i = i + 1) {
+            m.Vertex(ccw[i].X, ccw[i].Y, z0, 0.0f, 0.0f, -1.0f, 0.5f + ccw[i].X, 0.5f + ccw[i].Y);
+        }
+        for (int t = 0; t + 2 < capTris.Count; t = t + 3) {
+            m.Triangle(backBase + capTris[t], backBase + capTris[t + 2], backBase + capTris[t + 1]);
+        }
+
+        int frontBase = m.VertexCount();
+        for (int i = 0; i < n; i = i + 1) {
+            m.Vertex(ccw[i].X, ccw[i].Y, z1, 0.0f, 0.0f, 1.0f, 0.5f + ccw[i].X, 0.5f + ccw[i].Y);
+        }
+        for (int t = 0; t + 2 < capTris.Count; t = t + 3) {
+            m.Triangle(frontBase + capTris[t], frontBase + capTris[t + 1], frontBase + capTris[t + 2]);
+        }
+        return m;
+    }
+
+    private static List<int> EarClipCcw(Vector2[] poly) {
+        List<int> rem = new List<int>(poly.Length);
+        for (int i = 0; i < poly.Length; i = i + 1) { rem.Add(i); }
+        List<int> tris = new List<int>((poly.Length - 2) * 3);
+        int guard = poly.Length * poly.Length + 8;
+        while (rem.Count > 3 && guard > 0) {
+            guard = guard - 1;
+            bool clipped = false;
+            for (int i = 0; i < rem.Count; i = i + 1) {
+                int ia = rem[(i - 1 + rem.Count) % rem.Count];
+                int ib = rem[i];
+                int ic = rem[(i + 1) % rem.Count];
+                Vector2 a = poly[ia]; Vector2 b = poly[ib]; Vector2 c = poly[ic];
+                if (RailwayEnvironment.Cross2(a, b, c) <= 1.0e-9f) { continue; }
+                bool inside = false;
+                for (int k = 0; k < rem.Count; k = k + 1) {
+                    int ip = rem[k];
+                    if (ip == ia || ip == ib || ip == ic) { continue; }
+                    Vector2 p = poly[ip];
+                    if (RailwayEnvironment.Cross2(a, b, p) >= -1.0e-9f
+                        && RailwayEnvironment.Cross2(b, c, p) >= -1.0e-9f
+                        && RailwayEnvironment.Cross2(c, a, p) >= -1.0e-9f) {
+                        inside = true;
+                        break;
+                    }
+                }
+                if (!inside) {
+                    tris.Add(ia); tris.Add(ib); tris.Add(ic);
+                    rem.RemoveAt(i);
+                    clipped = true;
+                    break;
+                }
+            }
+            if (!clipped) { break; }
+        }
+        if (rem.Count == 3 && RailwayEnvironment.Cross2(poly[rem[0]], poly[rem[1]], poly[rem[2]]) > 1.0e-9f) {
+            tris.Add(rem[0]); tris.Add(rem[1]); tris.Add(rem[2]);
+        }
+        return tris;
+    }
+
+    private static float Cross2(Vector2 a, Vector2 b, Vector2 c) {
+        return (b.X - a.X) * (c.Y - a.Y) - (b.Y - a.Y) * (c.X - a.X);
+    }
+}

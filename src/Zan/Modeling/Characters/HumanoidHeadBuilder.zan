@@ -1,0 +1,1388 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Game.Render3D.Modeling;
+using Zan.Game.Render3D.Modeling.Strands;
+
+namespace Zan.Modeling.Characters;
+
+// High-precision anatomical head, sexually dimorphic & age-differentiated craniofacial osteology,
+// continuous nasal alar-facial groove / philtrum columns / labiomental sulcus / supratarsal crease,
+// C1 border-fused eyelids & lips (zero normal or dermal chromophore seam against HeadSkin),
+// dual-layer optical parallax eyes (concave anterior iris chamber + protruding transparent refractive cornea dome),
+// alpha-feathered keratin eyebrow/eyelash cards, overlapping ribbon hair primitives, sculpted ears, neck, and eyeglasses.
+public static class HumanoidHeadBuilder {
+    public const double CanonicalGround = 630.0;
+    public const double CanonicalPivotYImg = 157.0;
+    public const float CanonicalHeadSpan = 69.2f;
+    private const double Pi = 3.141592653589793;
+
+    public static Vector3 CanV(double x, double yImg, double z) {
+        return new Vector3((float)x, (float)(CanonicalGround - yImg), (float)z);
+    }
+
+    public static float LinearChannel(int c) {
+        return (float)Math.Pow((double)(c & 255) / 255.0, 2.2);
+    }
+
+    public static double GaussianSpot(double x, double y, double cx, double cy, double wx, double wy) {
+        double u = (x - cx) / wx;
+        double v = (y - cy) / wy;
+        return Math.Exp(-u * u - v * v);
+    }
+
+    public static Mesh3D TransformCanonicalMesh(Mesh3D src, Vector3 neckPivotWorld,
+                                                Quaternion headRot, float unitScale,
+                                                int fallbackRgb, bool clayMode) {
+        float[] a = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        bool hasColor = src.Colored();
+        int rgb = clayMode ? 0xEAE2D8 : fallbackRgb;
+        float fr = HumanoidHeadBuilder.LinearChannel(rgb >> 16);
+        float fg = HumanoidHeadBuilder.LinearChannel(rgb >> 8);
+        float fb = HumanoidHeadBuilder.LinearChannel(rgb);
+        float pivotY = (float)(CanonicalGround - CanonicalPivotYImg);
+
+        Mesh3D dst = new Mesh3D();
+        for (int k = 0; k < a.Length; k = k + step) {
+            Vector3 local = new Vector3(a[k] * unitScale, (a[k + 1] - pivotY) * unitScale, a[k + 2] * unitScale);
+            Vector3 wp = Vector3.Add(neckPivotWorld, Quaternion.Rotate(local, headRot));
+            Vector3 wn = Vector3.Normalize(Quaternion.Rotate(new Vector3(a[k + 3], a[k + 4], a[k + 5]), headRot));
+            if (wn.LengthSquared() < 0.5f) { wn = Vector3.UnitY; }
+            float cr = (!clayMode && hasColor) ? a[k + 8] : fr;
+            float cg = (!clayMode && hasColor) ? a[k + 9] : fg;
+            float cb = (!clayMode && hasColor) ? a[k + 10] : fb;
+            float ca = hasColor ? a[k + 11] : 1.0f;
+            dst.VertexC(wp.X, wp.Y, wp.Z, wn.X, wn.Y, wn.Z, a[k + 6], a[k + 7], cr, cg, cb, ca);
+        }
+        for (int i = 0; i + 2 < ix.Length; i = i + 3) {
+            dst.Triangle((int)ix[i], (int)ix[i + 1], (int)ix[i + 2]);
+        }
+        return dst;
+    }
+
+    public static void BuildHeadAndNeck(HumanoidModel model, HumanoidParams p,
+                                        Vector3 neckPivotWorld, float headH,
+                                        Quaternion headRot, bool lowPolyBind = false) {
+        float unitScale = headH / CanonicalHeadSpan;
+        float detail = lowPolyBind ? 0.55f : Math.Clamp(p.Detail, 0.65f, 2.4f);
+        float jawScale = Math.Clamp(p.JawWidth, 0.82f, 1.25f);
+        float noseScale = Math.Clamp(p.NoseProminence, 0.68f, 1.35f);
+        float browScale = Math.Clamp(p.BrowRidge, 0.68f, 1.48f);
+        float chinScale = Math.Clamp(p.ChinProminence, 0.72f, 1.30f);
+        float eyeScale = Math.Clamp(p.EyeScale, 0.85f, 1.16f);
+        float fem = Math.Clamp(p.ChestCurve, 0.0f, 1.0f);
+        bool childLike = p.HeadScale > 1.14f;
+        float masc = childLike ? 0.0f : Math.Clamp(1.0f - fem * 1.18f, 0.0f, 1.0f);
+        float elder = (!childLike && (p.AccessoryGlasses || p.HeadPitchDeg > 2.2f)) ? 1.0f : 0.0f;
+
+        float smile = lowPolyBind ? 0.0f : Math.Clamp(p.Smile, -0.8f, 1.0f);
+        float mouthOpen = lowPolyBind ? 0.0f : Math.Clamp(p.MouthOpen, 0.0f, 1.0f);
+
+        // 1. RegisteredLoft3D anatomical skull & mandible with continuous facial musculature & osteology
+        double[] baseRows = new double[] {
+            88.0,  76.0,  82.0,  198.0, 212.0,
+            94.0,  61.0,  97.0,  189.0, 225.0,
+            106.0, 56.0,  102.0, 184.0, 232.0,
+            117.0, 56.0,  102.0, 183.0, 233.0,
+            123.0, 56.7,  101.3, 184.0, 232.0,
+            129.0, 57.6,  100.4, 183.8, 229.0,
+            134.0, 59.1,  98.9,  184.0, 224.0,
+            139.0, 61.5,  96.5,  184.4, 217.0,
+            144.0, 65.2,  92.8,  185.0, 211.0,
+            148.0, 70.3,  87.7,  185.7, 205.0,
+            151.0, 74.0,  84.0,  187.6, 198.0,
+            152.2, 77.2,  80.8,  191.2, 194.0
+        };
+        double[] mascJawAdd = new double[] {
+            0.0, 0.2, 0.5, 0.8, 1.0, 1.1, 1.3, 2.2, 3.3, 4.1, 3.7, 2.5
+        };
+
+        double[] rows = new double[baseRows.Length];
+        for (int rIdx = 0; rIdx < 12; rIdx = rIdx + 1) {
+            int i = rIdx * 5;
+            double yImgBase = baseRows[i];
+            double jawDrop = yImgBase >= 143.0
+                ? (double)mouthOpen * 1.95 * Math.Clamp((yImgBase - 143.0) / 9.2, 0.0, 1.0)
+                : 0.0;
+            double yImg = yImgBase + jawDrop;
+            double hw = (baseRows[i + 2] - baseRows[i + 1]) * 0.5 + mascJawAdd[rIdx] * (double)masc;
+            double jawBlend = Math.Clamp((yImgBase - 120.0) / 28.0, 0.0, 1.0);
+            double cheekRound = childLike ? (1.0 + 0.10 * Math.Sin(jawBlend * Pi)) : (1.0 + 0.03 * (double)elder * Math.Sin(jawBlend * Pi));
+            double hwMod = hw * (1.0 + ((double)jawScale - 1.0) * jawBlend * 0.72) * cheekRound;
+            double antShift = (yImgBase >= 142.0)
+                ? (((double)chinScale - 1.0) * 1.9 + 1.15 * (double)masc - 0.55 * (double)mouthOpen) * ((yImgBase - 142.0) / 10.2)
+                : (yImgBase >= 114.0 && yImgBase <= 122.0 ? 0.55 * (double)masc : 0.0);
+            rows[i] = yImg;
+            rows[i + 1] = 79.0 - hwMod;
+            rows[i + 2] = 79.0 + hwMod;
+            rows[i + 3] = baseRows[i + 3] - antShift;
+            rows[i + 4] = baseRows[i + 4] + 0.6 * (double)masc;
+        }
+
+        double noseBridgeW = 3.5 + 1.05 * (double)masc;
+        double noseTipW = 3.0 + 0.65 * (double)masc;
+        double alaX = 3.05 + 0.62 * (double)masc + 0.18 * Math.Max(0.0, (double)smile);
+        double browAmp = (0.72 + 0.66 * (double)masc) * (double)browScale;
+        double orbitDepth = -1.52 - 0.44 * (double)masc - 0.24 * (double)elder;
+        double cheekAmp = 1.46 + 0.22 * (double)masc;
+
+        List<double> relList = new List<double>(160);
+        // Nasal dorsum, tip, alar wings, alar-facial groove, columella septum & recessed nostril sills
+        HumanoidHeadBuilder.AddRelief(relList, 0.0,   503.4, noseBridgeW, 9.2, (2.22 + 0.42 * masc) * noseScale);
+        HumanoidHeadBuilder.AddRelief(relList, 0.0,   496.7, noseTipW,    3.6, (3.08 + 0.35 * masc) * noseScale);
+        HumanoidHeadBuilder.AddRelief(relList, alaX,  495.9, 1.95,        1.72, (1.42 + 0.28 * masc) * noseScale);
+        HumanoidHeadBuilder.AddRelief(relList, -alaX, 495.9, 1.95,        1.72, (1.42 + 0.28 * masc) * noseScale);
+        HumanoidHeadBuilder.AddRelief(relList, alaX + 1.15,  495.8, 1.15, 2.10, -0.48 * noseScale);
+        HumanoidHeadBuilder.AddRelief(relList, -(alaX + 1.15), 495.8, 1.15, 2.10, -0.48 * noseScale);
+        HumanoidHeadBuilder.AddRelief(relList, 0.0,   494.8, 0.88,        1.32, 0.56 * noseScale);
+        HumanoidHeadBuilder.AddRelief(relList, 1.90 + 0.30 * masc,  494.6, 1.00, 0.86, -0.60 * noseScale);
+        HumanoidHeadBuilder.AddRelief(relList, -(1.90 + 0.30 * masc), 494.6, 1.00, 0.86, -0.60 * noseScale);
+
+        // Paired philtrum columns, central philtrum dimple, orbicularis barrel, oral commissures & labiomental sulcus
+        HumanoidHeadBuilder.AddRelief(relList, 1.28,  492.3, 0.80, 2.10, 0.34);
+        HumanoidHeadBuilder.AddRelief(relList, -1.28, 492.3, 0.80, 2.10, 0.34);
+        HumanoidHeadBuilder.AddRelief(relList, 0.0,   492.3, 0.90, 2.05, -0.30);
+        HumanoidHeadBuilder.AddRelief(relList, 0.0,   489.6, 6.6 + 0.8 * masc, 3.4, 1.44);
+        HumanoidHeadBuilder.AddRelief(relList, 7.55 + 0.85 * masc,  489.2, 1.45, 1.35, -0.36);
+        HumanoidHeadBuilder.AddRelief(relList, -(7.55 + 0.85 * masc), 489.2, 1.45, 1.35, -0.36);
+        HumanoidHeadBuilder.AddRelief(relList, 0.0,   485.3 - 1.1 * mouthOpen, 5.4, 1.48, -0.62 * (0.62 + 0.38 * masc));
+
+        List<double> guideRelList = new List<double>(relList);
+
+        if (masc > 0.35f) {
+            HumanoidHeadBuilder.AddRelief(relList, 3.1,  481.9 - 1.8 * mouthOpen, 3.8, 2.9, 0.92 * chinScale);
+            HumanoidHeadBuilder.AddRelief(relList, -3.1, 481.9 - 1.8 * mouthOpen, 3.8, 2.9, 0.92 * chinScale);
+            HumanoidHeadBuilder.AddRelief(relList, 14.6,  490.5, 4.5, 6.2, 0.78 * masc);
+            HumanoidHeadBuilder.AddRelief(relList, -14.6, 490.5, 4.5, 6.2, 0.78 * masc);
+            HumanoidHeadBuilder.AddRelief(guideRelList, 3.1,  481.9 - 1.8 * mouthOpen, 3.8, 2.9, 0.92 * chinScale);
+            HumanoidHeadBuilder.AddRelief(guideRelList, -3.1, 481.9 - 1.8 * mouthOpen, 3.8, 2.9, 0.92 * chinScale);
+            HumanoidHeadBuilder.AddRelief(guideRelList, 14.6,  490.5, 4.5, 6.2, 0.78 * masc);
+            HumanoidHeadBuilder.AddRelief(guideRelList, -14.6, 490.5, 4.5, 6.2, 0.78 * masc);
+        } else {
+            HumanoidHeadBuilder.AddRelief(relList, 0.0,  482.2 - 1.8 * mouthOpen, 5.4, 2.8, 0.96 * chinScale);
+            HumanoidHeadBuilder.AddRelief(guideRelList, 0.0,  482.2 - 1.8 * mouthOpen, 5.4, 2.8, 0.96 * chinScale);
+        }
+
+        // Orbital sockets, supratarsal upper-lid fold, zygomatic malar eminence & supraorbital brow ridge
+        HumanoidHeadBuilder.AddRelief(relList, 10.1,  507.3, 6.0, 4.1, orbitDepth);
+        HumanoidHeadBuilder.AddRelief(relList, -10.1, 507.3, 6.0, 4.1, orbitDepth);
+        HumanoidHeadBuilder.AddRelief(relList, 10.1,  509.5, 5.1, 0.95, -0.40);
+        HumanoidHeadBuilder.AddRelief(relList, -10.1, 509.5, 5.1, 0.95, -0.40);
+        HumanoidHeadBuilder.AddRelief(relList, 11.4 + 0.8 * masc,  500.5, 7.8, 5.8, cheekAmp);
+        HumanoidHeadBuilder.AddRelief(relList, -11.4 - 0.8 * masc, 500.5, 7.8, 5.8, cheekAmp);
+        HumanoidHeadBuilder.AddRelief(relList, 9.8,   513.8, 8.2, 3.1, browAmp);
+        HumanoidHeadBuilder.AddRelief(relList, -9.8,  513.8, 8.2, 3.1, browAmp);
+
+        HumanoidHeadBuilder.AddRelief(guideRelList, 10.1,  507.3, 6.0, 4.1, orbitDepth);
+        HumanoidHeadBuilder.AddRelief(guideRelList, -10.1, 507.3, 6.0, 4.1, orbitDepth);
+        HumanoidHeadBuilder.AddRelief(guideRelList, 10.1,  509.5, 5.1, 0.95, -0.40);
+        HumanoidHeadBuilder.AddRelief(guideRelList, -10.1, 509.5, 5.1, 0.95, -0.40);
+        HumanoidHeadBuilder.AddRelief(guideRelList, 11.4 + 0.8 * masc,  500.5, 7.8, 5.8, cheekAmp);
+        HumanoidHeadBuilder.AddRelief(guideRelList, -11.4 - 0.8 * masc, 500.5, 7.8, 5.8, cheekAmp);
+        HumanoidHeadBuilder.AddRelief(guideRelList, 9.8,   513.8, 8.2, 3.1, browAmp);
+        HumanoidHeadBuilder.AddRelief(guideRelList, -9.8,  513.8, 8.2, 3.1, browAmp);
+
+        if (masc > 0.35f) {
+            HumanoidHeadBuilder.AddRelief(relList, 0.0, 513.2, 3.4, 2.4, 0.45 * browAmp);
+            HumanoidHeadBuilder.AddRelief(guideRelList, 0.0, 513.2, 3.4, 2.4, 0.45 * browAmp);
+        }
+
+        if (smile > 0.03f) {
+            double sAmt = (double)smile;
+            HumanoidHeadBuilder.AddRelief(relList, 10.8 + 0.5 * masc,  501.6, 5.8, 4.2, 0.68 * sAmt);
+            HumanoidHeadBuilder.AddRelief(relList, -10.8 - 0.5 * masc, 501.6, 5.8, 4.2, 0.68 * sAmt);
+            HumanoidHeadBuilder.AddRelief(relList, 7.2,  493.0, 2.4, 4.2, 0.36 * sAmt);
+            HumanoidHeadBuilder.AddRelief(relList, -7.2, 493.0, 2.4, 4.2, 0.36 * sAmt);
+            HumanoidHeadBuilder.AddRelief(guideRelList, 10.8 + 0.5 * masc,  501.6, 5.8, 4.2, 0.68 * sAmt);
+            HumanoidHeadBuilder.AddRelief(guideRelList, -10.8 - 0.5 * masc, 501.6, 5.8, 4.2, 0.68 * sAmt);
+            HumanoidHeadBuilder.AddRelief(guideRelList, 7.2,  493.0, 2.4, 4.2, 0.36 * sAmt);
+            HumanoidHeadBuilder.AddRelief(guideRelList, -7.2, 493.0, 2.4, 4.2, 0.36 * sAmt);
+        }
+
+        if (elder > 0.5f) {
+            HumanoidHeadBuilder.AddRelief(relList, 7.4,  493.2, 2.6, 4.8, 0.58);
+            HumanoidHeadBuilder.AddRelief(relList, -7.4, 493.2, 2.6, 4.8, 0.58);
+            HumanoidHeadBuilder.AddRelief(relList, 5.8,  492.4, 1.5, 4.6, -0.44);
+            HumanoidHeadBuilder.AddRelief(relList, -5.8, 492.4, 1.5, 4.6, -0.44);
+            HumanoidHeadBuilder.AddRelief(relList, 10.0, 503.8, 4.6, 1.5, 0.36);
+            HumanoidHeadBuilder.AddRelief(relList, -10.0, 503.8, 4.6, 1.5, 0.36);
+            HumanoidHeadBuilder.AddRelief(guideRelList, 7.4,  493.2, 2.6, 4.8, 0.58);
+            HumanoidHeadBuilder.AddRelief(guideRelList, -7.4, 493.2, 2.6, 4.8, 0.58);
+            HumanoidHeadBuilder.AddRelief(guideRelList, 5.8,  492.4, 1.5, 4.6, -0.44);
+            HumanoidHeadBuilder.AddRelief(guideRelList, -5.8, 492.4, 1.5, 4.6, -0.44);
+            HumanoidHeadBuilder.AddRelief(guideRelList, 10.0, 503.8, 4.6, 1.5, 0.36);
+            HumanoidHeadBuilder.AddRelief(guideRelList, -10.0, 503.8, 4.6, 1.5, 0.36);
+        }
+
+        if (mouthOpen > 0.10f) {
+            HumanoidHeadBuilder.AddRelief(relList, 0.0, 489.0 - 0.9 * mouthOpen, 5.2, 1.45 + 0.95 * mouthOpen, -2.15 * mouthOpen);
+        }
+
+        RegisteredLoft3D head = new RegisteredLoft3D(rows, CanonicalGround, 79.0, 208.0, 1.0, 1.0, relList.ToArray());
+        RegisteredLoft3D faceGuide = new RegisteredLoft3D(rows, CanonicalGround, 79.0, 208.0, 1.0, 1.0, guideRelList.ToArray());
+
+        int headRings = lowPolyBind ? 44 : Math.Clamp((int)(128.0f * detail), 80, 180);
+        int headSides = lowPolyBind ? 56 : (Math.Clamp((int)(160.0f * detail), 96, 212) / 4) * 4;
+        if ((long)headRings * headSides > 60000L) {
+            headRings = (int)(60000L / headSides);
+        }
+
+        Mesh3D rawHead = SurfaceCheck3D.SplitLoftCaps(head.Build(headRings, headSides), headSides);
+        Mesh3D shadedHead = HumanoidHeadBuilder.ShadeFacialSkin(rawHead, p.SkinRgb, fem, masc, elder, smile, p.ClayMode);
+        HumanoidHeadBuilder.EmitPart(model, "HeadSkin",
+            HumanoidHeadBuilder.TransformCanonicalMesh(shadedHead, neckPivotWorld, headRot, unitScale, p.SkinRgb, p.ClayMode),
+            p.SkinRgb, 0.48f + 0.06f * masc, 0.0f);
+
+        // 2. Sculpted anatomical neck with laryngeal prominence & sternocleidomastoid V-contour
+        double neckW = 11.4 * (0.94 + 0.12 * p.MuscleBuild) * (1.06 - 0.12 * fem);
+        double larynxAdd = 0.95 * (double)masc;
+        double[] neckKey = new double[] {
+            133.0, 0.0, neckW * 1.04, 9.8,               -13.8 - 0.6 * masc,
+            147.5, 0.0, neckW * 0.99, 9.7 + larynxAdd,   -13.8 - 0.5 * masc,
+            155.5, 0.0, neckW * 0.98, 9.5 + larynxAdd * 0.35, -13.9 - 0.5 * masc,
+            165.0, 0.0, neckW * 1.06, 10.6,              -14.3 - 0.5 * masc,
+            176.5, 0.0, neckW * 1.24, 11.9,              -15.1 - 0.5 * masc
+        };
+        int neckRings = lowPolyBind ? 12 : 30;
+        int neckSides = lowPolyBind ? 24 : 44;
+        Mesh3D rawNeck = HumanoidHeadBuilder.BuildCanonicalForm(1, neckKey, neckRings, neckSides);
+        Mesh3D shadedNeck = HumanoidHeadBuilder.ShadeNeckSkin(rawNeck, p.SkinRgb, masc, p.ClayMode);
+        Mesh3D worldNeck = HumanoidHeadBuilder.TransformNeckMesh(shadedNeck, neckPivotWorld, headRot, unitScale, p.SkinRgb, p.ClayMode);
+        HumanoidHeadBuilder.EmitPart(model, "NeckSkin", worldNeck, p.SkinRgb, 0.50f + 0.06f * masc, 0.0f);
+
+        // 3. Sculpted ears (anchored dynamically to actual cranial lateral width!), recessed nostril shadow plugs & lacrimal caruncle
+        List<Mesh3D> earCan = new List<Mesh3D>();
+        List<int> earCols = new List<int>();
+        double skullEarHw = (rows[5 * 5 + 2] - rows[5 * 5 + 1]) * 0.5;
+        double earX = skullEarHw + 0.78 + 0.15 * (double)masc;
+        double earScale = 1.0 + 0.06 * (double)masc + 0.05 * (double)elder;
+        double eyeCenterX = 9.85 + 0.35 * (double)masc;
+        double halfSpanX = (4.82 + 0.36 * (double)fem) * (double)eyeScale;
+
+        for (int d = -1; d <= 1; d = d + 2) {
+            earCan.Add(HumanoidHeadBuilder.BuildCanonicalOval(
+                HumanoidHeadBuilder.CanV((double)d * earX, 128.8, 0.2),
+                2.35 * earScale, 6.05 * earScale, 3.95 * earScale, (double)d * -0.14, lowPolyBind ? 12 : 24));
+            earCols.Add(p.SkinRgb);
+            earCan.Add(HumanoidHeadBuilder.BuildCanonicalOval(
+                HumanoidHeadBuilder.CanV((double)d * (earX + 0.58), 129.3, 0.85),
+                1.15 * earScale, 3.25 * earScale, 1.98 * earScale, (double)d * -0.17, lowPolyBind ? 10 : 16));
+            earCols.Add(HumanoidDetailBuilder.ShiftSrgb(p.SkinRgb, 0.74f));
+            if (!lowPolyBind) {
+                earCan.Add(HumanoidHeadBuilder.BuildCanonicalOval(
+                    HumanoidHeadBuilder.CanV((double)d * (earX + 0.35), 130.0, 2.65),
+                    0.76, 1.28, 0.95, 0.0, 12));
+                earCols.Add(p.SkinRgb);
+
+                double caruncleX = (double)d * (eyeCenterX - halfSpanX + 0.36);
+                Vector3 carunclePos = HumanoidHeadBuilder.OnFace(faceGuide, caruncleX, 123.92, 0.22);
+                earCan.Add(HumanoidHeadBuilder.BuildCanonicalOval(carunclePos, 0.44, 0.30, 0.26, (double)d * 0.15, 10));
+                earCols.Add(0xD68280);
+            }
+
+            Vector3 nostrilPos = HumanoidHeadBuilder.OnFace(faceGuide, (double)d * (1.92 + 0.32 * masc), 135.34, -0.06);
+            earCan.Add(HumanoidHeadBuilder.BuildCanonicalOval(nostrilPos, (0.62 + 0.10 * masc) * noseScale, 0.28, 0.20, (double)d * 0.22, 14));
+            earCols.Add(HumanoidDetailBuilder.ShiftSrgb(p.SkinRgb, 0.42f));
+
+            if (!lowPolyBind && (p.OutfitStyle == HumanoidOutfitStyle.QipaoDress || p.OutfitStyle == HumanoidOutfitStyle.FittedDress)) {
+                earCan.Add(HumanoidHeadBuilder.BuildCanonicalOval(
+                    HumanoidHeadBuilder.CanV((double)d * (earX + 0.45), 135.8, 1.2), 1.00, 1.00, 1.00, 0.0, 16));
+                earCols.Add(p.AccentRgb);
+                earCan.Add(HumanoidHeadBuilder.BuildCanonicalOval(
+                    HumanoidHeadBuilder.CanV((double)d * (earX + 0.45), 138.5, 1.2), 0.90, 1.90, 0.92, 0.0, 16));
+                earCols.Add(p.TopRgb);
+            }
+        }
+        HumanoidHeadBuilder.EmitPackedCanonical(model, "Ears", earCan, earCols, neckPivotWorld, headRot, unitScale, p.ClayMode, 0.48f, 0.02f);
+
+        if (lowPolyBind) {
+            return;
+        }
+
+        // 4. Dual-Layer Optical Parallax Eyes (Recessed Concave Iris Chamber + Protruding Refractive Cornea Dome),
+        //    C1-Fused Dermal Eyelids, Core Brow/Lash Structure & Feathered BrowLashCard Layers!
+        List<Mesh3D> detailAcc = new List<Mesh3D>();
+        List<int> detailCols = new List<int>();
+        List<Mesh3D> browLashCards = new List<Mesh3D>();
+        List<int> browLashCols = new List<int>();
+        List<Mesh3D> lidAcc = new List<Mesh3D>();
+        List<int> lidCols = new List<int>();
+        int eyePartCol = p.ClayMode ? 0xEAE2D8 : p.IrisRgb;
+
+        for (int d = -1; d <= 1; d = d + 2) {
+            Mesh3D corneaPatch = null;
+            Mesh3D eyePatch = HumanoidHeadBuilder.BuildEye(faceGuide, d, p, eyeScale, fem, masc, elder, childLike,
+                                                           lidAcc, lidCols, detailAcc, detailCols,
+                                                           browLashCards, browLashCols, out corneaPatch);
+            HumanoidHeadBuilder.EmitPart(model, d < 0 ? "LeftEye" : "RightEye",
+                HumanoidHeadBuilder.TransformCanonicalMesh(eyePatch, neckPivotWorld, headRot, unitScale, eyePartCol, p.ClayMode),
+                eyePartCol, 0.042f, 0.0f);
+            if (!p.ClayMode && corneaPatch != null && corneaPatch.IndexCount() > 0) {
+                HumanoidHeadBuilder.EmitPart(model, d < 0 ? "LeftCornea" : "RightCornea",
+                    HumanoidHeadBuilder.TransformCanonicalMesh(corneaPatch, neckPivotWorld, headRot, unitScale, 0xF8FCFF, false),
+                    0xF8FCFF, 0.015f, 0.0f);
+            }
+        }
+        if (lidAcc.Count > 0) {
+            HumanoidHeadBuilder.EmitPackedCanonical(model, "Eyelids", lidAcc, lidCols,
+                                                    neckPivotWorld, headRot, unitScale, p.ClayMode, 0.44f, 0.0f);
+        }
+
+        // 5. FACS Articulated Vermilion Lips (C1 Normal + Chromophore Fused into HeadSkin!) + Sculpted 3D Ivory Dental Arch
+        Mesh3D teethCanonical = null;
+        Mesh3D lipPatch = HumanoidHeadBuilder.BuildLips(faceGuide, p, fem, masc, elder, detailAcc, detailCols, out teethCanonical);
+        HumanoidHeadBuilder.EmitPart(model, "Lips",
+            HumanoidHeadBuilder.TransformCanonicalMesh(lipPatch, neckPivotWorld, headRot, unitScale, p.LipRgb, p.ClayMode),
+            p.LipRgb, 0.26f + 0.20f * masc, 0.0f);
+
+        if (teethCanonical != null && teethCanonical.IndexCount() > 0) {
+            HumanoidHeadBuilder.EmitPart(model, "Teeth",
+                HumanoidHeadBuilder.TransformCanonicalMesh(teethCanonical, neckPivotWorld, headRot, unitScale, 0xF5F0E6, p.ClayMode),
+                0xF5F0E6, 0.14f, 0.0f);
+        }
+
+        HumanoidHeadBuilder.EmitPackedCanonical(model, "EyesAndBrows", detailAcc, detailCols,
+                                                neckPivotWorld, headRot, unitScale, p.ClayMode, 0.36f, 0.02f);
+
+        if (!p.ClayMode && browLashCards.Count > 0) {
+            HumanoidHeadBuilder.EmitPackedCanonical(model, "BrowLashCard", browLashCards, browLashCols,
+                                                    neckPivotWorld, headRot, unitScale, false, 0.32f, 0.02f);
+        }
+
+        // 6. Precision Thin-Rim Eyeglasses
+        if (p.AccessoryGlasses) {
+            List<Mesh3D> glassCan = new List<Mesh3D>();
+            List<int> glassCols = new List<int>();
+            HumanoidHeadBuilder.BuildCanonicalGlasses(faceGuide, earX, p.AccentRgb, glassCan, glassCols);
+            HumanoidHeadBuilder.EmitPackedCanonical(model, "Eyeglasses", glassCan, glassCols,
+                                                    neckPivotWorld, headRot, unitScale, p.ClayMode, 0.18f, 0.88f);
+        }
+    }
+
+    private static void AddRelief(List<double> list, double x, double y, double wx, double wy, double dz) {
+        list.Add(x);
+        list.Add(y);
+        list.Add(wx);
+        list.Add(wy);
+        list.Add(dz);
+    }
+
+    public static Vector3 OnFace(RegisteredLoft3D head, double x, double yImg, double lift) {
+        Vector3 p = head.Front(x, CanonicalGround - yImg);
+        return HumanoidHeadBuilder.CanV(x, yImg, (double)p.Z + lift);
+    }
+
+    private static Vector3 SampleFaceGuideNormal(RegisteredLoft3D guide, double x, double worldY) {
+        double eps = 0.22;
+        Vector3 px0 = guide.Front(x - eps, worldY);
+        Vector3 px1 = guide.Front(x + eps, worldY);
+        Vector3 py0 = guide.Front(x, worldY - eps);
+        Vector3 py1 = guide.Front(x, worldY + eps);
+        Vector3 dX = Vector3.Subtract(px1, px0);
+        Vector3 dY = Vector3.Subtract(py1, py0);
+        Vector3 n = Vector3.Cross(dX, dY);
+        if (n.Z < 0.0f) { n = Vector3.Negate(n); }
+        if (n.LengthSquared() < 1.0e-8f) { return Vector3.UnitZ; }
+        return Vector3.Normalize(n);
+    }
+
+    // Incident-triangle-safe C1 normal fusion across Eyelid & Lip outer borders:
+    // borderMode: 0 = both V=0 & V=1 outer (closed lips), 1 = V=1 outer (upper lid / upper lip), 2 = V=0 outer (lower lid / lower lip)
+    private static Mesh3D FusePatchBorderNormals(Mesh3D src, RegisteredLoft3D guide, int borderMode) {
+        float[] a = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        int triCount = ix.Length / 3;
+        bool colored = src.Colored();
+
+        Vector3[] faceCross = new Vector3[triCount];
+        List<int>[] incident = new List<int>[vCount];
+        for (int i = 0; i < vCount; i = i + 1) { incident[i] = new List<int>(6); }
+
+        for (int t = 0; t < triCount; t = t + 1) {
+            int i0 = (int)ix[t * 3 + 0];
+            int i1 = (int)ix[t * 3 + 1];
+            int i2 = (int)ix[t * 3 + 2];
+            Vector3 p0 = new Vector3(a[i0 * step], a[i0 * step + 1], a[i0 * step + 2]);
+            Vector3 p1 = new Vector3(a[i1 * step], a[i1 * step + 1], a[i1 * step + 2]);
+            Vector3 p2 = new Vector3(a[i2 * step], a[i2 * step + 1], a[i2 * step + 2]);
+            faceCross[t] = Vector3.Cross(Vector3.Subtract(p1, p0), Vector3.Subtract(p2, p0));
+            incident[i0].Add(t);
+            incident[i1].Add(t);
+            incident[i2].Add(t);
+        }
+
+        Mesh3D dst = new Mesh3D();
+        for (int vi = 0; vi < vCount; vi = vi + 1) {
+            int k = vi * step;
+            float u = a[k + 6];
+            float v = a[k + 7];
+            float uEdge = (float)Math.Pow(Math.Abs(2.0 * (double)u - 1.0), 3.2);
+            float vEdge = borderMode == 1 ? v : (borderMode == 2 ? (1.0f - v) : Math.Abs(2.0f * v - 1.0f));
+            float outer = Math.Max(uEdge, vEdge);
+
+            Vector3 finalN = Vector3.Normalize(new Vector3(a[k + 3], a[k + 4], a[k + 5]));
+            if (finalN.LengthSquared() < 0.5f) { finalN = Vector3.UnitZ; }
+
+            if (outer > 0.42f) {
+                float tMix = Math.Clamp((outer - 0.42f) / 0.58f, 0.0f, 1.0f);
+                float blend = tMix * tMix * (3.0f - 2.0f * tMix) * 0.94f;
+                Vector3 guideN = HumanoidHeadBuilder.SampleFaceGuideNormal(guide, (double)a[k], (double)a[k + 1]);
+
+                float curW = blend;
+                for (int attempt = 0; attempt < 5; attempt = attempt + 1) {
+                    Vector3 cand = Vector3.Normalize(Vector3.Lerp(finalN, guideN, curW));
+                    if (cand.LengthSquared() > 0.5f) {
+                        bool safe = true;
+                        List<int> tris = incident[vi];
+                        for (int ti = 0; ti < tris.Count; ti = ti + 1) {
+                            Vector3 fc = faceCross[tris[ti]];
+                            if (fc.LengthSquared() > 1.0e-12f && Vector3.Dot(fc, cand) <= 1.0e-6f) {
+                                safe = false;
+                                break;
+                            }
+                        }
+                        if (safe) {
+                            finalN = cand;
+                            break;
+                        }
+                    }
+                    curW = curW * 0.5f;
+                }
+            }
+
+            if (colored) {
+                dst.VertexC(a[k], a[k + 1], a[k + 2], finalN.X, finalN.Y, finalN.Z, u, v,
+                            a[k + 8], a[k + 9], a[k + 10], a[k + 11]);
+            } else {
+                dst.Vertex(a[k], a[k + 1], a[k + 2], finalN.X, finalN.Y, finalN.Z, u, v);
+            }
+        }
+        for (int i = 0; i + 2 < ix.Length; i = i + 3) {
+            dst.Triangle((int)ix[i], (int)ix[i + 1], (int)ix[i + 2]);
+        }
+        return dst;
+    }
+
+    private static Mesh3D BuildEye(RegisteredLoft3D head, int d, HumanoidParams p,
+                                   float eyeScale, float fem, float masc, float elder, bool childLike,
+                                   List<Mesh3D> lidAcc, List<int> lidCols,
+                                   List<Mesh3D> acc, List<int> accCols,
+                                   List<Mesh3D> browLashCards, List<int> browLashCols,
+                                   out Mesh3D corneaOut) {
+        const int cols = 21;
+        const int rows = 11;
+        Vector3[] net = new Vector3[cols * rows];
+        Vector3[] upperLidNet = new Vector3[cols * 4];
+        Vector3[] lowerLidNet = new Vector3[cols * 4];
+        Vector3[] lashLine = new Vector3[cols];
+        Vector3[] brow = new Vector3[17];
+
+        float smile = Math.Clamp(p.Smile, -0.8f, 1.0f);
+        float blink = Math.Clamp(p.EyeBlink, 0.0f, 0.96f);
+        float browDelta = Math.Clamp(p.BrowLift, -1.0f, 1.0f);
+
+        double eyeCenterX = 9.85 + 0.35 * (double)masc;
+        double halfSpanX = (4.68 + 0.32 * (double)fem) * (double)eyeScale;
+        double childOpen = childLike ? 0.34 : 0.0;
+        double baseUpperOpen = (1.50 + 0.62 * (double)fem + childOpen - 0.15 * (double)elder + 0.20 * Math.Max(0.0, (double)browDelta)) * (double)eyeScale;
+        double smileSquint = 1.0 - 0.26 * Math.Max(0.0, (double)smile);
+        double baseLowerOpen = (0.76 + 0.22 * (double)fem + childOpen * 0.38) * (double)eyeScale * smileSquint;
+
+        double upperOpen = Math.Max(0.14, baseUpperOpen * (1.0 - 0.88 * (double)blink));
+        double lowerOpen = Math.Max(0.08, baseLowerOpen * (1.0 - 0.42 * (double)blink));
+        double browY = 118.55 - 1.25 * (double)fem - 0.22 * (double)elder - 1.40 * (double)browDelta;
+        double canthalTilt = 0.16 + 0.18 * (double)fem - 0.10 * (double)elder + 0.12 * Math.Max(0.0, (double)smile);
+
+        double gazeWorldDx = Math.Clamp((double)p.GazeYawDeg / 28.0, -1.0, 1.0) * 1.25;
+        double gazeYImgDy = -Math.Clamp((double)p.GazePitchDeg / 18.0, -1.0, 1.0) * 0.58;
+        // Exact optical axis (+0.06) on curved orbital patch so parallel gaze sits dead-center (zero cross-eye or wall-eye)
+        double worldIrisCenterX = (double)d * (eyeCenterX + 0.06) + gazeWorldDx;
+        double irisRadius = (2.74 + 0.52 * (double)fem + (childLike ? 0.34 : 0.0)) * (double)eyeScale;
+        double irisCenterY = 123.34 - 0.22 * (double)fem + gazeYImgDy;
+        double localGazeX = Math.Abs(worldIrisCenterX);
+
+        // Layer 1 (Inner Eyeball): Spherical porcelain sclera + RECESSED CONCAVE anterior iris chamber (-0.38 canonical = -1.25mm)
+        for (int i = 0; i < cols; i = i + 1) {
+            double t = (double)i / (double)((cols - 1) / 2) - 1.0;
+            double xMag = eyeCenterX + halfSpanX * t + 0.32 * (double)d * t * t;
+            double wx = (double)d * xMag;
+            double f = Math.Pow(Math.Max(0.004, 1.004 - t * t), 0.72);
+            double baseY = 123.76 - canthalTilt * t + 0.16 * t * t - 0.20 * Math.Max(0.0, (double)smile) * f;
+            double horizDome = Math.Sqrt(Math.Max(0.04, 1.0 - 0.80 * t * t));
+
+            for (int j = 0; j < rows; j = j + 1) {
+                double v = (double)(j - (rows - 1) / 2) / (double)((rows - 1) / 2);
+                double yImg = baseY - f * v * (v > 0.0 ? upperOpen : lowerOpen);
+                double vertDome = Math.Sqrt(Math.Max(0.08, 1.0 - 0.64 * v * v));
+                double sphereBulge = 0.10 + (1.08 + 0.15 * (double)eyeScale) * horizDome * vertDome * (0.40 + 0.60 * f);
+
+                double dxIris = xMag - localGazeX;
+                double dyIris = yImg - irisCenterY;
+                double rIris = Math.Sqrt(dxIris * dxIris + dyIris * dyIris);
+                double cNorm = Math.Clamp(1.0 - rIris / (irisRadius * 1.02), 0.0, 1.0);
+                // Concave iris bowl receding behind the limbal plane for authentic 3D parallax!
+                double irisConcavity = -0.38 * cNorm * (1.25 - 0.25 * cNorm) * f;
+
+                net[j * cols + i] = HumanoidHeadBuilder.OnFace(head, xMag, yImg, sphereBulge + irisConcavity);
+            }
+
+            double rimVertDome = Math.Sqrt(0.36);
+            double rimBallLift = 0.10 + (1.08 + 0.15 * (double)eyeScale) * horizDome * rimVertDome * (0.40 + 0.60 * f);
+            double foldOffset = 0.88 + 0.28 * (double)fem - 0.10 * (double)elder;
+            double upperY = baseY - upperOpen * f;
+            double lowerY = baseY + lowerOpen * f;
+
+            // Seamless wrapping upper palpebral dermal sheet (j=0 inner eyeball rim -> j=3 flush orbital HeadSkin!)
+            upperLidNet[0 * cols + i] = HumanoidHeadBuilder.OnFace(head, xMag, upperY + 0.05, rimBallLift + 0.10);
+            upperLidNet[1 * cols + i] = HumanoidHeadBuilder.OnFace(head, xMag, upperY - 0.09, rimBallLift + 0.25);
+            upperLidNet[2 * cols + i] = HumanoidHeadBuilder.OnFace(head, xMag, upperY - foldOffset * 0.50 * (0.45 + 0.55 * f), 0.16 + 0.44 * horizDome * f);
+            upperLidNet[3 * cols + i] = HumanoidHeadBuilder.OnFace(head, xMag, upperY - foldOffset * (0.56 + 0.44 * f), 0.004);
+
+            // Seamless wrapping lower palpebral dermal sheet (j=0 flush infraorbital HeadSkin -> j=3 wet lower lid rim!)
+            lowerLidNet[0 * cols + i] = HumanoidHeadBuilder.OnFace(head, xMag, lowerY + 0.72 * (0.45 + 0.55 * f), 0.004);
+            lowerLidNet[1 * cols + i] = HumanoidHeadBuilder.OnFace(head, xMag, lowerY + 0.30 * (0.45 + 0.55 * f), 0.13 + 0.42 * horizDome * f);
+            lowerLidNet[2 * cols + i] = HumanoidHeadBuilder.OnFace(head, xMag, lowerY + 0.06, rimBallLift + 0.19);
+            lowerLidNet[3 * cols + i] = HumanoidHeadBuilder.OnFace(head, xMag, lowerY - 0.04, rimBallLift + 0.08);
+
+            lashLine[i] = HumanoidHeadBuilder.OnFace(head, wx, upperY - 0.03, rimBallLift + 0.26);
+        }
+
+        // Layer 2 (Outer Protruding Transparent Cornea): 15x9 convex dome arching +0.46 canonical (+1.5mm) ahead of sclera
+        // Total anterior chamber parallax depth = 0.46 - (-0.38) = 0.84 canonical units (~2.75 mm real human ophthalmic depth!)
+        const int cCols = 15;
+        const int cRows = 9;
+        Vector3[] corneaNet = new Vector3[cCols * cRows];
+        double minEyeX = eyeCenterX - halfSpanX * 0.88;
+        double maxEyeX = eyeCenterX + halfSpanX * 0.88;
+        double cSpanX = Math.Min(irisRadius * 1.06, halfSpanX * 0.78);
+        double cCenterX = Math.Clamp(localGazeX, minEyeX + cSpanX, maxEyeX - cSpanX);
+
+        for (int i = 0; i < cCols; i = i + 1) {
+            double uC = (double)i / 7.0 - 1.0;
+            double xMag = cCenterX + uC * cSpanX;
+            double tEye = Math.Clamp((xMag - eyeCenterX) / Math.Max(0.5, halfSpanX), -0.96, 0.96);
+            double f = Math.Pow(Math.Max(0.06, 1.004 - tEye * tEye), 0.72);
+            double baseY = 123.76 - canthalTilt * tEye + 0.16 * tEye * tEye - 0.20 * Math.Max(0.0, (double)smile) * f;
+            double horizDome = Math.Sqrt(Math.Max(0.08, 1.0 - 0.80 * tEye * tEye));
+
+            double yTopLim = baseY - upperOpen * f * 0.92;
+            double yBotLim = baseY + lowerOpen * f * 0.92;
+            double yMid = 0.5 * (yTopLim + yBotLim);
+            double yHalf = Math.Max(0.12, 0.5 * (yBotLim - yTopLim));
+
+            for (int j = 0; j < cRows; j = j + 1) {
+                double vC = (double)j / 4.0 - 1.0;
+                double yImg = yMid - vC * yHalf;
+                double vEye = Math.Clamp((baseY - yImg) / Math.Max(0.12, vC >= 0.0 ? (upperOpen * f) : (lowerOpen * f)), -1.0, 1.0);
+                double vertDome = Math.Sqrt(Math.Max(0.08, 1.0 - 0.64 * vEye * vEye));
+                double sphereBulge = 0.10 + (1.08 + 0.15 * (double)eyeScale) * horizDome * vertDome * (0.40 + 0.60 * f);
+
+                double dxC = xMag - localGazeX;
+                double dyC = yImg - irisCenterY;
+                double rC = Math.Sqrt(dxC * dxC + dyC * dyC);
+                double cNorm = Math.Clamp(1.0 - rC / (irisRadius * 1.12), 0.0, 1.0);
+                // True ~7.8mm ophthalmic corneal curvature (~40 deg peripheral slope) so studio window softboxes reflect crisp catchlights!
+                double corneaDome = 0.03 + 1.14 * cNorm * cNorm * (3.0 - 2.0 * cNorm) * f;
+
+                corneaNet[j * cCols + i] = HumanoidHeadBuilder.OnFace(head, xMag, yImg, sphereBulge + corneaDome);
+            }
+        }
+        corneaOut = new SurfacePatch3D(cCols, corneaNet).Build(2, d < 0);
+
+        for (int i = 0; i <= 16; i = i + 1) {
+            double t = (double)i / 8.0 - 1.0;
+            double f = Math.Pow(Math.Max(0.002, 1.005 - t * t), 0.74);
+            double innerFurrow = browDelta < 0.0f ? (-0.75 * (double)browDelta * Math.Max(0.0, 0.6 - t)) : 0.0;
+            double browArch = (0.48 + 0.62 * (double)fem + 0.36 * Math.Max(0.0, (double)browDelta)) * f + (0.14 + 0.16 * (double)fem) * t;
+            brow[i] = HumanoidHeadBuilder.OnFace(head, (double)d * (eyeCenterX + 0.18 + t * (6.25 + 0.42 * masc)),
+                                                 browY - browArch + innerFurrow, 0.18);
+        }
+
+        Mesh3D patch = new SurfacePatch3D(cols, net).Build(3, d < 0);
+        float[] vtx = patch.VertexArray();
+        ushort[] idx = patch.IndexArray();
+
+        // Map 3D inner eyeball vertices directly to polar gaze coordinates of 512px BakeRealisticEye atlas + soft upper-lid AO
+        double uvScale = 0.442 / Math.Max(0.85, irisRadius);
+        Mesh3D eye = new Mesh3D();
+        for (int i = 0; i < vtx.Length; i = i + 8) {
+            double dx = (double)vtx[i] - worldIrisCenterX;
+            double dy = (CanonicalGround - (double)vtx[i + 1]) - irisCenterY;
+            float uEye = (float)Math.Clamp(0.5 + dx * uvScale * 0.5, 0.015, 0.985);
+            float vEye = (float)Math.Clamp(0.5 + dy * uvScale * 0.5, 0.015, 0.985);
+
+            double uOrig = (double)vtx[i + 6];
+            double vOrig = (double)vtx[i + 7];
+            double upperLidShadow = 1.0 - 0.34 * Math.Pow(Math.Clamp((vOrig - 0.48) / 0.52, 0.0, 1.0), 1.45);
+            double cornerAo = 1.0 - 0.20 * Math.Pow(Math.Abs(2.0 * uOrig - 1.0), 2.2);
+            float ao = (float)Math.Clamp(upperLidShadow * cornerAo, 0.56, 1.0);
+            float warmCorner = (float)(0.055 * Math.Pow(Math.Abs(2.0 * uOrig - 1.0), 3.0));
+
+            float cr = ao;
+            float cg = ao * (1.0f - warmCorner * 0.58f);
+            float cb = ao * (1.0f - warmCorner * 0.68f);
+            if (p.ClayMode) {
+                cr = HumanoidHeadBuilder.LinearChannel(0xEA);
+                cg = HumanoidHeadBuilder.LinearChannel(0xE2);
+                cb = HumanoidHeadBuilder.LinearChannel(0xD8);
+            }
+            eye.VertexC(vtx[i], vtx[i + 1], vtx[i + 2], vtx[i + 3], vtx[i + 4], vtx[i + 5], uEye, vEye, cr, cg, cb, 1.0f);
+        }
+        for (int i = 0; i + 2 < idx.Length; i = i + 3) {
+            eye.Triangle((int)idx[i], (int)idx[i + 1], (int)idx[i + 2]);
+        }
+
+        // Wrapping 3D upper & lower palpebral dermal sheets with C1 normal + dermal chromophore fusion into HeadSkin!
+        Mesh3D upperLidShaded = HumanoidHeadBuilder.ShadeEyelidPatch(
+            new SurfacePatch3D(cols, upperLidNet).Build(2, d < 0), p.SkinRgb, fem, masc, elder, smile, p.ClayMode, true);
+        lidAcc.Add(HumanoidHeadBuilder.FusePatchBorderNormals(upperLidShaded, head, 1));
+        lidCols.Add(p.SkinRgb);
+
+        Mesh3D lowerLidShaded = HumanoidHeadBuilder.ShadeEyelidPatch(
+            new SurfacePatch3D(cols, lowerLidNet).Build(2, d < 0), p.SkinRgb, fem, masc, elder, smile, p.ClayMode, false);
+        lidAcc.Add(HumanoidHeadBuilder.FusePatchBorderNormals(lowerLidShaded, head, 2));
+        lidCols.Add(p.SkinRgb);
+
+        // Delicate ciliary lash-root rim + alpha-feathered upper eyelash fan card!
+        double lashRad = 0.044 + 0.036 * (double)fem;
+        int lashCol = masc > 0.5f ? HumanoidDetailBuilder.ShiftSrgb(p.HairRgb, 0.82f) : 0x201316;
+        acc.Add(HumanoidHeadBuilder.BuildCanonicalStrand(lashLine, lashRad * 0.72, lashRad));
+        accCols.Add(lashCol);
+
+        if (blink < 0.72f) {
+            // Feathered eyelash curtain card sweeping outward & upward from the upper ciliary margin
+            const int lCols = 13;
+            Vector3[] lashFanNet = new Vector3[lCols * 3];
+            double lashLen = (0.34 + 0.36 * (double)fem) * (double)eyeScale;
+            for (int i = 0; i < lCols; i = i + 1) {
+                int srcIdx = 3 + (i * (cols - 5)) / (lCols - 1);
+                double frac = (double)i / (double)(lCols - 1);
+                double lateralFlare = 0.55 + 0.65 * Math.Sin(frac * Pi * 0.88);
+                Vector3 rootP = lashLine[srcIdx];
+                Vector3 midP = Vector3.Add(rootP, new Vector3(
+                    (float)((double)d * lashLen * 0.22 * frac),
+                    (float)(lashLen * 0.12 * lateralFlare),
+                    (float)(lashLen * 0.48 * lateralFlare)));
+                Vector3 tipP = Vector3.Add(rootP, new Vector3(
+                    (float)((double)d * lashLen * 0.52 * frac),
+                    (float)(lashLen * 0.42 * lateralFlare),
+                    (float)(lashLen * 0.86 * lateralFlare)));
+                if (d > 0) {
+                    lashFanNet[0 * lCols + i] = rootP;
+                    lashFanNet[1 * lCols + i] = midP;
+                    lashFanNet[2 * lCols + i] = tipP;
+                } else {
+                    int rev = (lCols - 1) - i;
+                    lashFanNet[0 * lCols + rev] = rootP;
+                    lashFanNet[1 * lCols + rev] = midP;
+                    lashFanNet[2 * lCols + rev] = tipP;
+                }
+            }
+            browLashCards.Add(new SurfacePatch3D(lCols, lashFanNet).Build(2, false));
+            browLashCols.Add(lashCol);
+        }
+
+        // Natural inner core eyebrow hairs + overlapping alpha-feathered eyebrow hair cards for soft skin-to-brow transition!
+        Vector3 skullCenter = HumanoidHeadBuilder.CanV(0.0, 118.0, -4.0);
+        double browWidth = 0.52 + 0.28 * (double)masc + 0.08 * (double)elder;
+        int browBaseCol = elder > 0.5f ? HumanoidDetailBuilder.ShiftSrgb(p.HairRgb, 0.88f) : HumanoidDetailBuilder.ShiftSrgb(p.HairRgb, 1.06f);
+        acc.Add(HumanoidHeadBuilder.BuildCanonicalHairRibbon(brow, skullCenter, browWidth, browWidth * 0.18, 0.16, 0.0, 8));
+        accCols.Add(browBaseCol);
+
+        int strokeCount = masc > 0.4f ? 7 : 5;
+        for (int k = 0; k < strokeCount; k = k + 1) {
+            double off = 0.08 * Math.Sin(6.3 * (double)k);
+            Vector3[] hairs = new Vector3[17];
+            for (int j = 0; j <= 16; j = j + 1) {
+                double t = (double)j / 8.0 - 1.0;
+                double f = Math.Max(0.0, 1.0 - t * t);
+                double spread = (0.13 * (double)k - 0.065 * (double)(strokeCount - 1)) * (0.88 - 0.40 * t);
+                double innerFurrow = browDelta < 0.0f ? (-0.75 * (double)browDelta * Math.Max(0.0, 0.6 - t)) : 0.0;
+                double browArch = (0.48 + 0.62 * (double)fem + 0.36 * Math.Max(0.0, (double)browDelta)) * f + (0.14 + 0.16 * (double)fem) * t;
+                hairs[j] = HumanoidHeadBuilder.OnFace(
+                    head,
+                    (double)d * (eyeCenterX + 0.15 + t * (6.20 + 0.42 * masc) + Math.Sin((double)k) * 0.25),
+                    browY - browArch + innerFurrow + spread + off,
+                    0.21);
+            }
+            acc.Add(HumanoidHeadBuilder.BuildCanonicalHairRibbon(hairs, skullCenter, 0.22 + 0.06 * masc, 0.05, 0.18, 0.0, 6));
+            accCols.Add(k % 2 == 0 ? browBaseCol : p.HairRgb);
+        }
+
+        // Alpha-feathered eyebrow hair cards wrapping softly over medial-to-lateral supraorbital skin
+        int browCardCount = masc > 0.4f ? 5 : 4;
+        for (int k = 0; k < browCardCount; k = k + 1) {
+            double u0 = -0.92 + 0.34 * (double)k;
+            double u1 = Math.Min(1.04, u0 + 0.72);
+            Vector3[] cardPath = new Vector3[8];
+            for (int j = 0; j < 8; j = j + 1) {
+                double s = (double)j / 7.0;
+                double t = u0 + (u1 - u0) * s;
+                double f = Math.Max(0.0, 1.0 - t * t);
+                double innerFurrow = browDelta < 0.0f ? (-0.75 * (double)browDelta * Math.Max(0.0, 0.6 - t)) : 0.0;
+                double browArch = (0.48 + 0.62 * (double)fem + 0.36 * Math.Max(0.0, (double)browDelta)) * f + (0.14 + 0.16 * (double)fem) * t;
+                double slantY = (0.20 - 0.38 * s) * (0.75 + 0.25 * (double)masc);
+                cardPath[j] = HumanoidHeadBuilder.OnFace(
+                    head,
+                    (double)d * (eyeCenterX + 0.12 + t * (6.30 + 0.44 * masc)),
+                    browY - browArch + innerFurrow + slantY,
+                    0.25 + 0.02 * (double)(k & 1));
+            }
+            double cardW = (0.78 + 0.28 * (double)masc) * (1.0 - 0.10 * (double)k);
+            browLashCards.Add(HumanoidHeadBuilder.BuildCanonicalHairCard(cardPath, skullCenter, cardW, cardW * 0.44, 0.12));
+            browLashCols.Add(k % 2 == 0 ? browBaseCol : p.HairRgb);
+        }
+
+        return eye;
+    }
+
+    private static void EvalFacialSkinChromophore(double x, double yImg, float zFront,
+                                                  int skinRgb, float fem, float masc, float elder, float smile, bool clay,
+                                                  out float outR, out float outG, out float outB) {
+        int rgb = clay ? 0xEAE2D8 : skinRgb;
+        float r = HumanoidHeadBuilder.LinearChannel(rgb >> 16);
+        float g = HumanoidHeadBuilder.LinearChannel(rgb >> 8);
+        float b = HumanoidHeadBuilder.LinearChannel(rgb);
+        if (clay || zFront <= 0.0f) {
+            outR = r;
+            outG = g;
+            outB = b;
+            return;
+        }
+
+        double ax = Math.Abs(x);
+        double y = yImg;
+        double cheekBlush = 0.045 + 0.16 * (double)fem + 0.04 * Math.Max(0.0, (double)smile);
+        float blush = (float)(
+            cheekBlush * HumanoidHeadBuilder.GaussianSpot(ax, y, 12.0, 128.0, 6.2, 4.6) +
+            0.075 * HumanoidHeadBuilder.GaussianSpot(ax, y, 0.0, 134.2, 4.8, 2.8) +
+            (0.05 + 0.10 * fem) * HumanoidHeadBuilder.GaussianSpot(ax, y, 10.0, 122.2, 5.8, 3.6));
+
+        float coolZone = 0.0f;
+        if (masc > 0.45f) {
+            coolZone = (float)(0.042 * (double)masc * (1.0 - 0.5 * (double)elder) * (
+                HumanoidHeadBuilder.GaussianSpot(ax, y, 9.5, 143.5, 8.5, 5.8) +
+                0.85 * HumanoidHeadBuilder.GaussianSpot(ax, y, 0.0, 138.2, 5.8, 1.8) +
+                0.75 * HumanoidHeadBuilder.GaussianSpot(ax, y, 0.0, 148.5, 7.5, 3.5)));
+        }
+
+        double nasolabial = (0.04 + 0.05 * (double)masc + 0.14 * (double)elder + 0.08 * Math.Max(0.0, (double)smile))
+            * HumanoidHeadBuilder.GaussianSpot(ax - 0.42 * Math.Max(0.0, y - 134.0), y, 3.8, 138.5, 1.35, 4.5);
+        double infraOrbital = (0.04 + 0.11 * (double)elder)
+            * HumanoidHeadBuilder.GaussianSpot(ax, y, 10.0, 126.6, 4.4, 1.15);
+        double malarHollow = 0.065 * (double)masc
+            * HumanoidHeadBuilder.GaussianSpot(ax, y, 14.5, 136.5, 4.6, 5.2);
+
+        float shade = (float)(1.0
+            - (0.20 + 0.07 * masc) * HumanoidHeadBuilder.GaussianSpot(ax, y, 10.0, 121.4, 6.0, 2.8)
+            - 0.14 * HumanoidHeadBuilder.GaussianSpot(ax, y, 7.9 + 0.6 * masc, 140.4, 1.8, 1.2)
+            - 0.15 * HumanoidHeadBuilder.GaussianSpot(ax, y, 3.4 + 0.5 * masc, 135.2, 1.9, 1.0)
+            - nasolabial - infraOrbital - malarHollow);
+
+        double temple = HumanoidHeadBuilder.GaussianSpot(x, y, -18.5, 115.0, 8.8, 15.5)
+                      + 0.85 * HumanoidHeadBuilder.GaussianSpot(x, y, 18.8, 113.5, 8.5, 16.0);
+        shade = shade * (float)(1.0 - 0.065 * temple - 0.055 * HumanoidHeadBuilder.GaussianSpot(x, y, 0.0, 96.5, 16.0, 5.0));
+
+        outR = Math.Clamp(r * shade * (1.0f - coolZone * 1.15f), 0.0f, 1.0f);
+        outG = Math.Clamp(g * shade * (1.0f - blush - coolZone * 0.45f), 0.0f, 1.0f);
+        outB = Math.Clamp(b * shade * (1.0f - 0.65f * blush + coolZone * 0.25f), 0.0f, 1.0f);
+    }
+
+    private static Mesh3D ShadeEyelidPatch(Mesh3D raw, int skinRgb, float fem, float masc, float elder, float smile,
+                                           bool clay, bool upperLid) {
+        float[] a = raw.VertexArray();
+        ushort[] ix = raw.IndexArray();
+        Mesh3D dst = new Mesh3D();
+        for (int k = 0; k < a.Length; k = k + 8) {
+            double u = a[k + 6];
+            double v = a[k + 7];
+            float sr; float sg; float sb;
+            HumanoidHeadBuilder.EvalFacialSkinChromophore(
+                (double)a[k], CanonicalGround - (double)a[k + 1], a[k + 2],
+                skinRgb, fem, masc, elder, smile, clay, out sr, out sg, out sb);
+
+            if (!clay) {
+                double outerEdge = upperLid ? v : (1.0 - v);
+                double canthusFade = 1.0 - Math.Pow(Math.Abs(2.0 * u - 1.0), 2.4);
+                double innerWeight = (1.0 - Math.Pow(Math.Clamp(outerEdge, 0.0, 1.0), 1.6)) * canthusFade;
+                float foldAo = upperLid
+                    ? (float)(1.0 - 0.11 * Math.Exp(-Math.Pow((v - 0.68) / 0.20, 2.0)) * canthusFade)
+                    : (float)(1.0 - 0.05 * Math.Exp(-Math.Pow((v - 0.34) / 0.22, 2.0)) * canthusFade);
+                float warmRim = upperLid
+                    ? (float)(0.075 * Math.Exp(-Math.Pow((v - 0.16) / 0.20, 2.0)) * innerWeight)
+                    : (float)(0.085 * Math.Exp(-Math.Pow((v - 0.84) / 0.20, 2.0)) * innerWeight);
+                sr = Math.Clamp(sr * foldAo, 0.0f, 1.0f);
+                sg = Math.Clamp(sg * foldAo * (1.0f - warmRim * 0.52f), 0.0f, 1.0f);
+                sb = Math.Clamp(sb * foldAo * (1.0f - warmRim * 0.62f), 0.0f, 1.0f);
+            }
+            dst.VertexC(a[k], a[k + 1], a[k + 2], a[k + 3], a[k + 4], a[k + 5], a[k + 6], a[k + 7], sr, sg, sb, 1.0f);
+        }
+        for (int i = 0; i + 2 < ix.Length; i = i + 3) {
+            dst.Triangle((int)ix[i], (int)ix[i + 1], (int)ix[i + 2]);
+        }
+        return dst;
+    }
+
+    private static Mesh3D BuildLips(RegisteredLoft3D head, HumanoidParams p,
+                                    float fem, float masc, float elder,
+                                    List<Mesh3D> acc, List<int> accCols,
+                                    out Mesh3D teethOut) {
+        teethOut = null;
+        float smile = Math.Clamp(p.Smile, -0.8f, 1.0f);
+        float mouthOpen = Math.Clamp(p.MouthOpen, 0.0f, 1.0f);
+
+        double halfW = (7.60 + 0.95 * (double)masc - 0.25 * (double)fem) * (1.0 + 0.11 * (double)smile);
+        double upperH = 1.38 + 0.48 * (double)fem - 0.16 * (double)elder;
+        double lowerH = 1.98 + 0.68 * (double)fem - 0.18 * (double)elder;
+        double smileLift = 0.38 + 0.32 * (double)fem - 0.26 * (double)elder + 1.48 * (double)smile;
+
+        float lr = HumanoidHeadBuilder.LinearChannel(p.LipRgb >> 16);
+        float lg = HumanoidHeadBuilder.LinearChannel(p.LipRgb >> 8);
+        float lb = HumanoidHeadBuilder.LinearChannel(p.LipRgb);
+        float sr = HumanoidHeadBuilder.LinearChannel(p.SkinRgb >> 16);
+        float sg = HumanoidHeadBuilder.LinearChannel(p.SkinRgb >> 8);
+        float sb = HumanoidHeadBuilder.LinearChannel(p.SkinRgb);
+
+        float naturalSkinBlend = 0.26f * masc + 0.12f * elder;
+        lr = lr * (1.0f - naturalSkinBlend) + sr * 0.86f * naturalSkinBlend;
+        lg = lg * (1.0f - naturalSkinBlend) + sg * 0.76f * naturalSkinBlend;
+        lb = lb * (1.0f - naturalSkinBlend) + sb * 0.76f * naturalSkinBlend;
+
+        if (mouthOpen <= 0.10f) {
+            Vector3[] net = new Vector3[17 * 7];
+            Vector3[] seam = new Vector3[17];
+            for (int i = 0; i <= 16; i = i + 1) {
+                double t = (double)i / 8.0 - 1.0;
+                double x = t * halfW;
+                double f = Math.Max(0.0, 1.0 - t * t);
+                double fPad = 1.01 - t * t;
+                double y = 140.90 - smileLift * t * t + 0.05 * Math.Cos(t * Pi * 2.0);
+                double bow = Math.Exp(-Math.Pow((Math.Abs(t) - 0.28) * 5.2, 2.0));
+                double tubercle = Math.Exp(-t * t * 18.0);
+                for (int j = 0; j <= 6; j = j + 1) {
+                    double v = (double)(j - 3) / 3.0;
+                    double row = y - v * fPad * (v > 0.0 ? (upperH + (0.24 + 0.22 * fem) * bow) : lowerH);
+                    double outerPin = 1.0 - Math.Pow(Math.Abs(v), 2.2);
+                    double lift = 0.004 + f * outerPin * (0.36 + 0.12 * fem + 0.24 * Math.Abs(Math.Sin(v * Pi))
+                                + (v > 0.0 ? 0.10 * tubercle : 0.06 * (1.0 - 0.5 * tubercle)));
+                    net[j * 17 + i] = HumanoidHeadBuilder.OnFace(head, x, row, lift);
+                }
+                seam[i] = HumanoidHeadBuilder.OnFace(head, x, y, 0.05 + 0.32 * f);
+            }
+            Mesh3D closedRaw = new SurfacePatch3D(17, net).Build(4, false);
+            acc.Add(HumanoidHeadBuilder.BuildCanonicalStrand(seam, 0.11, 0.08));
+            accCols.Add(HumanoidDetailBuilder.ShiftSrgb(p.LipRgb, 0.54f));
+            Mesh3D closedShaded = HumanoidHeadBuilder.ShadeLipPatch(closedRaw, lr, lg, lb, p.SkinRgb, fem, masc, elder, smile, p.ClayMode, 0);
+            return HumanoidHeadBuilder.FusePatchBorderNormals(closedShaded, head, 0);
+        }
+
+        // Open / Parted Mouth: separate Upper Vermilion Lip, Lower Vermilion Lip, Dark Oral Cavity & 3D Ivory Dental Arch!
+        Vector3[] upperNet = new Vector3[17 * 5];
+        Vector3[] lowerNet = new Vector3[17 * 5];
+        Vector3[] cavityNet = new Vector3[13 * 4];
+        double maxGap = 2.45 * (double)mouthOpen;
+
+        for (int i = 0; i <= 16; i = i + 1) {
+            double t = (double)i / 8.0 - 1.0;
+            double x = t * halfW;
+            double f = Math.Max(0.0, 1.0 - t * t);
+            double fPad = 1.01 - t * t;
+            double baseLineY = 140.85 - smileLift * t * t + 0.05 * Math.Cos(t * Pi * 2.0);
+            double bow = Math.Exp(-Math.Pow((Math.Abs(t) - 0.28) * 5.2, 2.0));
+            double tubercle = Math.Exp(-t * t * 18.0);
+
+            double upperInnerY = baseLineY - 0.22 * maxGap * f;
+            double upperOuterY = upperInnerY - fPad * (upperH + (0.24 + 0.22 * fem) * bow);
+
+            double lowerInnerY = baseLineY + 0.78 * maxGap * f;
+            double lowerOuterY = lowerInnerY + fPad * lowerH;
+
+            for (int j = 0; j <= 4; j = j + 1) {
+                double s = (double)j / 4.0;
+                double row = upperInnerY + (upperOuterY - upperInnerY) * s;
+                double pillow = Math.Sin(s * Pi);
+                double curlIn = (1.0 - s) * (-0.30 * (double)mouthOpen * f);
+                double lift = 0.004 + f * pillow * (0.48 + 0.14 * fem + 0.10 * tubercle) + curlIn;
+                upperNet[j * 17 + i] = HumanoidHeadBuilder.OnFace(head, x, row, lift);
+            }
+
+            for (int j = 0; j <= 4; j = j + 1) {
+                double s = (double)j / 4.0;
+                double row = lowerOuterY + (lowerInnerY - lowerOuterY) * s;
+                double pillow = Math.Sin(s * Pi);
+                double curlIn = s * (-0.32 * (double)mouthOpen * f);
+                double lift = 0.004 + f * pillow * (0.52 + 0.14 * fem) + curlIn;
+                lowerNet[j * 17 + i] = HumanoidHeadBuilder.OnFace(head, x, row, lift);
+            }
+        }
+
+        for (int i = 0; i <= 12; i = i + 1) {
+            double t = (double)i / 6.0 - 1.0;
+            double x = t * halfW * 0.90;
+            double f = Math.Max(0.05, 1.0 - t * t * 0.88);
+            double baseLineY = 140.85 - smileLift * t * t * 0.8;
+            double botY = baseLineY + (0.82 * maxGap + 0.35) * f;
+            double topY = baseLineY - (0.28 * maxGap + 0.35) * f;
+            for (int j = 0; j <= 3; j = j + 1) {
+                double s = (double)j / 3.0;
+                double row = botY + (topY - botY) * s;
+                cavityNet[j * 13 + i] = HumanoidHeadBuilder.OnFace(head, x, row, -1.22);
+            }
+        }
+        acc.Add(new SurfacePatch3D(13, cavityNet).Build(2, false));
+        accCols.Add(0x220B0F);
+
+        Mesh3D teethCombined = new Mesh3D();
+        Vector3[] upperTeethNet = new Vector3[13 * 4];
+        double toothSpanW = halfW * 0.78;
+        double upperToothH = Math.Min(1.28, 0.32 + 0.95 * (double)mouthOpen);
+        for (int i = 0; i <= 12; i = i + 1) {
+            double t = (double)i / 6.0 - 1.0;
+            double x = t * toothSpanW;
+            double archDepth = -0.36 - 0.82 * t * t;
+            double incisalY = 140.78 - smileLift * t * t * 0.55 + 0.24 * (double)mouthOpen;
+            double gumY = incisalY - upperToothH;
+            for (int j = 0; j <= 3; j = j + 1) {
+                double s = (double)j / 3.0;
+                double row = incisalY + (gumY - incisalY) * s;
+                double enamelCurve = 0.10 * Math.Sin(s * Pi);
+                upperTeethNet[j * 13 + i] = HumanoidHeadBuilder.OnFace(head, x, row, archDepth + enamelCurve);
+            }
+        }
+        teethCombined.AppendFrom(HumanoidHeadBuilder.ShadeDentalArch(new SurfacePatch3D(13, upperTeethNet).Build(2, false), p.ClayMode, true));
+
+        if (mouthOpen > 0.28f) {
+            Vector3[] lowerTeethNet = new Vector3[13 * 4];
+            double lowerToothH = Math.Min(0.95, (double)(mouthOpen - 0.24f) * 1.15);
+            for (int i = 0; i <= 12; i = i + 1) {
+                double t = (double)i / 6.0 - 1.0;
+                double x = t * (toothSpanW * 0.92);
+                double archDepth = -0.48 - 0.78 * t * t;
+                double baseLineY = 140.85 - smileLift * t * t * 0.65;
+                double lowerIncisalY = baseLineY + 0.68 * maxGap * Math.Max(0.15, 1.0 - t * t * 0.7);
+                double lowerGumY = lowerIncisalY + lowerToothH;
+                for (int j = 0; j <= 3; j = j + 1) {
+                    double s = (double)j / 3.0;
+                    double row = lowerGumY + (lowerIncisalY - lowerGumY) * s;
+                    lowerTeethNet[j * 13 + i] = HumanoidHeadBuilder.OnFace(head, x, row, archDepth + 0.08 * Math.Sin(s * Pi));
+                }
+            }
+            teethCombined.AppendFrom(HumanoidHeadBuilder.ShadeDentalArch(new SurfacePatch3D(13, lowerTeethNet).Build(2, false), p.ClayMode, false));
+        }
+        teethOut = teethCombined;
+
+        Mesh3D upLip = HumanoidHeadBuilder.FusePatchBorderNormals(
+            HumanoidHeadBuilder.ShadeLipPatch(new SurfacePatch3D(17, upperNet).Build(3, false),
+                                              lr, lg, lb, p.SkinRgb, fem, masc, elder, smile, p.ClayMode, 1),
+            head, 1);
+        Mesh3D loLip = HumanoidHeadBuilder.FusePatchBorderNormals(
+            HumanoidHeadBuilder.ShadeLipPatch(new SurfacePatch3D(17, lowerNet).Build(3, false),
+                                              lr, lg, lb, p.SkinRgb, fem, masc, elder, smile, p.ClayMode, 2),
+            head, 2);
+        upLip.AppendFrom(loLip);
+        return upLip;
+    }
+
+    private static Mesh3D ShadeLipPatch(Mesh3D raw, float lr, float lg, float lb,
+                                        int skinRgb, float fem, float masc, float elder, float smile,
+                                        bool clay, int splitMode) {
+        float[] a = raw.VertexArray();
+        ushort[] ix = raw.IndexArray();
+        Mesh3D lips = new Mesh3D();
+        for (int k = 0; k < a.Length; k = k + 8) {
+            double u = a[k + 6];
+            double v = a[k + 7];
+            float sr; float sg; float sb;
+            HumanoidHeadBuilder.EvalFacialSkinChromophore(
+                (double)a[k], CanonicalGround - (double)a[k + 1], a[k + 2],
+                skinRgb, fem, masc, elder, smile, clay, out sr, out sg, out sb);
+
+            double vOuter = splitMode == 1 ? v : (splitMode == 2 ? (1.0 - v) : Math.Abs(2.0 * v - 1.0));
+            double uOuter = Math.Pow(Math.Abs(2.0 * u - 1.0), 3.0);
+            double outerBorder = Math.Max(vOuter, uOuter);
+            // Smooth vermilion-to-cutaneous border transition reaching 99% skin chromophore at the outer edge!
+            float tBorder = (float)Math.Clamp((outerBorder - 0.56) / 0.44, 0.0, 1.0);
+            float edgeMix = tBorder * tBorder * (3.0f - 2.0f * tBorder) * 0.99f;
+            float vermilionLines = 1.0f - (1.0f - edgeMix) * (0.04f - 0.04f * (float)Math.Sin(u * 68.0));
+
+            float cr = Math.Clamp((lr * (1.0f - edgeMix) + sr * edgeMix) * vermilionLines, 0.0f, 1.0f);
+            float cg = Math.Clamp((lg * (1.0f - edgeMix) + sg * edgeMix) * vermilionLines, 0.0f, 1.0f);
+            float cb = Math.Clamp((lb * (1.0f - edgeMix) + sb * edgeMix) * vermilionLines, 0.0f, 1.0f);
+            if (clay) {
+                cr = HumanoidHeadBuilder.LinearChannel(0xEA);
+                cg = HumanoidHeadBuilder.LinearChannel(0xE2);
+                cb = HumanoidHeadBuilder.LinearChannel(0xD8);
+            }
+            lips.VertexC(a[k], a[k + 1], a[k + 2], a[k + 3], a[k + 4], a[k + 5], a[k + 6], a[k + 7], cr, cg, cb, 1.0f);
+        }
+        for (int i = 0; i + 2 < ix.Length; i = i + 3) {
+            lips.Triangle((int)ix[i], (int)ix[i + 1], (int)ix[i + 2]);
+        }
+        return lips;
+    }
+
+    private static Mesh3D ShadeDentalArch(Mesh3D raw, bool clay, bool upperArch) {
+        float[] a = raw.VertexArray();
+        ushort[] ix = raw.IndexArray();
+        float er = HumanoidHeadBuilder.LinearChannel(0xF6);
+        float eg = HumanoidHeadBuilder.LinearChannel(0xF1);
+        float eb = HumanoidHeadBuilder.LinearChannel(0xE6);
+        Mesh3D dst = new Mesh3D();
+        for (int k = 0; k < a.Length; k = k + 8) {
+            double u = a[k + 6] * 2.0 - 1.0;
+            double v = a[k + 7];
+            double groove = 0.88 + 0.12 * Math.Abs(Math.Cos(u * 3.0 * Pi));
+            double corridor = 1.0 - 0.34 * u * u;
+            double gumMix = upperArch ? Math.Pow(v, 3.2) : Math.Pow(1.0 - v, 3.2);
+            float shade = (float)(groove * corridor);
+            float cr = Math.Clamp((er * (1.0f - 0.25f * (float)gumMix) + 0.45f * 0.25f * (float)gumMix) * shade, 0.0f, 1.0f);
+            float cg = Math.Clamp((eg * (1.0f - 0.42f * (float)gumMix) + 0.16f * 0.42f * (float)gumMix) * shade, 0.0f, 1.0f);
+            float cb = Math.Clamp((eb * (1.0f - 0.45f * (float)gumMix) + 0.16f * 0.45f * (float)gumMix) * shade, 0.0f, 1.0f);
+            if (clay) {
+                cr = HumanoidHeadBuilder.LinearChannel(0xEA);
+                cg = HumanoidHeadBuilder.LinearChannel(0xE2);
+                cb = HumanoidHeadBuilder.LinearChannel(0xD8);
+            }
+            dst.VertexC(a[k], a[k + 1], a[k + 2], a[k + 3], a[k + 4], a[k + 5], a[k + 6], a[k + 7], cr, cg, cb, 1.0f);
+        }
+        for (int i = 0; i + 2 < ix.Length; i = i + 3) {
+            dst.Triangle((int)ix[i], (int)ix[i + 1], (int)ix[i + 2]);
+        }
+        return dst;
+    }
+
+    private static Mesh3D ShadeFacialSkin(Mesh3D raw, int skinRgb, float fem, float masc, float elder, float smile, bool clay) {
+        float[] a = raw.VertexArray();
+        ushort[] ix = raw.IndexArray();
+        Mesh3D dst = new Mesh3D();
+        for (int k = 0; k < a.Length; k = k + 8) {
+            float cr; float cg; float cb;
+            HumanoidHeadBuilder.EvalFacialSkinChromophore(
+                (double)a[k], CanonicalGround - (double)a[k + 1], a[k + 2],
+                skinRgb, fem, masc, elder, smile, clay, out cr, out cg, out cb);
+            dst.VertexC(a[k], a[k + 1], a[k + 2], a[k + 3], a[k + 4], a[k + 5], a[k + 6], a[k + 7], cr, cg, cb, 1.0f);
+        }
+        for (int i = 0; i + 2 < ix.Length; i = i + 3) {
+            dst.Triangle((int)ix[i], (int)ix[i + 1], (int)ix[i + 2]);
+        }
+        return dst;
+    }
+
+    private static Mesh3D ShadeNeckSkin(Mesh3D raw, int skinRgb, float masc, bool clay) {
+        float[] a = raw.VertexArray();
+        ushort[] ix = raw.IndexArray();
+        int rgb = clay ? 0xEAE2D8 : skinRgb;
+        float r = HumanoidHeadBuilder.LinearChannel(rgb >> 16);
+        float g = HumanoidHeadBuilder.LinearChannel(rgb >> 8);
+        float b = HumanoidHeadBuilder.LinearChannel(rgb);
+
+        Mesh3D dst = new Mesh3D();
+        for (int k = 0; k < a.Length; k = k + 8) {
+            float shade = 1.0f;
+            if (!clay) {
+                double x = a[k];
+                double ax = Math.Abs(x);
+                double y = CanonicalGround - (double)a[k + 1];
+                double submental = 0.26 * HumanoidHeadBuilder.GaussianSpot(x, y, 0.0, 148.0, 18.0, 11.0);
+                double suprasternal = (0.08 + 0.10 * (double)masc) * HumanoidHeadBuilder.GaussianSpot(x, y, 0.0, 171.0, 3.8, 5.2);
+                double scmCrease = (0.05 + 0.07 * (double)masc)
+                    * HumanoidHeadBuilder.GaussianSpot(ax - Math.Max(0.0, (173.0 - y) * 0.28), y, 2.2, 163.0, 1.8, 9.5);
+                shade = (float)(1.0 - submental - suprasternal - scmCrease);
+            }
+            dst.VertexC(a[k], a[k + 1], a[k + 2], a[k + 3], a[k + 4], a[k + 5], a[k + 6], a[k + 7],
+                        r * shade, g * shade, b * shade, 1.0f);
+        }
+        for (int i = 0; i + 2 < ix.Length; i = i + 3) {
+            dst.Triangle((int)ix[i], (int)ix[i + 1], (int)ix[i + 2]);
+        }
+        return dst;
+    }
+
+    private static Mesh3D TransformNeckMesh(Mesh3D src, Vector3 neckPivotWorld,
+                                            Quaternion headRot, float unitScale,
+                                            int fallbackRgb, bool clay) {
+        float[] a = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        float pivotY = (float)(CanonicalGround - CanonicalPivotYImg);
+        float topY = (float)(CanonicalGround - 135.0);
+        float botY = (float)(CanonicalGround - 175.0);
+
+        Mesh3D dst = new Mesh3D();
+        for (int k = 0; k < a.Length; k = k + step) {
+            float t = Math.Clamp((a[k + 1] - botY) / Math.Max(1.0f, topY - botY), 0.0f, 1.0f);
+            Quaternion q = Quaternion.Slerp(Quaternion.Identity, headRot, t);
+            Vector3 local = new Vector3(a[k] * unitScale, (a[k + 1] - pivotY) * unitScale, a[k + 2] * unitScale);
+            Vector3 wp = Vector3.Add(neckPivotWorld, Quaternion.Rotate(local, q));
+            Vector3 wn = Vector3.Normalize(Quaternion.Rotate(new Vector3(a[k + 3], a[k + 4], a[k + 5]), q));
+            if (wn.LengthSquared() < 0.5f) { wn = Vector3.UnitY; }
+            dst.VertexC(wp.X, wp.Y, wp.Z, wn.X, wn.Y, wn.Z, a[k + 6], a[k + 7], a[k + 8], a[k + 9], a[k + 10], a[k + 11]);
+        }
+        for (int i = 0; i + 2 < ix.Length; i = i + 3) {
+            dst.Triangle((int)ix[i], (int)ix[i + 1], (int)ix[i + 2]);
+        }
+        return dst;
+    }
+
+    private static void BuildCanonicalGlasses(RegisteredLoft3D head, double earX, int accentRgb,
+                                              List<Mesh3D> list, List<int> cols) {
+        int rimRgb = 0x22262E;
+        double cx = 10.35;
+        double cy = 123.65;
+        double rx = 5.55;
+        double ry = 4.35;
+        Vector3 bridgeMid = HumanoidHeadBuilder.OnFace(head, 0.0, 122.4, 2.5);
+        double rimZ = (double)bridgeMid.Z + 1.15;
+
+        for (int d = -1; d <= 1; d = d + 2) {
+            Vector3[] upper = new Vector3[21];
+            Vector3[] lower = new Vector3[21];
+            for (int i = 0; i <= 20; i = i + 1) {
+                double aUp = Pi * (double)i / 20.0;
+                double aLo = Pi + Pi * (double)i / 20.0;
+                upper[i] = HumanoidHeadBuilder.CanV((double)d * (cx - rx * Math.Cos(aUp)), cy - ry * Math.Sin(aUp), rimZ - 0.35 * Math.Abs(Math.Cos(aUp)));
+                lower[i] = HumanoidHeadBuilder.CanV((double)d * (cx - rx * Math.Cos(aLo)), cy - ry * Math.Sin(aLo), rimZ - 0.35 * Math.Abs(Math.Cos(aLo)));
+            }
+            list.Add(HumanoidHeadBuilder.BuildCanonicalStrand(upper, 0.46, 0.44));
+            cols.Add(rimRgb);
+            list.Add(HumanoidHeadBuilder.BuildCanonicalStrand(lower, 0.34, 0.34));
+            cols.Add(accentRgb);
+
+            Vector3 padPos = HumanoidHeadBuilder.OnFace(head, (double)d * 3.8, 124.5, 0.45);
+            list.Add(HumanoidHeadBuilder.BuildCanonicalOval(padPos, 0.38, 0.85, 0.55, (double)d * 0.22, 10));
+            cols.Add(accentRgb);
+
+            Vector3 hinge = HumanoidHeadBuilder.CanV((double)d * (cx + rx + 0.25), cy - 0.5, rimZ - 0.4);
+            list.Add(HumanoidHeadBuilder.BuildCanonicalOval(hinge, 0.55, 0.48, 0.65, 0.0, 10));
+            cols.Add(accentRgb);
+            Vector3 earTop = HumanoidHeadBuilder.CanV((double)d * (earX - 0.3), 123.2, 3.0);
+            Vector3 earHook = HumanoidHeadBuilder.CanV((double)d * (earX - 0.5), 128.0, -3.6);
+            list.Add(new SweepProfile(hinge, earTop, earHook, 0.36, 0.34, 0.28, 1.0).Build(14, 8));
+            cols.Add(accentRgb);
+        }
+
+        Vector3 bL = HumanoidHeadBuilder.CanV(-(cx - rx), cy - 0.7, rimZ - 0.2);
+        Vector3 bM = HumanoidHeadBuilder.CanV(0.0, cy - 1.5, rimZ + 0.65);
+        Vector3 bR = HumanoidHeadBuilder.CanV(cx - rx, cy - 0.7, rimZ - 0.2);
+        list.Add(new SweepProfile(bL, bM, bR, 0.34, 0.36, 0.34, 1.0).Build(11, 8));
+        cols.Add(accentRgb);
+    }
+
+    // Builds an open curved quad-strip keratin hair card (`u in [0,1]` across width, `v in [0,1]` root-to-tip)
+    // oriented strictly outward from `skullCenter` with slight cylindrical crown curvature for anisotropic sheen!
+    public static Mesh3D BuildCanonicalHairCard(Vector3[] path, Vector3 skullCenter,
+                                                double rootHalfWidth, double tipHalfWidth,
+                                                double crownLiftRatio = 0.14) {
+        int n = path.Length;
+        Vector3[] cardNet = new Vector3[3 * n];
+        Vector3 prevSide = Vector3.Zero;
+
+        for (int j = 0; j < n; j = j + 1) {
+            double t = (double)j / (double)(n - 1);
+            double taper = 1.0 - Math.Pow(t, 1.30);
+            float hw = (float)Math.Max(0.08, tipHalfWidth + (rootHalfWidth - tipHalfWidth) * taper);
+
+            Vector3 pPrev = path[Math.Max(0, j - 1)];
+            Vector3 pNext = path[Math.Min(n - 1, j + 1)];
+            Vector3 tan = Vector3.Subtract(pNext, pPrev);
+            if (tan.LengthSquared() < 1.0e-6f) { tan = new Vector3(0.0f, -1.0f, 0.0f); }
+            tan = Vector3.Normalize(tan);
+
+            Vector3 radial = Vector3.Subtract(path[j], skullCenter);
+            if (radial.LengthSquared() < 1.0e-4f) { radial = Vector3.UnitZ; }
+            radial = Vector3.Normalize(radial);
+
+            // side = tan x radial guarantees (∂P/∂i) x (∂P/∂j) = side x tan points strictly along +radial!
+            Vector3 side = Vector3.Cross(tan, radial);
+            if (side.LengthSquared() < 1.0e-4f) {
+                side = prevSide.LengthSquared() > 0.25f ? prevSide : Vector3.Cross(tan, Vector3.UnitY);
+            }
+            if (side.LengthSquared() < 1.0e-4f) { side = Vector3.UnitX; }
+            side = Vector3.Normalize(side);
+            if (prevSide.LengthSquared() > 0.25f && Vector3.Dot(side, prevSide) < 0.0f) {
+                side = Vector3.Negate(side);
+            }
+            prevSide = side;
+
+            Vector3 crown = Vector3.Multiply(radial, hw * (float)crownLiftRatio);
+            cardNet[j * 3 + 0] = Vector3.Subtract(path[j], Vector3.Multiply(side, hw));
+            cardNet[j * 3 + 1] = Vector3.Add(path[j], crown);
+            cardNet[j * 3 + 2] = Vector3.Add(path[j], Vector3.Multiply(side, hw));
+        }
+        return new SurfacePatch3D(3, cardNet).Build(2, false);
+    }
+
+    public static Mesh3D BuildCanonicalForm(int side, double[] key, int rings, int sides) {
+        double[] data = new double[key.Length];
+        for (int i = 0; i < key.Length; i = i + 5) {
+            int k = key.Length - 5 - i;
+            data[k] = CanonicalGround - key[i];
+            data[k + 1] = key[i + 2];
+            data[k + 2] = key[i + 3];
+            data[k + 3] = key[i + 4];
+            data[k + 4] = (double)side * key[i + 1];
+        }
+        return SurfaceCheck3D.SplitLoftCaps(new LoftProfile(data).Build(rings, sides), sides);
+    }
+
+    public static Mesh3D BuildCanonicalOval(Vector3 center, double width, double height, double depth,
+                                            double roll = 0.0, int n = 20) {
+        int seg = Math.Max(8, (n / 2) * 2);
+        int rows = seg / 2;
+        double cs = Math.Cos(roll);
+        double sn = Math.Sin(roll);
+        Mesh3D mesh = new Mesh3D();
+        for (int j = 0; j <= rows; j = j + 1) {
+            double t = Pi * ((double)j / (double)rows - 0.5);
+            double y = Math.Sin(t);
+            int count = (j == 0 || j == rows) ? 1 : seg;
+            for (int i = 0; i < count; i = i + 1) {
+                double x = Math.Sin(2.0 * Pi * (double)i / (double)seg) * Math.Cos(t);
+                double z = Math.Cos(2.0 * Pi * (double)i / (double)seg) * Math.Cos(t);
+                Vector3 norm = Vector3.Normalize(new Vector3(
+                    (float)(cs * x / width - sn * y / height),
+                    (float)(sn * x / width + cs * y / height),
+                    (float)(z / depth)));
+                if (norm.LengthSquared() < 0.5f) { norm = Vector3.UnitY; }
+                mesh.Vertex(
+                    center.X + (float)(cs * x * width - sn * y * height),
+                    center.Y + (float)(sn * x * width + cs * y * height),
+                    center.Z + (float)(z * depth),
+                    norm.X, norm.Y, norm.Z,
+                    (float)i / (float)seg, (float)j / (float)rows);
+            }
+        }
+        int last = mesh.VertexCount() - 1;
+        for (int i = 0; i < seg; i = i + 1) {
+            int a = i + 1;
+            int b = 1 + (i + 1) % seg;
+            mesh.Triangle(0, b, a);
+            for (int j = 1; j < rows - 1; j = j + 1) {
+                mesh.Quad(a, b, b + seg, a + seg);
+                a = a + seg;
+                b = b + seg;
+            }
+            mesh.Triangle(last, a, b);
+        }
+        return mesh;
+    }
+
+    public static Mesh3D BuildCanonicalStrand(Vector3[] path, double rootRadius, double tipRadius, int sides = 8) {
+        return HumanoidHeadBuilder.BuildCanonicalRibbonInternal(path, Vector3.UnitZ, rootRadius, tipRadius, 1.0, 0.0, sides);
+    }
+
+    public static Mesh3D BuildCanonicalHairRibbon(Vector3[] path, Vector3 skullCenter,
+                                                  double rootWidth, double tipWidth,
+                                                  double thicknessRatio = 0.28,
+                                                  double rollRad = 0.0, int sides = 8) {
+        int n = path.Length;
+        int mid = n / 2;
+        Vector3 avgTan = Vector3.Normalize(Vector3.Subtract(path[Math.Min(n - 1, mid + 2)], path[Math.Max(0, mid - 2)]));
+        if (avgTan.LengthSquared() < 0.25f) {
+            avgTan = Vector3.Normalize(Vector3.Subtract(path[n - 1], path[0]));
+        }
+        Vector3 radialOut = Vector3.Normalize(Vector3.Subtract(path[mid], skullCenter));
+        if (radialOut.LengthSquared() < 0.25f) { radialOut = Vector3.UnitZ; }
+        Vector3 widthAxis = Vector3.Cross(radialOut, avgTan);
+        if (widthAxis.LengthSquared() < 1.0e-4f) {
+            widthAxis = Vector3.Cross(Vector3.UnitY, avgTan);
+        }
+        if (widthAxis.LengthSquared() < 1.0e-4f) {
+            widthAxis = Vector3.UnitX;
+        } else {
+            widthAxis = Vector3.Normalize(widthAxis);
+        }
+        return HumanoidHeadBuilder.BuildCanonicalRibbonInternal(path, widthAxis, rootWidth, tipWidth, thicknessRatio, rollRad, sides);
+    }
+
+    private static Mesh3D BuildCanonicalRibbonInternal(Vector3[] path, Vector3 widthAxis,
+                                                       double rootWidth, double tipWidth,
+                                                       double thicknessRatio, double rollRad, int sides) {
+        int n = path.Length;
+        StrandKnot3D[] knots = new StrandKnot3D[n];
+        for (int i = 0; i < n; i = i + 1) {
+            double t = (double)i / (double)(n - 1);
+            double taper = 1.0 - Math.Pow(t, 1.35);
+            double w = Math.Max(0.012, tipWidth + (rootWidth - tipWidth) * taper);
+            double d = Math.Max(0.010, w * thicknessRatio);
+            knots[i] = new StrandKnot3D(path[i], (float)w, (float)d, (float)(rollRad * (0.4 + 0.6 * t)));
+        }
+        Strand3D strip = new Strand3D(knots, widthAxis, 1, sides);
+        int ringStride = sides + 1;
+        Mesh3D m = new Mesh3D();
+        for (int k = 0; k < strip.Positions.Length; k = k + 1) {
+            Vector3 p = strip.Positions[k];
+            Vector3 nm = Vector3.Normalize(strip.Normals[k]);
+            if (nm.LengthSquared() < 0.5f) { nm = Vector3.UnitY; }
+            m.Vertex(p.X, p.Y, p.Z, nm.X, nm.Y, nm.Z, (float)(k % ringStride) / (float)sides, strip.Along[k / ringStride]);
+            if (k >= ringStride && k % ringStride != 0) {
+                m.Quad(k - ringStride - 1, k - ringStride, k, k - 1);
+            }
+        }
+        Vector3 startCenter = path[0];
+        Vector3 startDir = Vector3.Normalize(Vector3.Subtract(path[0], path[1]));
+        if (startDir.LengthSquared() < 0.5f) { startDir = new Vector3(0.0f, -1.0f, 0.0f); }
+        int c0 = m.Vertex(startCenter.X, startCenter.Y, startCenter.Z, startDir.X, startDir.Y, startDir.Z, 0.5f, 0.0f);
+        for (int s = 0; s < sides; s = s + 1) {
+            Vector3 p0 = strip.Positions[s];
+            Vector3 p1 = strip.Positions[s + 1];
+            int v0 = m.Vertex(p0.X, p0.Y, p0.Z, startDir.X, startDir.Y, startDir.Z, 0.0f, 0.0f);
+            int v1 = m.Vertex(p1.X, p1.Y, p1.Z, startDir.X, startDir.Y, startDir.Z, 1.0f, 0.0f);
+            if (Vector3.Dot(Vector3.Cross(Vector3.Subtract(p0, startCenter), Vector3.Subtract(p1, startCenter)), startDir) >= 0.0f) {
+                m.Triangle(c0, v0, v1);
+            } else {
+                m.Triangle(c0, v1, v0);
+            }
+        }
+
+        int lastRing = strip.Positions.Length - ringStride;
+        Vector3 endCenter = path[n - 1];
+        Vector3 endDir = Vector3.Normalize(Vector3.Subtract(path[n - 1], path[n - 2]));
+        if (endDir.LengthSquared() < 0.5f) { endDir = Vector3.UnitY; }
+        int c1 = m.Vertex(endCenter.X, endCenter.Y, endCenter.Z, endDir.X, endDir.Y, endDir.Z, 0.5f, 1.0f);
+        for (int s = 0; s < sides; s = s + 1) {
+            Vector3 p0 = strip.Positions[lastRing + s];
+            Vector3 p1 = strip.Positions[lastRing + s + 1];
+            int v0 = m.Vertex(p0.X, p0.Y, p0.Z, endDir.X, endDir.Y, endDir.Z, 0.0f, 1.0f);
+            int v1 = m.Vertex(p1.X, p1.Y, p1.Z, endDir.X, endDir.Y, endDir.Z, 1.0f, 1.0f);
+            if (Vector3.Dot(Vector3.Cross(Vector3.Subtract(p0, endCenter), Vector3.Subtract(p1, endCenter)), endDir) >= 0.0f) {
+                m.Triangle(c1, v0, v1);
+            } else {
+                m.Triangle(c1, v1, v0);
+            }
+        }
+        return m;
+    }
+
+    public static void EmitPackedCanonical(HumanoidModel model, string baseName,
+                                           List<Mesh3D> canonicalMeshes, List<int> rgbs,
+                                           Vector3 neckPivotWorld, Quaternion headRot,
+                                           float unitScale, bool clay,
+                                           float roughness, float metallic) {
+        List<Mesh3D> packed = new List<Mesh3D>();
+        for (int i = 0; i < canonicalMeshes.Count; i = i + 1) {
+            int col = i < rgbs.Count ? rgbs[i] : 0xCCCCCC;
+            Mesh3D wm = HumanoidHeadBuilder.TransformCanonicalMesh(
+                canonicalMeshes[i], neckPivotWorld, headRot, unitScale, col, clay);
+            if (packed.Count == 0 || !packed[packed.Count - 1].AppendFrom(wm)) {
+                packed.Add(wm);
+            }
+        }
+        int baseCol = rgbs.Count > 0 ? rgbs[0] : 0xCCCCCC;
+        for (int i = 0; i < packed.Count; i = i + 1) {
+            string label = packed.Count == 1 ? baseName : (baseName + "_" + i.ToString());
+            HumanoidHeadBuilder.EmitPart(model, label, packed[i], baseCol, roughness, metallic);
+        }
+    }
+
+    public static void EmitPart(HumanoidModel model, string name, Mesh3D mesh,
+                                int rgb, float roughness, float metallic) {
+        if (mesh == null || mesh.IndexCount() == 0) { return; }
+        model.EmitTexturedPart(name, mesh, rgb, roughness, metallic, null, false, false);
+    }
+}

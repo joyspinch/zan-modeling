@@ -1,0 +1,345 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Numerics;
+using System.Threading;
+
+namespace Zan.Modeling.Textures;
+
+// Pure-Zan Radiance RGBE (.hdr) 32-bit RLE panoramic environment decoder & multi-core Split-Sum 6-mip prefilter.
+// Automatically resolves bundled Poly Haven CC0 studio portrait HDRI (`assets/hdri/studio_small_09_1k.hdr`)
+// or any user-supplied `.hdr` file, aligning primary key-softbox azimuth with the scene key light.
+public static class RadianceHdr {
+    public static string ResolveDefaultStudioHdrPath() {
+        string envPath = Environment.GetEnvironmentVariable("ZAN_STUDIO_HDR_PATH");
+        if (envPath != null && envPath != "" && File.Exists(envPath)) {
+            return envPath;
+        }
+        string[] relCandidates = new string[] {
+            "assets/hdri/studio_small_09_1k.hdr",
+            "../assets/hdri/studio_small_09_1k.hdr",
+            "../../assets/hdri/studio_small_09_1k.hdr",
+            "../../../assets/hdri/studio_small_09_1k.hdr",
+            "packages/zan-modeling/assets/hdri/studio_small_09_1k.hdr",
+            "packages/Zan.Modeling/assets/hdri/studio_small_09_1k.hdr",
+            "../zan-packages-split/zan-modeling/assets/hdri/studio_small_09_1k.hdr",
+            "../../zan-packages-split/zan-modeling/assets/hdri/studio_small_09_1k.hdr"
+        };
+        for (int i = 0; i < relCandidates.Length; i = i + 1) {
+            if (File.Exists(relCandidates[i])) {
+                return relCandidates[i];
+            }
+        }
+        return "";
+    }
+
+    public static float[] DecodeFile(string path, out int width, out int height) {
+        width = 0;
+        height = 0;
+        if (path == null || path == "" || !File.Exists(path)) {
+            return null;
+        }
+        byte[] raw = File.ReadAllBytes(path);
+        return RadianceHdr.DecodeBytes(raw, out width, out height);
+    }
+
+    public static float[] DecodeBytes(byte[] raw, out int width, out int height) {
+        width = 0;
+        height = 0;
+        if (raw == null || raw.Length < 32) { return null; }
+
+        int n = raw.Length;
+        int pos = 0;
+        // Skip ASCII header until blank line
+        while (pos < n) {
+            int lineStart = pos;
+            while (pos < n && raw[pos] != 10) { pos = pos + 1; }
+            int lineEnd = pos;
+            if (lineEnd > lineStart && raw[lineEnd - 1] == 13) { lineEnd = lineEnd - 1; }
+            if (pos < n) { pos = pos + 1; }
+            if (lineEnd == lineStart) { break; }
+        }
+        if (pos >= n) { return null; }
+
+        // Parse resolution line: "-Y <height> +X <width>"
+        int resStart = pos;
+        while (pos < n && raw[pos] != 10) { pos = pos + 1; }
+        int resEnd = pos;
+        if (resEnd > resStart && raw[resEnd - 1] == 13) { resEnd = resEnd - 1; }
+        if (pos < n) { pos = pos + 1; }
+
+        int parsedH = 0;
+        int parsedW = 0;
+        if (!RadianceHdr.TryParseResolution(raw, resStart, resEnd, out parsedW, out parsedH)) {
+            return null;
+        }
+        if (parsedW < 8 || parsedH < 4 || parsedW > 16384 || parsedH > 8192) {
+            return null;
+        }
+
+        width = parsedW;
+        height = parsedH;
+
+        float[] expLut = new float[256];
+        expLut[0] = 0.0f;
+        for (int e = 1; e < 256; e = e + 1) {
+            expLut[e] = (float)Math.Pow(2.0, (double)(e - 136));
+        }
+
+        float[] hdr = new float[parsedW * parsedH * 3];
+        byte[] scanRgbe = new byte[parsedW * 4];
+
+        for (int y = 0; y < parsedH; y = y + 1) {
+            if (pos + 4 > n) { break; }
+            byte b0 = raw[pos];
+            byte b1 = raw[pos + 1];
+            byte b2 = raw[pos + 2];
+            byte b3 = raw[pos + 3];
+
+            if (b0 == 2 && b1 == 2 && (b2 & 128) == 0 && (((int)b2 << 8) | (int)b3) == parsedW && parsedW >= 8 && parsedW <= 32767) {
+                pos = pos + 4;
+                for (int ch = 0; ch < 4; ch = ch + 1) {
+                    int chBase = ch * parsedW;
+                    int x = 0;
+                    while (x < parsedW && pos < n) {
+                        int code = raw[pos] & 255;
+                        pos = pos + 1;
+                        if (code > 128) {
+                            int count = code - 128;
+                            if (pos >= n || x + count > parsedW) { return null; }
+                            byte val = raw[pos];
+                            pos = pos + 1;
+                            for (int k = 0; k < count; k = k + 1) {
+                                scanRgbe[chBase + x + k] = val;
+                            }
+                            x = x + count;
+                        } else {
+                            int count = code;
+                            if (count == 0 || pos + count > n || x + count > parsedW) { return null; }
+                            for (int k = 0; k < count; k = k + 1) {
+                                scanRgbe[chBase + x + k] = raw[pos + k];
+                            }
+                            pos = pos + count;
+                            x = x + count;
+                        }
+                    }
+                }
+                int rowOff = y * parsedW * 3;
+                int gBase = parsedW;
+                int bBase = parsedW * 2;
+                int eBase = parsedW * 3;
+                for (int x = 0; x < parsedW; x = x + 1) {
+                    int e = scanRgbe[eBase + x] & 255;
+                    int dst = rowOff + x * 3;
+                    if (e != 0) {
+                        float sc = expLut[e];
+                        hdr[dst + 0] = ((float)(scanRgbe[x] & 255) + 0.5f) * sc;
+                        hdr[dst + 1] = ((float)(scanRgbe[gBase + x] & 255) + 0.5f) * sc;
+                        hdr[dst + 2] = ((float)(scanRgbe[bBase + x] & 255) + 0.5f) * sc;
+                    }
+                }
+            } else {
+                // Uncompressed RGBE scanline
+                int rowOff = y * parsedW * 3;
+                for (int x = 0; x < parsedW && pos + 3 < n; x = x + 1) {
+                    int r = raw[pos] & 255;
+                    int g = raw[pos + 1] & 255;
+                    int b = raw[pos + 2] & 255;
+                    int e = raw[pos + 3] & 255;
+                    pos = pos + 4;
+                    if (e != 0) {
+                        float sc = expLut[e];
+                        int dst = rowOff + x * 3;
+                        hdr[dst + 0] = ((float)r + 0.5f) * sc;
+                        hdr[dst + 1] = ((float)g + 0.5f) * sc;
+                        hdr[dst + 2] = ((float)b + 0.5f) * sc;
+                    }
+                }
+            }
+        }
+        return hdr;
+    }
+
+    // Resamples & prefilters a decoded Radiance HDR panorama into 6 Split-Sum Reinhard-encoded RGBA8 mip levels (512x256 -> 16x8),
+    // automatically rotating the photographed studio key softbox to align with `sunDir` and calibrating exposure.
+    public static List<byte[]> BuildPrefilteredMipsFromHdr(float[] srcHdr, int srcW, int srcH,
+                                                           Vector3 sunDir, int dstW, int dstH, int mipLevels) {
+        if (srcHdr == null || srcW < 8 || srcH < 4) { return null; }
+
+        // 1. Estimate dominant upper-hemisphere energy centroid azimuth & average diffuse luminance
+        double wx = 0.0;
+        double wz = 0.0;
+        double lumSum = 0.0;
+        double weightSum = 0.0;
+        int stepY = Math.Max(1, srcH / 64);
+        int stepX = Math.Max(1, srcW / 128);
+        for (int y = 0; y < srcH; y = y + stepY) {
+            double theta = (((double)y + 0.5) / (double)srcH) * Math.PI;
+            double sinT = Math.Sin(theta);
+            double cosT = Math.Cos(theta);
+            for (int x = 0; x < srcW; x = x + stepX) {
+                int o = (y * srcW + x) * 3;
+                double lum = 0.2126 * (double)srcHdr[o] + 0.7152 * (double)srcHdr[o + 1] + 0.0722 * (double)srcHdr[o + 2];
+                double solid = sinT;
+                lumSum = lumSum + Math.Min(lum, 6.0) * solid;
+                weightSum = weightSum + solid;
+                if (cosT > 0.05 && lum > 1.2) {
+                    double phi = ((((double)x + 0.5) / (double)srcW) * 2.0 - 1.0) * Math.PI;
+                    double wPeak = Math.Min(lum, 24.0) * solid;
+                    wx = wx + Math.Sin(phi) * sinT * wPeak;
+                    wz = wz + Math.Cos(phi) * sinT * wPeak;
+                }
+            }
+        }
+
+        double meanLum = lumSum / Math.Max(1.0e-5, weightSum);
+        float expGain = (float)Math.Clamp(0.66 / Math.Max(0.04, meanLum), 0.18, 4.20);
+
+        double srcPeakPhi = (wx * wx + wz * wz > 1.0e-6) ? Math.Atan2(wx, wz) : 0.0;
+        double targetPhi = Math.Atan2((double)sunDir.X, (double)sunDir.Z);
+        float uShift = (float)((srcPeakPhi - targetPhi) / (2.0 * Math.PI));
+
+        // 2. Resample onto dstW x dstH (512x256) with soft-knee highlight compression so specular catchlights stay crisp
+        float[] curHdr = new float[dstW * dstH * 3];
+        Parallel.ForRange(0, dstH, (int ys, int ye) => {
+            for (int y = ys; y < ye; y = y + 1) {
+                float v = ((float)y + 0.5f) / (float)dstH;
+                float sy = Math.Clamp(v * (float)srcH - 0.5f, 0.0f, (float)(srcH - 1));
+                int y0 = (int)Math.Floor((double)sy);
+                int y1 = Math.Min(srcH - 1, y0 + 1);
+                float ty = sy - (float)y0;
+                for (int x = 0; x < dstW; x = x + 1) {
+                    float u = ((float)x + 0.5f) / (float)dstW + uShift;
+                    u = u - (float)Math.Floor((double)u);
+                    float sx = u * (float)srcW - 0.5f;
+                    int x0 = (int)Math.Floor((double)sx);
+                    float tx = sx - (float)x0;
+                    int x0w = ((x0 % srcW) + srcW) % srcW;
+                    int x1w = (x0w + 1) % srcW;
+
+                    int p00 = (y0 * srcW + x0w) * 3;
+                    int p10 = (y0 * srcW + x1w) * 3;
+                    int p01 = (y1 * srcW + x0w) * 3;
+                    int p11 = (y1 * srcW + x1w) * 3;
+
+                    float w00 = (1.0f - tx) * (1.0f - ty) * expGain;
+                    float w10 = tx * (1.0f - ty) * expGain;
+                    float w01 = (1.0f - tx) * ty * expGain;
+                    float w11 = tx * ty * expGain;
+
+                    float hr = srcHdr[p00] * w00 + srcHdr[p10] * w10 + srcHdr[p01] * w01 + srcHdr[p11] * w11;
+                    float hg = srcHdr[p00 + 1] * w00 + srcHdr[p10 + 1] * w10 + srcHdr[p01 + 1] * w01 + srcHdr[p11 + 1] * w11;
+                    float hb = srcHdr[p00 + 2] * w00 + srcHdr[p10 + 2] * w10 + srcHdr[p01 + 2] * w01 + srcHdr[p11 + 2] * w11;
+
+                    int d = (y * dstW + x) * 3;
+                    curHdr[d + 0] = RadianceHdr.SoftKneeHdr(hr, 14.0f);
+                    curHdr[d + 1] = RadianceHdr.SoftKneeHdr(hg, 14.0f);
+                    curHdr[d + 2] = RadianceHdr.SoftKneeHdr(hb, 14.0f);
+                }
+            }
+        });
+
+        // 3. Build 6-level prefiltered mip chain in parallel
+        List<byte[]> mips = new List<byte[]>(mipLevels);
+        int curW = dstW;
+        int curH = dstH;
+        for (int lv = 0; lv < mipLevels; lv = lv + 1) {
+            byte[] enc = new byte[curW * curH * 4];
+            int count = curW * curH;
+            for (int i = 0; i < count; i = i + 1) {
+                float hr = curHdr[i * 3 + 0];
+                float hg = curHdr[i * 3 + 1];
+                float hb = curHdr[i * 3 + 2];
+                enc[i * 4 + 0] = (byte)Math.Clamp((int)((hr / (1.0f + hr)) * 255.0f + 0.5f), 0, 254);
+                enc[i * 4 + 1] = (byte)Math.Clamp((int)((hg / (1.0f + hg)) * 255.0f + 0.5f), 0, 254);
+                enc[i * 4 + 2] = (byte)Math.Clamp((int)((hb / (1.0f + hb)) * 255.0f + 0.5f), 0, 254);
+                enc[i * 4 + 3] = 255;
+            }
+            mips.Add(enc);
+
+            if (lv + 1 < mipLevels) {
+                float[] srcForBlur = curHdr;
+                if (lv == 0) {
+                    float[] soft = new float[curHdr.Length];
+                    for (int s = 0; s < curHdr.Length; s = s + 1) {
+                        float val = curHdr[s];
+                        soft[s] = val > 2.4f ? (2.4f + (val - 2.4f) * 0.18f) : val;
+                    }
+                    srcForBlur = soft;
+                }
+                int nextW = Math.Max(1, curW >> 1);
+                int nextH = Math.Max(1, curH >> 1);
+                int rad = Math.Min(6, (lv + 1) * 2);
+                int sw = curW;
+                int sh = curH;
+                float[] nextHdr = new float[nextW * nextH * 3];
+                Parallel.ForRange(0, nextH, (int ys, int ye) => {
+                    for (int y = ys; y < ye; y = y + 1) {
+                        int cy = y * 2;
+                        for (int x = 0; x < nextW; x = x + 1) {
+                            int cx = x * 2;
+                            float sr = 0.0f; float sg = 0.0f; float sb = 0.0f; float wSum = 0.0f;
+                            for (int dy = -rad; dy <= rad; dy = dy + 1) {
+                                int sy = Math.Clamp(cy + dy, 0, sh - 1);
+                                for (int dx = -rad; dx <= rad; dx = dx + 1) {
+                                    int sx = (cx + dx + sw * 4) % sw;
+                                    float wt = 1.0f / (1.0f + (float)(dx * dx + dy * dy) * 0.35f);
+                                    int o = (sy * sw + sx) * 3;
+                                    sr = sr + srcForBlur[o] * wt;
+                                    sg = sg + srcForBlur[o + 1] * wt;
+                                    sb = sb + srcForBlur[o + 2] * wt;
+                                    wSum = wSum + wt;
+                                }
+                            }
+                            int d = (y * nextW + x) * 3;
+                            float inv = 1.0f / Math.Max(1.0e-6f, wSum);
+                            nextHdr[d + 0] = sr * inv;
+                            nextHdr[d + 1] = sg * inv;
+                            nextHdr[d + 2] = sb * inv;
+                        }
+                    }
+                });
+                curHdr = nextHdr;
+                curW = nextW;
+                curH = nextH;
+            }
+        }
+        return mips;
+    }
+
+    private static float SoftKneeHdr(float x, float knee) {
+        if (x <= 0.0f) { return 0.0f; }
+        if (x <= knee) { return x; }
+        return knee + (x - knee) / (1.0f + (x - knee) * 0.25f);
+    }
+
+    private static bool TryParseResolution(byte[] raw, int start, int end, out int width, out int height) {
+        width = 0;
+        height = 0;
+        int i = start;
+        while (i < end) {
+            while (i < end && raw[i] <= 32) { i = i + 1; }
+            if (i + 1 >= end) { break; }
+            int signOrAxis0 = raw[i] & 255;
+            int axis = raw[i + 1] & 255;
+            if ((signOrAxis0 == 43 || signOrAxis0 == 45) && (axis == 88 || axis == 89 || axis == 120 || axis == 121)) {
+                i = i + 2;
+                while (i < end && raw[i] <= 32) { i = i + 1; }
+                int val = 0;
+                int digits = 0;
+                while (i < end && raw[i] >= 48 && raw[i] <= 57) {
+                    val = val * 10 + ((raw[i] & 255) - 48);
+                    i = i + 1;
+                    digits = digits + 1;
+                }
+                if (digits > 0) {
+                    if (axis == 88 || axis == 120) { width = val; }
+                    else { height = val; }
+                }
+            } else {
+                while (i < end && raw[i] > 32) { i = i + 1; }
+            }
+        }
+        return width > 0 && height > 0;
+    }
+}

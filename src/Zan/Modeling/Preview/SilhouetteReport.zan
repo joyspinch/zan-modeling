@@ -1,0 +1,27 @@
+using Zan.Json;
+
+namespace Zan.Modeling.Preview;
+
+public sealed class SilhouetteReport {
+    public float IoU;
+    public float AspectRatioRendered;
+    public float AspectRatioReference;
+    public float[] BandWidthDelta = new float[8];
+    public int IntersectionPixels;
+    public int UnionPixels;
+
+    public string ToJson() {
+        JsonValue o = JsonValue.NewObject();
+        o.PutDouble("iou", (double)this.IoU);
+        o.PutDouble("aspectRendered", (double)this.AspectRatioRendered);
+        o.PutDouble("aspectReference", (double)this.AspectRatioReference);
+        o.PutInt("intersectionPixels", this.IntersectionPixels);
+        o.PutInt("unionPixels", this.UnionPixels);
+        JsonValue bands = JsonValue.NewArray();
+        for (int i = 0; i < this.BandWidthDelta.Length; i = i + 1) {
+            bands.AppendDouble((double)this.BandWidthDelta[i]);
+        }
+        o.Put("bandWidthDelta", bands);
+        return o.ToJson();
+    }
+}

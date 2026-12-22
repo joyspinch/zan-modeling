@@ -1,0 +1,1287 @@
+using System;
+using System.Numerics;
+using System.Threading;
+
+namespace Zan.Modeling.Textures;
+
+// Pure-Zan 2K/4K procedural PBR texture & decal baker: synthesizes linear/sRGB Albedo, Sobel height-to-tangent
+// Normal maps, and glTF 2.0 packed ORM (R=AO, G=Roughness, B=Metallic) maps for general vehicles, architectural stone,
+// ceramic-frit laminated glazing, anisotropic brushed metals, cellular pore skin, keratin hair, leather, and twill fabrics.
+public static class PbrTextureBaker {
+    private static void ForRows(int height, int width, Action<int, int> body) {
+        if (height >= 32 && (long)width * (long)height >= 65536L && Parallel.ProcessorCount > 1) {
+            Parallel.ForRange(0, height, body);
+        } else {
+            body(0, height);
+        }
+    }
+
+    // 1. Fuxing CR400AF "Feilong" 2K Livery Atlas:
+    //    UV layout: U in [0, 1] runs longitudinally from nose tip (U=0.02) to car rear (U=0.98);
+    //    V in [0, 1] runs from lower skirt (V=0.05) -> body flank (V=0.35) -> window belt (V=0.56) -> roof crown (V=0.92).
+    public static PbrTextureSet BakeCr400AfLivery(int width = 2048, int height = 1024,
+                                                  string unitCode = "CR400AF-2146") {
+        int w = width;
+        int h = height;
+        PbrTextureBaker.ValidateSize(w, h);
+        int n = w * h;
+        byte[] albedo = new byte[n * 4];
+        byte[] orm = new byte[n * 4];
+        float[] heightField = new float[n];
+
+        float invW = 1.0f / (float)w;
+        float invH = 1.0f / (float)h;
+        float pxUv = Math.Max(invW, invH);
+
+        PbrTextureBaker.ForRows(h, w, (int y0, int y1) => {
+            for (int y = y0; y < y1; y = y + 1) {
+                float v = 1.0f - ((float)y + 0.5f) * invH;
+                int row = y * w;
+                for (int x = 0; x < w; x = x + 1) {
+                    float u = ((float)x + 0.5f) * invW;
+                    int idx = row + x;
+                    int p = idx * 4;
+
+                    float flake = PbrTextureBaker.HashNoise(x, y) * 0.024f - 0.012f;
+                    float r = 0.895f + flake;
+                    float g = 0.908f + flake;
+                    float b = 0.924f + flake;
+                    float ao = 1.0f;
+                    float rough = 0.24f + Math.Abs(flake) * 1.4f;
+                    float metal = 0.36f;
+                    float hVal = flake * 0.06f;
+
+                    float skirtMask = PbrTextureBaker.SmoothStep(0.235f, 0.220f, v);
+                    if (skirtMask > 0.0f) {
+                        r = PbrTextureBaker.Lerp(r, 0.285f, skirtMask);
+                        g = PbrTextureBaker.Lerp(g, 0.312f, skirtMask);
+                        b = PbrTextureBaker.Lerp(b, 0.352f, skirtMask);
+                        rough = PbrTextureBaker.Lerp(rough, 0.44f, skirtMask);
+                        metal = PbrTextureBaker.Lerp(metal, 0.48f, skirtMask);
+                    }
+
+                    float roofMask = PbrTextureBaker.SmoothStep(0.850f, 0.865f, v)
+                                   * PbrTextureBaker.SmoothStep(0.24f, 0.30f, u);
+                    if (roofMask > 0.0f) {
+                        r = PbrTextureBaker.Lerp(r, 0.34f, roofMask);
+                        g = PbrTextureBaker.Lerp(g, 0.36f, roofMask);
+                        b = PbrTextureBaker.Lerp(b, 0.39f, roofMask);
+                        rough = PbrTextureBaker.Lerp(rough, 0.68f, roofMask);
+                        metal = PbrTextureBaker.Lerp(metal, 0.22f, roofMask);
+                    }
+
+                    float beltU = PbrTextureBaker.SmoothStep(0.22f, 0.31f, u);
+                    if (beltU > 0.0f) {
+                        float taperLow = 0.475f + (1.0f - beltU) * 0.055f;
+                        float taperHigh = 0.645f - (1.0f - beltU) * 0.025f;
+                        float beltV = PbrTextureBaker.SmoothStep(taperLow - pxUv * 1.5f, taperLow + pxUv * 1.5f, v)
+                                    * PbrTextureBaker.SmoothStep(taperHigh + pxUv * 1.5f, taperHigh - pxUv * 1.5f, v);
+                        float belt = beltU * beltV;
+                        if (belt > 0.0f) {
+                            r = PbrTextureBaker.Lerp(r, 0.082f, belt);
+                            g = PbrTextureBaker.Lerp(g, 0.098f, belt);
+                            b = PbrTextureBaker.Lerp(b, 0.122f, belt);
+                            rough = PbrTextureBaker.Lerp(rough, 0.12f, belt);
+                            metal = PbrTextureBaker.Lerp(metal, 0.08f, belt);
+                        }
+                    }
+
+                    float tSweep = PbrTextureBaker.SmoothStep(0.035f, 0.30f, u);
+                    float upperCenter = 0.305f + 0.440f * (float)Math.Pow((double)tSweep, 0.72);
+                    float upperHalfW = (0.016f + 0.028f * (float)Math.Sin((double)Math.Clamp(u * 3.2f, 0.0f, 3.14159f)))
+                                     * PbrTextureBaker.SmoothStep(0.025f, 0.065f, u);
+                    if (u > 0.30f) { upperHalfW = 0.032f; }
+                    float dUpper = Math.Abs(v - upperCenter) - upperHalfW;
+                    float crimsonUpper = PbrTextureBaker.SmoothStep(pxUv * 1.6f, -pxUv * 1.6f, dUpper)
+                                       * PbrTextureBaker.SmoothStep(0.022f, 0.040f, u);
+
+                    float lowerSweep = PbrTextureBaker.SmoothStep(0.06f, 0.32f, u);
+                    float goldCenter = 0.275f + 0.155f * (float)Math.Pow((double)lowerSweep, 0.82);
+                    float dGold = Math.Abs(v - goldCenter) - 0.0115f;
+                    float goldMask = PbrTextureBaker.SmoothStep(pxUv * 1.5f, -pxUv * 1.5f, dGold)
+                                   * PbrTextureBaker.SmoothStep(0.055f, 0.085f, u);
+
+                    float lowCrimCenter = goldCenter - 0.024f;
+                    float dLowCrim = Math.Abs(v - lowCrimCenter) - 0.0085f;
+                    float lowCrimMask = PbrTextureBaker.SmoothStep(pxUv * 1.5f, -pxUv * 1.5f, dLowCrim)
+                                      * PbrTextureBaker.SmoothStep(0.075f, 0.11f, u);
+
+                    float crimson = Math.Max(crimsonUpper, lowCrimMask);
+                    if (crimson > 0.0f) {
+                        r = PbrTextureBaker.Lerp(r, 0.725f, crimson);
+                        g = PbrTextureBaker.Lerp(g, 0.086f, crimson);
+                        b = PbrTextureBaker.Lerp(b, 0.118f, crimson);
+                        rough = PbrTextureBaker.Lerp(rough, 0.18f, crimson);
+                        metal = PbrTextureBaker.Lerp(metal, 0.22f, crimson);
+                    }
+                    if (goldMask > 0.0f) {
+                        r = PbrTextureBaker.Lerp(r, 0.895f, goldMask);
+                        g = PbrTextureBaker.Lerp(g, 0.575f, goldMask);
+                        b = PbrTextureBaker.Lerp(b, 0.110f, goldMask);
+                        rough = PbrTextureBaker.Lerp(rough, 0.20f, goldMask);
+                        metal = PbrTextureBaker.Lerp(metal, 0.44f, goldMask);
+                    }
+
+                    float seamGroove = 0.0f;
+                    if (v < 0.52f) {
+                        seamGroove = Math.Max(seamGroove, PbrTextureBaker.LinePulse(u, 0.068f, pxUv * 1.3f));
+                    }
+                    if (v > 0.07f && v < 0.215f && u > 0.24f && u < 0.95f) {
+                        float cell = (u - 0.24f) * 14.0f;
+                        float frac = cell - (float)Math.Floor((double)cell);
+                        if (frac < 0.028f || Math.Abs(v - 0.212f) < pxUv * 1.1f) {
+                            seamGroove = Math.Max(seamGroove, 0.85f);
+                        }
+                    }
+                    seamGroove = Math.Max(seamGroove, PbrTextureBaker.RectBorderMask(u, v, 0.315f, 0.225f, 0.362f, 0.685f, pxUv * 1.35f));
+                    seamGroove = Math.Max(seamGroove, PbrTextureBaker.RectBorderMask(u, v, 0.885f, 0.225f, 0.932f, 0.685f, pxUv * 1.35f));
+                    seamGroove = Math.Max(seamGroove, PbrTextureBaker.LinePulse(v, 0.228f, pxUv * 1.1f) * 0.8f);
+                    seamGroove = Math.Max(seamGroove, PbrTextureBaker.LinePulse(v, 0.848f, pxUv * 1.1f) * 0.75f);
+
+                    if (seamGroove > 0.0f) {
+                        hVal = hVal - seamGroove * 0.85f;
+                        ao = ao * (1.0f - seamGroove * 0.62f);
+                        rough = PbrTextureBaker.Lerp(rough, 0.82f, seamGroove);
+                        r = r * (1.0f - seamGroove * 0.55f);
+                        g = g * (1.0f - seamGroove * 0.55f);
+                        b = b * (1.0f - seamGroove * 0.55f);
+                    }
+
+                    float dust = PbrTextureBaker.SmoothStep(0.11f, 0.0f, v) * 0.22f;
+                    if (dust > 0.0f) {
+                        r = PbrTextureBaker.Lerp(r, 0.38f, dust);
+                        g = PbrTextureBaker.Lerp(g, 0.37f, dust);
+                        b = PbrTextureBaker.Lerp(b, 0.35f, dust);
+                        rough = Math.Clamp(rough + dust * 0.95f, 0.04f, 0.96f);
+                    }
+
+                    heightField[idx] = hVal;
+                    albedo[p + 0] = PbrTextureBaker.ToByte(r);
+                    albedo[p + 1] = PbrTextureBaker.ToByte(g);
+                    albedo[p + 2] = PbrTextureBaker.ToByte(b);
+                    albedo[p + 3] = 255;
+
+                    orm[p + 0] = PbrTextureBaker.ToByte(ao);
+                    orm[p + 1] = PbrTextureBaker.ToByte(rough);
+                    orm[p + 2] = PbrTextureBaker.ToByte(metal);
+                    orm[p + 3] = 255;
+                }
+            }
+        });
+
+        string code = (unitCode != null && unitCode != "") ? unitCode : "CR400AF-2146";
+        int stScale = Math.Max(3, h / 150);
+        PbrTextureBaker.DrawRailwayEmblem(albedo, orm, w, h, (int)(w * 0.252f), (int)(h * 0.655f), (int)(h * 0.036f));
+        PbrTextureBaker.DrawStencilText(albedo, orm, w, h, "FUXING",
+                                        (int)(w * 0.278f), (int)(h * 0.635f),
+                                        stScale, 0xB81921, 0.22f);
+        PbrTextureBaker.DrawStencilText(albedo, orm, w, h, code,
+                                        (int)(w * 0.388f), (int)(h * 0.635f),
+                                        stScale, 0x1A222D, 0.28f);
+        PbrTextureBaker.DrawStencilText(albedo, orm, w, h, "01",
+                                        (int)(w * 0.365f), (int)(h * 0.482f),
+                                        Math.Max(2, h / 180), 0xE8941C, 0.24f);
+
+        byte[] normal = PbrTextureBaker.BakeNormalFromHeight(heightField, w, h, 2.4f);
+        return new PbrTextureSet("CR400AF_Livery_2K", w, h, albedo, normal, orm);
+    }
+
+    // 2. Laminated Safety Glazing with Black Ceramic Frit Dot-Matrix Border & EPDM Matte Rubber Seal
+    public static PbrTextureSet BakeGlazingFrit(int width = 1024, int height = 1024) {
+        int w = width;
+        int h = height;
+        PbrTextureBaker.ValidateSize(w, h);
+        int n = w * h;
+        byte[] albedo = new byte[n * 4];
+        byte[] orm = new byte[n * 4];
+        float[] hField = new float[n];
+        float invW = 1.0f / (float)w;
+        float invH = 1.0f / (float)h;
+
+        PbrTextureBaker.ForRows(h, w, (int y0, int y1) => {
+            for (int y = y0; y < y1; y = y + 1) {
+                float v = ((float)y + 0.5f) * invH;
+                int row = y * w;
+                for (int x = 0; x < w; x = x + 1) {
+                    float u = ((float)x + 0.5f) * invW;
+                    float edgeDist = Math.Min(Math.Min(u, 1.0f - u), Math.Min(v, 1.0f - v));
+                    int idx = row + x;
+                    int p = idx * 4;
+
+                    if (edgeDist < 0.042f) {
+                        float bead = (float)Math.Sin((double)(edgeDist / 0.042f) * Math.PI);
+                        float nse = PbrTextureBaker.HashNoise(x, y) * 0.025f;
+                        albedo[p + 0] = PbrTextureBaker.ToByte(0.055f + nse);
+                        albedo[p + 1] = PbrTextureBaker.ToByte(0.058f + nse);
+                        albedo[p + 2] = PbrTextureBaker.ToByte(0.064f + nse);
+                        albedo[p + 3] = 255;
+                        orm[p + 0] = PbrTextureBaker.ToByte(0.55f + 0.40f * bead);
+                        orm[p + 1] = PbrTextureBaker.ToByte(0.86f);
+                        orm[p + 2] = PbrTextureBaker.ToByte(0.02f);
+                        orm[p + 3] = 255;
+                        hField[idx] = bead * 0.65f + nse * 0.15f;
+                    } else if (edgeDist < 0.115f) {
+                        float tFrit = (edgeDist - 0.042f) / (0.115f - 0.042f);
+                        bool solidBand = tFrit < 0.48f;
+                        float gx = (u * 140.0f) - (float)Math.Floor((double)(u * 140.0f)) - 0.5f;
+                        float gy = (v * 140.0f) - (float)Math.Floor((double)(v * 140.0f)) - 0.5f;
+                        float dotR = (float)Math.Sqrt((double)(gx * gx + gy * gy));
+                        float radius = (1.0f - tFrit) * 0.82f;
+                        bool onDot = solidBand || (dotR < radius);
+
+                        if (onDot) {
+                            albedo[p + 0] = 16;
+                            albedo[p + 1] = 20;
+                            albedo[p + 2] = 26;
+                            albedo[p + 3] = 250;
+                            orm[p + 0] = 245;
+                            orm[p + 1] = PbrTextureBaker.ToByte(0.16f);
+                            orm[p + 2] = 10;
+                            orm[p + 3] = 255;
+                            hField[idx] = 0.06f;
+                        } else {
+                            albedo[p + 0] = 26;
+                            albedo[p + 1] = 48;
+                            albedo[p + 2] = 58;
+                            albedo[p + 3] = 108;
+                            orm[p + 0] = 255;
+                            orm[p + 1] = PbrTextureBaker.ToByte(0.025f);
+                            orm[p + 2] = 0;
+                            orm[p + 3] = 255;
+                            hField[idx] = 0.0f;
+                        }
+                    } else {
+                        albedo[p + 0] = 26;
+                        albedo[p + 1] = 48;
+                        albedo[p + 2] = 58;
+                        albedo[p + 3] = 104;
+                        orm[p + 0] = 255;
+                        orm[p + 1] = PbrTextureBaker.ToByte(0.025f);
+                        orm[p + 2] = 0;
+                        orm[p + 3] = 255;
+                        hField[idx] = 0.0f;
+                    }
+                }
+            }
+        });
+        byte[] normal = PbrTextureBaker.BakeNormalFromHeight(hField, w, h, 2.0f);
+        return new PbrTextureSet("Glazing_Frit_1K", w, h, albedo, normal, orm);
+    }
+
+    // 3. Anisotropic Brushed Steel / Machined Wheel Tread & Brake Disc Metal
+    public static PbrTextureSet BakeBrushedMetal(int width = 1024, int height = 1024,
+                                                 int baseSrgb = 0xC8D0D8, bool radialBrush = false) {
+        int w = width;
+        int h = height;
+        bool radial = radialBrush;
+        PbrTextureBaker.ValidateSize(w, h);
+        int n = w * h;
+        byte[] albedo = new byte[n * 4];
+        byte[] orm = new byte[n * 4];
+        float[] hField = new float[n];
+
+        float br = ((baseSrgb >> 16) & 255) / 255.0f;
+        float bg = ((baseSrgb >> 8) & 255) / 255.0f;
+        float bb = (baseSrgb & 255) / 255.0f;
+        float invW = 1.0f / (float)w;
+        float invH = 1.0f / (float)h;
+
+        float[] rowSeed1 = new float[h];
+        float[] rowSeed2 = new float[h];
+        for (int j = 0; j < h; j = j + 1) {
+            rowSeed1[j] = PbrTextureBaker.HashNoise(j * 7 + 13, 31);
+            rowSeed2[j] = PbrTextureBaker.HashNoise(j * 19 + 5, 97);
+        }
+
+        PbrTextureBaker.ForRows(h, w, (int y0, int y1) => {
+            for (int y = y0; y < y1; y = y + 1) {
+                float v = ((float)y + 0.5f) * invH;
+                int row = y * w;
+                for (int x = 0; x < w; x = x + 1) {
+                    float u = ((float)x + 0.5f) * invW;
+                    float streak;
+                    if (radial) {
+                        float dx = u - 0.5f;
+                        float dy = v - 0.5f;
+                        float rad = (float)Math.Sqrt((double)(dx * dx + dy * dy));
+                        int ring = Math.Clamp((int)(rad * (float)h * 1.35f), 0, h - 1);
+                        float ang = (float)Math.Atan2((double)dy, (double)dx);
+                        streak = (rowSeed1[ring] - 0.5f) * 0.65f
+                               + (float)Math.Sin((double)(rad * 310.0f + ang * 4.0f)) * 0.22f
+                               + (PbrTextureBaker.HashNoise(x / 4, ring) - 0.5f) * 0.25f;
+                    } else {
+                        int bandA = x / 24;
+                        float nA = PbrTextureBaker.HashNoise(bandA, y);
+                        float nB = PbrTextureBaker.HashNoise(bandA + 1, y);
+                        float frac = (float)(x % 24) / 24.0f;
+                        float longBrush = PbrTextureBaker.Lerp(nA, nB, frac) - 0.5f;
+                        streak = (rowSeed1[y] - 0.5f) * 0.55f + longBrush * 0.55f + (rowSeed2[(y + 1) % h] - 0.5f) * 0.25f;
+                    }
+
+                    int idx = row + x;
+                    int p = idx * 4;
+                    hField[idx] = streak * 0.42f;
+                    float shade = 1.0f + streak * 0.085f;
+                    albedo[p + 0] = PbrTextureBaker.ToByte(br * shade);
+                    albedo[p + 1] = PbrTextureBaker.ToByte(bg * shade);
+                    albedo[p + 2] = PbrTextureBaker.ToByte(bb * shade);
+                    albedo[p + 3] = 255;
+
+                    orm[p + 0] = PbrTextureBaker.ToByte(0.94f + streak * 0.06f);
+                    orm[p + 1] = PbrTextureBaker.ToByte(0.24f - streak * 0.09f);
+                    orm[p + 2] = PbrTextureBaker.ToByte(0.95f);
+                    orm[p + 3] = 255;
+                }
+            }
+        });
+        byte[] normal = PbrTextureBaker.BakeNormalFromHeight(hField, w, h, 1.15f);
+        return new PbrTextureSet("Brushed_Metal_1K", w, h, albedo, normal, orm);
+    }
+
+    // 4. Sub-Millimeter Human Dermal Micro-Relief, 3-Axis Langer Dermatoglyphic Sulci/Cristae & Micro-Chromophore Map
+    //    Pass baseSrgb < 0 to omit AlbedoRgba, or 0xFFFFFF for neutral white-centered melanin/hemoglobin micro-modulation.
+    public static PbrTextureSet BakePoreSkin(int width = 1024, int height = 1024, int baseSrgb = 0xE4B59B) {
+        int w = width;
+        int h = height;
+        PbrTextureBaker.ValidateSize(w, h);
+        int n = w * h;
+        bool wantAlbedo = baseSrgb >= 0;
+        bool isNeutralMicro = (baseSrgb == 0xFFFFFF);
+        byte[] albedo = wantAlbedo ? new byte[n * 4] : null;
+        byte[] orm = new byte[n * 4];
+        float[] hField = new float[n];
+
+        float br = wantAlbedo ? (((baseSrgb >> 16) & 255) / 255.0f) : 1.0f;
+        float bg = wantAlbedo ? (((baseSrgb >> 8) & 255) / 255.0f) : 1.0f;
+        float bb = wantAlbedo ? ((baseSrgb & 255) / 255.0f) : 1.0f;
+        float invW = 1.0f / (float)w;
+        float invH = 1.0f / (float)h;
+
+        PbrTextureBaker.ForRows(h, w, (int y0, int y1) => {
+            for (int y = y0; y < y1; y = y + 1) {
+                float v = ((float)y + 0.5f) * invH;
+                int row = y * w;
+                for (int x = 0; x < w; x = x + 1) {
+                    float u = ((float)x + 0.5f) * invW;
+                    // Periodic tileable cellular pores & 3-axis 60-deg crossed Langer diamond skin cristae/sulci
+                    float warpX = (PbrTextureBaker.SmoothNoise(u * 24.0f, v * 24.0f) - 0.5f) * 0.014f;
+                    float warpY = (PbrTextureBaker.SmoothNoise(u * 24.0f + 7.3f, v * 24.0f + 3.9f) - 0.5f) * 0.014f;
+                    float uw = u + warpX;
+                    float vw = v + warpY;
+
+                    float poreMacro = PbrTextureBaker.CellularPore(uw * 44.0f + 2.3f, vw * 44.0f + 6.1f);
+                    float poreA = PbrTextureBaker.CellularPore(uw * 92.0f, vw * 92.0f);
+                    float poreB = PbrTextureBaker.CellularPore(uw * 168.0f + 11.7f, vw * 168.0f + 5.3f);
+
+                    // 3-directional triangular epidermal sulcus creases (Mip-surviving Langer dermatoglyphic relief)
+                    float s1 = Math.Abs((float)Math.Sin((double)((uw * 1.00f + vw * 0.58f) * 113.0973f)));
+                    float s2 = Math.Abs((float)Math.Sin((double)((uw * 1.00f - vw * 0.58f) * 113.0973f)));
+                    float s3 = Math.Abs((float)Math.Sin((double)((vw * 1.15f + uw * 0.12f) * 100.5310f)));
+                    float sulcus = PbrTextureBaker.SmoothStep(0.24f, 0.0f, s1) * 0.36f
+                                 + PbrTextureBaker.SmoothStep(0.24f, 0.0f, s2) * 0.36f
+                                 + PbrTextureBaker.SmoothStep(0.20f, 0.0f, s3) * 0.28f;
+                    float cristaPlateau = PbrTextureBaker.SmoothStep(0.18f, 0.52f, Math.Min(s1, s2)) * 0.18f;
+
+                    float poreDip = PbrTextureBaker.SmoothStep(0.25f, 0.04f, poreMacro) * 0.44f
+                                  + PbrTextureBaker.SmoothStep(0.23f, 0.03f, poreA) * 0.38f
+                                  + PbrTextureBaker.SmoothStep(0.19f, 0.03f, poreB) * 0.18f;
+                    float hVal = cristaPlateau - poreDip * 0.52f - sulcus * 0.30f;
+
+                    // Sub-mm capillary hemoglobin warmth & subtle melanin micro-freckle mottling
+                    float hemo = PbrTextureBaker.SmoothNoise(u * 18.0f, v * 18.0f) - 0.5f;
+                    float melanin = PbrTextureBaker.SmoothNoise(u * 38.0f + 13.1f, v * 38.0f + 8.7f) - 0.5f;
+                    float freckleCell = PbrTextureBaker.CellularPore(u * 28.0f + 3.7f, v * 28.0f + 9.2f);
+                    float microSpot = PbrTextureBaker.SmoothStep(0.13f, 0.02f, freckleCell)
+                                    * PbrTextureBaker.SmoothStep(0.15f, 0.45f, melanin + 0.5f) * 0.065f;
+
+                    int idx = row + x;
+                    int p = idx * 4;
+                    hField[idx] = hVal;
+
+                    if (albedo != null) {
+                        if (isNeutralMicro) {
+                            // High-sRGB (~0.98) neutral multiplier injecting authentic sub-mm hemoglobin/melanin/pore breakup!
+                            float mr = 0.986f + hemo * 0.026f - melanin * 0.026f - microSpot * 0.55f - poreDip * 0.038f;
+                            float mg = 0.982f - hemo * 0.022f - melanin * 0.036f - microSpot * 0.85f - poreDip * 0.048f;
+                            float mb = 0.980f - hemo * 0.016f - melanin * 0.042f - microSpot * 0.95f - poreDip * 0.048f;
+                            albedo[p + 0] = PbrTextureBaker.ToByte(mr);
+                            albedo[p + 1] = PbrTextureBaker.ToByte(mg);
+                            albedo[p + 2] = PbrTextureBaker.ToByte(mb);
+                            albedo[p + 3] = 255;
+                        } else {
+                            float r = br * (1.0f + hemo * 0.045f - microSpot * 0.6f - poreDip * 0.035f);
+                            float g = bg * (1.0f - hemo * 0.025f - microSpot * 0.9f - poreDip * 0.048f);
+                            float b = bb * (1.0f - hemo * 0.032f - microSpot * 1.0f - poreDip * 0.048f);
+                            albedo[p + 0] = PbrTextureBaker.ToByte(r);
+                            albedo[p + 1] = PbrTextureBaker.ToByte(g);
+                            albedo[p + 2] = PbrTextureBaker.ToByte(b);
+                            albedo[p + 3] = 255;
+                        }
+                    }
+
+                    // For neutral micro-detail mode (ScaleOrmWithFactors=true), vary orm.g across [0.72..1.00]
+                    // so sebaceous crista micro-facets & matte pore cavities break up flat waxy highlights!
+                    float roughOut = (isNeutralMicro || !wantAlbedo)
+                        ? Math.Clamp(0.84f + poreDip * 0.16f + sulcus * 0.12f - cristaPlateau * 0.24f, 0.72f, 1.0f)
+                        : Math.Clamp(0.46f + poreDip * 0.14f + sulcus * 0.12f, 0.36f, 0.72f);
+                    orm[p + 0] = PbrTextureBaker.ToByte(1.0f - poreDip * 0.20f - sulcus * 0.08f);
+                    orm[p + 1] = PbrTextureBaker.ToByte(roughOut);
+                    orm[p + 2] = 0;
+                    orm[p + 3] = 255;
+                }
+            }
+        });
+        byte[] normal = PbrTextureBaker.BakeNormalFromHeight(hField, w, h, 2.30f);
+        return new PbrTextureSet("Dermal_Pore_Skin_1K", w, h, albedo, normal, orm);
+    }
+
+    // 5. Fine Worsted 2/2 Diagonal Twill Woven Fabric (Suit Wool / Tailored Trousers; pass baseSrgb < 0 for micro-normal+ORM only)
+    public static PbrTextureSet BakeTwillFabric(int width = 1024, int height = 1024, int baseSrgb = 0x22324A) {
+        int w = width;
+        int h = height;
+        PbrTextureBaker.ValidateSize(w, h);
+        int n = w * h;
+        bool wantAlbedo = baseSrgb >= 0;
+        byte[] albedo = wantAlbedo ? new byte[n * 4] : null;
+        byte[] orm = new byte[n * 4];
+        float[] hField = new float[n];
+
+        float br = wantAlbedo ? (((baseSrgb >> 16) & 255) / 255.0f) : 1.0f;
+        float bg = wantAlbedo ? (((baseSrgb >> 8) & 255) / 255.0f) : 1.0f;
+        float bb = wantAlbedo ? ((baseSrgb & 255) / 255.0f) : 1.0f;
+
+        float pitch = wantAlbedo ? 0.28f : 0.42f;
+        PbrTextureBaker.ForRows(h, w, (int y0, int y1) => {
+            for (int y = y0; y < y1; y = y + 1) {
+                int row = y * w;
+                for (int x = 0; x < w; x = x + 1) {
+                    float wu = (float)x * pitch;
+                    float wv = (float)y * pitch;
+                    int iu = ((int)Math.Floor((double)wu)) & 3;
+                    int iv = ((int)Math.Floor((double)wv)) & 3;
+                    float fu = wu - (float)Math.Floor((double)wu);
+                    float fv = wv - (float)Math.Floor((double)wv);
+
+                    bool warpOver = ((iu + iv) & 3) < 2;
+                    float yarnProfile = warpOver
+                        ? (float)Math.Sin((double)(fu * Math.PI)) * (0.85f + 0.15f * (float)Math.Sin((double)(fv * Math.PI)))
+                        : (float)Math.Sin((double)(fv * Math.PI)) * (0.85f + 0.15f * (float)Math.Sin((double)(fu * Math.PI)));
+                    float fuzz = (PbrTextureBaker.HashNoise(x, y) - 0.5f) * 0.10f;
+
+                    int idx = row + x;
+                    int p = idx * 4;
+                    hField[idx] = yarnProfile * 0.32f + fuzz;
+
+                    if (albedo != null) {
+                        float threadTone = (warpOver ? 1.03f : 0.95f) * (0.89f + 0.14f * yarnProfile) + fuzz * 0.12f;
+                        albedo[p + 0] = PbrTextureBaker.ToByte(br * threadTone);
+                        albedo[p + 1] = PbrTextureBaker.ToByte(bg * threadTone);
+                        albedo[p + 2] = PbrTextureBaker.ToByte(bb * threadTone);
+                        albedo[p + 3] = 255;
+                    }
+
+                    float roughOut = wantAlbedo ? (0.78f - 0.08f * yarnProfile) : (0.98f - 0.09f * yarnProfile);
+                    orm[p + 0] = PbrTextureBaker.ToByte(0.84f + 0.16f * yarnProfile);
+                    orm[p + 1] = PbrTextureBaker.ToByte(roughOut);
+                    orm[p + 2] = 0;
+                    orm[p + 3] = 255;
+                }
+            }
+        });
+        byte[] normal = PbrTextureBaker.BakeNormalFromHeight(hField, w, h, 1.15f);
+        return new PbrTextureSet("Twill_Wool_1K", w, h, albedo, normal, orm);
+    }
+
+    // 6. General Parametric Streamlined Vehicle / Rolling-Stock / Aircraft Livery Composer (powered by PbrCanvas)
+    //    style: 0 = Sweeping Crown Ribbon, 1 = Golden Phoenix Waist-to-Nose Chevron, 2 = Express Metro Dual Belt, 3 = Racing Stripes
+    public static PbrTextureSet BakeCustomVehicleLivery(int width = 2048, int height = 1024,
+                                                        int baseCoatSrgb = 0xE8ECF2,
+                                                        int skirtSrgb = 0x3D434D,
+                                                        int primaryRibbonSrgb = 0xC88A1E,
+                                                        int accentRibbonSrgb = 0x1E293B,
+                                                        string brandText = "ZAN EXPRESS",
+                                                        string serialCode = "ZX-400B",
+                                                        int style = 1) {
+        PbrCanvas cv = new PbrCanvas(width, height, baseCoatSrgb, 0.23f, 0.34f, 0.013f);
+        cv.FillRectUv(0.0f, 0.0f, 1.0f, 0.228f, skirtSrgb, 0.45f, 0.46f, 0.006f, -0.02f);
+        cv.FillRectUv(0.25f, 0.855f, 1.0f, 1.0f, 0x525760, 0.68f, 0.22f, 0.008f, 0.0f);
+        cv.FillRectUv(0.235f, 0.475f, 0.99f, 0.645f, 0x141920, 0.12f, 0.08f, 0.004f, 0.0f);
+
+        if (style == 1) {
+            cv.PaintSplineRibbon(new float[] {
+                0.020f, 0.285f,  0.095f, 0.365f,  0.195f, 0.495f,  0.295f, 0.675f,  0.990f, 0.685f
+            }, 0.014f, 0.030f, primaryRibbonSrgb, 0.18f, 0.52f);
+            cv.PaintSplineRibbon(new float[] {
+                0.045f, 0.245f,  0.155f, 0.335f,  0.285f, 0.435f,  0.990f, 0.440f
+            }, 0.010f, 0.018f, primaryRibbonSrgb, 0.19f, 0.50f);
+            cv.PaintSplineRibbon(new float[] {
+                0.068f, 0.228f,  0.200f, 0.305f,  0.310f, 0.398f,  0.990f, 0.402f
+            }, 0.007f, 0.010f, accentRibbonSrgb, 0.22f, 0.30f);
+        } else if (style == 2) {
+            cv.FillRectUv(0.03f, 0.395f, 0.99f, 0.455f, primaryRibbonSrgb, 0.20f, 0.26f, 0.003f, 0.006f);
+            cv.FillRectUv(0.05f, 0.660f, 0.99f, 0.705f, accentRibbonSrgb, 0.22f, 0.28f, 0.003f, 0.005f);
+        } else if (style == 3) {
+            cv.PaintSplineRibbon(new float[] { 0.015f, 0.88f, 0.50f, 0.88f, 0.99f, 0.88f },
+                                 0.020f, 0.024f, primaryRibbonSrgb, 0.16f, 0.40f);
+            cv.PaintSplineRibbon(new float[] { 0.025f, 0.35f, 0.28f, 0.43f, 0.99f, 0.43f },
+                                 0.015f, 0.022f, accentRibbonSrgb, 0.18f, 0.35f);
+        } else {
+            cv.PaintSplineRibbon(new float[] {
+                0.028f, 0.305f,  0.110f, 0.485f,  0.220f, 0.665f,  0.315f, 0.742f,  0.990f, 0.745f
+            }, 0.015f, 0.032f, primaryRibbonSrgb, 0.18f, 0.25f);
+            cv.PaintSplineRibbon(new float[] {
+                0.058f, 0.275f,  0.180f, 0.365f,  0.315f, 0.430f,  0.990f, 0.430f
+            }, 0.010f, 0.012f, accentRibbonSrgb, 0.20f, 0.44f);
+        }
+
+        cv.CarveSeamLine(0.068f, 0.04f, 0.068f, 0.52f, 0.0014f, 0.82f);
+        cv.CarveSeamLine(0.02f, 0.228f, 0.99f, 0.228f, 0.0012f, 0.75f);
+        cv.CarveSeamLine(0.24f, 0.852f, 0.99f, 0.852f, 0.0012f, 0.72f);
+        cv.CarvePanelRect(0.315f, 0.228f, 0.362f, 0.685f, 0.0014f, 0.85f);
+        cv.CarvePanelRect(0.885f, 0.228f, 0.932f, 0.685f, 0.0014f, 0.85f);
+        for (int h = 0; h < 10; h = h + 1) {
+            float hu = 0.25f + (float)h * 0.062f;
+            cv.CarveSeamLine(hu, 0.07f, hu, 0.215f, 0.0011f, 0.75f);
+        }
+
+        int stScale = Math.Max(3, height / 150);
+        cv.StampBadgeEmblem(0.252f, 0.345f, 0.035f, primaryRibbonSrgb, 0.20f);
+        if (brandText != null && brandText != "") {
+            cv.StampText(brandText, 0.278f, 0.365f, stScale, primaryRibbonSrgb, 0.22f);
+        }
+        if (serialCode != null && serialCode != "") {
+            cv.StampText(serialCode, 0.435f, 0.365f, stScale, 0x1A222D, 0.26f);
+        }
+        cv.ApplyVerticalWeathering(0.11f, 0.0f, 0x5D5A55, 0.20f, 0.36f);
+        return cv.Build("Custom_Vehicle_Livery", 2.35f);
+    }
+
+    // 7. Pure-Longitudinal Silky Human Keratin Hair Fiber Map (pass includeAlbedo=false for vertex-colored hair)
+    //    U runs across strand width (individual filaments), V runs root-to-tip along strand tangent (zero transverse rings).
+    public static PbrTextureSet BakeKeratinHair(int width = 512, int height = 512,
+                                                int baseSrgb = 0xFFFFFF, bool includeAlbedo = true) {
+        int w = width;
+        int h = height;
+        PbrTextureBaker.ValidateSize(w, h);
+        int n = w * h;
+        byte[] albedo = (includeAlbedo && baseSrgb >= 0) ? new byte[n * 4] : null;
+        byte[] orm = new byte[n * 4];
+        float[] hField = new float[n];
+
+        float br = albedo != null ? (((baseSrgb >> 16) & 255) / 255.0f) : 1.0f;
+        float bg = albedo != null ? (((baseSrgb >> 8) & 255) / 255.0f) : 1.0f;
+        float bb = albedo != null ? ((baseSrgb & 255) / 255.0f) : 1.0f;
+        float invW = 1.0f / (float)w;
+        float invH = 1.0f / (float)h;
+
+        float[] colSeedA = new float[w];
+        float[] colSeedB = new float[w];
+        for (int x = 0; x < w; x = x + 1) {
+            int b0 = x / 2;
+            float n0 = PbrTextureBaker.HashNoise(b0 * 11 + 7, 43);
+            float n1 = PbrTextureBaker.HashNoise((b0 + 1) * 11 + 7, 43);
+            colSeedA[x] = PbrTextureBaker.Lerp(n0, n1, (float)(x & 1) * 0.5f);
+            colSeedB[x] = PbrTextureBaker.HashNoise((x / 3) * 23 + 19, 89);
+        }
+
+        PbrTextureBaker.ForRows(h, w, (int y0, int y1) => {
+            for (int y = y0; y < y1; y = y + 1) {
+                float v = ((float)y + 0.5f) * invH;
+                float gentleWave = (float)Math.Sin((double)(v * 6.2831853f)) * 0.012f;
+                int row = y * w;
+                for (int x = 0; x < w; x = x + 1) {
+                    float u = ((float)x + 0.5f) * invW + gentleWave;
+                    float microFilament = (float)Math.Sin((double)(u * 380.0f + colSeedA[x] * 2.2f)) * 0.44f
+                                        + (float)Math.Sin((double)(u * 172.0f + colSeedB[x] * 2.8f)) * 0.34f
+                                        + (colSeedA[x] - 0.5f) * 0.32f;
+                    float subLock = (float)Math.Sin((double)(u * 44.0f)) * 0.18f;
+                    float hVal = microFilament * 0.46f + subLock;
+
+                    int idx = row + x;
+                    int p = idx * 4;
+                    hField[idx] = hVal;
+
+                    if (albedo != null) {
+                        float tone = 0.93f + 0.10f * microFilament;
+                        albedo[p + 0] = PbrTextureBaker.ToByte(br * tone);
+                        albedo[p + 1] = PbrTextureBaker.ToByte(bg * tone);
+                        albedo[p + 2] = PbrTextureBaker.ToByte(bb * tone);
+                        albedo[p + 3] = 255;
+                    }
+
+                    float grooveAo = Math.Clamp(0.84f + 0.16f * microFilament + 0.05f * (float)Math.Sin((double)(v * Math.PI)), 0.58f, 1.0f);
+                    float rough = albedo != null
+                        ? Math.Clamp(0.44f - 0.06f * microFilament, 0.34f, 0.54f)
+                        : Math.Clamp(0.92f - 0.09f * microFilament, 0.80f, 1.0f);
+                    orm[p + 0] = PbrTextureBaker.ToByte(grooveAo);
+                    orm[p + 1] = PbrTextureBaker.ToByte(rough);
+                    orm[p + 2] = 0;
+                    orm[p + 3] = 255;
+                }
+            }
+        });
+        byte[] normal = PbrTextureBaker.BakeNormalFromHeight(hField, w, h, 1.05f);
+        return new PbrTextureSet("Keratin_Hair_Fiber", w, h, albedo, normal, orm);
+    }
+
+    // 8. Natural Pebble Calfskin Leather Texture (Footwear, Belts, Luggage, Luxury Upholstery)
+    public static PbrTextureSet BakeCalfskinLeather(int width = 512, int height = 512,
+                                                    int baseSrgb = 0xFFFFFF, bool includeAlbedo = true) {
+        int w = width;
+        int h = height;
+        PbrTextureBaker.ValidateSize(w, h);
+        int n = w * h;
+        byte[] albedo = (includeAlbedo && baseSrgb >= 0) ? new byte[n * 4] : null;
+        byte[] orm = new byte[n * 4];
+        float[] hField = new float[n];
+
+        float br = albedo != null ? (((baseSrgb >> 16) & 255) / 255.0f) : 1.0f;
+        float bg = albedo != null ? (((baseSrgb >> 8) & 255) / 255.0f) : 1.0f;
+        float bb = albedo != null ? ((baseSrgb & 255) / 255.0f) : 1.0f;
+        float invW = 1.0f / (float)w;
+        float invH = 1.0f / (float)h;
+
+        PbrTextureBaker.ForRows(h, w, (int y0, int y1) => {
+            for (int y = y0; y < y1; y = y + 1) {
+                float v = ((float)y + 0.5f) * invH;
+                int row = y * w;
+                for (int x = 0; x < w; x = x + 1) {
+                    float u = ((float)x + 0.5f) * invW;
+                    float cell = PbrTextureBaker.CellularPore(u * 46.0f, v * 46.0f);
+                    float fineCell = PbrTextureBaker.CellularPore(u * 112.0f + 7.3f, v * 112.0f + 3.1f);
+                    float pebble = PbrTextureBaker.SmoothStep(0.06f, 0.44f, cell) * 0.72f
+                                 + PbrTextureBaker.SmoothStep(0.05f, 0.40f, fineCell) * 0.28f;
+                    int idx = row + x;
+                    int p = idx * 4;
+                    hField[idx] = pebble * 0.58f;
+
+                    if (albedo != null) {
+                        float shade = 0.91f + 0.11f * pebble;
+                        albedo[p + 0] = PbrTextureBaker.ToByte(br * shade);
+                        albedo[p + 1] = PbrTextureBaker.ToByte(bg * shade);
+                        albedo[p + 2] = PbrTextureBaker.ToByte(bb * shade);
+                        albedo[p + 3] = 255;
+                    }
+
+                    float roughOut = albedo != null ? (0.46f - 0.10f * pebble) : (0.96f - 0.16f * pebble);
+                    orm[p + 0] = PbrTextureBaker.ToByte(0.76f + 0.24f * pebble);
+                    orm[p + 1] = PbrTextureBaker.ToByte(roughOut);
+                    orm[p + 2] = 0;
+                    orm[p + 3] = 255;
+                }
+            }
+        });
+        byte[] normal = PbrTextureBaker.BakeNormalFromHeight(hField, w, h, 1.55f);
+        return new PbrTextureSet("Calfskin_Leather", w, h, albedo, normal, orm);
+    }
+
+    // 9. Coursed Ashlar Stone / Honed Granite Architectural & Platform Paving Texture
+    public static PbrTextureSet BakeArchitecturalStone(int width = 1024, int height = 1024,
+                                                       int baseSrgb = 0xD8D4CC,
+                                                       int coursesY = 8, int blocksX = 4) {
+        int w = width;
+        int h = height;
+        PbrTextureBaker.ValidateSize(w, h);
+        int cy = Math.Clamp(coursesY, 1, 64);
+        int bx = Math.Clamp(blocksX, 1, 64);
+        int n = w * h;
+        byte[] albedo = new byte[n * 4];
+        byte[] orm = new byte[n * 4];
+        float[] hField = new float[n];
+
+        float br = ((baseSrgb >> 16) & 255) / 255.0f;
+        float bg = ((baseSrgb >> 8) & 255) / 255.0f;
+        float bb = (baseSrgb & 255) / 255.0f;
+        float invW = 1.0f / (float)w;
+        float invH = 1.0f / (float)h;
+
+        PbrTextureBaker.ForRows(h, w, (int y0, int y1) => {
+            for (int y = y0; y < y1; y = y + 1) {
+                float v = ((float)y + 0.5f) * invH;
+                float rowPos = v * (float)cy;
+                int courseIdx = (int)Math.Floor((double)rowPos);
+                float fy = rowPos - (float)courseIdx;
+                float stagger = ((courseIdx & 1) != 0) ? 0.5f : 0.0f;
+                int row = y * w;
+
+                for (int x = 0; x < w; x = x + 1) {
+                    float u = ((float)x + 0.5f) * invW;
+                    float colPos = (u * (float)bx) + stagger;
+                    int blockIdx = (int)Math.Floor((double)colPos);
+                    float fx = colPos - (float)blockIdx;
+
+                    float blockTone = 0.95f + 0.10f * PbrTextureBaker.HashNoise(blockIdx * 17 + 3, courseIdx * 31 + 11);
+                    float speckle = (PbrTextureBaker.HashNoise(x, y) - 0.5f) * 0.075f
+                                  + (PbrTextureBaker.SmoothNoise(u * 38.0f, v * 38.0f) - 0.5f) * 0.065f;
+
+                    float jointY = Math.Min(fy, 1.0f - fy) * (1.0f / (float)cy);
+                    float jointX = Math.Min(fx, 1.0f - fx) * (1.0f / (float)bx);
+                    float jointDist = Math.Min(jointX, jointY);
+                    float mortar = PbrTextureBaker.SmoothStep(0.0045f, 0.0012f, jointDist);
+
+                    int idx = row + x;
+                    int p = idx * 4;
+                    hField[idx] = speckle * 0.55f - mortar * 0.85f;
+
+                    float shade = (blockTone + speckle) * (1.0f - mortar * 0.34f);
+                    albedo[p + 0] = PbrTextureBaker.ToByte(br * shade);
+                    albedo[p + 1] = PbrTextureBaker.ToByte(bg * shade);
+                    albedo[p + 2] = PbrTextureBaker.ToByte(bb * shade);
+                    albedo[p + 3] = 255;
+
+                    orm[p + 0] = PbrTextureBaker.ToByte(1.0f - mortar * 0.52f);
+                    orm[p + 1] = PbrTextureBaker.ToByte(Math.Clamp(0.46f + speckle * 0.5f + mortar * 0.42f, 0.18f, 0.95f));
+                    orm[p + 2] = 0;
+                    orm[p + 3] = 255;
+                }
+            }
+        });
+        byte[] normal = PbrTextureBaker.BakeNormalFromHeight(hField, w, h, 1.95f);
+        return new PbrTextureSet("Architectural_Ashlar_Stone", w, h, albedo, normal, orm);
+    }
+
+    // 10. Anatomical Human Eyeball Atlas (Wet Tear-Film Sclera + Peripheral Capillaries + Limbal Ring + Radial Iris Stroma + Pupil)
+    //     Polar UV centered at (0.5, 0.5) where radius r = hypot(u-0.5, v-0.5)*2: r in [0, 0.15] pupil, [0.15, 0.445] iris, >0.455 sclera.
+    public static PbrTextureSet BakeRealisticEye(int size = 512, int irisSrgb = 0x543822) {
+        int dim = Math.Clamp(size, 64, 2048);
+        int n = dim * dim;
+        byte[] albedo = new byte[n * 4];
+        byte[] orm = new byte[n * 4];
+        float[] hField = new float[n];
+
+        float irBase = ((irisSrgb >> 16) & 255) / 255.0f;
+        float igBase = ((irisSrgb >> 8) & 255) / 255.0f;
+        float ibBase = (irisSrgb & 255) / 255.0f;
+        float invD = 1.0f / (float)dim;
+
+        PbrTextureBaker.ForRows(dim, dim, (int y0, int y1) => {
+            for (int y = y0; y < y1; y = y + 1) {
+                float dy = (((float)y + 0.5f) * invD - 0.5f) * 2.0f;
+                int row = y * dim;
+                for (int x = 0; x < dim; x = x + 1) {
+                    float dx = (((float)x + 0.5f) * invD - 0.5f) * 2.0f;
+                    float rad = (float)Math.Sqrt((double)(dx * dx + dy * dy));
+                    float ang = (float)Math.Atan2((double)dy, (double)dx);
+                    int idx = row + x;
+                    int p = idx * 4;
+
+                    float r; float g; float b;
+                    float ao = 0.98f;
+                    float rough = 0.035f;
+                    float hVal = 0.0f;
+
+                    if (rad < 0.155f) {
+                        float edge = PbrTextureBaker.SmoothStep(0.130f, 0.155f, rad);
+                        r = PbrTextureBaker.Lerp(0.015f, irBase * 0.42f, edge);
+                        g = PbrTextureBaker.Lerp(0.015f, igBase * 0.38f, edge);
+                        b = PbrTextureBaker.Lerp(0.018f, ibBase * 0.36f, edge);
+                        ao = 0.85f;
+                        rough = 0.025f;
+                    } else if (rad < 0.455f) {
+                        float tIris = (rad - 0.155f) / 0.300f;
+                        float fib1 = (float)Math.Sin((double)(ang * 64.0f + PbrTextureBaker.SmoothNoise(ang * 9.0f + 4.1f, rad * 8.0f) * 2.8f));
+                        float fib2 = (float)Math.Sin((double)(ang * 128.0f - rad * 18.0f));
+                        float crypt = PbrTextureBaker.SmoothNoise((float)Math.Cos((double)ang) * 7.5f + 9.0f, (float)Math.Sin((double)ang) * 7.5f + 9.0f);
+                        float fiberTone = 0.82f + 0.24f * (fib1 * 0.62f + fib2 * 0.38f) + (crypt - 0.5f) * 0.22f;
+
+                        float collarette = (float)Math.Exp((double)(-(tIris - 0.28f) * (tIris - 0.28f) * 62.0f));
+                        float limbus = PbrTextureBaker.SmoothStep(0.76f, 0.98f, tIris);
+                        float innerRim = PbrTextureBaker.SmoothStep(0.12f, 0.0f, tIris) * 0.32f;
+
+                        // Refractive corneal caustic crescent: overhead light refracting through the convex cornea
+                        // focuses warm illumination onto the opposite (lower) concave iris stroma while shading the upper rim
+                        float normDy = dy / Math.Max(0.14f, rad);
+                        float lowerCaustic = Math.Max(0.0f, normDy) * (1.0f - limbus) * (0.24f + 0.16f * (1.0f - Math.Abs(tIris - 0.48f) * 1.8f));
+                        float upperChamberShade = Math.Max(0.0f, -normDy) * 0.16f * (1.0f - tIris * 0.35f);
+                        float chamberMod = 1.0f + lowerCaustic - upperChamberShade;
+
+                        r = (irBase * fiberTone * chamberMod + collarette * (irBase * 0.40f + 0.12f) + lowerCaustic * irBase * 0.22f) * (1.0f - limbus * 0.74f - innerRim);
+                        g = (igBase * fiberTone * chamberMod + collarette * (igBase * 0.31f + 0.07f) + lowerCaustic * igBase * 0.18f) * (1.0f - limbus * 0.76f - innerRim);
+                        b = (ibBase * fiberTone * chamberMod + collarette * (ibBase * 0.16f + 0.02f) + lowerCaustic * ibBase * 0.10f) * (1.0f - limbus * 0.74f - innerRim);
+
+                        float scleraBlend = PbrTextureBaker.SmoothStep(0.92f, 1.0f, tIris);
+                        r = PbrTextureBaker.Lerp(r, 0.88f, scleraBlend);
+                        g = PbrTextureBaker.Lerp(g, 0.86f, scleraBlend);
+                        b = PbrTextureBaker.Lerp(b, 0.84f, scleraBlend);
+
+                        ao = 0.92f - limbus * 0.12f - upperChamberShade * 0.25f;
+                        rough = 0.028f;
+                        hVal = (fib1 * 0.09f + collarette * 0.14f) * (1.0f - scleraBlend);
+                    } else {
+                        float tSclera = Math.Clamp((rad - 0.455f) / 0.545f, 0.0f, 1.0f);
+                        float limbalHalo = (float)Math.Exp((double)(-tSclera * 18.0f)) * 0.10f;
+                        float veinWave = Math.Abs((float)Math.Sin((double)(ang * 19.0f + PbrTextureBaker.SmoothNoise(dx * 5.5f + 3.0f, dy * 5.5f + 7.0f) * 4.5f)));
+                        float veinMask = PbrTextureBaker.SmoothStep(0.14f, 0.02f, veinWave) * PbrTextureBaker.SmoothStep(0.22f, 0.72f, tSclera) * 0.16f;
+
+                        float baseSclR = 0.895f - tSclera * 0.065f - limbalHalo;
+                        float baseSclG = 0.868f - tSclera * 0.082f - limbalHalo;
+                        float baseSclB = 0.848f - tSclera * 0.092f - limbalHalo * 0.8f;
+
+                        r = PbrTextureBaker.Lerp(baseSclR, 0.78f, veinMask);
+                        g = PbrTextureBaker.Lerp(baseSclG, 0.49f, veinMask);
+                        b = PbrTextureBaker.Lerp(baseSclB, 0.47f, veinMask);
+                        ao = 0.96f - tSclera * 0.14f;
+                        rough = 0.055f;
+                    }
+
+                    albedo[p + 0] = PbrTextureBaker.ToByte(r);
+                    albedo[p + 1] = PbrTextureBaker.ToByte(g);
+                    albedo[p + 2] = PbrTextureBaker.ToByte(b);
+                    albedo[p + 3] = 255;
+
+                    orm[p + 0] = PbrTextureBaker.ToByte(ao);
+                    orm[p + 1] = PbrTextureBaker.ToByte(rough);
+                    orm[p + 2] = 0;
+                    orm[p + 3] = 255;
+                    hField[idx] = hVal;
+                }
+            }
+        });
+        byte[] normal = PbrTextureBaker.BakeNormalFromHeight(hField, dim, dim, 0.28f);
+        return new PbrTextureSet("Anatomical_Eye_512", dim, dim, albedo, normal, orm);
+    }
+
+    // 11. Jacquard Mulberry Silk Damask / Satin Brocade Fabric (Qipao, Couture Eveningwear, Silk Linings)
+    //     Pass baseSrgb < 0 to omit AlbedoRgba while preserving soft woven satin vs matte brocade ORM + anti-aliased micro-relief.
+    public static PbrTextureSet BakeSilkDamaskFabric(int width = 512, int height = 512, int baseSrgb = -1) {
+        int w = width;
+        int h = height;
+        PbrTextureBaker.ValidateSize(w, h);
+        int n = w * h;
+        bool wantAlbedo = baseSrgb >= 0;
+        byte[] albedo = wantAlbedo ? new byte[n * 4] : null;
+        byte[] orm = new byte[n * 4];
+        float[] hField = new float[n];
+
+        float br = wantAlbedo ? (((baseSrgb >> 16) & 255) / 255.0f) : 1.0f;
+        float bg = wantAlbedo ? (((baseSrgb >> 8) & 255) / 255.0f) : 1.0f;
+        float bb = wantAlbedo ? ((baseSrgb & 255) / 255.0f) : 1.0f;
+        float invW = 1.0f / (float)w;
+        float invH = 1.0f / (float)h;
+
+        PbrTextureBaker.ForRows(h, w, (int y0, int y1) => {
+            for (int y = y0; y < y1; y = y + 1) {
+                float v = ((float)y + 0.5f) * invH;
+                int row = y * w;
+                for (int x = 0; x < w; x = x + 1) {
+                    float u = ((float)x + 0.5f) * invW;
+                    float su = u * 6.2831853f * 2.0f;
+                    float sv = v * 6.2831853f * 2.0f;
+                    float swirl = (float)Math.Sin((double)(su + 0.85f * (float)Math.Sin((double)sv)))
+                                * (float)Math.Cos((double)(sv - 0.85f * (float)Math.Cos((double)su)));
+                    float petal = (float)Math.Cos((double)(su * 2.0f + sv)) * (float)Math.Cos((double)(sv * 2.0f - su));
+                    float motif = PbrTextureBaker.SmoothStep(0.08f, 0.42f, swirl * 0.65f + petal * 0.35f + 0.18f);
+
+                    // Fine anti-aliased woven silk slub without coarse horizontal moire ribbing
+                    float satinThread = (float)Math.Sin((double)(u * 96.0f)) * 0.08f;
+                    float brocadeWeft = (float)Math.Sin((double)(v * 88.0f)) * (0.7f + 0.3f * (float)Math.Sin((double)(u * 88.0f))) * 0.14f;
+                    float fuzz = (PbrTextureBaker.HashNoise(x, y) - 0.5f) * 0.05f;
+                    float hVal = PbrTextureBaker.Lerp(satinThread, 0.18f + brocadeWeft, motif) + fuzz;
+
+                    int idx = row + x;
+                    int p = idx * 4;
+                    hField[idx] = hVal;
+
+                    if (albedo != null) {
+                        float tone = PbrTextureBaker.Lerp(0.96f + satinThread * 0.08f, 1.04f + brocadeWeft * 0.08f, motif);
+                        albedo[p + 0] = PbrTextureBaker.ToByte(br * tone);
+                        albedo[p + 1] = PbrTextureBaker.ToByte(bg * tone);
+                        albedo[p + 2] = PbrTextureBaker.ToByte(bb * tone);
+                        albedo[p + 3] = 255;
+                    }
+
+                    float roughOut = wantAlbedo
+                        ? PbrTextureBaker.Lerp(0.52f, 0.68f, motif)
+                        : PbrTextureBaker.Lerp(0.84f, 1.00f, motif);
+                    orm[p + 0] = PbrTextureBaker.ToByte(0.92f + 0.08f * motif);
+                    orm[p + 1] = PbrTextureBaker.ToByte(roughOut);
+                    orm[p + 2] = PbrTextureBaker.ToByte(wantAlbedo ? PbrTextureBaker.Lerp(0.02f, 0.08f, motif) : 0.04f);
+                    orm[p + 3] = 255;
+                }
+            }
+        });
+        byte[] normal = PbrTextureBaker.BakeNormalFromHeight(hField, w, h, 0.55f);
+        return new PbrTextureSet("Silk_Damask_Brocade", w, h, albedo, normal, orm);
+    }
+
+    // 12. Fair-Faced Precast Architectural Concrete (Formwork Joints, Tie-Bolt Dimples & Mineral Aggregate Micro-Pores)
+    public static PbrTextureSet BakeWeatheredConcrete(int width = 1024, int height = 1024,
+                                                      int baseSrgb = 0x7E8288, int panelsX = 2, int panelsY = 2) {
+        int w = width;
+        int h = height;
+        PbrTextureBaker.ValidateSize(w, h);
+        int pxCount = Math.Clamp(panelsX, 1, 16);
+        int pyCount = Math.Clamp(panelsY, 1, 16);
+        int n = w * h;
+        byte[] albedo = new byte[n * 4];
+        byte[] orm = new byte[n * 4];
+        float[] hField = new float[n];
+
+        float br = ((baseSrgb >> 16) & 255) / 255.0f;
+        float bg = ((baseSrgb >> 8) & 255) / 255.0f;
+        float bb = (baseSrgb & 255) / 255.0f;
+        float invW = 1.0f / (float)w;
+        float invH = 1.0f / (float)h;
+
+        PbrTextureBaker.ForRows(h, w, (int y0, int y1) => {
+            for (int y = y0; y < y1; y = y + 1) {
+                float v = ((float)y + 0.5f) * invH;
+                float py = v * (float)pyCount;
+                int iy = (int)Math.Floor((double)py);
+                float fy = py - (float)iy;
+                int row = y * w;
+
+                for (int x = 0; x < w; x = x + 1) {
+                    float u = ((float)x + 0.5f) * invW;
+                    float px = u * (float)pxCount;
+                    int ix = (int)Math.Floor((double)px);
+                    float fx = px - (float)ix;
+
+                    float panelTone = 0.96f + 0.08f * PbrTextureBaker.HashNoise(ix * 29 + 7, iy * 43 + 13);
+                    float cloud = (PbrTextureBaker.SmoothNoise(u * 12.0f, v * 12.0f) - 0.5f) * 0.09f
+                                + (PbrTextureBaker.SmoothNoise(u * 38.0f + 5.1f, v * 38.0f + 2.7f) - 0.5f) * 0.06f;
+                    float grit = (PbrTextureBaker.HashNoise(x, y) - 0.5f) * 0.065f;
+                    float bugHole = PbrTextureBaker.SmoothStep(0.11f, 0.02f, PbrTextureBaker.CellularPore(u * 72.0f, v * 72.0f)) * 0.35f;
+
+                    float jointDist = Math.Min(Math.Min(fx, 1.0f - fx) / (float)pxCount, Math.Min(fy, 1.0f - fy) / (float)pyCount);
+                    float seam = PbrTextureBaker.SmoothStep(0.0055f, 0.0014f, jointDist);
+
+                    float cx = Math.Min(Math.Abs(fx - 0.14f), Math.Abs(fx - 0.86f));
+                    float cy = Math.Min(Math.Abs(fy - 0.20f), Math.Abs(fy - 0.80f));
+                    float coneR = (float)Math.Sqrt((double)(cx * cx + cy * cy));
+                    float tieCone = PbrTextureBaker.SmoothStep(0.024f, 0.008f, coneR);
+
+                    int idx = row + x;
+                    int p = idx * 4;
+                    hField[idx] = cloud * 0.35f + grit * 0.40f - bugHole * 0.45f - seam * 0.85f - tieCone * 0.75f;
+
+                    float shade = (panelTone + cloud + grit * 0.7f) * (1.0f - seam * 0.36f - tieCone * 0.32f - bugHole * 0.14f);
+                    albedo[p + 0] = PbrTextureBaker.ToByte(br * shade);
+                    albedo[p + 1] = PbrTextureBaker.ToByte(bg * shade);
+                    albedo[p + 2] = PbrTextureBaker.ToByte(bb * shade);
+                    albedo[p + 3] = 255;
+
+                    float ao = 1.0f - seam * 0.55f - tieCone * 0.48f - bugHole * 0.22f;
+                    float rough = Math.Clamp(0.76f + cloud * 0.45f + seam * 0.16f, 0.58f, 0.94f);
+                    orm[p + 0] = PbrTextureBaker.ToByte(ao);
+                    orm[p + 1] = PbrTextureBaker.ToByte(rough);
+                    orm[p + 2] = 0;
+                    orm[p + 3] = 255;
+                }
+            }
+        });
+        byte[] normal = PbrTextureBaker.BakeNormalFromHeight(hField, w, h, 1.65f);
+        return new PbrTextureSet("Architectural_Precast_Concrete", w, h, albedo, normal, orm);
+    }
+
+    // 13. Alpha-Feathered Multi-Filament Keratin Hair / Brow / Eyelash Card Texture
+    //     U in [0, 1] spans card width (feathered lateral margins); V in [0, 1] runs root (V=0) to tapered wisp tips (V=1).
+    public static PbrTextureSet BakeFeatheredHairCard(int width = 512, int height = 512, int baseSrgb = 0xFFFFFF) {
+        int w = width;
+        int h = height;
+        PbrTextureBaker.ValidateSize(w, h);
+        int n = w * h;
+        byte[] albedo = new byte[n * 4];
+        byte[] orm = new byte[n * 4];
+        float[] hField = new float[n];
+
+        float br = ((baseSrgb >> 16) & 255) / 255.0f;
+        float bg = ((baseSrgb >> 8) & 255) / 255.0f;
+        float bb = (baseSrgb & 255) / 255.0f;
+        float invW = 1.0f / (float)w;
+        float invH = 1.0f / (float)h;
+
+        float[] fineLen = new float[w];
+        float[] finePhase = new float[w];
+        for (int x = 0; x < w; x = x + 1) {
+            int lockId = x / 4;
+            int clmpId = x / 14;
+            float rLock = PbrTextureBaker.HashNoise(lockId * 17 + 5, 61);
+            float rNext = PbrTextureBaker.HashNoise((lockId + 1) * 17 + 5, 61);
+            float rClump = PbrTextureBaker.HashNoise(clmpId * 29 + 11, 103);
+            float lockMix = (float)(x & 3) * 0.25f;
+            fineLen[x] = 0.56f + 0.42f * (0.58f * PbrTextureBaker.Lerp(rLock, rNext, lockMix) + 0.42f * rClump);
+            finePhase[x] = PbrTextureBaker.HashNoise(lockId * 31 + 19, 149);
+        }
+
+        PbrTextureBaker.ForRows(h, w, (int y0, int y1) => {
+            for (int y = y0; y < y1; y = y + 1) {
+                float v = ((float)y + 0.5f) * invH;
+                float rootEmerge = PbrTextureBaker.SmoothStep(0.00f, 0.11f, v);
+                float sway = (float)Math.Sin((double)(v * 4.4f)) * 0.014f * v;
+                int row = y * w;
+
+                for (int x = 0; x < w; x = x + 1) {
+                    float uRaw = ((float)x + 0.5f) * invW;
+                    float latMask = PbrTextureBaker.SmoothStep(0.00f, 0.15f, uRaw)
+                                  * PbrTextureBaker.SmoothStep(1.00f, 0.85f, uRaw);
+                    float u = Math.Clamp(uRaw + sway, 0.0f, 1.0f);
+                    int sx = Math.Clamp((int)(u * (float)w), 0, w - 1);
+
+                    float wispWave = 0.5f + 0.5f * (float)Math.Sin((double)(u * 138.0f + finePhase[sx] * 3.4f));
+                    float microFiber = 0.5f + 0.5f * (float)Math.Sin((double)(u * 396.0f + finePhase[sx] * 6.2f));
+                    float fiberRidge = 0.58f * microFiber + 0.42f * wispWave;
+
+                    float maxTip = fineLen[sx] * (0.78f + 0.22f * latMask);
+                    float tipFade = PbrTextureBaker.SmoothStep(maxTip, maxTip - 0.22f, v);
+                    float strandThresh = 0.16f + 0.58f * PbrTextureBaker.SmoothStep(0.18f, 0.92f, v);
+                    float strandAlpha = PbrTextureBaker.SmoothStep(strandThresh - 0.16f, strandThresh + 0.14f, fiberRidge);
+
+                    float alpha = Math.Clamp(latMask * rootEmerge * tipFade * strandAlpha, 0.0f, 1.0f);
+                    float tone = 0.90f + 0.15f * fiberRidge;
+
+                    int idx = row + x;
+                    int p = idx * 4;
+                    hField[idx] = (fiberRidge - 0.5f) * 0.72f;
+
+                    albedo[p + 0] = PbrTextureBaker.ToByte(br * tone);
+                    albedo[p + 1] = PbrTextureBaker.ToByte(bg * tone);
+                    albedo[p + 2] = PbrTextureBaker.ToByte(bb * tone);
+                    albedo[p + 3] = PbrTextureBaker.ToByte(alpha);
+
+                    orm[p + 0] = PbrTextureBaker.ToByte(0.82f + 0.18f * fiberRidge);
+                    orm[p + 1] = PbrTextureBaker.ToByte(Math.Clamp(0.92f - 0.10f * fiberRidge, 0.78f, 1.0f));
+                    orm[p + 2] = 0;
+                    orm[p + 3] = 255;
+                }
+            }
+        });
+        byte[] normal = PbrTextureBaker.BakeNormalFromHeight(hField, w, h, 1.05f);
+        return new PbrTextureSet("Feathered_Keratin_Hair_Card", w, h, albedo, normal, orm);
+    }
+
+    // Sobel 3x3 height-field gradient -> wrapped tangent-space RGBA8 normal map
+    public static byte[] BakeNormalFromHeight(float[] hField, int width, int height, float strength = 2.0f) {
+        if (hField == null || hField.Length != width * height) {
+            throw new ArgumentException("Height field size mismatch.");
+        }
+        int w = width;
+        int h = height;
+        byte[] normal = new byte[w * h * 4];
+        if (w == 0 || h == 0) { return normal; }
+        float str = strength;
+        float[] hf = hField;
+        PbrTextureBaker.ForRows(h, w, (int y0, int y1) => {
+            for (int y = y0; y < y1; y = y + 1) {
+                int ym = (y - 1 + h) % h;
+                int yp = (y + 1) % h;
+                int rM = ym * w;
+                int r0 = y * w;
+                int rP = yp * w;
+                for (int x = 0; x < w; x = x + 1) {
+                    int xm = x == 0 ? (w - 1) : (x - 1);
+                    int xp = (x + 1 == w) ? 0 : (x + 1);
+
+                    float tl = hf[rM + xm]; float tc = hf[rM + x]; float tr = hf[rM + xp];
+                    float ml = hf[r0 + xm];                        float mr = hf[r0 + xp];
+                    float bl = hf[rP + xm]; float bc = hf[rP + x]; float br = hf[rP + xp];
+
+                    float dX = ((tr + 2.0f * mr + br) - (tl + 2.0f * ml + bl)) * 0.25f * str;
+                    float dY = ((bl + 2.0f * bc + br) - (tl + 2.0f * tc + tr)) * 0.25f * str;
+
+                    Vector3 n = Vector3.Normalize(new Vector3(-dX, -dY, 1.0f));
+                    int p = (r0 + x) * 4;
+                    normal[p + 0] = PbrTextureBaker.ToByte(n.X * 0.5f + 0.5f);
+                    normal[p + 1] = PbrTextureBaker.ToByte(n.Y * 0.5f + 0.5f);
+                    normal[p + 2] = PbrTextureBaker.ToByte(n.Z * 0.5f + 0.5f);
+                    normal[p + 3] = 255;
+                }
+            }
+        });
+        return normal;
+    }
+
+    private static void DrawRailwayEmblem(byte[] albedo, byte[] orm, int w, int h, int cx, int cy, int rad) {
+        if (rad < 4) { return; }
+        float rF = (float)rad;
+        int x0 = Math.Max(0, cx - rad - 2);
+        int x1 = Math.Min(w - 1, cx + rad + 2);
+        int y0 = Math.Max(0, cy - rad - 2);
+        int y1 = Math.Min(h - 1, cy + rad + 2);
+
+        for (int y = y0; y <= y1; y = y + 1) {
+            for (int x = x0; x <= x1; x = x + 1) {
+                float dx = ((float)(x - cx)) / rF;
+                float dy = ((float)(y - cy)) / rF;
+                float dist = (float)Math.Sqrt((double)(dx * dx + dy * dy));
+
+                bool outerRing = dist >= 0.72f && dist <= 0.98f && dy < 0.68f;
+                bool railHead = Math.Abs(dx) <= 0.36f && dy >= -0.34f && dy <= -0.14f;
+                bool railWeb = Math.Abs(dx) <= 0.13f && dy >= -0.14f && dy <= 0.52f;
+                bool railFoot = Math.Abs(dx) <= 0.62f && dy >= 0.52f && dy <= 0.74f;
+
+                if (outerRing || railHead || railWeb || railFoot) {
+                    int p = (y * w + x) * 4;
+                    albedo[p + 0] = 186;
+                    albedo[p + 1] = 24;
+                    albedo[p + 2] = 32;
+                    orm[p + 1] = PbrTextureBaker.ToByte(0.20f);
+                }
+            }
+        }
+    }
+
+    public static void DrawStencilText(byte[] albedo, byte[] orm, int w, int h, string text,
+                                       int startX, int startY, int scale, int srgb, float roughness) {
+        if (text == null || text.Length == 0 || scale < 1) { return; }
+        byte cr = (byte)((srgb >> 16) & 255);
+        byte cg = (byte)((srgb >> 8) & 255);
+        byte cb = (byte)(srgb & 255);
+        byte rByte = PbrTextureBaker.ToByte(roughness);
+
+        int cursorX = startX;
+        for (int i = 0; i < text.Length; i = i + 1) {
+            int ch = text[i] & 255;
+            if (ch != 32) {
+                for (int gy = 0; gy < 7; gy = gy + 1) {
+                    int rowBits = PbrTextureBaker.GlyphRow5(ch, gy);
+                    for (int gx = 0; gx < 5; gx = gx + 1) {
+                        if (((rowBits >> (4 - gx)) & 1) != 0) {
+                            for (int sy = 0; sy < scale; sy = sy + 1) {
+                                int py = startY + gy * scale + sy;
+                                if (py < 0 || py >= h) { continue; }
+                                for (int sx = 0; sx < scale; sx = sx + 1) {
+                                    int px = cursorX + gx * scale + sx;
+                                    if (px < 0 || px >= w) { continue; }
+                                    int p = (py * w + px) * 4;
+                                    albedo[p + 0] = cr;
+                                    albedo[p + 1] = cg;
+                                    albedo[p + 2] = cb;
+                                    orm[p + 1] = rByte;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cursorX = cursorX + 6 * scale;
+        }
+    }
+
+    private static int GlyphRow5(int ch, int row) {
+        if (row < 0 || row > 6) { return 0; }
+        if (ch >= 97 && ch <= 122) { ch = ch - 32; }
+        int[] rows = null;
+        if (ch == 48) { rows = new int[] { 14, 17, 19, 21, 25, 17, 14 }; }      // 0
+        else if (ch == 49) { rows = new int[] { 4, 12, 4, 4, 4, 4, 14 }; }      // 1
+        else if (ch == 50) { rows = new int[] { 14, 17, 1, 6, 8, 16, 31 }; }    // 2
+        else if (ch == 51) { rows = new int[] { 30, 1, 1, 14, 1, 1, 30 }; }     // 3
+        else if (ch == 52) { rows = new int[] { 2, 6, 10, 18, 31, 2, 2 }; }     // 4
+        else if (ch == 53) { rows = new int[] { 31, 16, 30, 1, 1, 17, 14 }; }   // 5
+        else if (ch == 54) { rows = new int[] { 6, 8, 16, 30, 17, 17, 14 }; }   // 6
+        else if (ch == 55) { rows = new int[] { 31, 1, 2, 4, 8, 8, 8 }; }       // 7
+        else if (ch == 56) { rows = new int[] { 14, 17, 17, 14, 17, 17, 14 }; } // 8
+        else if (ch == 57) { rows = new int[] { 14, 17, 17, 15, 1, 2, 12 }; }   // 9
+        else if (ch == 45) { rows = new int[] { 0, 0, 0, 31, 0, 0, 0 }; }       // -
+        else if (ch == 46) { rows = new int[] { 0, 0, 0, 0, 0, 12, 12 }; }      // .
+        else if (ch == 47) { rows = new int[] { 1, 2, 4, 4, 8, 16, 16 }; }      // /
+        else if (ch == 58) { rows = new int[] { 0, 12, 12, 0, 12, 12, 0 }; }    // :
+        else if (ch == 95) { rows = new int[] { 0, 0, 0, 0, 0, 0, 31 }; }       // _
+        else if (ch == 65) { rows = new int[] { 14, 17, 17, 31, 17, 17, 17 }; } // A
+        else if (ch == 66) { rows = new int[] { 30, 17, 17, 30, 17, 17, 30 }; } // B
+        else if (ch == 67) { rows = new int[] { 14, 17, 16, 16, 16, 17, 14 }; } // C
+        else if (ch == 68) { rows = new int[] { 30, 17, 17, 17, 17, 17, 30 }; } // D
+        else if (ch == 69) { rows = new int[] { 31, 16, 16, 30, 16, 16, 31 }; } // E
+        else if (ch == 70) { rows = new int[] { 31, 16, 16, 30, 16, 16, 16 }; } // F
+        else if (ch == 71) { rows = new int[] { 14, 17, 16, 23, 17, 17, 15 }; } // G
+        else if (ch == 72) { rows = new int[] { 17, 17, 17, 31, 17, 17, 17 }; } // H
+        else if (ch == 73) { rows = new int[] { 14, 4, 4, 4, 4, 4, 14 }; }      // I
+        else if (ch == 74) { rows = new int[] { 7, 2, 2, 2, 18, 18, 12 }; }     // J
+        else if (ch == 75) { rows = new int[] { 17, 18, 20, 24, 20, 18, 17 }; } // K
+        else if (ch == 76) { rows = new int[] { 16, 16, 16, 16, 16, 16, 31 }; } // L
+        else if (ch == 77) { rows = new int[] { 17, 27, 21, 21, 17, 17, 17 }; } // M
+        else if (ch == 78) { rows = new int[] { 17, 25, 21, 19, 17, 17, 17 }; } // N
+        else if (ch == 79) { rows = new int[] { 14, 17, 17, 17, 17, 17, 14 }; } // O
+        else if (ch == 80) { rows = new int[] { 30, 17, 17, 30, 16, 16, 16 }; } // P
+        else if (ch == 81) { rows = new int[] { 14, 17, 17, 17, 21, 18, 13 }; } // Q
+        else if (ch == 82) { rows = new int[] { 30, 17, 17, 30, 20, 18, 17 }; } // R
+        else if (ch == 83) { rows = new int[] { 15, 16, 16, 14, 1, 1, 30 }; }   // S
+        else if (ch == 84) { rows = new int[] { 31, 4, 4, 4, 4, 4, 4 }; }       // T
+        else if (ch == 85) { rows = new int[] { 17, 17, 17, 17, 17, 17, 14 }; } // U
+        else if (ch == 86) { rows = new int[] { 17, 17, 17, 17, 17, 10, 4 }; }  // V
+        else if (ch == 87) { rows = new int[] { 17, 17, 17, 21, 21, 27, 17 }; } // W
+        else if (ch == 88) { rows = new int[] { 17, 17, 10, 4, 10, 17, 17 }; }  // X
+        else if (ch == 89) { rows = new int[] { 17, 17, 10, 4, 4, 4, 4 }; }     // Y
+        else if (ch == 90) { rows = new int[] { 31, 1, 2, 4, 8, 16, 31 }; }     // Z
+        return rows != null ? rows[row] : 0;
+    }
+
+    private static void ValidateSize(int w, int h) {
+        if (w < 16 || w > 4096 || h < 16 || h > 4096) {
+            throw new ArgumentOutOfRangeException("Baker dimensions must be within [16, 4096].");
+        }
+    }
+
+    private static float CellularPore(float x, float y) {
+        int ix = (int)Math.Floor((double)x);
+        int iy = (int)Math.Floor((double)y);
+        float fx = x - (float)ix;
+        float fy = y - (float)iy;
+        float minDist = 4.0f;
+        for (int dy = -1; dy <= 1; dy = dy + 1) {
+            for (int dx = -1; dx <= 1; dx = dx + 1) {
+                float jx = PbrTextureBaker.HashNoise(ix + dx, iy + dy);
+                float jy = PbrTextureBaker.HashNoise(ix + dx + 37, iy + dy + 91);
+                float rx = (float)dx + jx - fx;
+                float ry = (float)dy + jy - fy;
+                float d = (float)Math.Sqrt((double)(rx * rx + ry * ry));
+                if (d < minDist) { minDist = d; }
+            }
+        }
+        return minDist;
+    }
+
+    private static float SmoothNoise(float x, float y) {
+        int ix = (int)Math.Floor((double)x);
+        int iy = (int)Math.Floor((double)y);
+        float fx = x - (float)ix;
+        float fy = y - (float)iy;
+        float ux = fx * fx * (3.0f - 2.0f * fx);
+        float uy = fy * fy * (3.0f - 2.0f * fy);
+        float a = PbrTextureBaker.HashNoise(ix, iy);
+        float b = PbrTextureBaker.HashNoise(ix + 1, iy);
+        float c = PbrTextureBaker.HashNoise(ix, iy + 1);
+        float d = PbrTextureBaker.HashNoise(ix + 1, iy + 1);
+        return PbrTextureBaker.Lerp(PbrTextureBaker.Lerp(a, b, ux), PbrTextureBaker.Lerp(c, d, ux), uy);
+    }
+
+    private static float HashNoise(int x, int y) {
+        uint h = (uint)(x * 374761393 + y * 668265263);
+        h = (h ^ (h >> 13)) * 1274126177u;
+        h = h ^ (h >> 16);
+        return (float)(h & 0xFFFFu) / 65535.0f;
+    }
+
+    private static float LinePulse(float val, float target, float halfWidth) {
+        float d = Math.Abs(val - target);
+        return PbrTextureBaker.SmoothStep(halfWidth, 0.0f, d);
+    }
+
+    private static float RectBorderMask(float u, float v, float u0, float v0, float u1, float v1, float halfW) {
+        if (u < u0 - halfW * 2.0f || u > u1 + halfW * 2.0f || v < v0 - halfW * 2.0f || v > v1 + halfW * 2.0f) {
+            return 0.0f;
+        }
+        float du = Math.Min(Math.Abs(u - u0), Math.Abs(u - u1));
+        float dv = Math.Min(Math.Abs(v - v0), Math.Abs(v - v1));
+        bool inU = u >= u0 - halfW && u <= u1 + halfW;
+        bool inV = v >= v0 - halfW && v <= v1 + halfW;
+        float m = 0.0f;
+        if (inV) { m = Math.Max(m, PbrTextureBaker.SmoothStep(halfW, 0.0f, du)); }
+        if (inU) { m = Math.Max(m, PbrTextureBaker.SmoothStep(halfW, 0.0f, dv)); }
+        return m;
+    }
+
+    private static float SmoothStep(float edge0, float edge1, float x) {
+        if (Math.Abs(edge1 - edge0) < 1.0e-7f) { return x >= edge1 ? 1.0f : 0.0f; }
+        float t = Math.Clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    }
+
+    private static float Lerp(float a, float b, float t) {
+        return a + (b - a) * t;
+    }
+
+    private static byte ToByte(float v) {
+        return (byte)Math.Clamp((int)(v * 255.0f + 0.5f), 0, 255);
+    }
+}

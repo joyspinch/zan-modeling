@@ -1,0 +1,1084 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+
+namespace Zan.Modeling.Sdf;
+
+// High-precision signed-distance volume with AABB-pruned evaluation, narrow-band sparse 8x8x8 brick extraction,
+// Hermite QEF sharp-feature dual projection, zero-shrinkage Taubin smoothing, and 32-bit multi-chunk partitioning.
+// Coordinates are meters (+Y up, +Z forward). RGB colors are 0xRRGGBB sRGB converted to linear vertex colors.
+public sealed class SdfVolume {
+    private const int MaxVertices = 65535;
+    private const int MaxDenseGridCells = 2097152;
+    private const int MaxVirtualAxis = 2048;
+    private const int MaxActiveBricks = 65536;
+    private List<SdfNode> nodes = new List<SdfNode>();
+    private Vector3 boundsMin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+    private Vector3 boundsMax = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+    private float maxLipschitz = 1.05f;
+    private bool hasAdditive;
+
+    public int NodeCount() { return this.nodes.Count; }
+
+    public Vector3 BoundsMin() { return this.boundsMin; }
+
+    public Vector3 BoundsMax() { return this.boundsMax; }
+
+    public void AddSphere(Vector3 center, float radius, float smoothness, int rgb) {
+        SdfVolume.RequirePositive(radius, "radius");
+        SdfVolume.RequireNonNegative(smoothness, "smoothness");
+        SdfVolume.RequireFinite(center, "center");
+        SdfNode n = new SdfNode();
+        n.Op = SdfOp.Sphere;
+        n.A = center;
+        n.RadiusA = radius;
+        n.Smoothness = smoothness;
+        n.LowerBoundScale = 0.98f;
+        Vector3 rVec = new Vector3(radius, radius, radius);
+        n.PrimMin = Vector3.Subtract(center, rVec);
+        n.PrimMax = Vector3.Add(center, rVec);
+        SdfVolume.SetColor(ref n, rgb);
+        this.nodes.Add(n);
+        this.ExpandBounds(center, new Vector3(radius + smoothness, radius + smoothness, radius + smoothness));
+    }
+
+    public void AddEllipsoid(Vector3 center, Vector3 radii, Quaternion rotation, float smoothness, int rgb) {
+        SdfVolume.RequireFinite(center, "center");
+        SdfVolume.RequireFinite(radii, "radii");
+        if (radii.X <= 0.0f || radii.Y <= 0.0f || radii.Z <= 0.0f) {
+            throw new ArgumentException("Ellipsoid radii must be positive.");
+        }
+        SdfVolume.RequireNonNegative(smoothness, "smoothness");
+        SdfNode n = new SdfNode();
+        n.Op = SdfOp.Ellipsoid;
+        n.A = center;
+        n.B = radii;
+        SdfVolume.SetRotation(ref n, rotation);
+        n.Smoothness = smoothness;
+        float maxR = Math.Max(radii.X, Math.Max(radii.Y, radii.Z));
+        float minR = Math.Min(radii.X, Math.Min(radii.Y, radii.Z));
+        n.LowerBoundScale = Math.Clamp(0.92f * (minR / maxR), 0.10f, 0.98f);
+        float lip = Math.Min(6.0f, 1.15f * (maxR / Math.Max(minR, 1.0e-5f)));
+        if (lip > this.maxLipschitz) { this.maxLipschitz = lip; }
+        Vector3 ext = new Vector3(maxR, maxR, maxR);
+        n.PrimMin = Vector3.Subtract(center, ext);
+        n.PrimMax = Vector3.Add(center, ext);
+        SdfVolume.SetColor(ref n, rgb);
+        this.nodes.Add(n);
+        float padR = maxR + smoothness;
+        this.ExpandBounds(center, new Vector3(padR, padR, padR));
+    }
+
+    public void AddCapsule(Vector3 a, Vector3 b, float radiusA, float radiusB, float smoothness, int rgb) {
+        SdfVolume.RequireFinite(a, "a");
+        SdfVolume.RequireFinite(b, "b");
+        SdfVolume.RequirePositive(radiusA, "radiusA");
+        SdfVolume.RequirePositive(radiusB, "radiusB");
+        SdfVolume.RequireNonNegative(smoothness, "smoothness");
+        SdfNode n = new SdfNode();
+        n.Op = SdfOp.Capsule;
+        n.A = a;
+        n.B = b;
+        n.RadiusA = radiusA;
+        n.RadiusB = radiusB;
+        n.Smoothness = smoothness;
+        n.LowerBoundScale = 0.98f;
+        Vector3 ra = new Vector3(radiusA, radiusA, radiusA);
+        Vector3 rb = new Vector3(radiusB, radiusB, radiusB);
+        n.PrimMin = Vector3.Min(Vector3.Subtract(a, ra), Vector3.Subtract(b, rb));
+        n.PrimMax = Vector3.Max(Vector3.Add(a, ra), Vector3.Add(b, rb));
+        SdfVolume.SetColor(ref n, rgb);
+        this.nodes.Add(n);
+        float padA = radiusA + smoothness;
+        float padB = radiusB + smoothness;
+        this.ExpandBounds(a, new Vector3(padA, padA, padA));
+        this.ExpandBounds(b, new Vector3(padB, padB, padB));
+    }
+
+    public void AddRoundedBox(Vector3 center, Vector3 halfExtents, float cornerRadius,
+                              Quaternion rotation, float smoothness, int rgb) {
+        SdfVolume.RequireFinite(center, "center");
+        SdfVolume.RequireFinite(halfExtents, "halfExtents");
+        SdfVolume.RequireNonNegative(cornerRadius, "cornerRadius");
+        SdfVolume.RequireNonNegative(smoothness, "smoothness");
+        if (halfExtents.X <= cornerRadius || halfExtents.Y <= cornerRadius || halfExtents.Z <= cornerRadius) {
+            throw new ArgumentException("Box halfExtents must exceed cornerRadius.");
+        }
+        SdfNode n = new SdfNode();
+        n.Op = SdfOp.RoundedBox;
+        n.A = center;
+        n.B = new Vector3(halfExtents.X - cornerRadius, halfExtents.Y - cornerRadius, halfExtents.Z - cornerRadius);
+        n.RadiusA = cornerRadius;
+        n.LowerBoundScale = 0.98f;
+        SdfVolume.SetRotation(ref n, rotation);
+        n.Smoothness = smoothness;
+        Vector3 worldHalf = n.HasRotation
+            ? new Vector3(halfExtents.Length(), halfExtents.Length(), halfExtents.Length())
+            : halfExtents;
+        n.PrimMin = Vector3.Subtract(center, worldHalf);
+        n.PrimMax = Vector3.Add(center, worldHalf);
+        SdfVolume.SetColor(ref n, rgb);
+        this.nodes.Add(n);
+        Vector3 padVec = new Vector3(smoothness, smoothness, smoothness);
+        this.ExpandBounds(center, Vector3.Add(worldHalf, padVec));
+    }
+
+    public void AddCylinder(Vector3 a, Vector3 b, float radius, float cornerRadius, float smoothness, int rgb) {
+        SdfVolume.RequireFinite(a, "a");
+        SdfVolume.RequireFinite(b, "b");
+        SdfVolume.RequirePositive(radius, "radius");
+        SdfVolume.RequireNonNegative(cornerRadius, "cornerRadius");
+        SdfVolume.RequireNonNegative(smoothness, "smoothness");
+        float len = Vector3.Subtract(b, a).Length();
+        if (len <= 1.0e-5f || cornerRadius >= radius || cornerRadius >= len * 0.5f) {
+            throw new ArgumentException("Cylinder length and radius must exceed cornerRadius.");
+        }
+        SdfNode n = new SdfNode();
+        n.Op = SdfOp.Cylinder;
+        n.A = a;
+        n.B = b;
+        n.RadiusA = radius;
+        n.RadiusB = cornerRadius;
+        n.Smoothness = smoothness;
+        n.LowerBoundScale = 0.98f;
+        Vector3 rVec = new Vector3(radius, radius, radius);
+        n.PrimMin = Vector3.Min(Vector3.Subtract(a, rVec), Vector3.Subtract(b, rVec));
+        n.PrimMax = Vector3.Max(Vector3.Add(a, rVec), Vector3.Add(b, rVec));
+        SdfVolume.SetColor(ref n, rgb);
+        this.nodes.Add(n);
+        Vector3 pad = new Vector3(radius + smoothness, radius + smoothness, radius + smoothness);
+        this.ExpandBounds(a, pad);
+        this.ExpandBounds(b, pad);
+    }
+
+    public void AddTorus(Vector3 center, float majorRadius, float minorRadius,
+                         Quaternion rotation, float smoothness, int rgb) {
+        SdfVolume.RequireFinite(center, "center");
+        SdfVolume.RequirePositive(majorRadius, "majorRadius");
+        SdfVolume.RequirePositive(minorRadius, "minorRadius");
+        SdfVolume.RequireNonNegative(smoothness, "smoothness");
+        SdfNode n = new SdfNode();
+        n.Op = SdfOp.Torus;
+        n.A = center;
+        n.RadiusA = majorRadius;
+        n.RadiusB = minorRadius;
+        n.Smoothness = smoothness;
+        n.LowerBoundScale = 0.98f;
+        SdfVolume.SetRotation(ref n, rotation);
+        float outer = majorRadius + minorRadius;
+        Vector3 worldHalf = n.HasRotation
+            ? new Vector3(outer, outer, outer)
+            : new Vector3(outer, minorRadius, outer);
+        n.PrimMin = Vector3.Subtract(center, worldHalf);
+        n.PrimMax = Vector3.Add(center, worldHalf);
+        SdfVolume.SetColor(ref n, rgb);
+        this.nodes.Add(n);
+        Vector3 pad = new Vector3(smoothness, smoothness, smoothness);
+        this.ExpandBounds(center, Vector3.Add(worldHalf, pad));
+    }
+
+    // Truncated cone / pointed cone from baseCenter (radiusBase) to topCenter (radiusTop >= 0).
+    public void AddCone(Vector3 baseCenter, Vector3 topCenter, float radiusBase, float radiusTop,
+                        float smoothness, int rgb) {
+        SdfVolume.RequireFinite(baseCenter, "baseCenter");
+        SdfVolume.RequireFinite(topCenter, "topCenter");
+        SdfVolume.RequirePositive(radiusBase, "radiusBase");
+        SdfVolume.RequireNonNegative(radiusTop, "radiusTop");
+        SdfVolume.RequireNonNegative(smoothness, "smoothness");
+        if (Vector3.Subtract(topCenter, baseCenter).LengthSquared() <= 1.0e-10f) {
+            throw new ArgumentException("Cone baseCenter and topCenter must be distinct.");
+        }
+        SdfNode n = new SdfNode();
+        n.Op = SdfOp.Cone;
+        n.A = baseCenter;
+        n.B = topCenter;
+        n.RadiusA = radiusBase;
+        n.RadiusB = radiusTop;
+        n.Smoothness = smoothness;
+        n.LowerBoundScale = 0.98f;
+        Vector3 rb = new Vector3(radiusBase, radiusBase, radiusBase);
+        Vector3 rt = new Vector3(radiusTop, radiusTop, radiusTop);
+        n.PrimMin = Vector3.Min(Vector3.Subtract(baseCenter, rb), Vector3.Subtract(topCenter, rt));
+        n.PrimMax = Vector3.Max(Vector3.Add(baseCenter, rb), Vector3.Add(topCenter, rt));
+        SdfVolume.SetColor(ref n, rgb);
+        this.nodes.Add(n);
+        float maxR = Math.Max(radiusBase, radiusTop) + smoothness;
+        this.ExpandBounds(baseCenter, new Vector3(maxR, maxR, maxR));
+        this.ExpandBounds(topCenter, new Vector3(maxR, maxR, maxR));
+    }
+
+    public void SubtractSphere(Vector3 center, float radius, float smoothness) {
+        SdfVolume.RequireFinite(center, "center");
+        SdfVolume.RequirePositive(radius, "radius");
+        SdfVolume.RequireNonNegative(smoothness, "smoothness");
+        SdfNode n = new SdfNode();
+        n.Op = SdfOp.SubtractSphere;
+        n.A = center;
+        n.RadiusA = radius;
+        n.Smoothness = smoothness;
+        n.LowerBoundScale = 0.98f;
+        Vector3 rVec = new Vector3(radius, radius, radius);
+        n.PrimMin = Vector3.Subtract(center, rVec);
+        n.PrimMax = Vector3.Add(center, rVec);
+        this.nodes.Add(n);
+    }
+
+    public void SubtractCapsule(Vector3 a, Vector3 b, float radiusA, float radiusB, float smoothness) {
+        SdfVolume.RequireFinite(a, "a");
+        SdfVolume.RequireFinite(b, "b");
+        SdfVolume.RequirePositive(radiusA, "radiusA");
+        SdfVolume.RequirePositive(radiusB, "radiusB");
+        SdfVolume.RequireNonNegative(smoothness, "smoothness");
+        SdfNode n = new SdfNode();
+        n.Op = SdfOp.SubtractCapsule;
+        n.A = a;
+        n.B = b;
+        n.RadiusA = radiusA;
+        n.RadiusB = radiusB;
+        n.Smoothness = smoothness;
+        n.LowerBoundScale = 0.98f;
+        Vector3 ra = new Vector3(radiusA, radiusA, radiusA);
+        Vector3 rb = new Vector3(radiusB, radiusB, radiusB);
+        n.PrimMin = Vector3.Min(Vector3.Subtract(a, ra), Vector3.Subtract(b, rb));
+        n.PrimMax = Vector3.Max(Vector3.Add(a, ra), Vector3.Add(b, rb));
+        this.nodes.Add(n);
+    }
+
+    public void SubtractRoundedBox(Vector3 center, Vector3 halfExtents, float cornerRadius,
+                                   Quaternion rotation, float smoothness) {
+        SdfVolume.RequireFinite(center, "center");
+        SdfVolume.RequireFinite(halfExtents, "halfExtents");
+        SdfVolume.RequireNonNegative(cornerRadius, "cornerRadius");
+        SdfVolume.RequireNonNegative(smoothness, "smoothness");
+        if (halfExtents.X <= cornerRadius || halfExtents.Y <= cornerRadius || halfExtents.Z <= cornerRadius) {
+            throw new ArgumentException("Box halfExtents must exceed cornerRadius.");
+        }
+        SdfNode n = new SdfNode();
+        n.Op = SdfOp.SubtractRoundedBox;
+        n.A = center;
+        n.B = new Vector3(halfExtents.X - cornerRadius, halfExtents.Y - cornerRadius, halfExtents.Z - cornerRadius);
+        n.RadiusA = cornerRadius;
+        n.LowerBoundScale = 0.98f;
+        SdfVolume.SetRotation(ref n, rotation);
+        n.Smoothness = smoothness;
+        Vector3 worldHalf = n.HasRotation
+            ? new Vector3(halfExtents.Length(), halfExtents.Length(), halfExtents.Length())
+            : halfExtents;
+        n.PrimMin = Vector3.Subtract(center, worldHalf);
+        n.PrimMax = Vector3.Add(center, worldHalf);
+        this.nodes.Add(n);
+    }
+
+    public void SubtractCylinder(Vector3 a, Vector3 b, float radius, float cornerRadius, float smoothness) {
+        SdfVolume.RequireFinite(a, "a");
+        SdfVolume.RequireFinite(b, "b");
+        SdfVolume.RequirePositive(radius, "radius");
+        SdfVolume.RequireNonNegative(cornerRadius, "cornerRadius");
+        SdfVolume.RequireNonNegative(smoothness, "smoothness");
+        float len = Vector3.Subtract(b, a).Length();
+        if (len <= 1.0e-5f || cornerRadius >= radius || cornerRadius >= len * 0.5f) {
+            throw new ArgumentException("Cylinder length and radius must exceed cornerRadius.");
+        }
+        SdfNode n = new SdfNode();
+        n.Op = SdfOp.SubtractCylinder;
+        n.A = a;
+        n.B = b;
+        n.RadiusA = radius;
+        n.RadiusB = cornerRadius;
+        n.Smoothness = smoothness;
+        n.LowerBoundScale = 0.98f;
+        Vector3 rVec = new Vector3(radius, radius, radius);
+        n.PrimMin = Vector3.Min(Vector3.Subtract(a, rVec), Vector3.Subtract(b, rVec));
+        n.PrimMax = Vector3.Max(Vector3.Add(a, rVec), Vector3.Add(b, rVec));
+        this.nodes.Add(n);
+    }
+
+    public void IntersectSphere(Vector3 center, float radius, float smoothness) {
+        SdfVolume.RequireFinite(center, "center");
+        SdfVolume.RequirePositive(radius, "radius");
+        SdfVolume.RequireNonNegative(smoothness, "smoothness");
+        SdfNode n = new SdfNode();
+        n.Op = SdfOp.IntersectSphere;
+        n.A = center;
+        n.RadiusA = radius;
+        n.Smoothness = smoothness;
+        n.LowerBoundScale = 0.98f;
+        Vector3 rVec = new Vector3(radius, radius, radius);
+        n.PrimMin = Vector3.Subtract(center, rVec);
+        n.PrimMax = Vector3.Add(center, rVec);
+        this.nodes.Add(n);
+    }
+
+    public void IntersectRoundedBox(Vector3 center, Vector3 halfExtents, float cornerRadius,
+                                    Quaternion rotation, float smoothness) {
+        SdfVolume.RequireFinite(center, "center");
+        SdfVolume.RequireFinite(halfExtents, "halfExtents");
+        SdfVolume.RequireNonNegative(cornerRadius, "cornerRadius");
+        SdfVolume.RequireNonNegative(smoothness, "smoothness");
+        if (halfExtents.X <= cornerRadius || halfExtents.Y <= cornerRadius || halfExtents.Z <= cornerRadius) {
+            throw new ArgumentException("Box halfExtents must exceed cornerRadius.");
+        }
+        SdfNode n = new SdfNode();
+        n.Op = SdfOp.IntersectRoundedBox;
+        n.A = center;
+        n.B = new Vector3(halfExtents.X - cornerRadius, halfExtents.Y - cornerRadius, halfExtents.Z - cornerRadius);
+        n.RadiusA = cornerRadius;
+        n.LowerBoundScale = 0.98f;
+        SdfVolume.SetRotation(ref n, rotation);
+        n.Smoothness = smoothness;
+        Vector3 worldHalf = n.HasRotation
+            ? new Vector3(halfExtents.Length(), halfExtents.Length(), halfExtents.Length())
+            : halfExtents;
+        n.PrimMin = Vector3.Subtract(center, worldHalf);
+        n.PrimMax = Vector3.Add(center, worldHalf);
+        this.nodes.Add(n);
+    }
+
+    public float Sample(Vector3 p, out Vector3 linearRgb) {
+        linearRgb = new Vector3(0.8f, 0.8f, 0.8f);
+        int count = this.nodes.Count;
+        if (count == 0) { return 1.0e6f; }
+        float dist = 1.0e6f;
+        bool initialized = false;
+        for (int i = 0; i < count; i = i + 1) {
+            SdfNode n = this.nodes[i];
+            int kind = SdfVolume.NodeKind(n.Op);
+            if (initialized && kind != 2) {
+                float dx = Math.Max(n.PrimMin.X - p.X, Math.Max(0.0f, p.X - n.PrimMax.X));
+                float dy = Math.Max(n.PrimMin.Y - p.Y, Math.Max(0.0f, p.Y - n.PrimMax.Y));
+                float dz = Math.Max(n.PrimMin.Z - p.Z, Math.Max(0.0f, p.Z - n.PrimMax.Z));
+                float boxSq = dx * dx + dy * dy + dz * dz;
+                if (boxSq > 0.0f) {
+                    float scaleSq = n.LowerBoundScale * n.LowerBoundScale;
+                    if (kind == 0) {
+                        float thresh = dist + n.Smoothness;
+                        if (thresh <= 0.0f || boxSq * scaleSq >= thresh * thresh) { continue; }
+                    } else {
+                        float thresh = n.Smoothness - dist;
+                        if (thresh <= 0.0f || boxSq * scaleSq >= thresh * thresh) { continue; }
+                    }
+                }
+            }
+
+            float d = SdfVolume.EvalPrimitive(n, p);
+            if (kind == 0) {
+                Vector3 c = new Vector3(n.Red, n.Green, n.Blue);
+                if (!initialized) {
+                    dist = d;
+                    linearRgb = c;
+                    initialized = true;
+                } else if (n.Smoothness <= 1.0e-6f) {
+                    if (d < dist) {
+                        dist = d;
+                        linearRgb = c;
+                    }
+                } else {
+                    float h = Math.Clamp(0.5f + 0.5f * (dist - d) / n.Smoothness, 0.0f, 1.0f);
+                    dist = dist + (d - dist) * h - n.Smoothness * h * (1.0f - h);
+                    linearRgb = Vector3.Lerp(linearRgb, c, h);
+                }
+            } else if (kind == 1 && initialized) {
+                if (n.Smoothness <= 1.0e-6f) {
+                    if (-d > dist) { dist = -d; }
+                } else {
+                    float h = Math.Clamp(0.5f + 0.5f * (d + dist) / n.Smoothness, 0.0f, 1.0f);
+                    float smin = d * (1.0f - h) - dist * h - n.Smoothness * h * (1.0f - h);
+                    dist = -smin;
+                }
+            } else if (kind == 2 && initialized) {
+                if (n.Smoothness <= 1.0e-6f) {
+                    if (d > dist) { dist = d; }
+                } else {
+                    float h = Math.Clamp(0.5f - 0.5f * (d - dist) / n.Smoothness, 0.0f, 1.0f);
+                    dist = d + (dist - d) * h + n.Smoothness * h * (1.0f - h);
+                }
+            }
+        }
+        return dist;
+    }
+
+    public Vector3 SampleNormal(Vector3 p, float eps) {
+        Vector3 dummy = Vector3.Zero;
+        float dx = this.Sample(new Vector3(p.X + eps, p.Y, p.Z), out dummy)
+                 - this.Sample(new Vector3(p.X - eps, p.Y, p.Z), out dummy);
+        float dy = this.Sample(new Vector3(p.X, p.Y + eps, p.Z), out dummy)
+                 - this.Sample(new Vector3(p.X, p.Y - eps, p.Z), out dummy);
+        float dz = this.Sample(new Vector3(p.X, p.Y, p.Z + eps), out dummy)
+                 - this.Sample(new Vector3(p.X, p.Y, p.Z - eps), out dummy);
+        float lenSq = dx * dx + dy * dy + dz * dz;
+        if (lenSq <= 1.0e-18f || !float.IsFinite(lenSq)) { return Vector3.UnitY; }
+        float inv = 1.0f / (float)Math.Sqrt((double)lenSq);
+        return new Vector3(dx * inv, dy * inv, dz * inv);
+    }
+
+    // Single-mesh extractor (<= 65535 vertices) with backward compatibility and optional sharp-feature projection.
+    public Mesh3D BuildMesh(float voxelSize, bool colored = true, float uvScale = 1.0f) {
+        List<Mesh3D> parts = this.BuildHighResParts(voxelSize, 0.35f, 0, colored, uvScale, MaxVertices);
+        if (parts.Count == 1) { return parts[0]; }
+        throw new InvalidOperationException("SDF mesh exceeds the 65535-vertex single-Mesh3D limit; use BuildHighResParts or increase voxelSize.");
+    }
+
+    // Sparse narrow-band 8x8x8 brick extractor with Hermite feature projection, zero-shrinkage Taubin smoothing,
+    // and automatic 32-bit multi-chunk partitioning (no 2M dense cell ceiling and no 65535 total vertex cap).
+    public List<Mesh3D> BuildHighResParts(float voxelSize, float featureSharpness = 0.55f, int taubinPasses = 2,
+                                          bool colored = true, float uvScale = 1.0f, int maxVertsPerChunk = 60000) {
+        if (!this.hasAdditive) { throw new InvalidOperationException("SDF volume has no additive primitives."); }
+        if (!float.IsFinite(voxelSize) || voxelSize <= 0.00025f) {
+            throw new ArgumentException("voxelSize must be finite and > 0.00025.");
+        }
+        if (!float.IsFinite(uvScale) || uvScale <= 0.0f) {
+            throw new ArgumentException("uvScale must be positive and finite.");
+        }
+
+        float sharp = Math.Clamp(featureSharpness, 0.0f, 1.0f);
+        Vector3 pad = new Vector3(voxelSize * 2.0f, voxelSize * 2.0f, voxelSize * 2.0f);
+        Vector3 min = Vector3.Subtract(this.boundsMin, pad);
+        Vector3 max = Vector3.Add(this.boundsMax, pad);
+        Vector3 span = Vector3.Subtract(max, min);
+
+        int nx = (int)Math.Ceiling((double)span.X / (double)voxelSize) + 2;
+        int ny = (int)Math.Ceiling((double)span.Y / (double)voxelSize) + 2;
+        int nz = (int)Math.Ceiling((double)span.Z / (double)voxelSize) + 2;
+        if (nx < 4 || ny < 4 || nz < 4) {
+            throw new ArgumentException("SDF volume grid is too small for surface extraction.");
+        }
+        if (nx > MaxVirtualAxis || ny > MaxVirtualAxis || nz > MaxVirtualAxis) {
+            throw new ArgumentException("SDF virtual axis exceeds 2048 voxels; increase voxelSize.");
+        }
+
+        int cxCount = nx - 1;
+        int cyCount = ny - 1;
+        int czCount = nz - 1;
+
+        int bxCount = (cxCount + 7) >> 3;
+        int byCount = (cyCount + 7) >> 3;
+        int bzCount = (czCount + 7) >> 3;
+        long totalBricksLong = (long)bxCount * (long)byCount * (long)bzCount;
+        if (totalBricksLong > 8388608L) {
+            throw new ArgumentException("SDF brick index exceeds 8,388,608 bricks; increase voxelSize.");
+        }
+        int totalBricks = (int)totalBricksLong;
+        int[] brickSlot = new int[totalBricks];
+        for (int b = 0; b < totalBricks; b = b + 1) { brickSlot[b] = -1; }
+
+        List<int> activeBrickCoords = new List<int>(512);
+        List<int> cellVertPool = new List<int>(32768);
+        List<int> signBitPool = new List<int>(16384);
+
+        List<Vector3> vertPos = new List<Vector3>(16384);
+        List<Vector3> vertNorm = new List<Vector3>(16384);
+        List<Vector3> vertCol = new List<Vector3>(colored ? 16384 : 1);
+
+        float[] brickField = new float[9 * 9 * 9];
+        int[] edgeA = new int[] { 0, 2, 4, 6, 0, 1, 4, 5, 0, 1, 2, 3 };
+        int[] edgeB = new int[] { 1, 3, 5, 7, 2, 3, 6, 7, 4, 5, 6, 7 };
+        float[] cornerVal = new float[8];
+        Vector3[] cornerPos = new Vector3[8];
+        Vector3[] crossPts = new Vector3[12];
+        Vector3[] crossNrms = new Vector3[12];
+
+        // 9-corner span covers [0..8] * voxelSize on each axis; half-diagonal = 4 * sqrt(3) * voxelSize = 6.9282 * voxelSize.
+        float brickRadius = 7.25f * voxelSize;
+        float pruneThreshold = this.maxLipschitz * brickRadius + voxelSize * 0.75f;
+        float gradEps = voxelSize * 0.32f;
+        Vector3 dummyColor = Vector3.Zero;
+
+        for (int bz = 0; bz < bzCount; bz = bz + 1) {
+            int k0 = bz << 3;
+            int kSpan = Math.Min(8, czCount - k0);
+            for (int by = 0; by < byCount; by = by + 1) {
+                int j0 = by << 3;
+                int jSpan = Math.Min(8, cyCount - j0);
+                for (int bx = 0; bx < bxCount; bx = bx + 1) {
+                    int i0 = bx << 3;
+                    int iSpan = Math.Min(8, cxCount - i0);
+
+                    Vector3 bCenter = new Vector3(
+                        min.X + ((float)i0 + 4.0f) * voxelSize,
+                        min.Y + ((float)j0 + 4.0f) * voxelSize,
+                        min.Z + ((float)k0 + 4.0f) * voxelSize);
+                    float dc = this.Sample(bCenter, out dummyColor);
+                    if (Math.Abs(dc) > pruneThreshold) { continue; }
+
+                    bool anyNeg = false;
+                    bool anyPos = false;
+                    for (int lz = 0; lz <= kSpan; lz = lz + 1) {
+                        float pz = min.Z + (float)(k0 + lz) * voxelSize;
+                        for (int ly = 0; ly <= jSpan; ly = ly + 1) {
+                            float py = min.Y + (float)(j0 + ly) * voxelSize;
+                            int rowOff = (lz * 9 + ly) * 9;
+                            for (int lx = 0; lx <= iSpan; lx = lx + 1) {
+                                float px = min.X + (float)(i0 + lx) * voxelSize;
+                                float val = this.Sample(new Vector3(px, py, pz), out dummyColor);
+                                brickField[rowOff + lx] = val;
+                                if (val < 0.0f) { anyNeg = true; } else { anyPos = true; }
+                            }
+                        }
+                    }
+                    if (!anyNeg || !anyPos) { continue; }
+
+                    int slot = activeBrickCoords.Count / 3;
+                    if (slot >= MaxActiveBricks) {
+                        throw new InvalidOperationException("SDF surface exceeds 65536 active narrow-band bricks; increase voxelSize.");
+                    }
+                    brickSlot[(bz * byCount + by) * bxCount + bx] = slot;
+                    activeBrickCoords.Add(bx);
+                    activeBrickCoords.Add(by);
+                    activeBrickCoords.Add(bz);
+
+                    int poolBase = cellVertPool.Count;
+                    for (int c = 0; c < 512; c = c + 1) { cellVertPool.Add(-1); }
+
+                    // Pack 9x9x9 = 729 sign bits into 23 int32 words per active brick.
+                    int signBase = signBitPool.Count;
+                    for (int w = 0; w < 23; w = w + 1) { signBitPool.Add(0); }
+                    for (int lz = 0; lz <= kSpan; lz = lz + 1) {
+                        for (int ly = 0; ly <= jSpan; ly = ly + 1) {
+                            int rowOff = (lz * 9 + ly) * 9;
+                            for (int lx = 0; lx <= iSpan; lx = lx + 1) {
+                                int bitIdx = rowOff + lx;
+                                if (brickField[bitIdx] < 0.0f) {
+                                    int word = signBase + (bitIdx >> 5);
+                                    signBitPool[word] = signBitPool[word] | (1 << (bitIdx & 31));
+                                }
+                            }
+                        }
+                    }
+
+                    for (int lz = 0; lz < kSpan; lz = lz + 1) {
+                        for (int ly = 0; ly < jSpan; ly = ly + 1) {
+                            for (int lx = 0; lx < iSpan; lx = lx + 1) {
+                                int mask = 0;
+                                for (int c = 0; c < 8; c = c + 1) {
+                                    int dx = c & 1;
+                                    int dy = (c >> 1) & 1;
+                                    int dz = (c >> 2) & 1;
+                                    float val = brickField[((lz + dz) * 9 + (ly + dy)) * 9 + (lx + dx)];
+                                    cornerVal[c] = val;
+                                    cornerPos[c] = new Vector3(
+                                        min.X + (float)(i0 + lx + dx) * voxelSize,
+                                        min.Y + (float)(j0 + ly + dy) * voxelSize,
+                                        min.Z + (float)(k0 + lz + dz) * voxelSize);
+                                    if (val < 0.0f) { mask = mask | (1 << c); }
+                                }
+                                if (mask == 0 || mask == 255) { continue; }
+
+                                Vector3 sum = Vector3.Zero;
+                                int crossings = 0;
+                                for (int e = 0; e < 12; e = e + 1) {
+                                    int ca = edgeA[e];
+                                    int cb = edgeB[e];
+                                    float va = cornerVal[ca];
+                                    float vb = cornerVal[cb];
+                                    if ((va < 0.0f) == (vb < 0.0f)) { continue; }
+                                    float denom = va - vb;
+                                    float t = Math.Abs(denom) > 1.0e-12f ? Math.Clamp(va / denom, 0.0f, 1.0f) : 0.5f;
+                                    Vector3 cp = Vector3.Lerp(cornerPos[ca], cornerPos[cb], t);
+                                    crossPts[crossings] = cp;
+                                    if (sharp > 0.02f) {
+                                        crossNrms[crossings] = this.SampleNormal(cp, gradEps);
+                                    }
+                                    sum = Vector3.Add(sum, cp);
+                                    crossings = crossings + 1;
+                                }
+                                if (crossings == 0) { continue; }
+
+                                Vector3 avgPos = Vector3.Multiply(sum, 1.0f / (float)crossings);
+                                Vector3 pos = avgPos;
+                                if (sharp > 0.02f) {
+                                    // Iterative tangent-plane QEF projection toward sharp edge/corner feature intersection
+                                    Vector3 qef = avgPos;
+                                    float invC = 1.0f / (float)crossings;
+                                    for (int it = 0; it < 3; it = it + 1) {
+                                        Vector3 delta = Vector3.Zero;
+                                        for (int e = 0; e < crossings; e = e + 1) {
+                                            Vector3 ne = crossNrms[e];
+                                            float err = Vector3.Dot(Vector3.Subtract(crossPts[e], qef), ne);
+                                            delta = Vector3.Add(delta, Vector3.Multiply(ne, err));
+                                        }
+                                        qef = Vector3.Add(qef, Vector3.Multiply(delta, 0.65f * invC));
+                                    }
+                                    Vector3 cellMin = Vector3.Subtract(cornerPos[0], new Vector3(voxelSize * 0.12f, voxelSize * 0.12f, voxelSize * 0.12f));
+                                    Vector3 cellMax = Vector3.Add(cornerPos[7], new Vector3(voxelSize * 0.12f, voxelSize * 0.12f, voxelSize * 0.12f));
+                                    qef = Vector3.Clamp(qef, cellMin, cellMax);
+                                    pos = Vector3.Lerp(avgPos, qef, sharp);
+                                }
+
+                                Vector3 nrm = this.SampleNormal(pos, gradEps);
+                                int gIdx = vertPos.Count;
+                                vertPos.Add(pos);
+                                vertNorm.Add(nrm);
+                                if (colored) {
+                                    Vector3 col = Vector3.One;
+                                    this.Sample(pos, out col);
+                                    vertCol.Add(new Vector3(
+                                        Math.Clamp(col.X, 0.0f, 1.0f),
+                                        Math.Clamp(col.Y, 0.0f, 1.0f),
+                                        Math.Clamp(col.Z, 0.0f, 1.0f)));
+                                }
+                                cellVertPool[poolBase + ((lz << 6) | (ly << 3) | lx)] = gIdx;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (vertPos.Count == 0) {
+            throw new InvalidOperationException("SDF volume produced an empty mesh at voxelSize=" + voxelSize.ToString());
+        }
+
+        // Second pass over active bricks only: emit 32-bit indexed quads around sign-changing interior grid edges.
+        List<int> indices32 = new List<int>(vertPos.Count * 6);
+        int activeCount = activeBrickCoords.Count / 3;
+        for (int s = 0; s < activeCount; s = s + 1) {
+            int bx = activeBrickCoords[s * 3 + 0];
+            int by = activeBrickCoords[s * 3 + 1];
+            int bz = activeBrickCoords[s * 3 + 2];
+            int i0 = bx << 3;
+            int j0 = by << 3;
+            int k0 = bz << 3;
+            int iSpan = Math.Min(8, cxCount - i0);
+            int jSpan = Math.Min(8, cyCount - j0);
+            int kSpan = Math.Min(8, czCount - k0);
+            int signBase = s * 23;
+
+            for (int lz = 0; lz < kSpan; lz = lz + 1) {
+                int gk = k0 + lz;
+                for (int ly = 0; ly < jSpan; ly = ly + 1) {
+                    int gj = j0 + ly;
+                    for (int lx = 0; lx < iSpan; lx = lx + 1) {
+                        int gi = i0 + lx;
+                        bool neg0 = SdfVolume.SignBit(signBitPool, signBase, lx, ly, lz);
+
+                        // X-edge (gi, gj, gk) -> (gi+1, gj, gk)
+                        if (gj >= 1 && gk >= 1) {
+                            bool negX = SdfVolume.SignBit(signBitPool, signBase, lx + 1, ly, lz);
+                            if (neg0 != negX) {
+                                int c00 = SdfVolume.LookupCellVert(gi, gj - 1, gk - 1, bxCount, byCount, brickSlot, cellVertPool);
+                                int c10 = SdfVolume.LookupCellVert(gi, gj, gk - 1, bxCount, byCount, brickSlot, cellVertPool);
+                                int c11 = SdfVolume.LookupCellVert(gi, gj, gk, bxCount, byCount, brickSlot, cellVertPool);
+                                int c01 = SdfVolume.LookupCellVert(gi, gj - 1, gk, bxCount, byCount, brickSlot, cellVertPool);
+                                if (neg0) {
+                                    SdfVolume.EmitQuad32(indices32, vertPos, vertNorm, c00, c10, c11, c01);
+                                } else {
+                                    SdfVolume.EmitQuad32(indices32, vertPos, vertNorm, c00, c01, c11, c10);
+                                }
+                            }
+                        }
+
+                        // Y-edge (gi, gj, gk) -> (gi, gj+1, gk)
+                        if (gi >= 1 && gk >= 1) {
+                            bool negY = SdfVolume.SignBit(signBitPool, signBase, lx, ly + 1, lz);
+                            if (neg0 != negY) {
+                                int c00 = SdfVolume.LookupCellVert(gi - 1, gj, gk - 1, bxCount, byCount, brickSlot, cellVertPool);
+                                int c01 = SdfVolume.LookupCellVert(gi - 1, gj, gk, bxCount, byCount, brickSlot, cellVertPool);
+                                int c11 = SdfVolume.LookupCellVert(gi, gj, gk, bxCount, byCount, brickSlot, cellVertPool);
+                                int c10 = SdfVolume.LookupCellVert(gi, gj, gk - 1, bxCount, byCount, brickSlot, cellVertPool);
+                                if (neg0) {
+                                    SdfVolume.EmitQuad32(indices32, vertPos, vertNorm, c00, c01, c11, c10);
+                                } else {
+                                    SdfVolume.EmitQuad32(indices32, vertPos, vertNorm, c00, c10, c11, c01);
+                                }
+                            }
+                        }
+
+                        // Z-edge (gi, gj, gk) -> (gi, gj, gk+1)
+                        if (gi >= 1 && gj >= 1) {
+                            bool negZ = SdfVolume.SignBit(signBitPool, signBase, lx, ly, lz + 1);
+                            if (neg0 != negZ) {
+                                int c00 = SdfVolume.LookupCellVert(gi - 1, gj - 1, gk, bxCount, byCount, brickSlot, cellVertPool);
+                                int c10 = SdfVolume.LookupCellVert(gi, gj - 1, gk, bxCount, byCount, brickSlot, cellVertPool);
+                                int c11 = SdfVolume.LookupCellVert(gi, gj, gk, bxCount, byCount, brickSlot, cellVertPool);
+                                int c01 = SdfVolume.LookupCellVert(gi - 1, gj, gk, bxCount, byCount, brickSlot, cellVertPool);
+                                if (neg0) {
+                                    SdfVolume.EmitQuad32(indices32, vertPos, vertNorm, c00, c10, c11, c01);
+                                } else {
+                                    SdfVolume.EmitQuad32(indices32, vertPos, vertNorm, c00, c01, c11, c10);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (indices32.Count < 3) {
+            throw new InvalidOperationException("SDF volume produced zero triangles at voxelSize=" + voxelSize.ToString());
+        }
+
+        // Optional zero-shrinkage Taubin smoothing on the unified 32-bit mesh prior to chunking (zero chunk seams).
+        if (taubinPasses > 0) {
+            SdfVolume.TaubinSmooth32(vertPos, vertNorm, indices32, taubinPasses, 0.48f, -0.51f);
+        }
+
+        // Clean degenerate triangles and orient winding strictly to vertex normals so ReversedFaces == 0.
+        int[] cleanIdx = SdfVolume.CleanAndOrientTriangles32(vertPos, vertNorm, indices32);
+        if (cleanIdx.Length < 3) {
+            throw new InvalidOperationException("SDF volume produced no non-degenerate triangles.");
+        }
+
+        int vCount = vertPos.Count;
+        int stride = colored ? 12 : 8;
+        float[] interleaved = new float[vCount * stride];
+        for (int v = 0; v < vCount; v = v + 1) {
+            Vector3 p = vertPos[v];
+            Vector3 n = vertNorm[v];
+            Vector2 uv = SdfVolume.TriplanarUv(p, n, uvScale);
+            int o = v * stride;
+            interleaved[o + 0] = p.X;
+            interleaved[o + 1] = p.Y;
+            interleaved[o + 2] = p.Z;
+            interleaved[o + 3] = n.X;
+            interleaved[o + 4] = n.Y;
+            interleaved[o + 5] = n.Z;
+            interleaved[o + 6] = uv.X;
+            interleaved[o + 7] = uv.Y;
+            if (colored) {
+                Vector3 c = vertCol[v];
+                interleaved[o + 8] = c.X;
+                interleaved[o + 9] = c.Y;
+                interleaved[o + 10] = c.Z;
+                interleaved[o + 11] = 1.0f;
+            }
+        }
+
+        int limit = Math.Clamp(maxVertsPerChunk, 1024, MaxVertices);
+        List<StaticMeshChunk3D> chunks = LargeMeshPartitioner3D.PartitionStaticMesh32(
+            interleaved, vCount, colored, cleanIdx, limit);
+        List<Mesh3D> result = new List<Mesh3D>(chunks.Count);
+        for (int i = 0; i < chunks.Count; i = i + 1) {
+            result.Add(chunks[i].Mesh);
+        }
+        return result;
+    }
+
+    private static bool SignBit(List<int> signPool, int signBase, int lx, int ly, int lz) {
+        int bitIdx = (lz * 9 + ly) * 9 + lx;
+        int word = signPool[signBase + (bitIdx >> 5)];
+        return (word & (1 << (bitIdx & 31))) != 0;
+    }
+
+    private static int LookupCellVert(int cx, int cy, int cz, int bxCount, int byCount,
+                                      int[] brickSlot, List<int> cellVertPool) {
+        int bx = cx >> 3;
+        int by = cy >> 3;
+        int bz = cz >> 3;
+        int slot = brickSlot[(bz * byCount + by) * bxCount + bx];
+        if (slot < 0) { return -1; }
+        int local = ((cz & 7) << 6) | ((cy & 7) << 3) | (cx & 7);
+        return cellVertPool[slot * 512 + local];
+    }
+
+    private static void EmitQuad32(List<int> idx32, List<Vector3> pos, List<Vector3> nrm,
+                                   int a, int b, int c, int d) {
+        if (a < 0 || b < 0 || c < 0 || d < 0) { return; }
+        float diagAC = Vector3.Subtract(pos[a], pos[c]).LengthSquared();
+        float diagBD = Vector3.Subtract(pos[b], pos[d]).LengthSquared();
+        if (diagAC <= diagBD) {
+            SdfVolume.EmitTri32(idx32, pos, nrm, a, b, c);
+            SdfVolume.EmitTri32(idx32, pos, nrm, a, c, d);
+        } else {
+            SdfVolume.EmitTri32(idx32, pos, nrm, a, b, d);
+            SdfVolume.EmitTri32(idx32, pos, nrm, b, c, d);
+        }
+    }
+
+    private static void EmitTri32(List<int> idx32, List<Vector3> pos, List<Vector3> nrm, int a, int b, int c) {
+        if (a == b || b == c || a == c) { return; }
+        Vector3 pa = pos[a];
+        Vector3 pb = pos[b];
+        Vector3 pc = pos[c];
+        Vector3 cross = Vector3.Cross(Vector3.Subtract(pb, pa), Vector3.Subtract(pc, pa));
+        if (cross.LengthSquared() <= 1.0e-16f) { return; }
+        Vector3 avgN = Vector3.Add(Vector3.Add(nrm[a], nrm[b]), nrm[c]);
+        if (Vector3.Dot(cross, avgN) < 0.0f) {
+            idx32.Add(a);
+            idx32.Add(c);
+            idx32.Add(b);
+        } else {
+            idx32.Add(a);
+            idx32.Add(b);
+            idx32.Add(c);
+        }
+    }
+
+    private static void TaubinSmooth32(List<Vector3> pos, List<Vector3> nrm, List<int> idx32,
+                                       int passes, float lambda, float mu) {
+        int vCount = pos.Count;
+        int triCount = idx32.Count / 3;
+        if (vCount < 4 || triCount < 2) { return; }
+
+        Vector3[] sum = new Vector3[vCount];
+        int[] deg = new int[vCount];
+
+        for (int pass = 0; pass < passes; pass = pass + 1) {
+            for (int step = 0; step < 2; step = step + 1) {
+                float factor = step == 0 ? lambda : mu;
+                for (int v = 0; v < vCount; v = v + 1) {
+                    sum[v] = Vector3.Zero;
+                    deg[v] = 0;
+                }
+                for (int t = 0; t < triCount; t = t + 1) {
+                    int b = t * 3;
+                    int i0 = idx32[b + 0];
+                    int i1 = idx32[b + 1];
+                    int i2 = idx32[b + 2];
+                    Vector3 p0 = pos[i0];
+                    Vector3 p1 = pos[i1];
+                    Vector3 p2 = pos[i2];
+                    sum[i0] = Vector3.Add(sum[i0], Vector3.Add(p1, p2));
+                    deg[i0] = deg[i0] + 2;
+                    sum[i1] = Vector3.Add(sum[i1], Vector3.Add(p2, p0));
+                    deg[i1] = deg[i1] + 2;
+                    sum[i2] = Vector3.Add(sum[i2], Vector3.Add(p0, p1));
+                    deg[i2] = deg[i2] + 2;
+                }
+                for (int v = 0; v < vCount; v = v + 1) {
+                    int d = deg[v];
+                    if (d > 0) {
+                        Vector3 avg = Vector3.Multiply(sum[v], 1.0f / (float)d);
+                        Vector3 lap = Vector3.Subtract(avg, pos[v]);
+                        pos[v] = Vector3.Add(pos[v], Vector3.Multiply(lap, factor));
+                    }
+                }
+            }
+        }
+
+        // Recompute area-weighted vertex normals blended with original SDF orientation so normals remain crisp & unit.
+        for (int v = 0; v < vCount; v = v + 1) { sum[v] = Vector3.Zero; }
+        for (int t = 0; t < triCount; t = t + 1) {
+            int b = t * 3;
+            int i0 = idx32[b + 0];
+            int i1 = idx32[b + 1];
+            int i2 = idx32[b + 2];
+            Vector3 fn = Vector3.Cross(Vector3.Subtract(pos[i1], pos[i0]), Vector3.Subtract(pos[i2], pos[i0]));
+            sum[i0] = Vector3.Add(sum[i0], fn);
+            sum[i1] = Vector3.Add(sum[i1], fn);
+            sum[i2] = Vector3.Add(sum[i2], fn);
+        }
+        for (int v = 0; v < vCount; v = v + 1) {
+            Vector3 acc = sum[v];
+            float lenSq = acc.LengthSquared();
+            if (lenSq > 1.0e-18f && float.IsFinite(lenSq)) {
+                nrm[v] = Vector3.Multiply(acc, 1.0f / (float)Math.Sqrt((double)lenSq));
+            }
+        }
+    }
+
+    private static int[] CleanAndOrientTriangles32(List<Vector3> pos, List<Vector3> nrm, List<int> idx32) {
+        List<int> kept = new List<int>(idx32.Count);
+        int triCount = idx32.Count / 3;
+        for (int t = 0; t < triCount; t = t + 1) {
+            int baseIdx = t * 3;
+            int a = idx32[baseIdx + 0];
+            int b = idx32[baseIdx + 1];
+            int c = idx32[baseIdx + 2];
+            if (a == b || b == c || a == c) { continue; }
+            Vector3 pa = pos[a];
+            Vector3 pb = pos[b];
+            Vector3 pc = pos[c];
+            double ux = (double)pb.X - pa.X; double uy = (double)pb.Y - pa.Y; double uz = (double)pb.Z - pa.Z;
+            double vx = (double)pc.X - pa.X; double vy = (double)pc.Y - pa.Y; double vz = (double)pc.Z - pa.Z;
+            double cx = uy * vz - uz * vy;
+            double cy = uz * vx - ux * vz;
+            double cz = ux * vy - uy * vx;
+            double scale = (ux * ux + uy * uy + uz * uz) * (vx * vx + vy * vy + vz * vz);
+            if (scale <= 0.0 || (cx * cx + cy * cy + cz * cz) <= scale * 1.0e-13) { continue; }
+            Vector3 na = nrm[a];
+            Vector3 nb = nrm[b];
+            Vector3 nc = nrm[c];
+            double dot = cx * ((double)na.X + nb.X + nc.X)
+                       + cy * ((double)na.Y + nb.Y + nc.Y)
+                       + cz * ((double)na.Z + nb.Z + nc.Z);
+            if (dot < 0.0) {
+                kept.Add(a); kept.Add(c); kept.Add(b);
+            } else {
+                kept.Add(a); kept.Add(b); kept.Add(c);
+            }
+        }
+        return kept.ToArray();
+    }
+
+    private static int NodeKind(SdfOp op) {
+        if (op == SdfOp.SubtractSphere || op == SdfOp.SubtractCapsule
+            || op == SdfOp.SubtractRoundedBox || op == SdfOp.SubtractCylinder) {
+            return 1;
+        }
+        if (op == SdfOp.IntersectSphere || op == SdfOp.IntersectRoundedBox) {
+            return 2;
+        }
+        return 0;
+    }
+
+    private static Vector2 TriplanarUv(Vector3 p, Vector3 n, float uvScale) {
+        float ax = Math.Abs(n.X);
+        float ay = Math.Abs(n.Y);
+        float az = Math.Abs(n.Z);
+        if (ax >= ay && ax >= az) { return new Vector2(p.Z / uvScale, p.Y / uvScale); }
+        if (ay >= az) { return new Vector2(p.X / uvScale, p.Z / uvScale); }
+        return new Vector2(p.X / uvScale, p.Y / uvScale);
+    }
+
+    private static float EvalPrimitive(SdfNode n, Vector3 p) {
+        if (n.Op == SdfOp.Sphere || n.Op == SdfOp.SubtractSphere || n.Op == SdfOp.IntersectSphere) {
+            return Vector3.Subtract(p, n.A).Length() - n.RadiusA;
+        }
+        if (n.Op == SdfOp.Capsule || n.Op == SdfOp.SubtractCapsule) {
+            return SdfVolume.UnevenCapsule(p, n.A, n.B, n.RadiusA, n.RadiusB);
+        }
+        if (n.Op == SdfOp.Cylinder || n.Op == SdfOp.SubtractCylinder) {
+            return SdfVolume.RoundedCylinder(p, n.A, n.B, n.RadiusA, n.RadiusB);
+        }
+        if (n.Op == SdfOp.Cone) {
+            return SdfVolume.CappedCone(p, n.A, n.B, n.RadiusA, n.RadiusB);
+        }
+
+        Vector3 local = Vector3.Subtract(p, n.A);
+        if (n.HasRotation) {
+            local = Quaternion.Rotate(local, n.InvRotation);
+        }
+        if (n.Op == SdfOp.Torus) {
+            float qx = (float)Math.Sqrt((double)(local.X * local.X + local.Z * local.Z)) - n.RadiusA;
+            float qy = local.Y;
+            return (float)Math.Sqrt((double)(qx * qx + qy * qy)) - n.RadiusB;
+        }
+        if (n.Op == SdfOp.Ellipsoid) {
+            Vector3 q0 = new Vector3(local.X / n.B.X, local.Y / n.B.Y, local.Z / n.B.Z);
+            float k0 = q0.Length();
+            if (k0 < 1.0e-7f) {
+                return -Math.Min(n.B.X, Math.Min(n.B.Y, n.B.Z));
+            }
+            Vector3 q1 = new Vector3(local.X / (n.B.X * n.B.X), local.Y / (n.B.Y * n.B.Y), local.Z / (n.B.Z * n.B.Z));
+            float k1 = q1.Length();
+            return k0 * (k0 - 1.0f) / Math.Max(k1, 1.0e-7f);
+        }
+
+        // RoundedBox / SubtractRoundedBox / IntersectRoundedBox
+        float bx = Math.Abs(local.X) - n.B.X;
+        float by = Math.Abs(local.Y) - n.B.Y;
+        float bz = Math.Abs(local.Z) - n.B.Z;
+        float ox = Math.Max(bx, 0.0f);
+        float oy = Math.Max(by, 0.0f);
+        float oz = Math.Max(bz, 0.0f);
+        float outside = (float)Math.Sqrt((double)(ox * ox + oy * oy + oz * oz));
+        float inside = Math.Min(Math.Max(bx, Math.Max(by, bz)), 0.0f);
+        return outside + inside - n.RadiusA;
+    }
+
+    private static float RoundedCylinder(Vector3 p, Vector3 a, Vector3 b, float radius, float cornerRadius) {
+        Vector3 ba = Vector3.Subtract(b, a);
+        float len = ba.Length();
+        Vector3 u = Vector3.Multiply(ba, 1.0f / len);
+        Vector3 mid = Vector3.Multiply(Vector3.Add(a, b), 0.5f);
+        Vector3 pm = Vector3.Subtract(p, mid);
+        float axial = Vector3.Dot(pm, u);
+        float radial = Vector3.Subtract(pm, Vector3.Multiply(u, axial)).Length();
+        float dx = radial - (radius - cornerRadius);
+        float dy = Math.Abs(axial) - (len * 0.5f - cornerRadius);
+        float ox = Math.Max(dx, 0.0f);
+        float oy = Math.Max(dy, 0.0f);
+        float outside = (float)Math.Sqrt((double)(ox * ox + oy * oy));
+        float inside = Math.Min(Math.Max(dx, dy), 0.0f);
+        return outside + inside - cornerRadius;
+    }
+
+    private static float CappedCone(Vector3 p, Vector3 a, Vector3 b, float r1, float r2) {
+        Vector3 ba = Vector3.Subtract(b, a);
+        float len = ba.Length();
+        float hh = len * 0.5f;
+        Vector3 u = Vector3.Multiply(ba, 1.0f / len);
+        Vector3 mid = Vector3.Multiply(Vector3.Add(a, b), 0.5f);
+        Vector3 pm = Vector3.Subtract(p, mid);
+        float qy = Vector3.Dot(pm, u);
+        float qx = Vector3.Subtract(pm, Vector3.Multiply(u, qy)).Length();
+
+        float k1x = r2;
+        float k1y = hh;
+        float k2x = r2 - r1;
+        float k2y = 2.0f * hh;
+
+        float capR = qy < 0.0f ? r1 : r2;
+        float cax = qx - Math.Min(qx, capR);
+        float cay = Math.Abs(qy) - hh;
+
+        float k2Sq = k2x * k2x + k2y * k2y;
+        float t = Math.Clamp(((k1x - qx) * k2x + (k1y - qy) * k2y) / Math.Max(k2Sq, 1.0e-10f), 0.0f, 1.0f);
+        float cbx = qx - k1x + k2x * t;
+        float cby = qy - k1y + k2y * t;
+
+        float sign = (cbx < 0.0f && cay < 0.0f) ? -1.0f : 1.0f;
+        float dSq = Math.Min(cax * cax + cay * cay, cbx * cbx + cby * cby);
+        return sign * (float)Math.Sqrt((double)Math.Max(0.0f, dSq));
+    }
+
+    private static float UnevenCapsule(Vector3 p, Vector3 a, Vector3 b, float r1, float r2) {
+        Vector3 ba = Vector3.Subtract(b, a);
+        float l2 = ba.LengthSquared();
+        if (l2 <= 1.0e-10f) {
+            return Vector3.Subtract(p, a).Length() - Math.Max(r1, r2);
+        }
+        float l = (float)Math.Sqrt((double)l2);
+        Vector3 u = Vector3.Multiply(ba, 1.0f / l);
+        Vector3 pa = Vector3.Subtract(p, a);
+        float qy = Vector3.Dot(pa, u);
+        float qx = Vector3.Subtract(pa, Vector3.Multiply(u, qy)).Length();
+
+        float bSlope = Math.Clamp((r1 - r2) / l, -0.999f, 0.999f);
+        float aSlope = (float)Math.Sqrt(1.0 - (double)bSlope * (double)bSlope);
+        float k = -qx * bSlope + qy * aSlope;
+        if (k < 0.0f) {
+            return (float)Math.Sqrt((double)(qx * qx + qy * qy)) - r1;
+        }
+        if (k > aSlope * l) {
+            float dy = qy - l;
+            return (float)Math.Sqrt((double)(qx * qx + dy * dy)) - r2;
+        }
+        return qx * aSlope + qy * bSlope - r1;
+    }
+
+    private void ExpandBounds(Vector3 center, Vector3 half) {
+        this.boundsMin = Vector3.Min(this.boundsMin, Vector3.Subtract(center, half));
+        this.boundsMax = Vector3.Max(this.boundsMax, Vector3.Add(center, half));
+        this.hasAdditive = true;
+    }
+
+    private static void SetRotation(ref SdfNode n, Quaternion rotation) {
+        Quaternion q = Quaternion.Normalize(rotation);
+        bool isIdentity = Math.Abs(q.X) < 1.0e-6f && Math.Abs(q.Y) < 1.0e-6f
+                       && Math.Abs(q.Z) < 1.0e-6f && Math.Abs(Math.Abs(q.W) - 1.0f) < 1.0e-6f;
+        n.HasRotation = !isIdentity;
+        n.InvRotation = Quaternion.Conjugate(q);
+    }
+
+    private static void SetColor(ref SdfNode n, int rgb) {
+        n.Red = SdfVolume.SrgbToLinear((rgb >> 16) & 255);
+        n.Green = SdfVolume.SrgbToLinear((rgb >> 8) & 255);
+        n.Blue = SdfVolume.SrgbToLinear(rgb & 255);
+    }
+
+    private static float SrgbToLinear(int byteVal) {
+        double s = (double)byteVal / 255.0;
+        if (s <= 0.04045) { return (float)(s / 12.92); }
+        return (float)Math.Pow((s + 0.055) / 1.055, 2.4);
+    }
+
+    private static void RequireFinite(Vector3 v, string name) {
+        if (!float.IsFinite(v.X) || !float.IsFinite(v.Y) || !float.IsFinite(v.Z)) {
+            throw new ArgumentException(name + " must be finite.");
+        }
+    }
+
+    private static void RequirePositive(float v, string name) {
+        if (!float.IsFinite(v) || v <= 0.0f) {
+            throw new ArgumentException(name + " must be positive and finite.");
+        }
+    }
+
+    private static void RequireNonNegative(float v, string name) {
+        if (!float.IsFinite(v) || v < 0.0f) {
+            throw new ArgumentException(name + " must be non-negative and finite.");
+        }
+    }
+}

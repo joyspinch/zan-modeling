@@ -1,0 +1,422 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+
+namespace Zan.Modeling.MeshOps;
+
+// DeRose semi-sharp & open-boundary Catmull-Clark quad subdivision operator.
+public static class CatmullClarkSubdivider {
+    private const int MaxUshortVertices = 65535;
+
+    private sealed class EdgeInfo {
+        public int A;
+        public int B;
+        public int Face0 = -1;
+        public int Face1 = -1;
+        public bool NonManifold = false;
+        public float Sharpness = 0.0f;
+        public int EdgePointIdx = -1;
+    }
+
+    public static Mesh3D Subdivide(CatmullClarkCage cage, int levels = 2, float sharpNormalCreaseThreshold = 0.55f) {
+        if (cage == null || cage.QuadCount == 0) {
+            throw new ArgumentException("CatmullClarkSubdivider requires a non-empty CatmullClarkCage.");
+        }
+        if (levels < 0 || levels > 5) {
+            throw new ArgumentOutOfRangeException("Subdivision levels must be within [0, 5].");
+        }
+
+        Vector3[] pts = cage.CopyPoints();
+        int[] quads = cage.CopyQuads();
+        Vector2[] uvs = cage.CopyFaceVaryingUvs();
+        Dictionary<long, float> creases = cage.CloneCreases();
+
+        for (int lv = 0; lv < levels; lv = lv + 1) {
+            int fCount = quads.Length / 4;
+            if (pts.Length + fCount * 3 > MaxUshortVertices) {
+                throw new InvalidOperationException("Catmull-Clark subdivision exceeds single-Mesh3D 65535-vertex budget.");
+            }
+            CatmullClarkSubdivider.RefineOnce(ref pts, ref quads, ref uvs, ref creases);
+        }
+
+        return CatmullClarkSubdivider.EmitMesh(pts, quads, uvs, creases, sharpNormalCreaseThreshold);
+    }
+
+    private static void RefineOnce(ref Vector3[] pts, ref int[] quads, ref Vector2[] uvs,
+                                   ref Dictionary<long, float> creases) {
+        int vCount = pts.Length;
+        int fCount = quads.Length / 4;
+
+        Vector3[] facePts = new Vector3[fCount];
+        for (int f = 0; f < fCount; f = f + 1) {
+            int b = f * 4;
+            facePts[f] = Vector3.Multiply(
+                Vector3.Add(Vector3.Add(pts[quads[b]], pts[quads[b + 1]]),
+                            Vector3.Add(pts[quads[b + 2]], pts[quads[b + 3]])),
+                0.25f);
+        }
+
+        List<EdgeInfo> edges = new List<EdgeInfo>(fCount * 2 + 16);
+        Dictionary<long, int> edgeMap = new Dictionary<long, int>();
+        List<List<int>> vertFaces = new List<List<int>>(vCount);
+        List<List<int>> vertEdges = new List<List<int>>(vCount);
+        for (int i = 0; i < vCount; i = i + 1) {
+            vertFaces.Add(new List<int>(4));
+            vertEdges.Add(new List<int>(4));
+        }
+
+        for (int f = 0; f < fCount; f = f + 1) {
+            int b = f * 4;
+            for (int c = 0; c < 4; c = c + 1) {
+                int va = quads[b + c];
+                int vb = quads[b + ((c + 1) & 3)];
+                vertFaces[va].Add(f);
+
+                long ek = CatmullClarkSubdivider.EdgeKey(va, vb);
+                int ei = 0;
+                if (!edgeMap.TryGetValue(ek, out ei)) {
+                    EdgeInfo info = new EdgeInfo();
+                    info.A = Math.Min(va, vb);
+                    info.B = Math.Max(va, vb);
+                    info.Face0 = f;
+                    float cr = 0.0f;
+                    if (creases.TryGetValue(ek, out cr)) { info.Sharpness = cr; }
+                    ei = edges.Count;
+                    edges.Add(info);
+                    edgeMap[ek] = ei;
+                    vertEdges[info.A].Add(ei);
+                    vertEdges[info.B].Add(ei);
+                } else {
+                    EdgeInfo info = edges[ei];
+                    if (info.Face1 < 0) {
+                        info.Face1 = f;
+                    } else {
+                        info.NonManifold = true;
+                    }
+                }
+            }
+        }
+
+        int eCount = edges.Count;
+        Vector3[] nextPts = new Vector3[vCount + fCount + eCount];
+        for (int f = 0; f < fCount; f = f + 1) {
+            nextPts[vCount + f] = facePts[f];
+        }
+
+        Dictionary<long, float> nextCreases = new Dictionary<long, float>();
+        int edgeBase = vCount + fCount;
+        for (int e = 0; e < eCount; e = e + 1) {
+            EdgeInfo info = edges[e];
+            int epIdx = edgeBase + e;
+            info.EdgePointIdx = epIdx;
+
+            Vector3 mid = Vector3.Multiply(Vector3.Add(pts[info.A], pts[info.B]), 0.5f);
+            bool isBoundary = (info.Face1 < 0) || info.NonManifold;
+            if (isBoundary) {
+                nextPts[epIdx] = mid;
+            } else {
+                Vector3 smoothE = Vector3.Multiply(
+                    Vector3.Add(Vector3.Add(pts[info.A], pts[info.B]),
+                                Vector3.Add(facePts[info.Face0], facePts[info.Face1])),
+                    0.25f);
+                float s = Math.Clamp(info.Sharpness, 0.0f, 1.0f);
+                nextPts[epIdx] = Vector3.Lerp(smoothE, mid, s);
+
+                float childSharp = info.Sharpness - 1.0f;
+                if (childSharp > 1.0e-4f) {
+                    nextCreases[CatmullClarkSubdivider.EdgeKey(info.A, epIdx)] = childSharp;
+                    nextCreases[CatmullClarkSubdivider.EdgeKey(epIdx, info.B)] = childSharp;
+                }
+            }
+        }
+
+        for (int v = 0; v < vCount; v = v + 1) {
+            List<int> incE = vertEdges[v];
+            List<int> incF = vertFaces[v];
+            if (incE.Count == 0 || incF.Count == 0) {
+                nextPts[v] = pts[v];
+                continue;
+            }
+
+            List<int> boundaryNbrs = new List<int>();
+            List<int> sharpNbrs = new List<int>();
+            List<float> sharpWeights = new List<float>();
+            Vector3 sumEdgeMid = Vector3.Zero;
+
+            for (int k = 0; k < incE.Count; k = k + 1) {
+                EdgeInfo ei = edges[incE[k]];
+                int other = ei.A == v ? ei.B : ei.A;
+                sumEdgeMid = Vector3.Add(sumEdgeMid, Vector3.Multiply(Vector3.Add(pts[v], pts[other]), 0.5f));
+                if (ei.Face1 < 0 || ei.NonManifold) {
+                    boundaryNbrs.Add(other);
+                } else if (ei.Sharpness > 1.0e-4f) {
+                    sharpNbrs.Add(other);
+                    sharpWeights.Add(Math.Clamp(ei.Sharpness, 0.0f, 1.0f));
+                }
+            }
+
+            if (boundaryNbrs.Count > 0) {
+                if (boundaryNbrs.Count == 2) {
+                    Vector3 bSpline = Vector3.Add(
+                        Vector3.Multiply(pts[v], 0.75f),
+                        Vector3.Multiply(Vector3.Add(pts[boundaryNbrs[0]], pts[boundaryNbrs[1]]), 0.125f));
+                    // Dual rounded-rectangle corner fillet: both an omitted-quad cutout corner (incF.Count >= 3)
+                    // and its complementary open glass-patch corner (incF.Count == 1) share incF.Count != 2,
+                    // keeping 0.000 mm watertight alignment while forming crisp rounded-rectangle window corners!
+                    float pin = (incF.Count != 2) ? 0.68f : 0.0f;
+                    for (int s = 0; s < sharpWeights.Count; s = s + 1) {
+                        if (sharpWeights[s] > pin) { pin = sharpWeights[s]; }
+                    }
+                    nextPts[v] = pin > 0.0f ? Vector3.Lerp(bSpline, pts[v], pin) : bSpline;
+                } else {
+                    nextPts[v] = pts[v];
+                }
+                continue;
+            }
+
+            float n = (float)incF.Count;
+            Vector3 sumF = Vector3.Zero;
+            for (int k = 0; k < incF.Count; k = k + 1) {
+                sumF = Vector3.Add(sumF, facePts[incF[k]]);
+            }
+            Vector3 avgF = Vector3.Multiply(sumF, 1.0f / n);
+            Vector3 avgR = Vector3.Multiply(sumEdgeMid, 1.0f / (float)incE.Count);
+            Vector3 smoothV = n >= 3.0f
+                ? Vector3.Multiply(
+                    Vector3.Add(Vector3.Add(avgF, Vector3.Multiply(avgR, 2.0f)),
+                                Vector3.Multiply(pts[v], n - 3.0f)),
+                    1.0f / n)
+                : pts[v];
+
+            if (sharpNbrs.Count <= 1) {
+                nextPts[v] = smoothV;
+            } else if (sharpNbrs.Count == 2) {
+                float sAvg = 0.5f * (sharpWeights[0] + sharpWeights[1]);
+                Vector3 creaseV = Vector3.Add(
+                    Vector3.Multiply(pts[v], 0.75f),
+                    Vector3.Multiply(Vector3.Add(pts[sharpNbrs[0]], pts[sharpNbrs[1]]), 0.125f));
+                nextPts[v] = Vector3.Lerp(smoothV, creaseV, sAvg);
+            } else {
+                float sAcc = 0.0f;
+                for (int s = 0; s < sharpWeights.Count; s = s + 1) { sAcc = sAcc + sharpWeights[s]; }
+                float sAvg = sAcc / (float)sharpWeights.Count;
+                nextPts[v] = Vector3.Lerp(smoothV, pts[v], sAvg);
+            }
+        }
+
+        int[] nextQuads = new int[quads.Length * 4];
+        Vector2[] nextUvs = new Vector2[uvs.Length * 4];
+
+        for (int f = 0; f < fCount; f = f + 1) {
+            int b = f * 4;
+            int c0 = quads[b + 0];
+            int c1 = quads[b + 1];
+            int c2 = quads[b + 2];
+            int c3 = quads[b + 3];
+
+            int e01 = edges[edgeMap[CatmullClarkSubdivider.EdgeKey(c0, c1)]].EdgePointIdx;
+            int e12 = edges[edgeMap[CatmullClarkSubdivider.EdgeKey(c1, c2)]].EdgePointIdx;
+            int e23 = edges[edgeMap[CatmullClarkSubdivider.EdgeKey(c2, c3)]].EdgePointIdx;
+            int e30 = edges[edgeMap[CatmullClarkSubdivider.EdgeKey(c3, c0)]].EdgePointIdx;
+            int fq = vCount + f;
+
+            Vector2 uv0 = uvs[b + 0];
+            Vector2 uv1 = uvs[b + 1];
+            Vector2 uv2 = uvs[b + 2];
+            Vector2 uv3 = uvs[b + 3];
+            Vector2 uv01 = Vector2.Multiply(Vector2.Add(uv0, uv1), 0.5f);
+            Vector2 uv12 = Vector2.Multiply(Vector2.Add(uv1, uv2), 0.5f);
+            Vector2 uv23 = Vector2.Multiply(Vector2.Add(uv2, uv3), 0.5f);
+            Vector2 uv30 = Vector2.Multiply(Vector2.Add(uv3, uv0), 0.5f);
+            Vector2 uvC = Vector2.Multiply(Vector2.Add(uv01, uv23), 0.5f);
+
+            int qOut = f * 16;
+            nextQuads[qOut + 0] = c0;   nextQuads[qOut + 1] = e01; nextQuads[qOut + 2] = fq;  nextQuads[qOut + 3] = e30;
+            nextUvs[qOut + 0] = uv0;    nextUvs[qOut + 1] = uv01;  nextUvs[qOut + 2] = uvC;   nextUvs[qOut + 3] = uv30;
+
+            nextQuads[qOut + 4] = e01;  nextQuads[qOut + 5] = c1;  nextQuads[qOut + 6] = e12; nextQuads[qOut + 7] = fq;
+            nextUvs[qOut + 4] = uv01;   nextUvs[qOut + 5] = uv1;   nextUvs[qOut + 6] = uv12;  nextUvs[qOut + 7] = uvC;
+
+            nextQuads[qOut + 8] = fq;   nextQuads[qOut + 9] = e12; nextQuads[qOut + 10] = c2; nextQuads[qOut + 11] = e23;
+            nextUvs[qOut + 8] = uvC;    nextUvs[qOut + 9] = uv12;  nextUvs[qOut + 10] = uv2;  nextUvs[qOut + 11] = uv23;
+
+            nextQuads[qOut + 12] = e30; nextQuads[qOut + 13] = fq; nextQuads[qOut + 14] = e23; nextQuads[qOut + 15] = c3;
+            nextUvs[qOut + 12] = uv30;  nextUvs[qOut + 13] = uvC;  nextUvs[qOut + 14] = uv23;  nextUvs[qOut + 15] = uv3;
+        }
+
+        pts = nextPts;
+        quads = nextQuads;
+        uvs = nextUvs;
+        creases = nextCreases;
+    }
+
+    private static Mesh3D EmitMesh(Vector3[] pts, int[] quads, Vector2[] uvs,
+                                   Dictionary<long, float> creases, float sharpThreshold) {
+        int vCount = pts.Length;
+        int fCount = quads.Length / 4;
+
+        Vector3[] faceCross = new Vector3[fCount];
+        Vector3[] faceUnit = new Vector3[fCount];
+        List<List<int>> vertQuads = new List<List<int>>(vCount);
+        for (int i = 0; i < vCount; i = i + 1) { vertQuads.Add(new List<int>(4)); }
+
+        Dictionary<long, int> edgeFirstFace = new Dictionary<long, int>();
+        List<List<int>> smoothFaceAdj = new List<List<int>>(fCount);
+        for (int f = 0; f < fCount; f = f + 1) { smoothFaceAdj.Add(new List<int>(4)); }
+
+        for (int f = 0; f < fCount; f = f + 1) {
+            int b = f * 4;
+            int i0 = quads[b]; int i1 = quads[b + 1]; int i2 = quads[b + 2]; int i3 = quads[b + 3];
+            Vector3 p0 = pts[i0]; Vector3 p1 = pts[i1]; Vector3 p2 = pts[i2]; Vector3 p3 = pts[i3];
+            Vector3 cr1 = Vector3.Cross(Vector3.Subtract(p1, p0), Vector3.Subtract(p2, p0));
+            Vector3 cr2 = Vector3.Cross(Vector3.Subtract(p2, p0), Vector3.Subtract(p3, p0));
+            Vector3 sumCr = Vector3.Add(cr1, cr2);
+            faceCross[f] = sumCr;
+            faceUnit[f] = MeshRefiner.SafeUnit(sumCr);
+
+            vertQuads[i0].Add(f);
+            vertQuads[i1].Add(f);
+            vertQuads[i2].Add(f);
+            vertQuads[i3].Add(f);
+
+            for (int c = 0; c < 4; c = c + 1) {
+                int va = quads[b + c];
+                int vb = quads[b + ((c + 1) & 3)];
+                long ek = CatmullClarkSubdivider.EdgeKey(va, vb);
+                float sharp = 0.0f;
+                bool isSharp = creases.TryGetValue(ek, out sharp) && sharp >= sharpThreshold;
+                if (!isSharp) {
+                    int otherF = 0;
+                    if (edgeFirstFace.TryGetValue(ek, out otherF)) {
+                        smoothFaceAdj[f].Add(otherF);
+                        smoothFaceAdj[otherF].Add(f);
+                    } else {
+                        edgeFirstFace[ek] = f;
+                    }
+                }
+            }
+        }
+
+        Mesh3D mesh = new Mesh3D();
+        Dictionary<long, int> dedup = new Dictionary<long, int>();
+
+        for (int f = 0; f < fCount; f = f + 1) {
+            int b = f * 4;
+            Vector3 fn = faceUnit[f];
+            int[] outIdx = new int[4];
+            Vector3[] cornerN = new Vector3[4];
+
+            for (int c = 0; c < 4; c = c + 1) {
+                int vi = quads[b + c];
+                List<int> inc = vertQuads[vi];
+                Vector3 accN;
+
+                if (inc.Count <= 1) {
+                    accN = faceCross[f];
+                } else {
+                    accN = faceCross[f];
+                    int[] visited = new int[inc.Count];
+                    int[] queue = new int[inc.Count];
+                    int qHead = 0;
+                    int qTail = 0;
+                    for (int k = 0; k < inc.Count; k = k + 1) {
+                        if (inc[k] == f) {
+                            visited[k] = 1;
+                            queue[qTail] = f;
+                            qTail = qTail + 1;
+                            break;
+                        }
+                    }
+                    while (qHead < qTail) {
+                        int curF = queue[qHead];
+                        qHead = qHead + 1;
+                        List<int> adj = smoothFaceAdj[curF];
+                        for (int a = 0; a < adj.Count; a = a + 1) {
+                            int nf = adj[a];
+                            for (int k = 0; k < inc.Count; k = k + 1) {
+                                if (inc[k] == nf && visited[k] == 0) {
+                                    visited[k] = 1;
+                                    if (Vector3.Dot(fn, faceUnit[nf]) > -0.25f) {
+                                        accN = Vector3.Add(accN, faceCross[nf]);
+                                        queue[qTail] = nf;
+                                        qTail = qTail + 1;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Vector3 nrm = accN.LengthSquared() > 1.0e-18f ? MeshRefiner.SafeUnit(accN) : fn;
+                if (Vector3.Dot(nrm, fn) < 0.05f) { nrm = fn; }
+                cornerN[c] = nrm;
+
+                Vector2 uv = uvs[b + c];
+                Vector3 p = pts[vi];
+
+                long qnz = nrm.Z >= 0.0f ? 1L : 0L;
+                long qnx = (long)(((int)Math.Round((double)nrm.X * 500.0) + 512) & 1023);
+                long qny = (long)(((int)Math.Round((double)nrm.Y * 500.0) + 512) & 1023);
+                long qu = (long)(((int)Math.Round((double)uv.X * 4096.0)) & 8191);
+                long qv = (long)(((int)Math.Round((double)uv.Y * 4096.0)) & 8191);
+                long key = ((long)(vi & 65535) << 47) | (qnz << 46) | (qnx << 36) | (qny << 26) | (qu << 13) | qv;
+
+                int idx = 0;
+                if (!dedup.TryGetValue(key, out idx)) {
+                    if (mesh.VertexCount() >= MaxUshortVertices) {
+                        throw new InvalidOperationException("Subdivided mesh corner splits exceed 65535 vertices.");
+                    }
+                    idx = mesh.VertexC(p.X, p.Y, p.Z, nrm.X, nrm.Y, nrm.Z, uv.X, uv.Y, 1.0f, 1.0f, 1.0f, 1.0f);
+                    dedup[key] = idx;
+                }
+                outIdx[c] = idx;
+            }
+
+            CatmullClarkSubdivider.EmitSafeQuad(mesh, pts[quads[b]], pts[quads[b + 1]], pts[quads[b + 2]], pts[quads[b + 3]],
+                                                cornerN[0], cornerN[1], cornerN[2], cornerN[3],
+                                                outIdx[0], outIdx[1], outIdx[2], outIdx[3]);
+        }
+        return mesh;
+    }
+
+    private static void EmitSafeQuad(Mesh3D mesh, Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3,
+                                     Vector3 n0, Vector3 n1, Vector3 n2, Vector3 n3,
+                                     int i0, int i1, int i2, int i3) {
+        Vector3 cA0 = Vector3.Cross(Vector3.Subtract(p1, p0), Vector3.Subtract(p2, p0));
+        Vector3 cA1 = Vector3.Cross(Vector3.Subtract(p2, p0), Vector3.Subtract(p3, p0));
+        float dA0 = Vector3.Dot(cA0, Vector3.Add(Vector3.Add(n0, n1), n2));
+        float dA1 = Vector3.Dot(cA1, Vector3.Add(Vector3.Add(n0, n2), n3));
+
+        if (dA0 > 1.0e-11f && dA1 > 1.0e-11f) {
+            mesh.Triangle(i0, i1, i2);
+            mesh.Triangle(i0, i2, i3);
+            return;
+        }
+
+        Vector3 cB0 = Vector3.Cross(Vector3.Subtract(p1, p0), Vector3.Subtract(p3, p0));
+        Vector3 cB1 = Vector3.Cross(Vector3.Subtract(p2, p1), Vector3.Subtract(p3, p1));
+        float dB0 = Vector3.Dot(cB0, Vector3.Add(Vector3.Add(n0, n1), n3));
+        float dB1 = Vector3.Dot(cB1, Vector3.Add(Vector3.Add(n1, n2), n3));
+
+        if (dB0 > 1.0e-11f && dB1 > 1.0e-11f) {
+            mesh.Triangle(i0, i1, i3);
+            mesh.Triangle(i1, i2, i3);
+            return;
+        }
+
+        if (cA0.LengthSquared() > 1.0e-14f && i0 != i1 && i1 != i2 && i2 != i0) {
+            if (dA0 >= 0.0f) { mesh.Triangle(i0, i1, i2); } else { mesh.Triangle(i0, i2, i1); }
+        }
+        if (cA1.LengthSquared() > 1.0e-14f && i0 != i2 && i2 != i3 && i3 != i0) {
+            if (dA1 >= 0.0f) { mesh.Triangle(i0, i2, i3); } else { mesh.Triangle(i0, i3, i2); }
+        }
+    }
+
+    internal static long EdgeKey(int a, int b) {
+        int lo = Math.Min(a, b);
+        int hi = Math.Max(a, b);
+        return ((long)lo << 32) | (long)(uint)hi;
+    }
+}

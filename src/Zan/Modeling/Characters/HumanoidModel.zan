@@ -1,0 +1,75 @@
+using System;
+using System.Collections.Generic;
+using Zan.Game.Animation;
+using Zan.Game.Render3D;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.Textures;
+
+namespace Zan.Modeling.Characters;
+
+// Generated humanoid character asset containing multi-material high-precision parts,
+// optional real CC0 PBR texture sets (skin, iris/sclera, 3D hair, 3D tailored garments & footwear),
+// QEM multi-LOD generation capability, and a 23-bone Skeleton + SkinnedMesh3D for animation or GLB export.
+public sealed class HumanoidModel {
+    public string Name = "Character";
+    public List<Mesh3D> Parts = new List<Mesh3D>();
+    public List<string> PartNames = new List<string>();
+    public List<int> PartColors = new List<int>();
+    public List<float> PartRoughness = new List<float>();
+    public List<float> PartMetallic = new List<float>();
+    public List<PbrTextureSet> PartTextures = new List<PbrTextureSet>();
+    public List<bool> PartAlphaBlend = new List<bool>();
+    public List<bool> PartDoubleSided = new List<bool>();
+    public Skeleton Rig;
+    public SkinnedMesh3D SkinnedBody;
+
+    public void EmitTexturedPart(string name, Mesh3D mesh, int srgb, float roughness, float metallic,
+                                 PbrTextureSet textures, bool alphaBlend, bool doubleSided) {
+        if (mesh == null || mesh.IndexCount() == 0) { return; }
+        this.Parts.Add(mesh);
+        this.PartNames.Add(name);
+        this.PartColors.Add(srgb);
+        this.PartRoughness.Add(roughness);
+        this.PartMetallic.Add(metallic);
+        this.PartTextures.Add(textures);
+        this.PartAlphaBlend.Add(alphaBlend);
+        this.PartDoubleSided.Add(doubleSided);
+    }
+
+    public int TotalVertices() {
+        int sum = 0;
+        for (int i = 0; i < this.Parts.Count; i = i + 1) {
+            sum = sum + this.Parts[i].VertexCount();
+        }
+        return sum;
+    }
+
+    public int TotalTriangles() {
+        int sum = 0;
+        for (int i = 0; i < this.Parts.Count; i = i + 1) {
+            sum = sum + this.Parts[i].IndexCount() / 3;
+        }
+        return sum;
+    }
+
+    // Generates a reduced-polygon LOD clone of this character using QEM quadric decimation per part.
+    public HumanoidModel BuildLod(float triangleRatio) {
+        float r = Math.Clamp(triangleRatio, 0.04f, 1.0f);
+        HumanoidModel lod = new HumanoidModel();
+        lod.Name = this.Name + "_LOD";
+        lod.Rig = this.Rig;
+        lod.SkinnedBody = this.SkinnedBody;
+        for (int i = 0; i < this.Parts.Count; i = i + 1) {
+            Mesh3D simplified = r >= 0.999f ? this.Parts[i] : MeshSimplifier.SimplifyRatio(this.Parts[i], r, 45.0f);
+            lod.Parts.Add(simplified);
+            lod.PartNames.Add(this.PartNames[i]);
+            lod.PartColors.Add(this.PartColors[i]);
+            lod.PartRoughness.Add(this.PartRoughness[i]);
+            lod.PartMetallic.Add(this.PartMetallic[i]);
+            lod.PartTextures.Add(i < this.PartTextures.Count ? this.PartTextures[i] : null);
+            lod.PartAlphaBlend.Add(i < this.PartAlphaBlend.Count ? this.PartAlphaBlend[i] : false);
+            lod.PartDoubleSided.Add(i < this.PartDoubleSided.Count ? this.PartDoubleSided[i] : false);
+        }
+        return lod;
+    }
+}

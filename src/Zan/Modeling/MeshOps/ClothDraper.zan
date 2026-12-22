@@ -1,0 +1,754 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+
+namespace Zan.Modeling.MeshOps;
+
+// General-purpose pure-Zan deterministic Extended Position-Based Dynamics (XPBD) physical cloth draping & garment
+// fold relaxation engine. Solves structural stretch, across-edge isometric bending, gravity catenary hang,
+// articulated joint compression folds (inner elbow / knee crook & shoe-vamp trouser break), and analytic
+// tapered-capsule collision with tangential friction while guaranteeing watertight UV seams, NonUnitNormals == 0,
+// and ReversedFaces == 0.
+//
+// Capsule buffer format: flat `float[]` of 8 floats per tapered capsule: `[ax, ay, az, bx, by, bz, radiusA, radiusB]`.
+public static class ClothDraper {
+    public static void AddCapsule(List<float> list, Vector3 a, Vector3 b, float radiusA, float radiusB) {
+        if (list == null) { throw new ArgumentNullException("list"); }
+        list.Add(a.X); list.Add(a.Y); list.Add(a.Z);
+        list.Add(b.X); list.Add(b.Y); list.Add(b.Z);
+        list.Add(Math.Max(0.0f, radiusA));
+        list.Add(Math.Max(0.0f, radiusB));
+    }
+
+    // Samples arbitrary 3D collider meshes into an inward-offset signed-surface sphere-capsule array (`A == B`)
+    // so `.pipe` `cloth_drape_on(@reg)` or general scene tools drape cloth flush over flat tabletops, pedestals,
+    // chairs, mannequins, machinery, or sculptures without raised centroid dome bumps.
+    public static float[] ExtractMeshCapsules(List<Mesh3D> colliders, float margin = 0.005f, int maxCapsules = 160) {
+        if (colliders == null || colliders.Count == 0) { return null; }
+        Vector3 minB = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 maxB = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+        int totalTris = 0;
+
+        for (int m = 0; m < colliders.Count; m = m + 1) {
+            Mesh3D mesh = colliders[m];
+            if (mesh == null || mesh.IndexCount() < 3) { continue; }
+            float[] v = mesh.VertexArray();
+            int step = mesh.StrideFloats();
+            totalTris = totalTris + (mesh.IndexCount() / 3);
+            for (int k = 0; k < v.Length; k = k + step) {
+                Vector3 p = new Vector3(v[k], v[k + 1], v[k + 2]);
+                minB = Vector3.Min(minB, p);
+                maxB = Vector3.Max(maxB, p);
+            }
+        }
+        if (totalTris == 0) { return null; }
+
+        Vector3 ext = Vector3.Subtract(maxB, minB);
+        float maxSpan = Math.Max(0.02f, Math.Max(ext.X, Math.Max(ext.Y, ext.Z)));
+        int targetCaps = Math.Clamp(maxCapsules, 12, 512);
+        float cellSize = Math.Max(0.01f, maxSpan / (float)Math.Pow((double)targetCaps, 0.36));
+        float invCell = 1.0f / cellSize;
+        float sampleStep = cellSize * 0.62f;
+
+        Dictionary<long, int> cellMap = new Dictionary<long, int>();
+        List<Vector3> sumPos = new List<Vector3>();
+        List<Vector3> sumNrm = new List<Vector3>();
+        List<int> counts = new List<int>();
+
+        for (int m = 0; m < colliders.Count; m = m + 1) {
+            Mesh3D mesh = colliders[m];
+            if (mesh == null || mesh.IndexCount() < 3) { continue; }
+            float[] v = mesh.VertexArray();
+            ushort[] ix = mesh.IndexArray();
+            int step = mesh.StrideFloats();
+
+            for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+                int i0 = (int)ix[t] * step;
+                int i1 = (int)ix[t + 1] * step;
+                int i2 = (int)ix[t + 2] * step;
+                Vector3 p0 = new Vector3(v[i0], v[i0 + 1], v[i0 + 2]);
+                Vector3 p1 = new Vector3(v[i1], v[i1 + 1], v[i1 + 2]);
+                Vector3 p2 = new Vector3(v[i2], v[i2 + 1], v[i2 + 2]);
+
+                Vector3 e1 = Vector3.Subtract(p1, p0);
+                Vector3 e2 = Vector3.Subtract(p2, p0);
+                Vector3 cr = Vector3.Cross(e1, e2);
+                float crLenSq = cr.LengthSquared();
+                if (crLenSq <= 1.0e-14f) { continue; }
+                Vector3 triN = Vector3.Multiply(cr, 1.0f / (float)Math.Sqrt((double)crLenSq));
+
+                float maxEdge = Math.Max(e1.Length(), Math.Max(e2.Length(), Vector3.Distance(p1, p2)));
+                int divs = Math.Clamp((int)Math.Ceiling((double)(maxEdge / sampleStep)), 1, 7);
+
+                for (int su = 0; su <= divs; su = su + 1) {
+                    for (int sv = 0; sv <= divs - su; sv = sv + 1) {
+                        float bu = (float)su / (float)divs;
+                        float bv = (float)sv / (float)divs;
+                        if (divs == 1) {
+                            bu = su == 0 && sv == 0 ? (1.0f / 3.0f) : bu;
+                            bv = su == 0 && sv == 0 ? (1.0f / 3.0f) : bv;
+                        }
+                        float bw = Math.Max(0.0f, 1.0f - bu - bv);
+                        Vector3 sp = Vector3.Add(Vector3.Multiply(p0, bw),
+                                     Vector3.Add(Vector3.Multiply(p1, bu), Vector3.Multiply(p2, bv)));
+
+                        long gx = (long)Math.Floor((double)((sp.X - minB.X) * invCell));
+                        long gy = (long)Math.Floor((double)((sp.Y - minB.Y) * invCell));
+                        long gz = (long)Math.Floor((double)((sp.Z - minB.Z) * invCell));
+                        // Partition bucket by quantized normal direction (3x3x3) so top-cap & side-wall spheres never average across 90-deg rims!
+                        long nxQ = (long)(Math.Round((double)triN.X) + 1.0);
+                        long nyQ = (long)(Math.Round((double)triN.Y) + 1.0);
+                        long nzQ = (long)(Math.Round((double)triN.Z) + 1.0);
+                        long nTag = nxQ * 9L + nyQ * 3L + nzQ;
+                        long key = ((nTag & 0x3FL) << 54) | ((gx & 0x3FFFFL) << 36) | ((gy & 0x3FFFFL) << 18) | (gz & 0x3FFFFL);
+
+                        int bucket = -1;
+                        if (!cellMap.TryGetValue(key, out bucket)) {
+                            if (sumPos.Count >= targetCaps) { continue; }
+                            bucket = sumPos.Count;
+                            cellMap[key] = bucket;
+                            sumPos.Add(sp);
+                            sumNrm.Add(triN);
+                            counts.Add(1);
+                        } else {
+                            sumPos[bucket] = Vector3.Add(sumPos[bucket], sp);
+                            sumNrm[bucket] = Vector3.Add(sumNrm[bucket], triN);
+                            counts[bucket] = counts[bucket] + 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        float pad = Math.Max(0.0f, margin);
+        float baseR = Math.Min(maxSpan * 0.24f, cellSize * 0.86f + pad);
+        List<float> caps = new List<float>(sumPos.Count * 8);
+        for (int i = 0; i < sumPos.Count; i = i + 1) {
+            float invCnt = 1.0f / (float)counts[i];
+            Vector3 surfPt = Vector3.Multiply(sumPos[i], invCnt);
+            Vector3 avgN = Vector3.Multiply(sumNrm[i], invCnt);
+            float nLen = avgN.Length();
+            if (nLen > 0.25f) {
+                Vector3 unitN = Vector3.Multiply(avgN, 1.0f / nLen);
+                // Offset sphere center inward along -unitN so overlapping spheres form a gap-free rim & flat tabletop at surfPt + margin!
+                float r = baseR;
+                Vector3 center = Vector3.Subtract(surfPt, Vector3.Multiply(unitN, Math.Max(0.0f, r - pad * 1.45f)));
+                ClothDraper.AddCapsule(caps, center, center, r, r);
+            } else {
+                float thinR = cellSize * 0.36f + pad;
+                ClothDraper.AddCapsule(caps, surfPt, surfPt, thinR, thinR);
+            }
+        }
+        return caps.ToArray();
+    }
+
+    // Quasi-static deterministic XPBD cloth relaxation over arbitrary triangle meshes (welding UV seams automatically).
+    public static Mesh3D DrapeMesh(Mesh3D src, float[] capsules = null, int iterations = 18,
+                                   float gravityDrop = 0.020f, float pinTopFraction = 0.12f,
+                                   float restEase = 1.018f, float bendStiffness = 0.42f,
+                                   float pinBottomFraction = 0.0f, float creaseAngleDeg = 68.0f,
+                                   float minInitNormalCos = 0.14f) {
+        if (src == null || src.VertexCount() < 3 || src.IndexCount() < 3) { return src; }
+
+        float[] va = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        int triCount = ix.Length / 3;
+
+        // 1. Weld coincident render vertices into simulation particles so UV seams stay 100% watertight
+        Vector3 minB = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 maxB = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            Vector3 p = new Vector3(va[o], va[o + 1], va[o + 2]);
+            minB = Vector3.Min(minB, p);
+            maxB = Vector3.Max(maxB, p);
+        }
+        Vector3 span = Vector3.Max(Vector3.Subtract(maxB, minB), new Vector3(1.0e-4f, 1.0e-4f, 1.0e-4f));
+        float weldEps = Math.Max(1.0e-6f, Math.Max(span.X, Math.Max(span.Y, span.Z)) * 1.0e-5f);
+        float invWeld = 1.0f / weldEps;
+
+        int[] vertToSim = new int[vCount];
+        Dictionary<long, int> weldMap = new Dictionary<long, int>();
+        List<Vector3> simPosList = new List<Vector3>(vCount);
+        List<Vector3> simNrmList = new List<Vector3>(vCount);
+
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            Vector3 p = new Vector3(va[o], va[o + 1], va[o + 2]);
+            Vector3 n = new Vector3(va[o + 3], va[o + 4], va[o + 5]);
+            long qx = (long)Math.Round((double)((p.X - minB.X) * invWeld));
+            long qy = (long)Math.Round((double)((p.Y - minB.Y) * invWeld));
+            long qz = (long)Math.Round((double)((p.Z - minB.Z) * invWeld));
+            long key = ((qx & 0x1FFFFFL) << 42) | ((qy & 0x1FFFFFL) << 21) | (qz & 0x1FFFFFL);
+
+            int pid = -1;
+            if (!weldMap.TryGetValue(key, out pid)) {
+                pid = simPosList.Count;
+                weldMap[key] = pid;
+                simPosList.Add(p);
+                simNrmList.Add(n);
+            } else {
+                simNrmList[pid] = Vector3.Add(simNrmList[pid], n);
+            }
+            vertToSim[i] = pid;
+        }
+
+        int pCount = simPosList.Count;
+        if (pCount < 3) { return src; }
+
+        Vector3[] pos = simPosList.ToArray();
+        Vector3[] initNrm = new Vector3[pCount];
+        float[] invMass = new float[pCount];
+
+        float pinTop = Math.Clamp(pinTopFraction, 0.0f, 0.92f);
+        float pinBot = Math.Clamp(pinBottomFraction, 0.0f, 0.92f);
+        float rampSpan = 0.10f;
+
+        for (int p = 0; p < pCount; p = p + 1) {
+            Vector3 n = simNrmList[p];
+            initNrm[p] = n.LengthSquared() > 1.0e-8f ? Vector3.Normalize(n) : Vector3.UnitY;
+
+            float yNorm = (pos[p].Y - minB.Y) / span.Y; // 0 at bottom, 1 at top
+            float wTop = 1.0f;
+            if (pinTop > 1.0e-4f) {
+                float topCut = 1.0f - pinTop;
+                if (yNorm >= topCut) {
+                    wTop = 0.0f;
+                } else if (yNorm > topCut - rampSpan) {
+                    float t = (topCut - yNorm) / rampSpan;
+                    wTop = t * t * (3.0f - 2.0f * t);
+                }
+            }
+            float wBot = 1.0f;
+            if (pinBot > 1.0e-4f) {
+                if (yNorm <= pinBot) {
+                    wBot = 0.0f;
+                } else if (yNorm < pinBot + rampSpan) {
+                    float t = (yNorm - pinBot) / rampSpan;
+                    wBot = t * t * (3.0f - 2.0f * t);
+                }
+            }
+            invMass[p] = wTop * wBot;
+        }
+
+        // 2. Build structural edge springs & across-edge isometric bending springs from welded triangles
+        int[] simTris = new int[triCount * 3];
+        Vector3[] initTriCross = new Vector3[triCount];
+        float[] initTriAreaSq = new float[triCount];
+
+        Dictionary<long, int> edgeIdxMap = new Dictionary<long, int>();
+        List<int> edgeA = new List<int>(triCount * 2);
+        List<int> edgeB = new List<int>(triCount * 2);
+        List<int> edgeOpp1 = new List<int>(triCount * 2);
+        List<int> edgeOpp2 = new List<int>(triCount * 2);
+
+        for (int t = 0; t < triCount; t = t + 1) {
+            int p0 = vertToSim[(int)ix[t * 3 + 0]];
+            int p1 = vertToSim[(int)ix[t * 3 + 1]];
+            int p2 = vertToSim[(int)ix[t * 3 + 2]];
+            simTris[t * 3 + 0] = p0;
+            simTris[t * 3 + 1] = p1;
+            simTris[t * 3 + 2] = p2;
+
+            Vector3 cr = Vector3.Cross(Vector3.Subtract(pos[p1], pos[p0]), Vector3.Subtract(pos[p2], pos[p0]));
+            initTriCross[t] = cr;
+            initTriAreaSq[t] = cr.LengthSquared();
+
+            ClothDraper.RegisterEdge(edgeIdxMap, edgeA, edgeB, edgeOpp1, edgeOpp2, p0, p1, p2);
+            ClothDraper.RegisterEdge(edgeIdxMap, edgeA, edgeB, edgeOpp1, edgeOpp2, p1, p2, p0);
+            ClothDraper.RegisterEdge(edgeIdxMap, edgeA, edgeB, edgeOpp1, edgeOpp2, p2, p0, p1);
+        }
+
+        int eCount = edgeA.Count;
+        int[] sA = edgeA.ToArray();
+        int[] sB = edgeB.ToArray();
+        float[] sRest = new float[eCount];
+        float ease = Math.Clamp(restEase, 0.96f, 1.18f);
+        float avgEdgeLen = 0.0f;
+
+        List<int> bendA = new List<int>(eCount);
+        List<int> bendB = new List<int>(eCount);
+        List<float> bendRest = new List<float>(eCount);
+
+        for (int e = 0; e < eCount; e = e + 1) {
+            int a = sA[e];
+            int b = sB[e];
+            float d = Vector3.Distance(pos[a], pos[b]);
+            // Horizontal/circumferential edges receive full tailoring ease so vertical pleats form cleanly,
+            // while vertical warp threads stay dimensionally crisp (0.35x ease) so hems don't sag excessively!
+            float dyFrac = d > 1.0e-6f ? Math.Abs(pos[b].Y - pos[a].Y) / d : 0.0f;
+            float dirEase = 1.0f + (ease - 1.0f) * (1.0f - 0.65f * dyFrac);
+            sRest[e] = d * dirEase;
+            avgEdgeLen = avgEdgeLen + d;
+
+            int o1 = edgeOpp1[e];
+            int o2 = edgeOpp2[e];
+            if (o1 >= 0 && o2 >= 0 && o1 != o2) {
+                bendA.Add(o1);
+                bendB.Add(o2);
+                bendRest.Add(Vector3.Distance(pos[o1], pos[o2]));
+            }
+        }
+        avgEdgeLen = eCount > 0 ? (avgEdgeLen / (float)eCount) : 0.01f;
+
+        int bCount = bendA.Count;
+        int[] bArrA = bendA.ToArray();
+        int[] bArrB = bendB.ToArray();
+        float[] bArrRest = bendRest.ToArray();
+
+        // 3. Quasi-static XPBD Substep Solver with Tapered-Capsule Collision, Friction & Incremental Fold-Over Guard
+        int totalIters = Math.Clamp(iterations, 2, 120);
+        int substeps = Math.Clamp(totalIters / 4, 4, 14);
+        // Free-hanging open cloth sheets (`minInitNormalCos < 0`) run >= 10 stretch passes per substep so woven silk never stretches like rubber!
+        int minSubIters = minInitNormalCos < 0.0f ? 10 : 3;
+        int itersPerSub = Math.Max(minSubIters, (totalIters + substeps - 1) / substeps);
+        float subGravity = gravityDrop / (float)substeps;
+        float bendW = Math.Clamp(bendStiffness, 0.01f, 0.92f);
+        float buckleAmp = ease > 1.003f ? Math.Min(avgEdgeLen * 0.16f, (ease - 1.0f) * avgEdgeLen * 3.6f) : 0.0f;
+        int capCount = (capsules != null) ? (capsules.Length / 8) : 0;
+
+        Vector3 sheetCenter = new Vector3((minB.X + maxB.X) * 0.5f, (minB.Y + maxB.Y) * 0.5f, (minB.Z + maxB.Z) * 0.5f);
+        float[] initY = new float[pCount];
+        for (int p = 0; p < pCount; p = p + 1) { initY[p] = pos[p].Y; }
+
+        Vector3[] prevSubPos = new Vector3[pCount];
+        for (int sub = 0; sub < substeps; sub = sub + 1) {
+            for (int p = 0; p < pCount; p = p + 1) {
+                prevSubPos[p] = pos[p];
+                float w = invMass[p];
+                if (w <= 1.0e-5f) { continue; }
+                Vector3 cur = pos[p];
+                cur.Y = cur.Y - subGravity * w;
+
+                // Free-hanging horizontal cloths (tablecloths, curtains, shawls) swing inward as overhanging edges drop,
+                // gathering excess perimeter into natural radial pleats against the pedestal/table walls!
+                if (minInitNormalCos < 0.0f) {
+                    float dropped = Math.Max(0.0f, initY[p] - cur.Y - 0.012f);
+                    if (dropped > 1.0e-4f) {
+                        float rx = cur.X - sheetCenter.X;
+                        float rz = cur.Z - sheetCenter.Z;
+                        float rHoriz = (float)Math.Sqrt((double)(rx * rx + rz * rz));
+                        if (rHoriz > 1.0e-4f) {
+                            float ang = (float)Math.Atan2((double)rx, (double)rz);
+                            float pleatGather = 0.52f + 0.48f * (float)Math.Sin((double)(ang * 8.0f));
+                            float swing = Math.Min(rHoriz * 0.12f, subGravity * 0.72f * pleatGather * w);
+                            cur.X = cur.X - (rx / rHoriz) * swing;
+                            cur.Z = cur.Z - (rz / rHoriz) * swing;
+                        }
+                    }
+                }
+
+                // Deterministic physical fabric pleat buckling seed on first substep when tailoring ease > 1.003
+                if (sub == 0 && buckleAmp > 1.0e-6f) {
+                    float ang = (float)Math.Atan2((double)cur.X, (double)cur.Z);
+                    float wave = (float)Math.Sin((double)(ang * 10.0f + cur.Y * 16.0f)) * 0.65f
+                               + (float)Math.Cos((double)(ang * 18.0f - cur.Y * 12.0f)) * 0.35f;
+                    cur = Vector3.Add(cur, Vector3.Multiply(initNrm[p], wave * buckleAmp * w));
+                }
+                pos[p] = cur;
+            }
+
+            for (int it = 0; it < itersPerSub; it = it + 1) {
+                // Structural stretch constraints
+                for (int e = 0; e < eCount; e = e + 1) {
+                    int ia = sA[e];
+                    int ib = sB[e];
+                    float wa = invMass[ia];
+                    float wb = invMass[ib];
+                    float wSum = wa + wb;
+                    if (wSum <= 1.0e-6f) { continue; }
+                    Vector3 diff = Vector3.Subtract(pos[ib], pos[ia]);
+                    float len = diff.Length();
+                    if (len <= 1.0e-7f) { continue; }
+                    float corr = ((len - sRest[e]) / len) * (0.88f / wSum);
+                    Vector3 delta = Vector3.Multiply(diff, corr);
+                    if (wa > 0.0f) { pos[ia] = Vector3.Add(pos[ia], Vector3.Multiply(delta, wa)); }
+                    if (wb > 0.0f) { pos[ib] = Vector3.Subtract(pos[ib], Vector3.Multiply(delta, wb)); }
+                }
+
+                // Across-edge isometric bending constraints
+                for (int b = 0; b < bCount; b = b + 1) {
+                    int ia = bArrA[b];
+                    int ib = bArrB[b];
+                    float wa = invMass[ia];
+                    float wb = invMass[ib];
+                    float wSum = wa + wb;
+                    if (wSum <= 1.0e-6f) { continue; }
+                    Vector3 diff = Vector3.Subtract(pos[ib], pos[ia]);
+                    float len = diff.Length();
+                    if (len <= 1.0e-7f) { continue; }
+                    float corr = ((len - bArrRest[b]) / len) * (bendW / wSum);
+                    Vector3 delta = Vector3.Multiply(diff, corr);
+                    if (wa > 0.0f) { pos[ia] = Vector3.Add(pos[ia], Vector3.Multiply(delta, wa)); }
+                    if (wb > 0.0f) { pos[ib] = Vector3.Subtract(pos[ib], Vector3.Multiply(delta, wb)); }
+                }
+
+                // Analytic tapered-capsule body collision with tangential friction
+                if (capCount > 0) {
+                    for (int p = 0; p < pCount; p = p + 1) {
+                        if (invMass[p] <= 1.0e-5f) { continue; }
+                        Vector3 pt = pos[p];
+                        for (int c = 0; c < capCount; c = c + 1) {
+                            int co = c * 8;
+                            Vector3 ca = new Vector3(capsules[co], capsules[co + 1], capsules[co + 2]);
+                            Vector3 cb = new Vector3(capsules[co + 3], capsules[co + 4], capsules[co + 5]);
+                            float rA = capsules[co + 6];
+                            float rB = capsules[co + 7];
+
+                            Vector3 ab = Vector3.Subtract(cb, ca);
+                            float abLenSq = ab.LengthSquared();
+                            float tProj = abLenSq > 1.0e-8f
+                                ? Math.Clamp(Vector3.Dot(Vector3.Subtract(pt, ca), ab) / abLenSq, 0.0f, 1.0f)
+                                : 0.0f;
+                            Vector3 closest = Vector3.Add(ca, Vector3.Multiply(ab, tProj));
+                            float rad = rA + (rB - rA) * tProj;
+
+                            Vector3 toPt = Vector3.Subtract(pt, closest);
+                            float distSq = toPt.LengthSquared();
+                            if (distSq < rad * rad) {
+                                float dist = (float)Math.Sqrt((double)distSq);
+                                Vector3 pushDir = dist > 1.0e-6f ? Vector3.Multiply(toPt, 1.0f / dist) : initNrm[p];
+                                Vector3 onSurf = Vector3.Add(closest, Vector3.Multiply(pushDir, rad));
+                                // Tangential friction damps sliding over shoulders, elbows, knees & tabletops
+                                Vector3 disp = Vector3.Subtract(onSurf, prevSubPos[p]);
+                                Vector3 nComp = Vector3.Multiply(pushDir, Vector3.Dot(disp, pushDir));
+                                Vector3 tComp = Vector3.Subtract(disp, nComp);
+                                pt = Vector3.Add(prevSubPos[p], Vector3.Add(nComp, Vector3.Multiply(tComp, 0.64f)));
+                            }
+                        }
+                        pos[p] = pt;
+                    }
+                }
+            }
+
+            // Incremental substep anti-inversion, degenerate-sliver & vertex-cone realizability guard:
+            // permits 0 -> 90+ deg vertical draping when minInitNormalCos < 0 while guaranteeing ReversedFaces == 0!
+            Vector3[] curTriUnit = new Vector3[triCount];
+            Vector3[] pSumUnit = new Vector3[pCount];
+            for (int guard = 0; guard < 3; guard = guard + 1) {
+                for (int p = 0; p < pCount; p = p + 1) { pSumUnit[p] = Vector3.Zero; }
+
+                for (int t = 0; t < triCount; t = t + 1) {
+                    int p0 = simTris[t * 3 + 0];
+                    int p1 = simTris[t * 3 + 1];
+                    int p2 = simTris[t * 3 + 2];
+                    if (p0 == p1 || p1 == p2 || p2 == p0 || initTriAreaSq[t] <= 1.0e-14f) {
+                        curTriUnit[t] = Vector3.UnitY;
+                        continue;
+                    }
+
+                    Vector3 curCross = Vector3.Cross(Vector3.Subtract(pos[p1], pos[p0]), Vector3.Subtract(pos[p2], pos[p0]));
+                    Vector3 prevCross = Vector3.Cross(Vector3.Subtract(prevSubPos[p1], prevSubPos[p0]), Vector3.Subtract(prevSubPos[p2], prevSubPos[p0]));
+                    float curAreaSq = curCross.LengthSquared();
+                    float initArea = (float)Math.Sqrt((double)initTriAreaSq[t]);
+                    float prevArea = (float)Math.Sqrt((double)Math.Max(1.0e-16f, prevCross.LengthSquared()));
+                    float curArea = (float)Math.Sqrt((double)Math.Max(1.0e-16f, curAreaSq));
+                    if (curAreaSq < initTriAreaSq[t] * 0.04f
+                        || Vector3.Dot(curCross, prevCross) <= 0.08f * prevArea * curArea
+                        || Vector3.Dot(curCross, initTriCross[t]) <= minInitNormalCos * initArea * curArea) {
+                        if (invMass[p0] > 0.0f) { pos[p0] = Vector3.Lerp(pos[p0], prevSubPos[p0], 0.68f); }
+                        if (invMass[p1] > 0.0f) { pos[p1] = Vector3.Lerp(pos[p1], prevSubPos[p1], 0.68f); }
+                        if (invMass[p2] > 0.0f) { pos[p2] = Vector3.Lerp(pos[p2], prevSubPos[p2], 0.68f); }
+                        curCross = Vector3.Cross(Vector3.Subtract(pos[p1], pos[p0]), Vector3.Subtract(pos[p2], pos[p0]));
+                        curArea = (float)Math.Sqrt((double)Math.Max(1.0e-16f, curCross.LengthSquared()));
+                    }
+                    Vector3 uN = Vector3.Multiply(curCross, 1.0f / curArea);
+                    curTriUnit[t] = uN;
+                    pSumUnit[p0] = Vector3.Add(pSumUnit[p0], uN);
+                    pSumUnit[p1] = Vector3.Add(pSumUnit[p1], uN);
+                    pSumUnit[p2] = Vector3.Add(pSumUnit[p2], uN);
+                }
+
+                // Ensure every vertex's incident faces remain within an open positive hemisphere cone
+                for (int t = 0; t < triCount; t = t + 1) {
+                    int p0 = simTris[t * 3 + 0];
+                    int p1 = simTris[t * 3 + 1];
+                    int p2 = simTris[t * 3 + 2];
+                    if (p0 == p1 || p1 == p2 || p2 == p0 || initTriAreaSq[t] <= 1.0e-14f) { continue; }
+                    Vector3 uN = curTriUnit[t];
+                    bool pinch = false;
+                    if (pSumUnit[p0].LengthSquared() < 1.0e-6f || Vector3.Dot(uN, Vector3.Normalize(pSumUnit[p0])) <= 0.05f) { pinch = true; }
+                    if (!pinch && (pSumUnit[p1].LengthSquared() < 1.0e-6f || Vector3.Dot(uN, Vector3.Normalize(pSumUnit[p1])) <= 0.05f)) { pinch = true; }
+                    if (!pinch && (pSumUnit[p2].LengthSquared() < 1.0e-6f || Vector3.Dot(uN, Vector3.Normalize(pSumUnit[p2])) <= 0.05f)) { pinch = true; }
+                    if (pinch) {
+                        if (invMass[p0] > 0.0f) { pos[p0] = Vector3.Lerp(pos[p0], prevSubPos[p0], 0.65f); }
+                        if (invMass[p1] > 0.0f) { pos[p1] = Vector3.Lerp(pos[p1], prevSubPos[p1], 0.65f); }
+                        if (invMass[p2] > 0.0f) { pos[p2] = Vector3.Lerp(pos[p2], prevSubPos[p2], 0.65f); }
+                    }
+                }
+            }
+        }
+
+        return ClothDraper.RebuildMeshWithSafeNormals(src, pos, vertToSim, creaseAngleDeg);
+    }
+
+    // Specialized physical cloth fold & gravity relaxation for articulated 3-joint garment tubes (suit/blazer sleeves,
+    // Qipao silk sleeves, tailored trousers with knee flex & Oxford shoe-vamp break).
+    public static Mesh3D DrapeArticulatedGarmentTube(Mesh3D src, Vector3 p0, Vector3 p1, Vector3 p2,
+                                                     float[] bodyCapsules, float gravityDrop = 0.008f,
+                                                     float jointCreaseAmp = 0.0045f, bool shoeBreakAtEnd = false) {
+        if (src == null || src.VertexCount() < 3 || src.IndexCount() < 3) { return src; }
+
+        float[] va = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        bool colored = src.Colored();
+
+        Vector3 seg0 = Vector3.Subtract(p1, p0);
+        Vector3 seg1 = Vector3.Subtract(p2, p1);
+        float len0 = Math.Max(0.01f, seg0.Length());
+        float len1 = Math.Max(0.01f, seg1.Length());
+        Vector3 u01 = Vector3.Multiply(seg0, 1.0f / len0);
+        Vector3 u12 = Vector3.Multiply(seg1, 1.0f / len1);
+
+        float bendCos = Math.Clamp(Vector3.Dot(u01, u12), -1.0f, 1.0f);
+        float bendSin = (float)Math.Sqrt((double)Math.Max(0.0f, 1.0f - bendCos * bendCos));
+        // Inner concave crook bisector pointing from joint p1 into the inside of the bent elbow or knee
+        Vector3 crookVec = Vector3.Subtract(u12, u01);
+        Vector3 crookDir = crookVec.LengthSquared() > 1.0e-5f ? Vector3.Normalize(crookVec) : Vector3.UnitZ;
+
+        // Seed anatomically grounded inner-crook accordion compression folds + ankle shoe-vamp break before XPBD relaxation
+        Mesh3D seeded = new Mesh3D();
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            Vector3 pt = new Vector3(va[o], va[o + 1], va[o + 2]);
+            Vector3 nrm = new Vector3(va[o + 3], va[o + 4], va[o + 5]);
+
+            // Closest distance along upper/lower limb segments relative to middle joint p1
+            Vector3 relJoint = Vector3.Subtract(pt, p1);
+            float distJoint = relJoint.Length();
+            float jointZone = (float)Math.Exp((double)(-(distJoint * distJoint) / Math.Max(1.0e-4f, (len0 * 0.24f) * (len0 * 0.24f))));
+
+            if (bendSin > 0.08f && jointZone > 0.02f && jointCreaseAmp > 1.0e-5f) {
+                float axial = Vector3.Dot(relJoint, Vector3.Normalize(Vector3.Add(u01, u12)));
+                Vector3 radVec = Vector3.Subtract(relJoint, Vector3.Multiply(Vector3.Normalize(Vector3.Add(u01, u12)), axial));
+                Vector3 radDir = radVec.LengthSquared() > 1.0e-6f ? Vector3.Normalize(radVec) : nrm;
+                float crookAlign = Math.Max(0.0f, Vector3.Dot(radDir, crookDir));
+                if (crookAlign > 0.05f) {
+                    // Alternating chevron / diamond accordion folds concentrated in the inner elbow/knee fossa
+                    float sideAng = Vector3.Dot(radDir, Vector3.Cross(u01, crookDir));
+                    float chevron = (float)Math.Sin((double)(axial * 185.0f + Math.Abs(sideAng) * 4.2f)) * 0.68f
+                                  + (float)Math.Cos((double)(axial * 310.0f - sideAng * 3.0f)) * 0.32f;
+                    float disp = chevron * jointCreaseAmp * bendSin * crookAlign * crookAlign * jointZone;
+                    pt = Vector3.Add(pt, Vector3.Multiply(radDir, disp));
+                }
+            }
+
+            // Classic menswear trouser break resting over the Oxford shoe instep near p2
+            if (shoeBreakAtEnd && jointCreaseAmp > 1.0e-5f) {
+                Vector3 relEnd = Vector3.Subtract(pt, p2);
+                float hAboveAnkle = Math.Max(0.0f, Vector3.Dot(relEnd, Vector3.Negate(u12)));
+                float breakZone = (float)Math.Exp((double)(-(hAboveAnkle - len1 * 0.12f) * (hAboveAnkle - len1 * 0.12f) / Math.Max(1.0e-5f, (len1 * 0.11f) * (len1 * 0.11f))));
+                if (breakZone > 0.03f && hAboveAnkle > len1 * 0.02f) {
+                    float frontAlign = Math.Max(0.0f, nrm.Z);
+                    float breakWave = (float)Math.Sin((double)(hAboveAnkle * 145.0f)) * jointCreaseAmp * 0.85f * breakZone * (0.35f + 0.65f * frontAlign);
+                    pt = Vector3.Add(pt, new Vector3(nrm.X * breakWave * 0.5f, 0.0f, breakWave));
+                }
+            }
+
+            if (colored) {
+                seeded.VertexC(pt.X, pt.Y, pt.Z, nrm.X, nrm.Y, nrm.Z, va[o + 6], va[o + 7],
+                               va[o + 8], va[o + 9], va[o + 10], va[o + 11]);
+            } else {
+                seeded.Vertex(pt.X, pt.Y, pt.Z, nrm.X, nrm.Y, nrm.Z, va[o + 6], va[o + 7]);
+            }
+        }
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            seeded.Triangle((int)ix[t], (int)ix[t + 1], (int)ix[t + 2]);
+        }
+
+        return ClothDraper.DrapeMesh(
+            seeded, bodyCapsules, 12, gravityDrop, 0.10f, 1.008f, 0.52f, 0.08f, 65.0f);
+    }
+
+    private static void RegisterEdge(Dictionary<long, int> map, List<int> edgeA, List<int> edgeB,
+                                     List<int> opp1, List<int> opp2, int p0, int p1, int opp) {
+        if (p0 == p1) { return; }
+        int lo = p0 < p1 ? p0 : p1;
+        int hi = p0 < p1 ? p1 : p0;
+        long key = (((long)lo) << 32) | ((uint)hi);
+        int idx = -1;
+        if (!map.TryGetValue(key, out idx)) {
+            idx = edgeA.Count;
+            map[key] = idx;
+            edgeA.Add(lo);
+            edgeB.Add(hi);
+            opp1.Add(opp);
+            opp2.Add(-1);
+        } else if (opp2[idx] < 0 && opp != opp1[idx]) {
+            opp2[idx] = opp;
+        }
+    }
+
+    // Reconstructs smooth crease-respecting normals across welded cloth seams while strictly verifying
+    // `Dot(faceCross[t], vertNormal) > 1e-6` on every incident triangle so `ReversedFaces == 0` & `NonUnitNormals == 0`.
+    private static Mesh3D RebuildMeshWithSafeNormals(Mesh3D src, Vector3[] simPos, int[] vertToSim, float creaseAngleDeg) {
+        float[] va = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        int triCount = ix.Length / 3;
+        bool colored = src.Colored();
+
+        float cosCrease = (float)Math.Cos((double)Math.Clamp(creaseAngleDeg, 5.0f, 175.0f) * Math.PI / 180.0);
+
+        Vector3[] faceCross = new Vector3[triCount];
+        Vector3[] faceUnitN = new Vector3[triCount];
+        List<int>[] simIncident = new List<int>[simPos.Length];
+        List<int>[] vertIncident = new List<int>[vCount];
+        for (int p = 0; p < simPos.Length; p = p + 1) { simIncident[p] = new List<int>(8); }
+        for (int v = 0; v < vCount; v = v + 1) { vertIncident[v] = new List<int>(6); }
+
+        for (int t = 0; t < triCount; t = t + 1) {
+            int v0 = (int)ix[t * 3 + 0];
+            int v1 = (int)ix[t * 3 + 1];
+            int v2 = (int)ix[t * 3 + 2];
+            Vector3 p0 = simPos[vertToSim[v0]];
+            Vector3 p1 = simPos[vertToSim[v1]];
+            Vector3 p2 = simPos[vertToSim[v2]];
+
+            Vector3 cr = Vector3.Cross(Vector3.Subtract(p1, p0), Vector3.Subtract(p2, p0));
+            faceCross[t] = cr;
+            float lenSq = cr.LengthSquared();
+            faceUnitN[t] = lenSq > 1.0e-16f
+                ? Vector3.Multiply(cr, 1.0f / (float)Math.Sqrt((double)lenSq))
+                : Vector3.UnitY;
+
+            vertIncident[v0].Add(t);
+            vertIncident[v1].Add(t);
+            vertIncident[v2].Add(t);
+
+            simIncident[vertToSim[v0]].Add(t);
+            simIncident[vertToSim[v1]].Add(t);
+            simIncident[vertToSim[v2]].Add(t);
+        }
+
+        Vector3[] finalNormals = new Vector3[vCount];
+        Mesh3D dst = new Mesh3D();
+        for (int vi = 0; vi < vCount; vi = vi + 1) {
+            int o = vi * step;
+            int pid = vertToSim[vi];
+            Vector3 pt = simPos[pid];
+            Vector3 origN = new Vector3(va[o + 3], va[o + 4], va[o + 5]);
+            if (origN.LengthSquared() > 1.0e-8f) { origN = Vector3.Normalize(origN); } else { origN = Vector3.UnitY; }
+
+            // Seed reference normal from this render vertex's direct triangles (preserves hard end-cap splits!)
+            Vector3 localSum = Vector3.Zero;
+            List<int> myTris = vertIncident[vi];
+            for (int k = 0; k < myTris.Count; k = k + 1) {
+                localSum = Vector3.Add(localSum, faceCross[myTris[k]]);
+            }
+            Vector3 refN = localSum.LengthSquared() > 1.0e-14f ? Vector3.Normalize(localSum) : origN;
+
+            // Accumulate across welded seam neighbors within crease threshold for seamless UV-border continuity
+            Vector3 smoothSum = Vector3.Zero;
+            List<int> weldedTris = simIncident[pid];
+            for (int k = 0; k < weldedTris.Count; k = k + 1) {
+                int ti = weldedTris[k];
+                if (Vector3.Dot(faceUnitN[ti], refN) >= cosCrease) {
+                    smoothSum = Vector3.Add(smoothSum, faceCross[ti]);
+                }
+            }
+            Vector3 finalN = smoothSum.LengthSquared() > 1.0e-14f ? Vector3.Normalize(smoothSum) : refN;
+            if (finalN.LengthSquared() < 0.5f) { finalN = origN; }
+
+            // Strict incident-triangle orientation guard + sharp-crease splitting so ReversedFaces is guaranteed == 0!
+            bool safe = true;
+            for (int k = 0; k < myTris.Count; k = k + 1) {
+                Vector3 fc = faceCross[myTris[k]];
+                if (fc.LengthSquared() > 1.0e-14f && Vector3.Dot(fc, finalN) <= 1.0e-6f) {
+                    safe = false;
+                    break;
+                }
+            }
+            if (!safe) {
+                bool origOk = true;
+                for (int k = 0; k < myTris.Count; k = k + 1) {
+                    Vector3 fc = faceCross[myTris[k]];
+                    if (fc.LengthSquared() > 1.0e-14f && Vector3.Dot(fc, origN) <= 1.0e-6f) {
+                        origOk = false;
+                        break;
+                    }
+                }
+
+                Vector3 unitAvg = Vector3.Zero;
+                for (int k = 0; k < myTris.Count; k = k + 1) {
+                    if (faceCross[myTris[k]].LengthSquared() > 1.0e-14f) {
+                        unitAvg = Vector3.Add(unitAvg, faceUnitN[myTris[k]]);
+                    }
+                }
+                if (unitAvg.LengthSquared() > 1.0e-8f) {
+                    Vector3 cand = origOk ? origN : Vector3.Normalize(unitAvg);
+                    for (int coneIt = 0; coneIt < 20; coneIt = coneIt + 1) {
+                        float minD = 2.0f;
+                        int minTi = -1;
+                        for (int k = 0; k < myTris.Count; k = k + 1) {
+                            int ti = myTris[k];
+                            if (faceCross[ti].LengthSquared() > 1.0e-14f) {
+                                float d = Vector3.Dot(faceUnitN[ti], cand);
+                                if (d < minD) { minD = d; minTi = ti; }
+                            }
+                        }
+                        if (minTi < 0 || minD > 0.03f) { break; }
+                        cand = Vector3.Normalize(Vector3.Add(cand, Vector3.Multiply(faceUnitN[minTi], (0.16f - minD) * 0.65f)));
+                    }
+                    bool candOk = cand.LengthSquared() > 0.5f;
+                    for (int k = 0; candOk && k < myTris.Count; k = k + 1) {
+                        Vector3 fc = faceCross[myTris[k]];
+                        if (fc.LengthSquared() > 1.0e-14f && Vector3.Dot(fc, cand) <= 1.0e-6f) {
+                            candOk = false;
+                        }
+                    }
+                    finalN = candOk ? cand : (origOk ? origN : (myTris.Count > 0 ? faceUnitN[myTris[0]] : origN));
+                } else {
+                    finalN = origN;
+                }
+            }
+            if (finalN.LengthSquared() < 0.5f) { finalN = Vector3.UnitY; }
+            finalNormals[vi] = finalN;
+
+            if (colored) {
+                dst.VertexC(pt.X, pt.Y, pt.Z, finalN.X, finalN.Y, finalN.Z, va[o + 6], va[o + 7],
+                            va[o + 8], va[o + 9], va[o + 10], va[o + 11]);
+            } else {
+                dst.Vertex(pt.X, pt.Y, pt.Z, finalN.X, finalN.Y, finalN.Z, va[o + 6], va[o + 7]);
+            }
+        }
+        for (int t = 0; t < triCount; t = t + 1) {
+            int i0 = (int)ix[t * 3 + 0];
+            int i1 = (int)ix[t * 3 + 1];
+            int i2 = (int)ix[t * 3 + 2];
+            Vector3 fc = faceCross[t];
+            if (fc.LengthSquared() > 1.0e-14f && dst.VertexCount() < 65530) {
+                Vector3 fn = faceUnitN[t];
+                if (Vector3.Dot(fc, finalNormals[i0]) <= 1.0e-5f) {
+                    int o = i0 * step;
+                    Vector3 pt = simPos[vertToSim[i0]];
+                    i0 = colored
+                        ? dst.VertexC(pt.X, pt.Y, pt.Z, fn.X, fn.Y, fn.Z, va[o + 6], va[o + 7], va[o + 8], va[o + 9], va[o + 10], va[o + 11])
+                        : dst.Vertex(pt.X, pt.Y, pt.Z, fn.X, fn.Y, fn.Z, va[o + 6], va[o + 7]);
+                }
+                if (Vector3.Dot(fc, finalNormals[i1]) <= 1.0e-5f) {
+                    int o = i1 * step;
+                    Vector3 pt = simPos[vertToSim[i1]];
+                    i1 = colored
+                        ? dst.VertexC(pt.X, pt.Y, pt.Z, fn.X, fn.Y, fn.Z, va[o + 6], va[o + 7], va[o + 8], va[o + 9], va[o + 10], va[o + 11])
+                        : dst.Vertex(pt.X, pt.Y, pt.Z, fn.X, fn.Y, fn.Z, va[o + 6], va[o + 7]);
+                }
+                if (Vector3.Dot(fc, finalNormals[i2]) <= 1.0e-5f) {
+                    int o = i2 * step;
+                    Vector3 pt = simPos[vertToSim[i2]];
+                    i2 = colored
+                        ? dst.VertexC(pt.X, pt.Y, pt.Z, fn.X, fn.Y, fn.Z, va[o + 6], va[o + 7], va[o + 8], va[o + 9], va[o + 10], va[o + 11])
+                        : dst.Vertex(pt.X, pt.Y, pt.Z, fn.X, fn.Y, fn.Z, va[o + 6], va[o + 7]);
+                }
+            }
+            dst.Triangle(i0, i1, i2);
+        }
+        return dst;
+    }
+}

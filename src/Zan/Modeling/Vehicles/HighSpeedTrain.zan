@@ -1,0 +1,1148 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.Scene;
+using Zan.Modeling.Textures;
+
+namespace Zan.Modeling.Vehicles;
+
+// General-purpose parametric streamlined rolling-stock & high-speed train builder:
+//   - Supports arbitrary custom PbrTextureSet liveries (via PbrCanvas / BakeCustomVehicleLivery / BakeCr400AfLivery),
+//     configurable aerodynamic nose lengths (e.g., 6.2 m intercity metro, 9.82 m CR400AF Red Dragon, 10.85 m CR400BF Golden Phoenix),
+//     configurable car counts (1..8), custom saloon upholstery & pantograph colors, and optional CRTS III track/catenary.
+//   - G2 Catmull-Clark semi-sharp quad-cage double-curved nose cone & tumblehome carbody (26.50 m x 3.36 m x 4.05 m)
+//   - Uncut master guide-shell normal transfer (HardSurfaceOps.TransferNormalsFromGuide) around true 3D cutouts for
+//     the panoramic cab windshield, cab side windows, recessed projector headlights, passenger windows & bogie bays
+//   - Flush curved ceramic-frit Fresnel safety glazing revealing a 3D central driver cockpit & twill saloon seats
+//   - Precision CW350 bogies (HardSurfaceOps.RevolveAnnulus machined tire rim + forged S-web + HardSurfaceOps.BuildHelicalSpring)
+//   - Raised DSA380 single-arm roof pantograph meeting the Y = 5.30 m catenary contact wire.
+public static class HighSpeedTrain {
+    public const float LeadCarLength = 26.50f;
+    public const float IntermediateCarLength = 25.00f;
+    public const float WheelRadius = 0.460f;
+    public const float BogieWheelbase = 2.500f;
+
+    // 1. Preset A: Fuxing CR400AF ("Feilong" Red Dragon)
+    public static void BuildCr400AfScene(SceneBuilder scene, int carCount = 2,
+                                         string unitCode = "CR400AF-2146",
+                                         bool includeTrackAndCatenary = true,
+                                         int liveryWidth = 2048) {
+        if (scene == null) { throw new ArgumentNullException("scene"); }
+        int texW = Math.Clamp(liveryWidth, 512, 4096);
+        int texH = Math.Max(256, texW / 2);
+        PbrTextureSet liveryTex = PbrTextureBaker.BakeCr400AfLivery(texW, texH, unitCode);
+        HighSpeedTrain.BuildCustomTrainScene(
+            scene, carCount, liveryTex, 9.82f, 0x1F3352, 0xB51E23,
+            true, includeTrackAndCatenary, "Fuxing_CR400AF_Trainset", texW);
+    }
+
+    // 2. Preset B: Fuxing CR400BF ("Golden Phoenix" 金凤凰) — sleeker 10.65 m aero nose + metallic gold chevron livery
+    public static void BuildCr400BfScene(SceneBuilder scene, int carCount = 2,
+                                         string unitCode = "CR400BF-5033",
+                                         bool includeTrackAndCatenary = true,
+                                         int liveryWidth = 2048) {
+        if (scene == null) { throw new ArgumentNullException("scene"); }
+        int texW = Math.Clamp(liveryWidth, 512, 4096);
+        int texH = Math.Max(256, texW / 2);
+        PbrTextureSet goldLivery = PbrTextureBaker.BakeCustomVehicleLivery(
+            texW, texH, 0xF0F3F8, 0x2F3540, 0xD4921C, 0x1C2636, "FUXING", unitCode, 1);
+        HighSpeedTrain.BuildCustomTrainScene(
+            scene, carCount, goldLivery, 10.65f, 0x5A232C, 0xC68A1C,
+            true, includeTrackAndCatenary, "Fuxing_CR400BF_Trainset", texW);
+    }
+
+    // 3. Preset C: Intercity / Airport Express Metro — compact 6.80 m nose + sapphire/cyan dual-belt livery
+    public static void BuildIntercityExpressScene(SceneBuilder scene, int carCount = 2,
+                                                  string unitCode = "ZX-200E",
+                                                  bool includeTrackAndCatenary = true,
+                                                  int liveryWidth = 2048) {
+        if (scene == null) { throw new ArgumentNullException("scene"); }
+        int texW = Math.Clamp(liveryWidth, 512, 4096);
+        int texH = Math.Max(256, texW / 2);
+        PbrTextureSet metroLivery = PbrTextureBaker.BakeCustomVehicleLivery(
+            texW, texH, 0xE8EEF5, 0x26303D, 0x0E7490, 0x1D4ED8, "INTERCITY", unitCode, 2);
+        HighSpeedTrain.BuildCustomTrainScene(
+            scene, carCount, metroLivery, 6.80f, 0x1D4C63, 0x334155,
+            true, includeTrackAndCatenary, "Intercity_Express_Trainset", texW);
+    }
+
+    // 4. General Parametric Streamlined Trainset Builder (accepts arbitrary PbrCanvas livery & aero nose geometry)
+    public static void BuildCustomTrainScene(SceneBuilder scene,
+                                             int carCount = 2,
+                                             PbrTextureSet customLivery = null,
+                                             float noseLengthMeters = 9.82f,
+                                             int seatFabricSrgb = 0x1F3352,
+                                             int pantographArmSrgb = 0xB51E23,
+                                             bool raisePantograph = true,
+                                             bool includeTrackAndCatenary = true,
+                                             string rootName = "Streamlined_Trainset",
+                                             int auxTexBaseWidth = 2048) {
+        if (scene == null) { throw new ArgumentNullException("scene"); }
+        int cars = Math.Clamp(carCount, 1, 8);
+        float noseLen = Math.Clamp(noseLengthMeters, 5.50f, 11.60f);
+        int texW = Math.Clamp(auxTexBaseWidth, 512, 4096);
+        int subTex = Math.Clamp(texW / 2, 256, 1024);
+
+        PbrTextureSet liveryTex = customLivery != null
+            ? customLivery
+            : PbrTextureBaker.BakeCr400AfLivery(texW, Math.Max(256, texW / 2), "CR400AF-2146");
+        PbrTextureSet glazingTex = PbrTextureBaker.BakeGlazingFrit(subTex, subTex);
+        PbrTextureSet linearBrushTex = PbrTextureBaker.BakeBrushedMetal(subTex, subTex, 0xD2DAE2, false);
+        PbrTextureSet radialWheelTex = PbrTextureBaker.BakeBrushedMetal(subTex, subTex, 0xDCE3EA, true);
+        PbrTextureSet seatTwillTex = PbrTextureBaker.BakeTwillFabric(subTex, subTex, seatFabricSrgb);
+
+        string tag = (rootName != null && rootName != "") ? rootName : "Streamlined_Trainset";
+        int matLivery = scene.AddMaterial(ScenePbrMaterial.FromClearcoat(
+            tag + "_ClearcoatLivery", 0xFFFFFF, 0.24f, 0.34f, 1.0f, 0.035f, liveryTex));
+        int matGlazing = scene.AddMaterial(ScenePbrMaterial.FromGlazing(
+            tag + "_CeramicFritGlass", 0x182C36, 0.36f, 0.025f, glazingTex));
+        int matClearLens = scene.AddMaterial(ScenePbrMaterial.FromGlazing(
+            tag + "_HeadlightCoverGlass", 0xDCEEFF, 0.20f, 0.020f, null));
+        int matTrimBlack = scene.AddMaterial(ScenePbrMaterial.FromClearcoat(
+            tag + "_AnthraciteBezel", 0x161A21, 0.26f, 0.18f, 0.75f, 0.05f, null));
+        int matMatteCavity = scene.AddSrgbMaterial(tag + "_UnderbodyCavity", 0x1B1F26, 0.85f, 0.12f, true);
+        int matBogieFrame = scene.AddSrgbMaterial("CW350_ChassisGrey", 0x2C323B, 0.46f, 0.62f, false);
+        int matWheelWeb = scene.AddSrgbMaterial("CW350_ForgedWheelWeb", 0x242A33, 0.48f, 0.60f, false);
+        int matWheelTread = scene.AddMaterial(new ScenePbrMaterial {
+            Name = "CW350_MachinedWheelTread",
+            BaseColorR = 0.94f, BaseColorG = 0.95f, BaseColorB = 0.97f, BaseColorA = 1.0f,
+            Roughness = 0.16f, Metallic = 0.96f, NormalScale = 0.50f,
+            Textures = radialWheelTex
+        });
+        int matBrushedSteel = scene.AddMaterial(new ScenePbrMaterial {
+            Name = tag + "_BrushedAlloy",
+            BaseColorR = 0.88f, BaseColorG = 0.90f, BaseColorB = 0.93f, BaseColorA = 1.0f,
+            Roughness = 0.22f, Metallic = 0.94f, NormalScale = 0.50f,
+            Textures = linearBrushTex
+        });
+        int matCaliper = scene.AddSrgbMaterial("CW350_BrakeCaliper", 0x48525F, 0.40f, 0.74f, false);
+        int matCoilSpring = scene.AddSrgbMaterial("CW350_PrimarySpring", 0x1E2530, 0.36f, 0.68f, false);
+        int matDamperBody = scene.AddSrgbMaterial("CW350_YawDamper", 0x9E2227, 0.32f, 0.40f, false);
+
+        int matCabDesk = scene.AddSrgbMaterial("Cab_WrapConsole", 0x2B313C, 0.54f, 0.16f, false);
+        int matCabinWall = scene.AddSrgbMaterial("Saloon_InteriorTrim", 0xDCE1E7, 0.68f, 0.04f, true);
+        int matSeatTwill = scene.AddMaterial(ScenePbrMaterial.FromCloth(
+            "Saloon_FirstClassTwill", seatFabricSrgb, 0.82f, 0.68f, seatTwillTex));
+        int matHeadrest = scene.AddMaterial(ScenePbrMaterial.FromCloth(
+            "Saloon_CreamHeadrest", 0xECE8E1, 0.76f, 0.45f, null));
+
+        ScenePbrMaterial ledHeadMat = ScenePbrMaterial.FromSrgb("LED_XenonProjector", 0xF5FAFF, 0.08f, 0.0f, false);
+        ledHeadMat.EmissiveR = 4.2f; ledHeadMat.EmissiveG = 4.3f; ledHeadMat.EmissiveB = 4.7f;
+        int matHeadLed = scene.AddMaterial(ledHeadMat);
+
+        ScenePbrMaterial ledRubyMat = ScenePbrMaterial.FromSrgb("LED_RubyDrl", 0xFF2028, 0.12f, 0.0f, false);
+        ledRubyMat.EmissiveR = 3.3f; ledRubyMat.EmissiveG = 0.20f; ledRubyMat.EmissiveB = 0.24f;
+        int matRubyLed = scene.AddMaterial(ledRubyMat);
+
+        ScenePbrMaterial lcdMat = ScenePbrMaterial.FromSrgb("CTCS3_Display", 0x28A4FF, 0.10f, 0.0f, false);
+        lcdMat.EmissiveR = 0.55f; lcdMat.EmissiveG = 1.85f; lcdMat.EmissiveB = 2.95f;
+        int matCtcsLcd = scene.AddMaterial(lcdMat);
+
+        ScenePbrMaterial coveMat = ScenePbrMaterial.FromSrgb("Saloon_CeilingCoveLed", 0xFFF7E8, 0.25f, 0.0f, false);
+        coveMat.EmissiveR = 1.55f; coveMat.EmissiveG = 1.48f; coveMat.EmissiveB = 1.32f;
+        int matCabinLight = scene.AddMaterial(coveMat);
+
+        int matPantographArm = scene.AddMaterial(ScenePbrMaterial.FromClearcoat(
+            "DSA380_HighVoltageFrame", pantographArmSrgb, 0.28f, 0.24f, 0.85f, 0.05f, null));
+        int matPorcelain = scene.AddMaterial(ScenePbrMaterial.FromClearcoat(
+            "DSA380_RoofInsulator", 0x6D2E25, 0.24f, 0.04f, 0.90f, 0.05f, null));
+        int matRubber = scene.AddSrgbMaterial(tag + "_GangwayEpdm", 0x1A1D22, 0.88f, 0.02f, false);
+
+        int trainRoot = scene.AddEmptyNode(tag, Transform3D.Identity, -1);
+
+        BogieMeshes bogieKit = HighSpeedTrain.CreateCw350BogieMeshes();
+
+        HighSpeedTrain.AddLeadCarMc1(
+            scene, trainRoot, bogieKit, noseLen, raisePantograph,
+            matLivery, matGlazing, matClearLens, matTrimBlack, matMatteCavity,
+            matBogieFrame, matWheelWeb, matWheelTread, matBrushedSteel, matCaliper, matCoilSpring, matDamperBody,
+            matCabDesk, matCabinWall, matSeatTwill, matHeadrest,
+            matHeadLed, matRubyLed, matCtcsLcd, matCabinLight,
+            matPantographArm, matPorcelain);
+
+        float cursorZ = 0.0f;
+        for (int c = 1; c < cars; c = c + 1) {
+            HighSpeedTrain.AddInterCarGangway(scene, trainRoot, cursorZ - 0.23f, 0.48f, matRubber, matTrimBlack);
+            float carFrontZ = cursorZ - 0.46f;
+            float carRearZ = carFrontZ - IntermediateCarLength;
+            HighSpeedTrain.AddIntermediateCar(
+                scene, trainRoot, c + 1, carFrontZ, carRearZ, bogieKit, noseLen,
+                matLivery, matGlazing, matTrimBlack, matMatteCavity,
+                matBogieFrame, matWheelWeb, matWheelTread, matBrushedSteel, matCaliper, matCoilSpring, matDamperBody,
+                matCabinWall, matSeatTwill, matHeadrest, matCabinLight);
+            cursorZ = carRearZ;
+        }
+
+        if (includeTrackAndCatenary) {
+            float zRearEnd = cars == 1 ? -4.5f : (cursorZ - 4.5f);
+            float zFrontEnd = LeadCarLength + 6.0f;
+            int masts = cars == 1 ? 2 : (cars + 1);
+            RailwayEnvironment.AddTrackAndCatenary(scene, zRearEnd, zFrontEnd, masts, linearBrushTex);
+        }
+    }
+
+    public static List<Mesh3D> BuildTrainMeshes(int carCount = 1, bool includeTrack = false) {
+        return HighSpeedTrain.BuildVariantMeshes("cr400af", carCount, includeTrack);
+    }
+
+    public static List<Mesh3D> BuildVariantMeshes(string variant = "cr400af", int carCount = 1, bool includeTrack = false) {
+        SceneBuilder sb = new SceneBuilder();
+        string k = (variant != null ? variant.Trim().ToLower() : "cr400af");
+        if (k == "cr400bf" || k == "golden" || k == "phoenix") {
+            HighSpeedTrain.BuildCr400BfScene(sb, carCount, "CR400BF-5033", includeTrack, 1024);
+        } else if (k == "metro" || k == "intercity" || k == "express") {
+            HighSpeedTrain.BuildIntercityExpressScene(sb, carCount, "ZX-200E", includeTrack, 1024);
+        } else {
+            HighSpeedTrain.BuildCr400AfScene(sb, carCount, "CR400AF-2146", includeTrack, 1024);
+        }
+        return sb.BakeWorldMeshes();
+    }
+
+    public static List<Mesh3D> BuildCw350BogieMeshes() {
+        SceneBuilder sb = new SceneBuilder();
+        int mFrame = sb.AddSrgbMaterial("Frame", 0x2D333C, 0.46f, 0.62f, false);
+        int mWeb = sb.AddSrgbMaterial("Web", 0x252A32, 0.50f, 0.58f, false);
+        int mTread = sb.AddSrgbMaterial("Tread", 0xDCE3EA, 0.18f, 0.95f, false);
+        int mDisc = sb.AddSrgbMaterial("Disc", 0xC8D0D8, 0.22f, 0.92f, false);
+        int mCal = sb.AddSrgbMaterial("Caliper", 0x48525E, 0.42f, 0.72f, false);
+        int mSpring = sb.AddSrgbMaterial("Spring", 0x1E2530, 0.36f, 0.68f, false);
+        int mDamper = sb.AddSrgbMaterial("Damper", 0x9B2328, 0.34f, 0.38f, false);
+        BogieMeshes kit = HighSpeedTrain.CreateCw350BogieMeshes();
+        HighSpeedTrain.AddBogieInstance(sb, -1, "CW350", 0.0f, kit, mFrame, mWeb, mTread, mDisc, mCal, mSpring, mDamper);
+        return sb.BakeWorldMeshes();
+    }
+
+    public static List<Mesh3D> BuildPantographDsa380Meshes() {
+        SceneBuilder sb = new SceneBuilder();
+        int mRed = sb.AddSrgbMaterial("ArmRed", 0xB51E23, 0.30f, 0.25f, false);
+        int mAlloy = sb.AddSrgbMaterial("Alloy", 0xCBD3DC, 0.25f, 0.90f, false);
+        int mDark = sb.AddSrgbMaterial("Carbon", 0x20242B, 0.55f, 0.20f, false);
+        int mPorc = sb.AddSrgbMaterial("Insulator", 0x6D2E25, 0.24f, 0.04f, false);
+        HighSpeedTrain.AddPantographDsa380(sb, -1, new Vector3(0.0f, 3.84f, 0.0f), mRed, mAlloy, mDark, mPorc);
+        return sb.BakeWorldMeshes();
+    }
+
+    // ========================================================================================================
+    // 1. LEAD CAR (Mc1): G2 CATMULL-CLARK MASTER GUIDE HULL + TRUE CUTOUTS + NORMAL TRANSFER + 3D COCKPIT
+    // ========================================================================================================
+    private static void AddLeadCarMc1(
+        SceneBuilder scene, int parent, BogieMeshes bogieKit, float noseLen, bool raisePantograph,
+        int matLivery, int matGlazing, int matClearLens, int matTrimBlack, int matMatteCavity,
+        int matBogieFrame, int matWheelWeb, int matWheelTread, int matBrushedSteel, int matCaliper, int matCoilSpring, int matDamperBody,
+        int matCabDesk, int matCabinWall, int matSeatTwill, int matHeadrest,
+        int matHeadLed, int matRubyLed, int matCtcsLcd, int matCabinLight,
+        int matPantographRed, int matPorcelain) {
+
+        int carNode = scene.AddEmptyNode("LeadCar_Mc1", Transform3D.Identity, parent);
+
+        float[] zSt = new float[] {
+            26.32f, 25.60f, 24.62f, 23.40f, 22.02f, 20.62f, 19.36f, 18.06f, 16.68f,
+            15.82f, 14.38f, 13.82f, 12.38f, 11.82f, 10.38f,  9.82f,  8.38f,  7.82f,  6.38f,
+             5.66f,  4.22f,  3.25f,  1.65f,  0.82f,  0.00f
+        };
+        int numS = zSt.Length;
+        float[] ringUvY = new float[] {
+            0.985f, 0.965f, 0.925f, 0.760f, 0.515f, 0.365f, 0.165f, 0.085f,
+            0.035f, 0.085f, 0.165f, 0.365f, 0.515f, 0.760f, 0.925f, 0.965f
+        };
+
+        Vector3[][] rings = new Vector3[numS][];
+        for (int s = 0; s < numS; s = s + 1) {
+            rings[s] = HighSpeedTrain.EvaluateLeadStationRing(zSt[s], noseLen);
+        }
+
+        CatmullClarkCage guideCage = new CatmullClarkCage();
+        CatmullClarkCage cutCage = new CatmullClarkCage();
+        CatmullClarkCage glassCage = new CatmullClarkCage();
+        CatmullClarkCage lensCage = new CatmullClarkCage();
+
+        int[,] gVid = new int[numS, 16];
+        int[,] cVid = new int[numS, 16];
+        int[,] wVid = new int[numS, 16];
+        int[,] lVid = new int[numS, 16];
+
+        for (int s = 0; s < numS; s = s + 1) {
+            float u = HighSpeedTrain.LongitudinalU(zSt[s]);
+            for (int c = 0; c < 16; c = c + 1) {
+                Vector3 p = rings[s][c];
+                Vector2 uv = new Vector2(u, ringUvY[c]);
+                gVid[s, c] = guideCage.AddPoint(p, uv);
+                cVid[s, c] = cutCage.AddPoint(p, uv);
+
+                Vector3 radOut = HighSpeedTrain.ApproxRingNormal(rings[s], c);
+                Vector3 pGlass = Vector3.Subtract(p, Vector3.Multiply(radOut, 0.0025f));
+                wVid[s, c] = glassCage.AddPoint(pGlass, uv);
+                lVid[s, c] = lensCage.AddPoint(pGlass, uv);
+            }
+        }
+
+        for (int s = 0; s + 1 < numS; s = s + 1) {
+            guideCage.SetEdgeCrease(gVid[s, 2], gVid[s + 1, 2], 1.55f);
+            guideCage.SetEdgeCrease(gVid[s, 14], gVid[s + 1, 14], 1.55f);
+            cutCage.SetEdgeCrease(cVid[s, 2], cVid[s + 1, 2], 1.55f);
+            cutCage.SetEdgeCrease(cVid[s, 14], cVid[s + 1, 14], 1.55f);
+
+            if (s <= 8) {
+                float browSharp = s <= 6 ? 1.35f : 0.75f;
+                guideCage.SetEdgeCrease(gVid[s, 4], gVid[s + 1, 4], browSharp);
+                guideCage.SetEdgeCrease(gVid[s, 12], gVid[s + 1, 12], browSharp);
+                cutCage.SetEdgeCrease(cVid[s, 4], cVid[s + 1, 4], browSharp);
+                cutCage.SetEdgeCrease(cVid[s, 12], cVid[s + 1, 12], browSharp);
+            }
+        }
+
+        HighSpeedTrain.AddQuadSphereEndCap(guideCage, rings[0], gVid, 0, true, 0.18f, 0.0f);
+        HighSpeedTrain.AddQuadSphereEndCap(cutCage, rings[0], cVid, 0, true, 0.18f, 0.0f);
+        HighSpeedTrain.AddQuadSphereEndCap(guideCage, rings[numS - 1], gVid, numS - 1, false, 0.0f, 2.5f);
+        HighSpeedTrain.AddQuadSphereEndCap(cutCage, rings[numS - 1], cVid, numS - 1, false, 0.0f, 2.5f);
+
+        for (int s = 0; s + 1 < numS; s = s + 1) {
+            bool isFrontBogie = (s >= 3 && s <= 5);
+            bool isRearBogie = (s >= 19 && s <= 21);
+            bool isPassWinBay = (s == 9 || s == 11 || s == 13 || s == 15 || s == 17 || s == 19);
+
+            for (int c = 0; c < 16; c = c + 1) {
+                int nc = (c + 1) & 15;
+                guideCage.AddQuad(gVid[s, c], gVid[s + 1, c], gVid[s + 1, nc], gVid[s, nc]);
+
+                bool isCabWindshield = (s == 4 || s == 5) && (c >= 6 && c <= 9);
+                bool isCabSideWin = (s == 5 || s == 6) && (c == 4 || c == 11);
+                bool isHeadlight = (s == 2) && (c == 3 || c == 12);
+                bool isPassWin = isPassWinBay && (c == 4 || c == 11);
+                bool isBogieCutout = (isFrontBogie || isRearBogie)
+                                  && (c == 0 || c == 1 || c == 2 || c == 13 || c == 14 || c == 15);
+
+                if (isCabWindshield) {
+                    float v0 = (s == 4) ? 0.0f : 0.5f;
+                    float v1 = (s == 4) ? 0.5f : 1.0f;
+                    float u0 = (float)(c - 6) * 0.25f;
+                    float u1 = (float)(c - 5) * 0.25f;
+                    glassCage.AddQuadMapped(
+                        wVid[s, c], wVid[s + 1, c], wVid[s + 1, nc], wVid[s, nc],
+                        new Vector2(u0, v0), new Vector2(u0, v1), new Vector2(u1, v1), new Vector2(u1, v0));
+                    continue;
+                }
+                if (isCabSideWin) {
+                    float u0 = (s == 5) ? 0.0f : 0.5f;
+                    float u1 = (s == 5) ? 0.5f : 1.0f;
+                    glassCage.AddQuadMapped(
+                        wVid[s, c], wVid[s + 1, c], wVid[s + 1, nc], wVid[s, nc],
+                        new Vector2(u0, 1.0f), new Vector2(u1, 1.0f), new Vector2(u1, 0.0f), new Vector2(u0, 0.0f));
+                    continue;
+                }
+                if (isPassWin) {
+                    glassCage.AddQuadMapped(
+                        wVid[s, c], wVid[s + 1, c], wVid[s + 1, nc], wVid[s, nc],
+                        new Vector2(0.0f, 1.0f), new Vector2(1.0f, 1.0f), new Vector2(1.0f, 0.0f), new Vector2(0.0f, 0.0f));
+                    continue;
+                }
+                if (isHeadlight) {
+                    lensCage.AddQuadMapped(
+                        lVid[s, c], lVid[s + 1, c], lVid[s + 1, nc], lVid[s, nc],
+                        new Vector2(0.0f, 1.0f), new Vector2(1.0f, 1.0f), new Vector2(1.0f, 0.0f), new Vector2(0.0f, 0.0f));
+                    continue;
+                }
+                if (isBogieCutout) {
+                    continue;
+                }
+
+                cutCage.AddQuad(cVid[s, c], cVid[s + 1, c], cVid[s + 1, nc], cVid[s, nc]);
+            }
+        }
+
+        Mesh3D guideHull = guideCage.Build(2, 0.55f);
+        Mesh3D outerHull = HardSurfaceOps.TransferNormalsFromGuide(cutCage.Build(2, 0.55f), guideHull, 0.095f, 0.50f);
+        Mesh3D flushGlazing = HardSurfaceOps.TransferNormalsFromGuide(glassCage.Build(2, 0.55f), guideHull, 0.095f, 0.50f);
+        Mesh3D headlightCovers = HardSurfaceOps.TransferNormalsFromGuide(lensCage.Build(2, 0.55f), guideHull, 0.095f, 0.50f);
+
+        scene.AddMesh("Car01_OuterHull", outerHull, Transform3D.Identity, matLivery, carNode);
+        scene.AddMesh("Car01_FlushCeramicGlazing", flushGlazing, Transform3D.Identity, matGlazing, carNode);
+        scene.AddMesh("Car01_HeadlightCovers", headlightCovers, Transform3D.Identity, matClearLens, carNode);
+
+        // Subdivided corner-aware beveled 3D aperture frames via HardSurfaceOps.BuildPatchApertureFrame
+        scene.AddMesh("CabWindshield_Frame", HardSurfaceOps.BuildPatchApertureFrame(rings, 4, 6, 6, 10, 2, 0.028f, 0.005f, 0.042f), Transform3D.Identity, matTrimBlack, carNode);
+        scene.AddMesh("CabSideWinR_Frame", HardSurfaceOps.BuildPatchApertureFrame(rings, 5, 7, 4, 5, 2, 0.022f, 0.004f, 0.032f), Transform3D.Identity, matTrimBlack, carNode);
+        scene.AddMesh("CabSideWinL_Frame", HardSurfaceOps.BuildPatchApertureFrame(rings, 5, 7, 11, 12, 2, 0.022f, 0.004f, 0.032f), Transform3D.Identity, matTrimBlack, carNode);
+        scene.AddMesh("HeadlightR_Bezel", HardSurfaceOps.BuildPatchApertureFrame(rings, 2, 3, 3, 4, 2, 0.022f, 0.004f, 0.068f), Transform3D.Identity, matTrimBlack, carNode);
+        scene.AddMesh("HeadlightL_Bezel", HardSurfaceOps.BuildPatchApertureFrame(rings, 2, 3, 12, 13, 2, 0.022f, 0.004f, 0.068f), Transform3D.Identity, matTrimBlack, carNode);
+
+        HighSpeedTrain.AddSnowplowAndBogieWells(scene, carNode, 21.38f, 3.62f, matBogieFrame, matMatteCavity);
+        HighSpeedTrain.AddHeadlightOptics(scene, carNode, rings, matTrimBlack, matBrushedSteel, matHeadLed, matRubyLed);
+        HighSpeedTrain.AddCabCockpitAndWipers(scene, carNode, rings, matCabDesk, matCabinWall, matTrimBlack, matBrushedSteel, matCtcsLcd, matSeatTwill, matHeadrest, matCabinLight);
+
+        float[] winCenterZs = new float[] { 15.10f, 13.10f, 11.10f, 9.10f, 7.10f, 4.94f };
+        HighSpeedTrain.AddPassengerSaloonInterior(
+            scene, carNode, 17.65f, 0.35f, winCenterZs,
+            matCabinWall, matCabDesk, matSeatTwill, matHeadrest, matCabinLight);
+
+        HighSpeedTrain.AddRoofEquipmentAndPantograph(
+            scene, carNode, 17.20f, 0.40f, raisePantograph,
+            matBogieFrame, matPantographRed, matBrushedSteel, matTrimBlack, matPorcelain);
+
+        HighSpeedTrain.AddBogieInstance(
+            scene, carNode, "Car01_FrontBogie_CW350", 21.40f, bogieKit,
+            matBogieFrame, matWheelWeb, matWheelTread, matBrushedSteel, matCaliper, matCoilSpring, matDamperBody);
+        HighSpeedTrain.AddBogieInstance(
+            scene, carNode, "Car01_RearBogie_CW350", 3.60f, bogieKit,
+            matBogieFrame, matWheelWeb, matWheelTread, matBrushedSteel, matCaliper, matCoilSpring, matDamperBody);
+    }
+
+    public static Vector3[] EvaluateLeadStationRing(float z, float noseLen = 9.82f) {
+        float nl = Math.Clamp(noseLen, 5.20f, 12.20f);
+        float planSpan = nl * (4.20f / 9.82f);
+        float upperSpan = nl * (6.80f / 9.82f);
+        float dFromTip = Math.Clamp(LeadCarLength - z, 0.08f, nl);
+        float tPlan = Math.Clamp(dFromTip / Math.Max(1.8f, planSpan), 0.0f, 1.0f);
+        float tElev = Math.Clamp(dFromTip / nl, 0.0f, 1.0f);
+
+        float widthCurve = (float)Math.Pow((double)Math.Sin((double)tPlan * Math.PI * 0.5), 0.58);
+        float upperWidthCurve = (float)Math.Pow((double)Math.Sin((double)Math.Clamp(dFromTip / Math.Max(2.5f, upperSpan), 0.0f, 1.0f) * Math.PI * 0.5), 0.68);
+        float sElev = tElev * tElev * (3.0f - 2.0f * tElev);
+        float noseConeCurve = (float)Math.Pow((double)tElev, 0.54);
+
+        float halfW = 0.24f + (1.68f - 0.24f) * widthCurve;
+        float sillW = 0.20f + (1.64f - 0.20f) * widthCurve;
+        float headerW = 0.16f + (1.53f - 0.16f) * upperWidthCurve;
+        float roofW = 0.11f + (1.22f - 0.11f) * upperWidthCurve;
+
+        float yUnder = 0.86f - 0.50f * widthCurve;
+        float ySkirt = 0.94f - 0.44f * widthCurve;
+        float yWaist = 1.08f + 0.28f * widthCurve;
+
+        float browBoost = (float)Math.Sin((double)Math.Clamp(tElev * 1.35f, 0.0f, 1.0f) * Math.PI) * 0.16f;
+        float yWinBot = 1.18f + (2.14f - 1.18f) * (float)Math.Pow((double)tElev, 0.62) + browBoost;
+        float yWinTop = 1.25f + (2.94f - 1.25f) * noseConeCurve;
+        float yRoofSh = 1.30f + (3.52f - 1.30f) * noseConeCurve;
+        float yRoofTop = 1.33f + (3.80f - 1.33f) * noseConeCurve;
+        float yCrown = 1.35f + (3.86f - 1.35f) * noseConeCurve;
+
+        ySkirt = Math.Max(ySkirt, yUnder + 0.05f);
+        yWaist = Math.Max(yWaist, ySkirt + 0.12f);
+        yWinBot = Math.Max(yWinBot, yWaist + 0.14f);
+        yWinTop = Math.Max(yWinTop, yWinBot + 0.12f);
+        yRoofSh = Math.Max(yRoofSh, yWinTop + 0.10f);
+        yRoofTop = Math.Max(yRoofTop, yRoofSh + 0.05f);
+        yCrown = Math.Max(yCrown, yRoofTop + 0.02f);
+
+        float valleyDip = (1.0f - sElev) * (float)Math.Sin((double)Math.Clamp((dFromTip - 1.8f) / 6.2f, 0.0f, 1.0f) * Math.PI) * 0.10f;
+
+        float wSkirt = halfW * 0.87f;
+        float wUnder = halfW * 0.46f;
+
+        Vector3[] r = new Vector3[16];
+        r[0]  = new Vector3(0.0f,           yUnder,               z);
+        r[1]  = new Vector3(wUnder,         yUnder + 0.01f,       z);
+        r[2]  = new Vector3(wSkirt,         ySkirt,               z);
+        r[3]  = new Vector3(halfW,          yWaist,               z);
+        r[4]  = new Vector3(sillW,          yWinBot,              z);
+        r[5]  = new Vector3(headerW,        yWinTop,              z);
+        r[6]  = new Vector3(roofW,          yRoofSh,              z);
+        r[7]  = new Vector3(roofW * 0.36f,  yRoofTop - valleyDip * 0.6f, z);
+        r[8]  = new Vector3(0.0f,           yCrown - valleyDip,   z);
+        r[9]  = new Vector3(-roofW * 0.36f, yRoofTop - valleyDip * 0.6f, z);
+        r[10] = new Vector3(-roofW,         yRoofSh,              z);
+        r[11] = new Vector3(-headerW,       yWinTop,              z);
+        r[12] = new Vector3(-sillW,         yWinBot,              z);
+        r[13] = new Vector3(-halfW,         yWaist,               z);
+        r[14] = new Vector3(-wSkirt,        ySkirt,               z);
+        r[15] = new Vector3(-wUnder,        yUnder + 0.01f,       z);
+        return r;
+    }
+
+    private static void AddQuadSphereEndCap(CatmullClarkCage cage, Vector3[] ring16, int[,] vidGrid,
+                                            int stationIdx, bool forwardPlusZ, float bulgeZ, float rimCrease) {
+        int[,] g = new int[5, 5];
+        g[0, 0] = vidGrid[stationIdx, 14];
+        g[1, 0] = vidGrid[stationIdx, 15];
+        g[2, 0] = vidGrid[stationIdx, 0];
+        g[3, 0] = vidGrid[stationIdx, 1];
+        g[4, 0] = vidGrid[stationIdx, 2];
+
+        g[4, 1] = vidGrid[stationIdx, 3];
+        g[4, 2] = vidGrid[stationIdx, 4];
+        g[4, 3] = vidGrid[stationIdx, 5];
+        g[4, 4] = vidGrid[stationIdx, 6];
+
+        g[3, 4] = vidGrid[stationIdx, 7];
+        g[2, 4] = vidGrid[stationIdx, 8];
+        g[1, 4] = vidGrid[stationIdx, 9];
+        g[0, 4] = vidGrid[stationIdx, 10];
+
+        g[0, 3] = vidGrid[stationIdx, 11];
+        g[0, 2] = vidGrid[stationIdx, 12];
+        g[0, 1] = vidGrid[stationIdx, 13];
+
+        Vector3[] botP = new Vector3[] { ring16[14], ring16[15], ring16[0], ring16[1], ring16[2] };
+        Vector3[] topP = new Vector3[] { ring16[10], ring16[9],  ring16[8], ring16[7], ring16[6] };
+        Vector3[] lftP = new Vector3[] { ring16[14], ring16[13], ring16[12], ring16[11], ring16[10] };
+        Vector3[] rgtP = new Vector3[] { ring16[2],  ring16[3],  ring16[4],  ring16[5],  ring16[6] };
+
+        float uCap = forwardPlusZ ? 0.012f : 0.988f;
+        for (int iy = 1; iy <= 3; iy = iy + 1) {
+            float ty = (float)iy * 0.25f;
+            for (int ix = 1; ix <= 3; ix = ix + 1) {
+                float tx = (float)ix * 0.25f;
+                Vector3 lerpX = Vector3.Lerp(lftP[iy], rgtP[iy], tx);
+                Vector3 lerpY = Vector3.Lerp(botP[ix], topP[ix], ty);
+                Vector3 corners = Vector3.Add(
+                    Vector3.Multiply(Vector3.Lerp(botP[0], botP[4], tx), 1.0f - ty),
+                    Vector3.Multiply(Vector3.Lerp(topP[0], topP[4], tx), ty));
+                Vector3 p = Vector3.Subtract(Vector3.Add(lerpX, lerpY), corners);
+
+                float dome = (float)Math.Sin((double)tx * Math.PI) * (float)Math.Sin((double)ty * Math.PI);
+                p.Z = p.Z + (forwardPlusZ ? bulgeZ : -bulgeZ) * dome;
+
+                float uvY = 0.95f - ty * 0.88f;
+                g[ix, iy] = cage.AddPoint(p, new Vector2(uCap, uvY));
+            }
+        }
+
+        if (rimCrease > 0.01f) {
+            for (int c = 0; c < 16; c = c + 1) {
+                cage.SetEdgeCrease(vidGrid[stationIdx, c], vidGrid[stationIdx, (c + 1) & 15], rimCrease);
+            }
+        }
+
+        for (int iy = 0; iy < 4; iy = iy + 1) {
+            for (int ix = 0; ix < 4; ix = ix + 1) {
+                if (forwardPlusZ) {
+                    cage.AddQuad(g[ix, iy], g[ix + 1, iy], g[ix + 1, iy + 1], g[ix, iy + 1]);
+                } else {
+                    cage.AddQuad(g[ix, iy], g[ix, iy + 1], g[ix + 1, iy + 1], g[ix + 1, iy]);
+                }
+            }
+        }
+    }
+
+    // ========================================================================================================
+    // 2. FLUSH CURVED HEADLIGHT CLUSTERS, SNOWPLOW, 3D COCKPIT & PASSENGER SALOON
+    // ========================================================================================================
+    private static void AddHeadlightOptics(SceneBuilder scene, int parent, Vector3[][] rings,
+                                           int matHousing, int matChrome, int matXenonLed, int matRubyLed) {
+        Vector2[] bowlProf = new Vector2[] {
+            new Vector2(0.00f, 0.000f),
+            new Vector2(0.052f, 0.015f),
+            new Vector2(0.078f, 0.044f),
+            new Vector2(0.088f, 0.072f),
+            new Vector2(0.082f, 0.080f)
+        };
+        Mesh3D reflectorProto = Shapes.Revolve(bowlProf, 20, true);
+        Mesh3D lensProto = Shapes.Revolve(new Vector2[] {
+            new Vector2(0.00f, 0.000f),
+            new Vector2(0.044f, 0.010f),
+            new Vector2(0.050f, 0.030f),
+            new Vector2(0.00f, 0.045f)
+        }, 18, false);
+
+        for (int side = -1; side <= 1; side = side + 2) {
+            int cLow = side > 0 ? 3 : 12;
+            int cHigh = side > 0 ? 4 : 13;
+            Vector3 p00 = rings[2][cLow];
+            Vector3 p10 = rings[3][cLow];
+            Vector3 p11 = rings[3][cHigh];
+            Vector3 p01 = rings[2][cHigh];
+
+            Vector3 n00 = HighSpeedTrain.ApproxRingNormal(rings[2], cLow);
+            Vector3 n10 = HighSpeedTrain.ApproxRingNormal(rings[3], cLow);
+            Vector3 n11 = HighSpeedTrain.ApproxRingNormal(rings[3], cHigh);
+            Vector3 n01 = HighSpeedTrain.ApproxRingNormal(rings[2], cHigh);
+
+            Vector3 b00 = Vector3.Subtract(p00, Vector3.Multiply(n00, 0.095f));
+            Vector3 b10 = Vector3.Subtract(p10, Vector3.Multiply(n10, 0.095f));
+            Vector3 b11 = Vector3.Subtract(p11, Vector3.Multiply(n11, 0.095f));
+            Vector3 b01 = Vector3.Subtract(p01, Vector3.Multiply(n01, 0.095f));
+
+            Mesh3D backBowl = new Mesh3D();
+            Vector3 fn = MeshRefiner.SafeUnit(Vector3.Cross(Vector3.Subtract(b10, b00), Vector3.Subtract(b11, b00)));
+            int i0 = backBowl.Vertex(b00.X, b00.Y, b00.Z, fn.X, fn.Y, fn.Z, 0.0f, 0.0f);
+            int i1 = backBowl.Vertex(b10.X, b10.Y, b10.Z, fn.X, fn.Y, fn.Z, 1.0f, 0.0f);
+            int i2 = backBowl.Vertex(b11.X, b11.Y, b11.Z, fn.X, fn.Y, fn.Z, 1.0f, 1.0f);
+            int i3 = backBowl.Vertex(b01.X, b01.Y, b01.Z, fn.X, fn.Y, fn.Z, 0.0f, 1.0f);
+            backBowl.Triangle(i0, i1, i2);
+            backBowl.Triangle(i0, i2, i3);
+
+            string tag = side > 0 ? "R" : "L";
+            scene.AddMesh("HeadlightBackBowl_" + tag, backBowl, Transform3D.Identity, matHousing, parent);
+
+            Vector3 center = Vector3.Multiply(Vector3.Add(Vector3.Add(b00, b10), Vector3.Add(b11, b01)), 0.25f);
+            Vector3 avgOut = MeshRefiner.SafeUnit(Vector3.Add(Vector3.Add(n00, n10), Vector3.Add(n11, n01)));
+            float yaw = (float)side * 34.0f;
+
+            for (int m = 0; m < 2; m = m + 1) {
+                float tU = m == 0 ? 0.34f : 0.68f;
+                Vector3 basePt = Vector3.Lerp(
+                    Vector3.Lerp(b00, b10, tU),
+                    Vector3.Lerp(b01, b11, tU),
+                    m == 0 ? 0.44f : 0.54f);
+                Vector3 modPos = Vector3.Add(basePt, Vector3.Multiply(avgOut, 0.012f));
+                Quaternion aim = Quaternion.FromEulerDegrees(90.0f, yaw, 0.0f);
+                scene.AddMesh("HeadlightReflector_" + tag + m.ToString(), reflectorProto,
+                              new Transform3D(modPos, aim, Vector3.One), matChrome, parent);
+                scene.AddMesh("HeadlightXenon_" + tag + m.ToString(), lensProto,
+                              new Transform3D(Vector3.Add(modPos, Vector3.Multiply(avgOut, 0.020f)), aim, Vector3.One),
+                              matXenonLed, parent);
+            }
+
+            Vector3 drlA = Vector3.Add(Vector3.Lerp(b00, b01, 0.26f), Vector3.Multiply(avgOut, 0.028f));
+            Vector3 drlB = Vector3.Add(center, Vector3.Add(Vector3.Multiply(avgOut, 0.032f), new Vector3(0.0f, -0.04f, 0.0f)));
+            Vector3 drlC = Vector3.Add(Vector3.Lerp(b10, b11, 0.68f), Vector3.Multiply(avgOut, 0.028f));
+            scene.AddMesh("HeadlightRubyDrl_" + tag, Shapes.SweepTube(new Vector3[] { drlA, drlB, drlC }, 0.015f, 10, true),
+                          Transform3D.Identity, matRubyLed, parent);
+        }
+    }
+
+    private static void AddCabCockpitAndWipers(SceneBuilder scene, int parent, Vector3[][] rings,
+                                               int matDesk, int matLightTrim, int matBlack, int matAlloy,
+                                               int matLcd, int matSeat, int matHeadrest, int matDomeLed) {
+        int cabNode = scene.AddEmptyNode("Car01_DriverCockpit", Transform3D.Identity, parent);
+
+        float cabTopY = Math.Min(3.22f, rings[5][8].Y - 0.16f);
+        float coamY = Math.Min(2.04f, rings[4][8].Y - 0.10f);
+        float deskY = Math.Min(1.78f, coamY - 0.26f);
+
+        scene.AddMeshAt("Cockpit_Floor", Shapes.BeveledBox(2.15f, 0.10f, 3.85f, 0.012f),
+                        new Vector3(0.0f, 1.44f, 19.90f), 0.0f, 1.0f, matDesk, cabNode);
+        scene.AddMeshAt("Cockpit_RearBulkhead", Shapes.BeveledBox(2.36f, 1.82f, 0.12f, 0.015f),
+                        new Vector3(0.0f, 2.35f, 18.02f), 0.0f, 1.0f, matLightTrim, cabNode);
+        scene.AddMeshAt("Cockpit_CabDoor", Shapes.BeveledBox(0.76f, 1.62f, 0.14f, 0.012f),
+                        new Vector3(0.0f, 2.26f, 18.03f), 0.0f, 1.0f, matDesk, cabNode);
+        scene.AddMeshAt("Cockpit_OverheadDomeLed", Shapes.BeveledBox(0.48f, 0.03f, 0.85f, 0.006f),
+                        new Vector3(0.0f, cabTopY, 19.05f), 0.0f, 1.0f, matDomeLed, cabNode);
+        scene.AddMeshAt("Cockpit_GlareCoaming", Shapes.BeveledBox(1.76f, 0.12f, 0.92f, 0.024f),
+                        new Vector3(0.0f, coamY, 21.30f), 0.0f, 1.0f, matDesk, cabNode);
+
+        scene.AddMeshAt("Console_CenterMain", Shapes.BeveledBox(1.24f, 0.52f, 0.66f, 0.032f),
+                        new Vector3(0.0f, deskY, 20.80f), 0.0f, 1.0f, matDesk, cabNode);
+        scene.AddMeshAt("Console_TopTrim", Shapes.BeveledBox(1.18f, 0.04f, 0.58f, 0.010f),
+                        new Vector3(0.0f, deskY + 0.28f, 20.78f), 0.0f, 1.0f, matLightTrim, cabNode);
+        scene.AddMeshAt("Console_WingR", Shapes.BeveledBox(0.48f, 0.50f, 0.70f, 0.028f),
+                        new Vector3(0.72f, deskY - 0.01f, 20.54f), -26.0f, 1.0f, matDesk, cabNode);
+        scene.AddMeshAt("Console_WingL", Shapes.BeveledBox(0.48f, 0.50f, 0.70f, 0.028f),
+                        new Vector3(-0.72f, deskY - 0.01f, 20.54f), 26.0f, 1.0f, matDesk, cabNode);
+
+        for (int scr = -1; scr <= 1; scr = scr + 1) {
+            float sx = (float)scr * 0.36f;
+            float syaw = (float)(-scr) * 15.0f;
+            Vector3 bPos = new Vector3(sx, deskY + 0.41f, 20.80f - Math.Abs((float)scr) * 0.05f);
+            Quaternion tilt = Quaternion.FromEulerDegrees(-36.0f, syaw, 0.0f);
+            scene.AddMesh("CTCS3_Bezel_" + (scr + 1).ToString(), Shapes.BeveledBox(0.29f, 0.20f, 0.026f, 0.004f),
+                          new Transform3D(bPos, tilt, Vector3.One), matBlack, cabNode);
+            scene.AddMesh("CTCS3_Screen_" + (scr + 1).ToString(), Shapes.BeveledBox(0.26f, 0.17f, 0.032f, 0.002f),
+                          new Transform3D(Vector3.Add(bPos, new Vector3(0.0f, 0.004f, 0.003f)), tilt, Vector3.One), matLcd, cabNode);
+        }
+
+        scene.AddMeshAt("Traction_Base", Shapes.BeveledBox(0.15f, 0.05f, 0.22f, 0.006f),
+                        new Vector3(-0.45f, deskY + 0.31f, 20.58f), 0.0f, 1.0f, matBlack, cabNode);
+        scene.AddMesh("Traction_Shaft", Shapes.SweepTube(new Vector3[] {
+            new Vector3(-0.45f, deskY + 0.31f, 20.58f),
+            new Vector3(-0.45f, deskY + 0.48f, 20.64f)
+        }, 0.013f, 10, true), Transform3D.Identity, matAlloy, cabNode);
+        scene.AddMeshAt("Traction_TGrip", Shapes.BeveledBox(0.14f, 0.038f, 0.045f, 0.010f),
+                        new Vector3(-0.45f, deskY + 0.49f, 20.64f), 0.0f, 1.0f, matBlack, cabNode);
+
+        scene.AddMeshAt("CaptainSeat_Pedestal", Shapes.BeveledBox(0.22f, 0.36f, 0.22f, 0.015f),
+                        new Vector3(0.0f, 1.64f, 19.55f), 0.0f, 1.0f, matBlack, cabNode);
+        scene.AddMeshAt("CaptainSeat_Cushion", Shapes.BeveledBox(0.56f, 0.13f, 0.54f, 0.035f),
+                        new Vector3(0.0f, 1.87f, 19.58f), 0.0f, 1.0f, matSeat, cabNode);
+        scene.AddMesh("CaptainSeat_Backrest", Shapes.BeveledBox(0.55f, 0.80f, 0.13f, 0.035f),
+                      new Transform3D(new Vector3(0.0f, 2.31f, 19.34f), Quaternion.FromEulerDegrees(-10.0f, 0.0f, 0.0f), Vector3.One),
+                      matSeat, cabNode);
+        scene.AddMesh("CaptainSeat_Headrest", Shapes.BeveledBox(0.42f, 0.24f, 0.14f, 0.028f),
+                      new Transform3D(new Vector3(0.0f, 2.66f, 19.28f), Quaternion.FromEulerDegrees(-10.0f, 0.0f, 0.0f), Vector3.One),
+                      matHeadrest, cabNode);
+        for (int arm = -1; arm <= 1; arm = arm + 2) {
+            scene.AddMeshAt("CaptainSeat_Arm_" + (arm > 0 ? "R" : "L"), Shapes.BeveledBox(0.075f, 0.06f, 0.38f, 0.014f),
+                            new Vector3((float)arm * 0.32f, 2.06f, 19.54f), 0.0f, 1.0f, matLightTrim, cabNode);
+        }
+
+        Vector3 wBaseR = Vector3.Add(rings[4][7], new Vector3(0.05f, 0.018f, -0.10f));
+        Vector3 wMidR  = Vector3.Add(rings[5][7], new Vector3(-0.04f, 0.016f, 0.16f));
+        Vector3 wBaseL = Vector3.Add(rings[4][9], new Vector3(-0.05f, 0.018f, -0.10f));
+        Vector3 wMidL  = Vector3.Add(rings[5][9], new Vector3(0.04f, 0.016f, 0.16f));
+
+        scene.AddMesh("WiperArm_R", Shapes.SweepTube(new Vector3[] { wBaseR, wMidR }, 0.011f, 8, true),
+                      Transform3D.Identity, matBlack, cabNode);
+        scene.AddMesh("WiperBlade_R", Shapes.SweepTube(new Vector3[] {
+            Vector3.Add(wMidR, new Vector3(0.05f, -0.24f, 0.30f)),
+            Vector3.Add(wMidR, new Vector3(-0.05f, 0.25f, -0.30f))
+        }, 0.009f, 8, true), Transform3D.Identity, matBlack, cabNode);
+
+        scene.AddMesh("WiperArm_L", Shapes.SweepTube(new Vector3[] { wBaseL, wMidL }, 0.011f, 8, true),
+                      Transform3D.Identity, matBlack, cabNode);
+        scene.AddMesh("WiperBlade_L", Shapes.SweepTube(new Vector3[] {
+            Vector3.Add(wMidL, new Vector3(-0.05f, -0.24f, 0.30f)),
+            Vector3.Add(wMidL, new Vector3(0.05f, 0.25f, -0.30f))
+        }, 0.009f, 8, true), Transform3D.Identity, matBlack, cabNode);
+    }
+
+    private static void AddPassengerSaloonInterior(SceneBuilder scene, int parent,
+                                                   float zFront, float zRear, float[] rowZs,
+                                                   int matWall, int matFloor, int matSeatTwill, int matHeadrest, int matCeilingLed) {
+        int salNode = scene.AddEmptyNode("PassengerSaloon", Transform3D.Identity, parent);
+        float len = Math.Max(1.0f, zFront - zRear);
+        float zMid = (zFront + zRear) * 0.5f;
+
+        scene.AddMeshAt("Saloon_Floor", Shapes.BeveledBox(2.86f, 0.08f, len, 0.010f),
+                        new Vector3(0.0f, 1.30f, zMid), 0.0f, 1.0f, matFloor, salNode);
+        scene.AddMeshAt("Saloon_Ceiling", Shapes.BeveledBox(2.34f, 0.07f, len, 0.010f),
+                        new Vector3(0.0f, 3.38f, zMid), 0.0f, 1.0f, matWall, salNode);
+        scene.AddMeshAt("Saloon_CoveLed", Shapes.BeveledBox(0.64f, 0.03f, len * 0.94f, 0.006f),
+                        new Vector3(0.0f, 3.33f, zMid), 0.0f, 1.0f, matCeilingLed, salNode);
+
+        for (int side = -1; side <= 1; side = side + 2) {
+            scene.AddMeshAt("LuggageRack_" + (side > 0 ? "R" : "L"),
+                            Shapes.BeveledBox(0.46f, 0.06f, len * 0.95f, 0.012f),
+                            new Vector3((float)side * 1.16f, 3.04f, zMid), 0.0f, 1.0f, matWall, salNode);
+        }
+
+        Mesh3D seatTwillBatch = new Mesh3D();
+        Mesh3D headrestBatch = new Mesh3D();
+        Mesh3D cushionProto = Shapes.BeveledBox(0.48f, 0.14f, 0.48f, 0.030f);
+        Mesh3D backProto = MeshRefiner.TransformMesh(
+            Shapes.BeveledBox(0.47f, 0.78f, 0.11f, 0.028f),
+            new Vector3(0.0f, 0.44f, -0.19f),
+            Quaternion.FromEulerDegrees(-11.0f, 0.0f, 0.0f),
+            Vector3.One);
+        Mesh3D headProto = MeshRefiner.TransformMesh(
+            Shapes.BeveledBox(0.42f, 0.22f, 0.125f, 0.025f),
+            new Vector3(0.0f, 0.77f, -0.25f),
+            Quaternion.FromEulerDegrees(-11.0f, 0.0f, 0.0f),
+            Vector3.One);
+
+        float[] seatXs = new float[] { -1.14f, -0.60f, 0.60f, 1.14f };
+        for (int r = 0; r < rowZs.Length; r = r + 1) {
+            float rz = rowZs[r];
+            for (int sx = 0; sx < seatXs.Length; sx = sx + 1) {
+                Vector3 basePos = new Vector3(seatXs[sx], 1.72f, rz);
+                RailwayEnvironment.AppendTranslated(seatTwillBatch, cushionProto, basePos);
+                RailwayEnvironment.AppendTranslated(seatTwillBatch, backProto, basePos);
+                RailwayEnvironment.AppendTranslated(headrestBatch, headProto, basePos);
+            }
+        }
+        scene.AddMesh("Saloon_SeatsTwill", seatTwillBatch, Transform3D.Identity, matSeatTwill, salNode);
+        scene.AddMesh("Saloon_Headrests", headrestBatch, Transform3D.Identity, matHeadrest, salNode);
+    }
+
+    private static void AddSnowplowAndBogieWells(SceneBuilder scene, int parent, float zBogieFront, float zBogieRear,
+                                                 int matPlow, int matCavity) {
+        Vector2[] plowOutline = new Vector2[] {
+            new Vector2( 0.00f,  0.56f),
+            new Vector2( 1.06f, -0.22f),
+            new Vector2( 1.00f, -0.44f),
+            new Vector2( 0.00f,  0.24f),
+            new Vector2(-1.00f, -0.44f),
+            new Vector2(-1.06f, -0.22f)
+        };
+        Mesh3D plow = Shapes.Extrude(plowOutline, 0.28f);
+        scene.AddMeshAt("Nose_Snowplow", plow, new Vector3(0.0f, 0.16f, 23.85f), 0.0f, 1.0f, matPlow, parent);
+
+        float[] bZs = new float[] { zBogieFront, zBogieRear };
+        for (int i = 0; i < bZs.Length; i = i + 1) {
+            float bz = bZs[i];
+            scene.AddMeshAt("BogieWell_Ceiling_" + i.ToString(), Shapes.BeveledBox(2.30f, 0.08f, 3.88f, 0.012f),
+                            new Vector3(0.0f, 1.37f, bz), 0.0f, 1.0f, matCavity, parent);
+            scene.AddMeshAt("BogieWell_WallF_" + i.ToString(), Shapes.BeveledBox(2.28f, 0.90f, 0.08f, 0.012f),
+                            new Vector3(0.0f, 0.90f, bz + 1.90f), 0.0f, 1.0f, matCavity, parent);
+            scene.AddMeshAt("BogieWell_WallR_" + i.ToString(), Shapes.BeveledBox(2.28f, 0.90f, 0.08f, 0.012f),
+                            new Vector3(0.0f, 0.90f, bz - 1.90f), 0.0f, 1.0f, matCavity, parent);
+        }
+    }
+
+    // ========================================================================================================
+    // 3. PRECISION CW350 HIGH-SPEED BOGIE (REUSING HardSurfaceOps.RevolveAnnulus & BuildHelicalSpring)
+    // ========================================================================================================
+    private sealed class BogieMeshes {
+        public Mesh3D WheelWeb;
+        public Mesh3D WheelTread;
+        public Mesh3D AxleShaft;
+        public Mesh3D BrakeDisc;
+        public Mesh3D Caliper;
+        public Mesh3D ChassisFrame;
+        public Mesh3D CoilSprings;
+        public Mesh3D YawDampers;
+    }
+
+    private static BogieMeshes CreateCw350BogieMeshes() {
+        BogieMeshes kit = new BogieMeshes();
+
+        Vector2[] webProf = new Vector2[] {
+            new Vector2(0.095f, -0.068f),
+            new Vector2(0.170f, -0.062f),
+            new Vector2(0.195f, -0.036f),
+            new Vector2(0.388f, -0.032f),
+            new Vector2(0.392f,  0.000f),
+            new Vector2(0.388f,  0.032f),
+            new Vector2(0.195f,  0.036f),
+            new Vector2(0.170f,  0.062f),
+            new Vector2(0.095f,  0.068f)
+        };
+        kit.WheelWeb = Shapes.Revolve(webProf, 36, true);
+
+        Vector2[] tireSectionCcw = new Vector2[] {
+            new Vector2(0.384f, -0.064f),
+            new Vector2(0.415f, -0.068f),
+            new Vector2(0.488f, -0.062f),
+            new Vector2(0.486f, -0.045f),
+            new Vector2(0.462f, -0.028f),
+            new Vector2(0.459f,  0.064f),
+            new Vector2(0.410f,  0.068f),
+            new Vector2(0.384f,  0.064f)
+        };
+        kit.WheelTread = HardSurfaceOps.RevolveAnnulus(tireSectionCcw, 36);
+
+        kit.AxleShaft = Shapes.SweepTube(new Vector3[] {
+            new Vector3(-1.06f, 0.0f, 0.0f),
+            new Vector3( 1.06f, 0.0f, 0.0f)
+        }, 0.088f, 18, true);
+
+        Vector2[] discSection = new Vector2[] {
+            new Vector2(0.145f, -0.022f),
+            new Vector2(0.325f, -0.022f),
+            new Vector2(0.325f,  0.022f),
+            new Vector2(0.145f,  0.022f)
+        };
+        kit.BrakeDisc = MeshRefiner.TransformMesh(
+            HardSurfaceOps.RevolveAnnulus(discSection, 28),
+            Vector3.Zero, Quaternion.FromEulerDegrees(0.0f, 0.0f, -90.0f), Vector3.One);
+        kit.Caliper = Shapes.BeveledBox(0.14f, 0.28f, 0.24f, 0.018f);
+
+        Mesh3D frameAcc = new Mesh3D();
+        float halfWb = BogieWheelbase * 0.5f;
+        for (int side = -1; side <= 1; side = side + 2) {
+            float sx = (float)side * 1.03f;
+            RailwayEnvironment.AppendTranslated(frameAcc, Shapes.BeveledBox(0.18f, 0.21f, 3.16f, 0.022f),
+                                                new Vector3(sx, 0.64f, 0.0f));
+            Mesh3D airSpring = Shapes.Revolve(new Vector2[] {
+                new Vector2(0.26f, 0.0f),
+                new Vector2(0.31f, 0.06f),
+                new Vector2(0.32f, 0.16f),
+                new Vector2(0.27f, 0.22f)
+            }, 22, true);
+            RailwayEnvironment.AppendTranslated(frameAcc, airSpring, new Vector3(sx, 0.74f, 0.0f));
+
+            for (int ax = -1; ax <= 1; ax = ax + 2) {
+                float az = (float)ax * halfWb;
+                RailwayEnvironment.AppendTranslated(frameAcc, Shapes.BeveledBox(0.24f, 0.28f, 0.34f, 0.026f),
+                                                    new Vector3((float)side * 1.06f, WheelRadius, az));
+                Mesh3D endCap = MeshRefiner.TransformMesh(
+                    Shapes.Revolve(new Vector2[] {
+                        new Vector2(0.115f, 0.0f),
+                        new Vector2(0.115f, 0.055f),
+                        new Vector2(0.085f, 0.075f)
+                    }, 18, true),
+                    Vector3.Zero, Quaternion.FromEulerDegrees(0.0f, 0.0f, side > 0 ? -90.0f : 90.0f), Vector3.One);
+                RailwayEnvironment.AppendTranslated(frameAcc, endCap, new Vector3((float)side * 1.17f, WheelRadius, az));
+            }
+        }
+        for (int tr = -1; tr <= 1; tr = tr + 2) {
+            Mesh3D transom = Shapes.SweepTube(new Vector3[] {
+                new Vector3(-1.02f, 0.62f, (float)tr * 0.44f),
+                new Vector3( 1.02f, 0.62f, (float)tr * 0.44f)
+            }, 0.085f, 14, true);
+            RailwayEnvironment.AppendTranslated(frameAcc, transom, Vector3.Zero);
+            RailwayEnvironment.AppendTranslated(frameAcc, Shapes.BeveledBox(0.58f, 0.36f, 0.52f, 0.025f),
+                                                new Vector3((float)tr * 0.14f, 0.52f, (float)tr * 0.78f));
+        }
+        kit.ChassisFrame = frameAcc;
+
+        Mesh3D springProto = HardSurfaceOps.BuildHelicalSpring(0.092f, 0.25f, 0.017f, 4.5f, 64, 8);
+        Mesh3D springAcc = new Mesh3D();
+        for (int side = -1; side <= 1; side = side + 2) {
+            for (int ax = -1; ax <= 1; ax = ax + 2) {
+                for (int sp = -1; sp <= 1; sp = sp + 2) {
+                    RailwayEnvironment.AppendTranslated(
+                        springAcc, springProto,
+                        new Vector3((float)side * 1.05f, 0.49f, (float)ax * halfWb + (float)sp * 0.23f));
+                }
+            }
+        }
+        kit.CoilSprings = springAcc;
+
+        Mesh3D damperAcc = new Mesh3D();
+        for (int side = -1; side <= 1; side = side + 2) {
+            float dx = (float)side * 1.22f;
+            Mesh3D yawCyl = Shapes.SweepTube(new Vector3[] {
+                new Vector3(dx, 0.68f, -0.78f),
+                new Vector3(dx, 0.74f,  0.12f)
+            }, 0.042f, 12, true);
+            Mesh3D yawRod = Shapes.SweepTube(new Vector3[] {
+                new Vector3(dx, 0.74f, 0.10f),
+                new Vector3(dx, 0.78f, 0.72f)
+            }, 0.022f, 10, true);
+            RailwayEnvironment.AppendTranslated(damperAcc, yawCyl, Vector3.Zero);
+            RailwayEnvironment.AppendTranslated(damperAcc, yawRod, Vector3.Zero);
+
+            for (int ax = -1; ax <= 1; ax = ax + 2) {
+                Mesh3D vertDamper = Shapes.SweepTube(new Vector3[] {
+                    new Vector3((float)side * 1.18f, 0.46f, (float)ax * halfWb),
+                    new Vector3((float)side * 1.15f, 0.76f, (float)ax * halfWb)
+                }, 0.028f, 10, true);
+                RailwayEnvironment.AppendTranslated(damperAcc, vertDamper, Vector3.Zero);
+            }
+        }
+        kit.YawDampers = damperAcc;
+        return kit;
+    }
+
+    private static void AddBogieInstance(SceneBuilder scene, int parent, string name, float pivotZ,
+                                         BogieMeshes kit, int matFrame, int matWeb, int matTread,
+                                         int matDisc, int matCaliper, int matSpring, int matDamper) {
+        int bNode = scene.AddEmptyNode(name, new Transform3D(
+            new Vector3(0.0f, 0.0f, pivotZ), Quaternion.Identity, Vector3.One), parent);
+
+        scene.AddMesh(name + "_Chassis", kit.ChassisFrame, Transform3D.Identity, matFrame, bNode);
+        scene.AddMesh(name + "_CoilSprings", kit.CoilSprings, Transform3D.Identity, matSpring, bNode);
+        scene.AddMesh(name + "_YawDampers", kit.YawDampers, Transform3D.Identity, matDamper, bNode);
+
+        float halfWb = BogieWheelbase * 0.5f;
+        for (int ax = -1; ax <= 1; ax = ax + 2) {
+            float az = (float)ax * halfWb;
+            string aTag = ax > 0 ? "F" : "R";
+            scene.AddMeshAt(name + "_Axle_" + aTag, kit.AxleShaft, new Vector3(0.0f, WheelRadius, az), 0.0f, 1.0f, matFrame, bNode);
+
+            for (int dSide = -1; dSide <= 1; dSide = dSide + 2) {
+                float bx = (float)dSide * 0.42f;
+                string dTag = dSide > 0 ? "R" : "L";
+                scene.AddMeshAt(name + "_BrakeDisc_" + aTag + dTag, kit.BrakeDisc,
+                                new Vector3(bx, WheelRadius, az), 0.0f, 1.0f, matDisc, bNode);
+                scene.AddMeshAt(name + "_Caliper_" + aTag + dTag, kit.Caliper,
+                                new Vector3(bx, WheelRadius + 0.14f, az - (float)ax * 0.24f), 0.0f, 1.0f, matCaliper, bNode);
+            }
+
+            for (int wSide = -1; wSide <= 1; wSide = wSide + 2) {
+                float wx = (float)wSide * RailwayEnvironment.RailCenterX;
+                Quaternion rot = Quaternion.FromEulerDegrees(0.0f, 0.0f, wSide > 0 ? -90.0f : 90.0f);
+                Transform3D wTr = new Transform3D(new Vector3(wx, WheelRadius, az), rot, Vector3.One);
+                string wTag = aTag + (wSide > 0 ? "R" : "L");
+                scene.AddMesh(name + "_WheelWeb_" + wTag, kit.WheelWeb, wTr, matWeb, bNode);
+                scene.AddMesh(name + "_WheelTread_" + wTag, kit.WheelTread, wTr, matTread, bNode);
+            }
+        }
+    }
+
+    // ========================================================================================================
+    // 4. ROOF FAIRINGS, DSA380 SINGLE-ARM PANTOGRAPH & INTERMEDIATE COUPLED CAR
+    // ========================================================================================================
+    private static void AddRoofEquipmentAndPantograph(SceneBuilder scene, int parent, float zFront, float zRear,
+                                                      bool raisePantograph, int matFairing, int matPantoRed,
+                                                      int matAlloy, int matCarbon, int matPorcelain) {
+        int roofNode = scene.AddEmptyNode("RoofEquipment", Transform3D.Identity, parent);
+
+        float shroudLen = Math.Max(2.0f, zFront - (zRear + 6.4f));
+        float shroudMidZ = (zFront + zRear + 6.4f) * 0.5f;
+        scene.AddMeshAt("Roof_HvacFairing", Shapes.BeveledBox(1.62f, 0.22f, shroudLen, 0.065f),
+                        new Vector3(0.0f, 3.92f, shroudMidZ), 0.0f, 1.0f, matFairing, roofNode);
+
+        float pantoZ = zRear + 4.20f;
+        for (int side = -1; side <= 1; side = side + 2) {
+            scene.AddMeshAt("PantoWell_Baffle_" + (side > 0 ? "R" : "L"),
+                            Shapes.BeveledBox(0.14f, 0.24f, 3.60f, 0.035f),
+                            new Vector3((float)side * 0.92f, 3.91f, pantoZ), 0.0f, 1.0f, matFairing, roofNode);
+        }
+
+        if (raisePantograph) {
+            HighSpeedTrain.AddPantographDsa380(
+                scene, roofNode, new Vector3(0.0f, 3.84f, pantoZ),
+                matPantoRed, matAlloy, matCarbon, matPorcelain);
+        }
+    }
+
+    private static void AddPantographDsa380(SceneBuilder scene, int parent, Vector3 baseOrigin,
+                                            int matRed, int matAlloy, int matCarbon, int matPorcelain) {
+        int pNode = scene.AddEmptyNode("DSA380_Pantograph", new Transform3D(
+            baseOrigin, Quaternion.Identity, Vector3.One), parent);
+
+        Mesh3D ins = RailwayEnvironment.BuildRibbedInsulator(0.24f, 0.062f, 4);
+        float[] insX = new float[] { -0.44f, 0.44f };
+        float[] insZ = new float[] { -0.52f, 0.52f };
+        for (int ix = 0; ix < 2; ix = ix + 1) {
+            for (int iz = 0; iz < 2; iz = iz + 1) {
+                scene.AddMeshAt("Insulator_" + ix.ToString() + iz.ToString(), ins,
+                                new Vector3(insX[ix], 0.0f, insZ[iz]), 0.0f, 1.0f, matPorcelain, pNode);
+            }
+        }
+
+        scene.AddMeshAt("BaseFrame", Shapes.BeveledBox(0.98f, 0.07f, 1.18f, 0.015f),
+                        new Vector3(0.0f, 0.27f, 0.0f), 0.0f, 1.0f, matRed, pNode);
+        scene.AddMeshAt("PneumaticDriveBox", Shapes.BeveledBox(0.36f, 0.16f, 0.48f, 0.020f),
+                        new Vector3(0.0f, 0.36f, -0.18f), 0.0f, 1.0f, matRed, pNode);
+
+        float topY = RailwayEnvironment.ContactWireHeight - baseOrigin.Y;
+        Vector3 pivotPos = new Vector3(0.0f, 0.34f, -0.32f);
+        Vector3 kneePos  = new Vector3(0.0f, 0.92f,  0.86f);
+        Vector3 headPos  = new Vector3(0.0f, topY - 0.05f, -0.12f);
+
+        scene.AddMesh("LowerMainArm", Shapes.SweepTube(new Vector3[] { pivotPos, kneePos }, 0.036f, 12, true),
+                      Transform3D.Identity, matRed, pNode);
+        scene.AddMesh("LowerBalanceRod", Shapes.SweepTube(new Vector3[] {
+            new Vector3(0.11f, 0.32f, -0.24f),
+            new Vector3(0.11f, 0.89f,  0.82f)
+        }, 0.016f, 8, true), Transform3D.Identity, matAlloy, pNode);
+
+        for (int side = -1; side <= 1; side = side + 2) {
+            Vector3 kSide = new Vector3((float)side * 0.08f, kneePos.Y, kneePos.Z);
+            Vector3 hSide = new Vector3((float)side * 0.24f, headPos.Y, headPos.Z);
+            scene.AddMesh("UpperArm_" + (side > 0 ? "R" : "L"),
+                          Shapes.SweepTube(new Vector3[] { kSide, hSide }, 0.022f, 10, true),
+                          Transform3D.Identity, matAlloy, pNode);
+        }
+        scene.AddMeshAt("KneeHinge", Shapes.BeveledBox(0.24f, 0.09f, 0.14f, 0.016f),
+                        kneePos, 0.0f, 1.0f, matRed, pNode);
+
+        for (int strip = -1; strip <= 1; strip = strip + 2) {
+            float sz = headPos.Z + (float)strip * 0.14f;
+            scene.AddMeshAt("CarbonCollector_" + (strip > 0 ? "F" : "R"),
+                            Shapes.BeveledBox(1.42f, 0.032f, 0.052f, 0.006f),
+                            new Vector3(0.0f, topY - 0.016f, sz), 0.0f, 1.0f, matCarbon, pNode);
+            for (int side = -1; side <= 1; side = side + 2) {
+                Vector3[] horn = new Vector3[] {
+                    new Vector3((float)side * 0.70f, topY - 0.018f, sz),
+                    new Vector3((float)side * 0.88f, topY - 0.065f, sz),
+                    new Vector3((float)side * 0.98f, topY - 0.155f, sz)
+                };
+                scene.AddMesh("CollectorHorn_" + strip.ToString() + "_" + side.ToString(),
+                              Shapes.SweepTube(horn, 0.013f, 8, true), Transform3D.Identity, matAlloy, pNode);
+            }
+        }
+        scene.AddMeshAt("CollectorSuspensionBar", Shapes.BeveledBox(0.62f, 0.045f, 0.34f, 0.008f),
+                        headPos, 0.0f, 1.0f, matAlloy, pNode);
+    }
+
+    private static void AddInterCarGangway(SceneBuilder scene, int parent, float zCenter, float length,
+                                           int matRubber, int matFrame) {
+        int gNode = scene.AddEmptyNode("InterCar_Gangway", new Transform3D(
+            new Vector3(0.0f, 0.0f, zCenter), Quaternion.Identity, Vector3.One), parent);
+        int bellows = 4;
+        float pitch = length / (float)bellows;
+        for (int i = 0; i < bellows; i = i + 1) {
+            float bz = -length * 0.5f + ((float)i + 0.5f * 1.0f) * pitch;
+            scene.AddMeshAt("Bellow_" + i.ToString(),
+                            Shapes.BeveledBox(3.16f, 3.24f, pitch * 0.82f, 0.045f),
+                            new Vector3(0.0f, 2.16f, bz), 0.0f, 1.0f, matRubber, gNode);
+        }
+        scene.AddMeshAt("CouplerBar", Shapes.BeveledBox(0.36f, 0.28f, length + 0.30f, 0.024f),
+                        new Vector3(0.0f, 0.96f, 0.0f), 0.0f, 1.0f, matFrame, gNode);
+    }
+
+    private static void AddIntermediateCar(
+        SceneBuilder scene, int parent, int carNumber, float zFront, float zRear, BogieMeshes bogieKit, float noseLen,
+        int matLivery, int matGlazing, int matTrimBlack, int matMatteCavity,
+        int matBogieFrame, int matWheelWeb, int matWheelTread, int matBrushedSteel, int matCaliper, int matCoilSpring, int matDamperBody,
+        int matCabinWall, int matSeatTwill, int matHeadrest, int matCabinLight) {
+
+        string prefix = "Car0" + carNumber.ToString();
+        int cNode = scene.AddEmptyNode(prefix, Transform3D.Identity, parent);
+        float len = zFront - zRear;
+
+        float[] relZ = new float[] {
+            0.00f, 0.90f, 1.65f, 3.25f, 4.10f, 5.55f, 6.20f, 7.65f, 8.30f, 9.75f,
+            10.40f, 11.85f, 12.50f, 13.95f, 14.60f, 16.05f, 16.70f, 18.15f, 19.35f,
+            20.95f, 22.15f, 23.35f, 24.15f, 25.00f
+        };
+        int numS = relZ.Length;
+        float[] ringUvY = new float[] {
+            0.985f, 0.965f, 0.925f, 0.760f, 0.515f, 0.365f, 0.165f, 0.085f,
+            0.035f, 0.085f, 0.165f, 0.365f, 0.515f, 0.760f, 0.925f, 0.965f
+        };
+
+        Vector3[] baseProf = HighSpeedTrain.EvaluateLeadStationRing(5.0f, noseLen);
+        Vector3[][] rings = new Vector3[numS][];
+        CatmullClarkCage guideCage = new CatmullClarkCage();
+        CatmullClarkCage cutCage = new CatmullClarkCage();
+        CatmullClarkCage glassCage = new CatmullClarkCage();
+        int[,] gVid = new int[numS, 16];
+        int[,] cVid = new int[numS, 16];
+        int[,] wVid = new int[numS, 16];
+
+        for (int s = 0; s < numS; s = s + 1) {
+            float wz = zFront - relZ[s];
+            float u = 0.60f + (relZ[s] / len) * 0.35f;
+            rings[s] = new Vector3[16];
+            for (int c = 0; c < 16; c = c + 1) {
+                Vector3 p = new Vector3(baseProf[c].X, baseProf[c].Y, wz);
+                rings[s][c] = p;
+                Vector2 uv = new Vector2(u, ringUvY[c]);
+                gVid[s, c] = guideCage.AddPoint(p, uv);
+                cVid[s, c] = cutCage.AddPoint(p, uv);
+                Vector3 radOut = HighSpeedTrain.ApproxRingNormal(rings[s], c);
+                wVid[s, c] = glassCage.AddPoint(Vector3.Subtract(p, Vector3.Multiply(radOut, 0.0025f)), uv);
+            }
+        }
+
+        for (int s = 0; s + 1 < numS; s = s + 1) {
+            guideCage.SetEdgeCrease(gVid[s, 2], gVid[s + 1, 2], 1.55f);
+            guideCage.SetEdgeCrease(gVid[s, 14], gVid[s + 1, 14], 1.55f);
+            cutCage.SetEdgeCrease(cVid[s, 2], cVid[s + 1, 2], 1.55f);
+            cutCage.SetEdgeCrease(cVid[s, 14], cVid[s + 1, 14], 1.55f);
+        }
+
+        HighSpeedTrain.AddQuadSphereEndCap(guideCage, rings[0], gVid, 0, true, 0.0f, 2.5f);
+        HighSpeedTrain.AddQuadSphereEndCap(cutCage, rings[0], cVid, 0, true, 0.0f, 2.5f);
+        HighSpeedTrain.AddQuadSphereEndCap(guideCage, rings[numS - 1], gVid, numS - 1, false, 0.0f, 2.5f);
+        HighSpeedTrain.AddQuadSphereEndCap(cutCage, rings[numS - 1], cVid, numS - 1, false, 0.0f, 2.5f);
+
+        List<float> winZs = new List<float>();
+        for (int s = 0; s + 1 < numS; s = s + 1) {
+            bool isBogie = (s >= 2 && s <= 3) || (s >= 19 && s <= 21);
+            bool isWin = (s == 4 || s == 6 || s == 8 || s == 10 || s == 12 || s == 14 || s == 16 || s == 19);
+            if (isWin) { winZs.Add(0.5f * (rings[s][4].Z + rings[s + 1][4].Z)); }
+
+            for (int c = 0; c < 16; c = c + 1) {
+                int nc = (c + 1) & 15;
+                guideCage.AddQuad(gVid[s, c], gVid[s + 1, c], gVid[s + 1, nc], gVid[s, nc]);
+                if (isWin && (c == 4 || c == 11)) {
+                    glassCage.AddQuadMapped(
+                        wVid[s, c], wVid[s + 1, c], wVid[s + 1, nc], wVid[s, nc],
+                        new Vector2(0.0f, 1.0f), new Vector2(1.0f, 1.0f), new Vector2(1.0f, 0.0f), new Vector2(0.0f, 0.0f));
+                    continue;
+                }
+                if (isBogie && (c == 0 || c == 1 || c == 2 || c == 13 || c == 14 || c == 15)) {
+                    continue;
+                }
+                cutCage.AddQuad(cVid[s, c], cVid[s + 1, c], cVid[s + 1, nc], cVid[s, nc]);
+            }
+        }
+
+        Mesh3D guide = guideCage.Build(1, 0.55f);
+        Mesh3D hull = HardSurfaceOps.TransferNormalsFromGuide(cutCage.Build(1, 0.55f), guide, 0.08f, 0.50f);
+        Mesh3D glazing = HardSurfaceOps.TransferNormalsFromGuide(glassCage.Build(1, 0.55f), guide, 0.08f, 0.50f);
+
+        scene.AddMesh(prefix + "_OuterHull", hull, Transform3D.Identity, matLivery, cNode);
+        scene.AddMesh(prefix + "_FlushGlazing", glazing, Transform3D.Identity, matGlazing, cNode);
+
+        float bogieF = zFront - 3.60f;
+        float bogieR = zRear + 3.60f;
+        scene.AddMeshAt(prefix + "_BogieWellF", Shapes.BeveledBox(2.30f, 0.08f, 3.88f, 0.012f),
+                        new Vector3(0.0f, 1.37f, bogieF), 0.0f, 1.0f, matMatteCavity, cNode);
+        scene.AddMeshAt(prefix + "_BogieWellR", Shapes.BeveledBox(2.30f, 0.08f, 3.88f, 0.012f),
+                        new Vector3(0.0f, 1.37f, bogieR), 0.0f, 1.0f, matMatteCavity, cNode);
+
+        HighSpeedTrain.AddPassengerSaloonInterior(
+            scene, cNode, zFront - 0.35f, zRear + 0.35f, winZs.ToArray(),
+            matCabinWall, matTrimBlack, matSeatTwill, matHeadrest, matCabinLight);
+
+        scene.AddMeshAt(prefix + "_RoofFairing", Shapes.BeveledBox(1.62f, 0.22f, len * 0.78f, 0.065f),
+                        new Vector3(0.0f, 3.92f, (zFront + zRear) * 0.5f), 0.0f, 1.0f, matBogieFrame, cNode);
+
+        HighSpeedTrain.AddBogieInstance(
+            scene, cNode, prefix + "_FrontBogie", bogieF, bogieKit,
+            matBogieFrame, matWheelWeb, matWheelTread, matBrushedSteel, matCaliper, matCoilSpring, matDamperBody);
+        HighSpeedTrain.AddBogieInstance(
+            scene, cNode, prefix + "_RearBogie", bogieR, bogieKit,
+            matBogieFrame, matWheelWeb, matWheelTread, matBrushedSteel, matCaliper, matCoilSpring, matDamperBody);
+    }
+
+    private static float LongitudinalU(float z) {
+        return Math.Clamp(0.020f + ((LeadCarLength - z) / LeadCarLength) * 0.960f, 0.008f, 0.992f);
+    }
+
+    private static Vector3 ApproxRingNormal(Vector3[] ring, int c) {
+        Vector3 cen = new Vector3(0.0f, 2.05f, ring[c].Z);
+        Vector3 d = Vector3.Subtract(ring[c], cen);
+        d.Z = 0.0f;
+        return MeshRefiner.SafeUnit(d);
+    }
+}

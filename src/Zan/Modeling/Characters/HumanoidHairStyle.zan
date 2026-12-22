@@ -1,0 +1,11 @@
+namespace Zan.Modeling.Characters;
+
+public enum HumanoidHairStyle {
+    ShortCrop = 0,
+    SidePart = 1,
+    LongFlowing = 2,
+    HighBun = 3,
+    Bald = 4,
+    Ponytail = 5,
+    BobCut = 6
+}

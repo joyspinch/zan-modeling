@@ -1,0 +1,1022 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Numerics;
+using System.Text;
+using Zan.Drawing.Imaging;
+using Zan.Drawing.Imaging.Codecs;
+using Zan.Game.Render3D;
+using Zan.Modeling.Textures;
+
+namespace Zan.Modeling.Characters;
+
+internal sealed class WardrobeTexEntry {
+    public string Key;
+    public int Width;
+    public int Height;
+    public int PngOffset;
+    public int PngLength;
+    public byte[] DecodedRgba;
+    public byte[] RawPng;
+}
+
+internal sealed class WardrobeItemEntry {
+    public string Key;
+    public int Flags; // bit0=hasAlpha, bit1=doubleSided, bit2=hasDeleteMask
+    public int TexWidth;
+    public int TexHeight;
+    public ushort XV0;
+    public ushort XV1;
+    public float XDistM;
+    public ushort YV0;
+    public ushort YV1;
+    public float YDistM;
+    public ushort ZV0;
+    public ushort ZV1;
+    public float ZDistM;
+    public int DeleteMaskOffset;
+    public int NumVerts;
+    public float OffScaleM;
+    public int VertsOffset;
+    public int NumUvs;
+    public int UvsOffset;
+    public int NumTris;
+    public int TrisOffset;
+    public int AlbOffset;
+    public int AlbLength;
+    public int NrmOffset;
+    public int NrmLength;
+    public int OrmOffset;
+    public int OrmLength;
+    public PbrTextureSet CachedTexSet;
+}
+
+internal sealed class WardrobeBundle {
+    public byte[] Raw;
+    public Dictionary<string, WardrobeTexEntry> Textures = new Dictionary<string, WardrobeTexEntry>();
+    public Dictionary<string, WardrobeItemEntry> Items = new Dictionary<string, WardrobeItemEntry>();
+}
+
+// Pure-Zan CC0 1.0 MakeHuman/MPFB2 real scanned/authored human skin, iris/sclera, 3D strand brow/lash,
+// 3D alpha-card hair groom, and 3D tailored `.mhclo` garment/footwear loader & pose-space fitter (`cc0_wardrobe.zhw`),
+// plus general-purpose external `.mhclo` + Wavefront `.obj` asset loader.
+public static class MorphableWardrobe {
+    private const uint ZhwMagic = 0x3157485Au;
+    private static bool usePersistentCache = false;
+    private static WardrobeBundle persistentBundle = null;
+
+    // Opt-in persistent bundle & decoded texture cache for multi-character batch builds or real-time editors.
+    // Call DisposePersistentCache() before exit when running under `--check-leaks`.
+    public static void SetPersistentCache(bool enable) {
+        usePersistentCache = enable;
+        if (!enable) {
+            persistentBundle = null;
+        }
+    }
+
+    public static void DisposePersistentCache() {
+        persistentBundle = null;
+        usePersistentCache = false;
+    }
+
+    public static string ResolveAssetPath() {
+        string envPath = Environment.GetEnvironmentVariable("ZAN_WARDROBE_ASSET_PATH");
+        if (envPath != null && envPath != "" && File.Exists(envPath)) {
+            return envPath;
+        }
+        string[] relCandidates = new string[] {
+            "assets/human/cc0_wardrobe.zhw",
+            "../assets/human/cc0_wardrobe.zhw",
+            "../../assets/human/cc0_wardrobe.zhw",
+            "../../../assets/human/cc0_wardrobe.zhw",
+            "packages/zan-modeling/assets/human/cc0_wardrobe.zhw",
+            "packages/Zan.Modeling/assets/human/cc0_wardrobe.zhw",
+            "../zan-packages-split/zan-modeling/assets/human/cc0_wardrobe.zhw",
+            "../../zan-packages-split/zan-modeling/assets/human/cc0_wardrobe.zhw"
+        };
+        for (int i = 0; i < relCandidates.Length; i = i + 1) {
+            string single = relCandidates[i];
+            if (File.Exists(single)) {
+                return single;
+            }
+            string part0 = single + ".part0";
+            if (File.Exists(part0)) {
+                return part0;
+            }
+        }
+        return "";
+    }
+
+    private static byte[] ReadBundleBytes(string path) {
+        if (path == null || path == "") { return null; }
+        if (!path.EndsWith(".part0")) {
+            return File.Exists(path) ? File.ReadAllBytes(path) : null;
+        }
+        string stem = path.Substring(0, path.Length - 6);
+        List<byte[]> chunks = new List<byte[]>(4);
+        int totalLen = 0;
+        int idx = 0;
+        while (idx < 64) {
+            string partPath = stem + ".part" + idx.ToString();
+            if (!File.Exists(partPath)) { break; }
+            byte[] chunk = File.ReadAllBytes(partPath);
+            if (chunk == null || chunk.Length == 0) { break; }
+            chunks.Add(chunk);
+            totalLen = totalLen + chunk.Length;
+            idx = idx + 1;
+        }
+        if (chunks.Count == 0 || totalLen < 32) { return null; }
+        if (chunks.Count == 1) { return chunks[0]; }
+        byte[] merged = new byte[totalLen];
+        int dstOff = 0;
+        for (int i = 0; i < chunks.Count; i = i + 1) {
+            byte[] c = chunks[i];
+            NativeMemory.Copy((nint)merged + (nint)dstOff, (nint)c, c.Length);
+            dstOff = dstOff + c.Length;
+        }
+        return merged;
+    }
+
+    public static bool IsAvailable() {
+        return MorphableWardrobe.ResolveAssetPath() != "";
+    }
+
+    internal static WardrobeBundle OpenBundle() {
+        if (usePersistentCache && persistentBundle != null) {
+            return persistentBundle;
+        }
+        string path = MorphableWardrobe.ResolveAssetPath();
+        if (path == "") { return null; }
+        byte[] raw = MorphableWardrobe.ReadBundleBytes(path);
+        if (raw == null || raw.Length < 32) { return null; }
+
+        int pos = 0;
+        uint magic = MorphableWardrobe.ReadU32(raw, ref pos);
+        uint ver = MorphableWardrobe.ReadU32(raw, ref pos);
+        if (magic != ZhwMagic || ver != 1u) { return null; }
+
+        int numTex = (int)MorphableWardrobe.ReadU32(raw, ref pos);
+        int numItems = (int)MorphableWardrobe.ReadU32(raw, ref pos);
+
+        WardrobeBundle bundle = new WardrobeBundle();
+        bundle.Raw = raw;
+
+        for (int i = 0; i < numTex; i = i + 1) {
+            WardrobeTexEntry te = new WardrobeTexEntry();
+            te.Key = MorphableWardrobe.ReadString(raw, ref pos);
+            te.Width = (int)MorphableWardrobe.ReadU16(raw, ref pos);
+            te.Height = (int)MorphableWardrobe.ReadU16(raw, ref pos);
+            te.PngLength = (int)MorphableWardrobe.ReadU32(raw, ref pos);
+            te.PngOffset = pos;
+            pos = pos + te.PngLength;
+            bundle.Textures[te.Key] = te;
+        }
+
+        for (int i = 0; i < numItems; i = i + 1) {
+            WardrobeItemEntry ie = new WardrobeItemEntry();
+            ie.Key = MorphableWardrobe.ReadString(raw, ref pos);
+            ie.Flags = raw[pos] & 255;
+            pos = pos + 1;
+            ie.TexWidth = (int)MorphableWardrobe.ReadU16(raw, ref pos);
+            ie.TexHeight = (int)MorphableWardrobe.ReadU16(raw, ref pos);
+
+            ie.XV0 = MorphableWardrobe.ReadU16(raw, ref pos);
+            ie.XV1 = MorphableWardrobe.ReadU16(raw, ref pos);
+            ie.XDistM = MorphableWardrobe.ReadF32(raw, ref pos);
+            ie.YV0 = MorphableWardrobe.ReadU16(raw, ref pos);
+            ie.YV1 = MorphableWardrobe.ReadU16(raw, ref pos);
+            ie.YDistM = MorphableWardrobe.ReadF32(raw, ref pos);
+            ie.ZV0 = MorphableWardrobe.ReadU16(raw, ref pos);
+            ie.ZV1 = MorphableWardrobe.ReadU16(raw, ref pos);
+            ie.ZDistM = MorphableWardrobe.ReadF32(raw, ref pos);
+
+            if ((ie.Flags & 4) != 0) {
+                ie.DeleteMaskOffset = pos;
+                pos = pos + 2395;
+            } else {
+                ie.DeleteMaskOffset = -1;
+            }
+
+            ie.NumVerts = (int)MorphableWardrobe.ReadU32(raw, ref pos);
+            ie.OffScaleM = MorphableWardrobe.ReadF32(raw, ref pos);
+            ie.VertsOffset = pos;
+            pos = pos + ie.NumVerts * 18;
+
+            ie.NumUvs = (int)MorphableWardrobe.ReadU32(raw, ref pos);
+            ie.UvsOffset = pos;
+            pos = pos + ie.NumUvs * 8;
+
+            ie.NumTris = (int)MorphableWardrobe.ReadU32(raw, ref pos);
+            ie.TrisOffset = pos;
+            pos = pos + ie.NumTris * 13;
+
+            ie.AlbLength = (int)MorphableWardrobe.ReadU32(raw, ref pos);
+            ie.AlbOffset = pos;
+            pos = pos + ie.AlbLength;
+
+            ie.NrmLength = (int)MorphableWardrobe.ReadU32(raw, ref pos);
+            ie.NrmOffset = pos;
+            pos = pos + ie.NrmLength;
+
+            ie.OrmLength = (int)MorphableWardrobe.ReadU32(raw, ref pos);
+            ie.OrmOffset = pos;
+            pos = pos + ie.OrmLength;
+
+            bundle.Items[ie.Key] = ie;
+        }
+
+        if (usePersistentCache) {
+            persistentBundle = bundle;
+        }
+        return bundle;
+    }
+
+    internal static void SelectWardrobePlan(MorphableContext ctx, HumanoidParams p,
+                                            out string browKey, out string lashKey,
+                                            out string hairKey, out List<string> garmentKeys,
+                                            out string shoeKey) {
+        bool isFem = ctx.FemaleWeight >= 0.50f;
+        browKey = isFem ? "brow_female" : "brow_male";
+        lashKey = isFem ? "lash_lush" : "lash_natural";
+
+        if (p.HairStyle == HumanoidHairStyle.Bald) {
+            hairKey = "";
+        } else if (p.HairStyle == HumanoidHairStyle.LongFlowing) {
+            hairKey = "hair_long";
+        } else if (p.HairStyle == HumanoidHairStyle.BobCut) {
+            hairKey = "hair_bob";
+        } else if (p.HairStyle == HumanoidHairStyle.Ponytail || p.HairStyle == HumanoidHairStyle.HighBun) {
+            hairKey = "hair_ponytail";
+        } else if (p.HairStyle == HumanoidHairStyle.SidePart) {
+            hairKey = (ctx.ElderWeight >= 0.45f) ? "hair_short_parted" : "hair_short_male";
+        } else {
+            hairKey = "hair_short_crop";
+        }
+
+        garmentKeys = new List<string>(2);
+        if (p.OutfitStyle == HumanoidOutfitStyle.QipaoDress) {
+            // Keep bespoke Mandarin-collar silk Qipao bodice & slit skirt, paired with real CC0 3D T-bar dress flats!
+            shoeKey = "shoes_flats";
+        } else if (p.OutfitStyle == HumanoidOutfitStyle.FormalSuit) {
+            garmentKeys.Add(isFem ? "suit_female" : "suit_male");
+            shoeKey = isFem ? "shoes_flats" : "shoes_oxford";
+        } else if (p.OutfitStyle == HumanoidOutfitStyle.JacketAndJeans) {
+            garmentKeys.Add(isFem ? "casual_female" : "casual_male");
+            shoeKey = isFem ? "shoes_flats" : "shoes_oxford";
+        } else if (p.OutfitStyle == HumanoidOutfitStyle.FittedDress) {
+            garmentKeys.Add("dress_full");
+            shoeKey = "shoes_flats";
+        } else if (p.OutfitStyle == HumanoidOutfitStyle.AthleticWear) {
+            if (isFem) {
+                garmentKeys.Add("sport_female");
+            } else {
+                garmentKeys.Add("shirt_tee");
+                garmentKeys.Add("pants_wool");
+            }
+            shoeKey = "shoes_sneaker";
+        } else {
+            if (ctx.ChildWeight > 0.35f || isFem) {
+                garmentKeys.Add("shirt_tee");
+            } else {
+                garmentKeys.Add("shirt_polo");
+            }
+            garmentKeys.Add("pants_wool");
+            shoeKey = "shoes_sneaker";
+        }
+    }
+
+    internal static bool[] BuildMergedDeleteMask(WardrobeBundle bundle, List<string> garmentKeys, string shoeKey, int vertexCount) {
+        if (bundle == null) { return null; }
+        bool[] mask = new bool[vertexCount];
+        bool any = false;
+        for (int i = 0; i < garmentKeys.Count; i = i + 1) {
+            if (MorphableWardrobe.OrItemDeleteMask(bundle, garmentKeys[i], mask, vertexCount)) {
+                any = true;
+            }
+        }
+        if (shoeKey != null && shoeKey != "") {
+            if (MorphableWardrobe.OrItemDeleteMask(bundle, shoeKey, mask, vertexCount)) {
+                any = true;
+            }
+        }
+        return any ? mask : null;
+    }
+
+    private static bool OrItemDeleteMask(WardrobeBundle bundle, string key, bool[] outMask, int vertexCount) {
+        WardrobeItemEntry ie = null;
+        if (!bundle.Items.TryGetValue(key, out ie) || ie.DeleteMaskOffset < 0) {
+            return false;
+        }
+        byte[] raw = bundle.Raw;
+        int baseOff = ie.DeleteMaskOffset;
+        int limit = Math.Min(vertexCount, 19158);
+        for (int vi = 0; vi < limit; vi = vi + 1) {
+            if ((raw[baseOff + (vi >> 3)] & (1 << (vi & 7))) != 0) {
+                outMask[vi] = true;
+            }
+        }
+        return true;
+    }
+
+    internal static PbrTextureSet LoadSkinTextureSet(WardrobeBundle bundle, MorphableContext ctx,
+                                                     HumanoidParams p, out int refSkinSrgb, out int refLipSrgb) {
+        refSkinSrgb = 0xCFA28D;
+        refLipSrgb = 0xB56A65;
+        if (bundle == null || p.ClayMode) { return null; }
+
+        string albKey;
+        if (p.AfricanBlend > 0.45f) {
+            albKey = "skin_african_male";
+            refSkinSrgb = 0x724C39;
+            refLipSrgb = 0x6B433B;
+        } else if (ctx.FemaleWeight >= 0.50f) {
+            if (p.CaucasianBlend > p.AsianBlend) {
+                albKey = "skin_caucasian_female";
+                refSkinSrgb = 0xD9A692;
+                refLipSrgb = 0xBF6462;
+            } else {
+                albKey = "skin_asian_female";
+                refSkinSrgb = 0xD4A58D;
+                refLipSrgb = 0xBA6460;
+            }
+        } else if (ctx.ElderWeight >= 0.50f) {
+            albKey = "skin_elder_male";
+            refSkinSrgb = 0xC49880;
+            refLipSrgb = 0x9C6A62;
+        } else if (p.CaucasianBlend > p.AsianBlend) {
+            albKey = "skin_caucasian_male";
+            refSkinSrgb = 0xCCA08B;
+            refLipSrgb = 0xA66A63;
+        } else {
+            albKey = "skin_asian_male";
+            refSkinSrgb = 0xC89B84;
+            refLipSrgb = 0xA26860;
+        }
+
+        int w = 0;
+        int h = 0;
+        byte[] albPng = MorphableWardrobe.SliceBundleTexPng(bundle, albKey, out w, out h);
+        int nw = 0; int nh = 0;
+        byte[] nrmPng = MorphableWardrobe.SliceBundleTexPng(bundle, "skin_nrm", out nw, out nh);
+        int ow = 0; int oh = 0;
+        byte[] ormPng = MorphableWardrobe.SliceBundleTexPng(bundle, "skin_orm", out ow, out oh);
+        if (albPng == null || w <= 0 || h <= 0) { return null; }
+
+        return PbrTextureSet.FromEncodedPngs(
+            "CC0_" + albKey, w, h,
+            albPng,
+            (nrmPng != null && nw == w && nh == h) ? nrmPng : null,
+            (ormPng != null && ow == w && oh == h) ? ormPng : null);
+    }
+
+    internal static PbrTextureSet LoadEyeTextureSet(WardrobeBundle bundle, int irisRgb, bool clayMode) {
+        if (bundle == null || clayMode) { return null; }
+        int r = (irisRgb >> 16) & 255;
+        int g = (irisRgb >> 8) & 255;
+        int b = irisRgb & 255;
+        int maxC = Math.Max(r, Math.Max(g, b));
+        int minC = Math.Min(r, Math.Min(g, b));
+
+        string eyeKey = "eye_brown";
+        if (b > r + 10 || (g > r && b > r - 12)) {
+            eyeKey = "eye_bluegreen";
+        } else if (maxC - minC < 20 && maxC > 75) {
+            eyeKey = "eye_grey";
+        } else if (r > 136 && g > 90) {
+            eyeKey = "eye_amber";
+        }
+
+        int w = 0;
+        int h = 0;
+        byte[] eyePng = MorphableWardrobe.SliceBundleTexPng(bundle, eyeKey, out w, out h);
+        if (eyePng == null || w <= 0 || h <= 0) { return null; }
+
+        return PbrTextureSet.FromEncodedPngs("CC0_" + eyeKey, w, h, eyePng, null, null);
+    }
+
+    internal static Mesh3D Build3DFiberBrowsAndLashes(WardrobeBundle bundle, MorphableContext ctx,
+                                                      HumanoidParams p, string browKey, string lashKey) {
+        if (bundle == null || p.ClayMode) { return new Mesh3D(); }
+        List<Mesh3D> list = new List<Mesh3D>(2);
+
+        int rawBrow = ctx.ElderWeight > 0.5f
+            ? HumanoidDetailBuilder.ShiftSrgb(p.HairRgb, 0.90f)
+            : HumanoidDetailBuilder.ShiftSrgb(p.HairRgb, 1.05f);
+        int lashCol = ctx.MaleWeight > 0.55f
+            ? HumanoidDetailBuilder.ShiftSrgb(p.HairRgb, 0.80f)
+            : 0x1A1114;
+
+        PbrTextureSet unusedTex = null;
+        bool unusedAlpha = false;
+        bool unusedDouble = false;
+        Mesh3D unusedLapel = null;
+        Mesh3D unusedTie = null;
+
+        Mesh3D browMesh = MorphableWardrobe.FitAndSkinBundleItem(
+            bundle, browKey, ctx, p, rawBrow, false, false, 0.0f,
+            out unusedTex, out unusedAlpha, out unusedDouble, out unusedLapel, out unusedTie);
+        if (browMesh != null && browMesh.IndexCount() > 0) {
+            list.Add(browMesh);
+        }
+
+        if (p.EyeBlink < 0.72f) {
+            Mesh3D lashMesh = MorphableWardrobe.FitAndSkinBundleItem(
+                bundle, lashKey, ctx, p, lashCol, false, false, 0.0f,
+                out unusedTex, out unusedAlpha, out unusedDouble, out unusedLapel, out unusedTie);
+            if (lashMesh != null && lashMesh.IndexCount() > 0) {
+                list.Add(lashMesh);
+            }
+        }
+        return MorphableHuman.PackMeshes(list);
+    }
+
+    internal static void EmitHairAndWardrobeFromBundle(HumanoidModel model, WardrobeBundle bundle,
+                                                       MorphableContext ctx, HumanoidParams p,
+                                                       string hairKey, List<string> garmentKeys, string shoeKey,
+                                                       Mesh3D conformalScalpCap) {
+        // 1. Real CC0 3D Hair Groom + Conformal Scalp Cap (`HairStrand_Scalp` + `HairCard_Groom`)
+        if (p.HairStyle != HumanoidHairStyle.Bald) {
+            if (conformalScalpCap != null && conformalScalpCap.IndexCount() > 0) {
+                int scalpRgb = HumanoidDetailBuilder.ShiftSrgb(p.HairRgb, 0.68f);
+                model.EmitTexturedPart("HairStrand_Scalp", conformalScalpCap, scalpRgb, 0.54f, 0.0f, null, false, false);
+            }
+            if (hairKey != null && hairKey != "") {
+                PbrTextureSet hairTex = null;
+                bool hairAlpha = false;
+                bool hairDouble = true;
+                Mesh3D unusedA = null;
+                Mesh3D unusedB = null;
+                Mesh3D hairMesh = MorphableWardrobe.FitAndSkinBundleItem(
+                    bundle, hairKey, ctx, p, p.HairRgb, false, false, 0.0004f * ctx.FinalScale,
+                    out hairTex, out hairAlpha, out hairDouble, out unusedA, out unusedB);
+                if (hairMesh != null && hairMesh.IndexCount() > 0) {
+                    model.EmitTexturedPart("HairCard_Groom", hairMesh, p.HairRgb, 0.43f, 0.0f,
+                                           p.ClayMode ? null : hairTex, !p.ClayMode && hairAlpha, true);
+                }
+            }
+        }
+
+        // 2. Real CC0 3D Tailored Garments (Suits, Casual Denim/Shirts, Dresses, Athletic Wear, Polos, Tees, Wool Trousers)
+        for (int i = 0; i < garmentKeys.Count; i = i + 1) {
+            string gKey = garmentKeys[i];
+            bool isSuit = (gKey == "suit_male" || gKey == "suit_female");
+            bool isLower = (gKey == "pants_wool");
+            PbrTextureSet gTex = null;
+            bool gAlpha = false;
+            bool gDouble = false;
+            Mesh3D lapelMesh = null;
+            Mesh3D tieMesh = null;
+
+            float clearance = (isLower ? 0.0014f : 0.0013f) * ctx.FinalScale;
+            Mesh3D gMesh = MorphableWardrobe.FitAndSkinBundleItem(
+                bundle, gKey, ctx, p, isLower ? p.BottomRgb : p.TopRgb, isSuit, false, clearance,
+                out gTex, out gAlpha, out gDouble, out lapelMesh, out tieMesh);
+
+            string partName = isLower ? "LowerGarment" : (gKey == "dress_full" ? "SkirtPleats" : "UpperGarment");
+            float rough = isSuit ? 0.72f : (gKey == "dress_full" ? 0.66f : 0.76f);
+            if (gMesh != null && gMesh.IndexCount() > 0) {
+                model.EmitTexturedPart(partName, gMesh, isLower ? p.BottomRgb : p.TopRgb, rough, 0.0f,
+                                       p.ClayMode ? null : gTex, false, gDouble);
+            }
+            if (lapelMesh != null && lapelMesh.IndexCount() > 0) {
+                model.EmitTexturedPart("LeftLapel", lapelMesh, p.TopRgb, rough, 0.0f,
+                                       p.ClayMode ? null : gTex, false, true);
+            }
+            if (tieMesh != null && tieMesh.IndexCount() > 0) {
+                model.EmitTexturedPart("Necktie", tieMesh, p.AccentRgb, 0.48f, 0.0f,
+                                       p.ClayMode ? null : gTex, false, gDouble);
+            }
+        }
+
+        // 3. Real CC0 3D Footwear (`shoes_oxford`, `shoes_sneaker`, `shoes_flats`) planted flush on Y = 0.0f!
+        if (shoeKey != null && shoeKey != "") {
+            PbrTextureSet sTex = null;
+            bool sAlpha = false;
+            bool sDouble = false;
+            Mesh3D u1 = null;
+            Mesh3D u2 = null;
+            Mesh3D shoeMesh = MorphableWardrobe.FitAndSkinBundleItem(
+                bundle, shoeKey, ctx, p, p.ShoeRgb, false, true, 0.0008f * ctx.FinalScale,
+                out sTex, out sAlpha, out sDouble, out u1, out u2);
+            if (shoeMesh != null && shoeMesh.IndexCount() > 0) {
+                float shoeRough = shoeKey == "shoes_sneaker" ? 0.56f : 0.38f;
+                model.EmitTexturedPart("Footwear", shoeMesh, p.ShoeRgb, shoeRough, 0.02f,
+                                       p.ClayMode ? null : sTex, false, sDouble);
+            }
+        }
+
+        // 4. Optional User-Supplied External `.mhclo` + `.obj` Community Assets
+        if (p.CustomMhcloPaths != null) {
+            for (int c = 0; c < p.CustomMhcloPaths.Count; c = c + 1) {
+                MorphableWardrobe.EmitExternalMhclo(model, p.CustomMhcloPaths[c], c, ctx, p);
+            }
+        }
+    }
+
+    private static Mesh3D FitAndSkinBundleItem(WardrobeBundle bundle, string itemKey,
+                                               MorphableContext ctx, HumanoidParams p,
+                                               int primarySrgb, bool splitSuitLapelAndTie,
+                                               bool plantSoleToZero, float minBodyClearanceM,
+                                               out PbrTextureSet outTex, out bool outAlpha, out bool outDouble,
+                                               out Mesh3D outLapelMesh, out Mesh3D outTieMesh) {
+        outTex = null;
+        outAlpha = false;
+        outDouble = false;
+        outLapelMesh = null;
+        outTieMesh = null;
+
+        WardrobeItemEntry ie = null;
+        if (bundle == null || !bundle.Items.TryGetValue(itemKey, out ie)) {
+            return null;
+        }
+        outAlpha = (ie.Flags & 1) != 0;
+        outDouble = (ie.Flags & 2) != 0;
+
+        if (!p.ClayMode) {
+            outTex = MorphableWardrobe.LoadItemTextureSet(bundle, ie);
+        }
+        bool hasAlbedoTex = (outTex != null && outTex.HasAlbedo());
+
+        byte[] raw = bundle.Raw;
+        float[] mPos = ctx.UnposedMorphedPos;
+        float xSize = ie.XV0 != ie.XV1 ? (Math.Abs(mPos[(int)ie.XV0 * 3] - mPos[(int)ie.XV1 * 3]) / Math.Max(1.0e-4f, ie.XDistM)) : 1.0f;
+        float ySize = ie.YV0 != ie.YV1 ? (Math.Abs(mPos[(int)ie.YV0 * 3 + 1] - mPos[(int)ie.YV1 * 3 + 1]) / Math.Max(1.0e-4f, ie.YDistM)) : 1.0f;
+        float zSize = ie.ZV0 != ie.ZV1 ? (Math.Abs(mPos[(int)ie.ZV0 * 3 + 2] - mPos[(int)ie.ZV1 * 3 + 2]) / Math.Max(1.0e-4f, ie.ZDistM)) : 1.0f;
+
+        int nv = ie.NumVerts;
+        Vector3[] posedVerts = new Vector3[nv];
+        float[] unposedX = splitSuitLapelAndTie ? new float[nv] : null;
+        float[] unposedY = splitSuitLapelAndTie ? new float[nv] : null;
+        float[] unposedZ = splitSuitLapelAndTie ? new float[nv] : null;
+        float offScale = ie.OffScaleM;
+        int vCur = ie.VertsOffset;
+        float minY = float.MaxValue;
+
+        for (int vi = 0; vi < nv; vi = vi + 1) {
+            int b0 = raw[vCur] | (raw[vCur + 1] << 8);
+            int b1 = raw[vCur + 2] | (raw[vCur + 3] << 8);
+            int b2 = raw[vCur + 4] | (raw[vCur + 5] << 8);
+            float w0 = (float)(short)(raw[vCur + 6] | (raw[vCur + 7] << 8)) * (1.0f / 8192.0f);
+            float w1 = (float)(short)(raw[vCur + 8] | (raw[vCur + 9] << 8)) * (1.0f / 8192.0f);
+            float w2 = (float)(short)(raw[vCur + 10] | (raw[vCur + 11] << 8)) * (1.0f / 8192.0f);
+            float dx = (float)(short)(raw[vCur + 12] | (raw[vCur + 13] << 8)) * offScale * xSize;
+            float dy = (float)(short)(raw[vCur + 14] | (raw[vCur + 15] << 8)) * offScale * ySize;
+            float dz = (float)(short)(raw[vCur + 16] | (raw[vCur + 17] << 8)) * offScale * zSize;
+            vCur = vCur + 18;
+
+            int o0 = b0 * 3; int o1 = b1 * 3; int o2 = b2 * 3;
+            Vector3 vBind = new Vector3(
+                w0 * mPos[o0]     + w1 * mPos[o1]     + w2 * mPos[o2]     + dx,
+                w0 * mPos[o0 + 1] + w1 * mPos[o1 + 1] + w2 * mPos[o2 + 1] + dy,
+                w0 * mPos[o0 + 2] + w1 * mPos[o1 + 2] + w2 * mPos[o2 + 2] + dz);
+
+            if (splitSuitLapelAndTie) {
+                unposedX[vi] = vBind.X;
+                unposedY[vi] = vBind.Y;
+                unposedZ[vi] = vBind.Z;
+            }
+
+            Vector3 wp = MorphableHuman.PoseClothVertexPsd(ctx, vBind, b0, b1, b2, w0, w1, w2);
+
+            // Pose-space normal anti-penetration guard for bent elbows/shoulders/knees on body garments (0..13379 anchors)
+            if (minBodyClearanceM > 0.0f && b0 < 13380 && b1 < 13380 && b2 < 13380) {
+                Vector3 anchorP = Vector3.Add(Vector3.Add(
+                    Vector3.Multiply(ctx.PosedPos[b0], w0),
+                    Vector3.Multiply(ctx.PosedPos[b1], w1)),
+                    Vector3.Multiply(ctx.PosedPos[b2], w2));
+                Vector3 anchorN = MorphableHuman.UnitNormal(Vector3.Add(Vector3.Add(
+                    Vector3.Multiply(ctx.BodyNormals[b0], w0),
+                    Vector3.Multiply(ctx.BodyNormals[b1], w1)),
+                    Vector3.Multiply(ctx.BodyNormals[b2], w2)), Vector3.UnitZ);
+                float signedDist = Vector3.Dot(Vector3.Subtract(wp, anchorP), anchorN);
+                if (signedDist < minBodyClearanceM && signedDist > -0.045f * ctx.FinalScale) {
+                    wp = Vector3.Add(wp, Vector3.Multiply(anchorN, minBodyClearanceM - signedDist));
+                }
+            }
+
+            posedVerts[vi] = wp;
+            if (wp.Y < minY) { minY = wp.Y; }
+        }
+
+        if (plantSoleToZero && float.IsFinite(minY) && Math.Abs(minY) < 0.08f) {
+            float yShift = -minY;
+            for (int vi = 0; vi < nv; vi = vi + 1) {
+                Vector3 q = posedVerts[vi];
+                posedVerts[vi] = new Vector3(q.X, q.Y + yShift, q.Z);
+            }
+        }
+
+        int nuv = ie.NumUvs;
+        Vector2[] uvs = new Vector2[nuv];
+        int uCur = ie.UvsOffset;
+        for (int ui = 0; ui < nuv; ui = ui + 1) {
+            float u = MorphableWardrobe.ReadF32(raw, ref uCur);
+            float v = MorphableWardrobe.ReadF32(raw, ref uCur);
+            uvs[ui] = new Vector2(u, v);
+        }
+
+        // Compute smooth area-weighted vertex normals across the posed 3D asset mesh
+        int ntri = ie.NumTris;
+        Vector3[] vNormals = new Vector3[nv];
+        int tCur = ie.TrisOffset;
+        for (int t = 0; t < ntri; t = t + 1) {
+            int p0 = raw[tCur] | (raw[tCur + 1] << 8);
+            int p1 = raw[tCur + 4] | (raw[tCur + 5] << 8);
+            int p2 = raw[tCur + 8] | (raw[tCur + 9] << 8);
+            tCur = tCur + 13;
+            Vector3 fc = Vector3.Cross(
+                Vector3.Subtract(posedVerts[p1], posedVerts[p0]),
+                Vector3.Subtract(posedVerts[p2], posedVerts[p0]));
+            vNormals[p0] = Vector3.Add(vNormals[p0], fc);
+            vNormals[p1] = Vector3.Add(vNormals[p1], fc);
+            vNormals[p2] = Vector3.Add(vNormals[p2], fc);
+        }
+        for (int vi = 0; vi < nv; vi = vi + 1) {
+            vNormals[vi] = MorphableHuman.UnitNormal(vNormals[vi], Vector3.UnitY);
+        }
+
+        // Precompute linear RGB tint per role (0=Untinted, 1=TopRgb, 2=BottomRgb, 3=AccentRgb, 4=ShoeRgb, 5=HairRgb/primarySrgb)
+        Vector3[] roleColors = MorphableWardrobe.BuildRoleColorTable(p, primarySrgb, hasAlbedoTex);
+
+        Mesh3D mainDst = new Mesh3D();
+        Dictionary<long, int> mainMap = new Dictionary<long, int>();
+        Mesh3D lapelDst = splitSuitLapelAndTie ? new Mesh3D() : null;
+        Dictionary<long, int> lapelMap = splitSuitLapelAndTie ? new Dictionary<long, int>() : null;
+        Mesh3D tieDst = splitSuitLapelAndTie ? new Mesh3D() : null;
+        Dictionary<long, int> tieMap = splitSuitLapelAndTie ? new Dictionary<long, int>() : null;
+
+        tCur = ie.TrisOffset;
+        for (int t = 0; t < ntri; t = t + 1) {
+            int p0 = raw[tCur] | (raw[tCur + 1] << 8);
+            int t0 = raw[tCur + 2] | (raw[tCur + 3] << 8);
+            int p1 = raw[tCur + 4] | (raw[tCur + 5] << 8);
+            int t1 = raw[tCur + 6] | (raw[tCur + 7] << 8);
+            int p2 = raw[tCur + 8] | (raw[tCur + 9] << 8);
+            int t2 = raw[tCur + 10] | (raw[tCur + 11] << 8);
+            int role = raw[tCur + 12] & 255;
+            tCur = tCur + 13;
+
+            Mesh3D targetMesh = mainDst;
+            Dictionary<long, int> targetMap = mainMap;
+            if (splitSuitLapelAndTie) {
+                if (role == 3) {
+                    targetMesh = tieDst;
+                    targetMap = tieMap;
+                } else if (role == 1
+                           && (unposedX[p0] + unposedX[p1] + unposedX[p2]) > 0.045f
+                           && (unposedY[p0] + unposedY[p1] + unposedY[p2]) > 1.05f
+                           && (unposedZ[p0] + unposedZ[p1] + unposedZ[p2]) > 0.24f) {
+                    targetMesh = lapelDst;
+                    targetMap = lapelMap;
+                }
+            }
+
+            Vector3 col = role < roleColors.Length ? roleColors[role] : roleColors[0];
+            MorphableWardrobe.EmitSafeItemTriangle(
+                targetMesh, targetMap, posedVerts, vNormals, uvs,
+                p0, t0, p1, t1, p2, t2, role, col);
+        }
+
+        outLapelMesh = lapelDst;
+        outTieMesh = tieDst;
+        return mainDst;
+    }
+
+    // Loads and fits an arbitrary external MakeHuman `.mhclo` + Wavefront `.obj` file at runtime.
+    private static void EmitExternalMhclo(HumanoidModel model, string mhcloPath, int slotIdx,
+                                          MorphableContext ctx, HumanoidParams p) {
+        if (mhcloPath == null || mhcloPath == "" || !File.Exists(mhcloPath)) { return; }
+        string dir = Path.GetDirectoryName(mhcloPath);
+        if (dir == null) { dir = "."; }
+
+        string text = File.ReadAllText(mhcloPath);
+        List<string> lines = text.Split('\n');
+
+        string objFile = "";
+        int xV0 = 0; int xV1 = 0; float xDistM = 1.0f;
+        int yV0 = 0; int yV1 = 0; float yDistM = 1.0f;
+        int zV0 = 0; int zV1 = 0; float zDistM = 1.0f;
+        List<int> bIdx = new List<int>();
+        List<float> bWgt = new List<float>();
+        List<float> bOff = new List<float>();
+        int state = 0; // 1 = verts
+
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string ln = lines[i].Trim();
+            if (ln == "" || (ln[0] & 255) == 35) {
+                if (ln == "") { state = 0; }
+                continue;
+            }
+            List<string> tok = MorphableWardrobe.SplitWs(ln);
+            if (tok.Count == 0) { continue; }
+            string k = tok[0];
+            if (k == "obj_file" && tok.Count >= 2) { objFile = tok[1]; state = 0; continue; }
+            if (k == "x_scale" && tok.Count >= 4) {
+                int.TryParse(tok[1], out xV0); int.TryParse(tok[2], out xV1);
+                double d = 1.0; double.TryParse(tok[3], out d); xDistM = Math.Max(1.0e-4f, (float)d * 0.1f);
+                state = 0; continue;
+            }
+            if (k == "y_scale" && tok.Count >= 4) {
+                int.TryParse(tok[1], out yV0); int.TryParse(tok[2], out yV1);
+                double d = 1.0; double.TryParse(tok[3], out d); yDistM = Math.Max(1.0e-4f, (float)d * 0.1f);
+                state = 0; continue;
+            }
+            if (k == "z_scale" && tok.Count >= 4) {
+                int.TryParse(tok[1], out zV0); int.TryParse(tok[2], out zV1);
+                double d = 1.0; double.TryParse(tok[3], out d); zDistM = Math.Max(1.0e-4f, (float)d * 0.1f);
+                state = 0; continue;
+            }
+            if (k == "verts") { state = 1; continue; }
+            if (k == "delete_verts") { state = 2; continue; }
+
+            if (state == 1) {
+                int v0 = 0;
+                if (!int.TryParse(tok[0], out v0)) { state = 0; continue; }
+                if (tok.Count == 1) {
+                    bIdx.Add(v0); bIdx.Add(v0); bIdx.Add(v0);
+                    bWgt.Add(1.0f); bWgt.Add(0.0f); bWgt.Add(0.0f);
+                    bOff.Add(0.0f); bOff.Add(0.0f); bOff.Add(0.0f);
+                } else if (tok.Count >= 9) {
+                    int v1 = 0; int v2 = 0;
+                    double dw0 = 0.0; double dw1 = 0.0; double dw2 = 0.0;
+                    double ddx = 0.0; double ddy = 0.0; double ddz = 0.0;
+                    int.TryParse(tok[1], out v1); int.TryParse(tok[2], out v2);
+                    double.TryParse(tok[3], out dw0); double.TryParse(tok[4], out dw1); double.TryParse(tok[5], out dw2);
+                    double.TryParse(tok[6], out ddx); double.TryParse(tok[7], out ddy); double.TryParse(tok[8], out ddz);
+                    bIdx.Add(v0); bIdx.Add(v1); bIdx.Add(v2);
+                    bWgt.Add((float)dw0); bWgt.Add((float)dw1); bWgt.Add((float)dw2);
+                    bOff.Add((float)ddx * 0.1f); bOff.Add((float)ddy * 0.1f); bOff.Add((float)ddz * 0.1f);
+                }
+            }
+        }
+
+        string objPath = objFile != "" ? Path.Combine(dir, objFile) : "";
+        if (objPath == "" || !File.Exists(objPath) || bIdx.Count == 0) { return; }
+
+        int nv = bIdx.Count / 3;
+        float[] mPos = ctx.UnposedMorphedPos;
+        float xSize = xV0 != xV1 ? (Math.Abs(mPos[xV0 * 3] - mPos[xV1 * 3]) / xDistM) : 1.0f;
+        float ySize = yV0 != yV1 ? (Math.Abs(mPos[yV0 * 3 + 1] - mPos[yV1 * 3 + 1]) / yDistM) : 1.0f;
+        float zSize = zV0 != zV1 ? (Math.Abs(mPos[zV0 * 3 + 2] - mPos[zV1 * 3 + 2]) / zDistM) : 1.0f;
+
+        Vector3[] posedVerts = new Vector3[nv];
+        for (int vi = 0; vi < nv; vi = vi + 1) {
+            int k3 = vi * 3;
+            int i0 = Math.Clamp(bIdx[k3], 0, ctx.VertexCount - 1);
+            int i1 = Math.Clamp(bIdx[k3 + 1], 0, ctx.VertexCount - 1);
+            int i2 = Math.Clamp(bIdx[k3 + 2], 0, ctx.VertexCount - 1);
+            float w0 = bWgt[k3]; float w1 = bWgt[k3 + 1]; float w2 = bWgt[k3 + 2];
+            Vector3 vBind = new Vector3(
+                w0 * mPos[i0 * 3]     + w1 * mPos[i1 * 3]     + w2 * mPos[i2 * 3]     + bOff[k3] * xSize,
+                w0 * mPos[i0 * 3 + 1] + w1 * mPos[i1 * 3 + 1] + w2 * mPos[i2 * 3 + 1] + bOff[k3 + 1] * ySize,
+                w0 * mPos[i0 * 3 + 2] + w1 * mPos[i1 * 3 + 2] + w2 * mPos[i2 * 3 + 2] + bOff[k3 + 2] * zSize);
+            posedVerts[vi] = MorphableHuman.PoseClothVertexPsd(ctx, vBind, i0, i1, i2, w0, w1, w2);
+        }
+
+        List<Vector2> uvList = new List<Vector2>();
+        List<int> triData = new List<int>();
+        List<string> objLines = File.ReadAllText(objPath).Split('\n');
+        for (int i = 0; i < objLines.Count; i = i + 1) {
+            string ln = objLines[i].Trim();
+            if (ln.StartsWith("vt ")) {
+                List<string> tk = MorphableWardrobe.SplitWs(ln);
+                if (tk.Count >= 3) {
+                    double du = 0.0; double dv = 0.0;
+                    double.TryParse(tk[1], out du); double.TryParse(tk[2], out dv);
+                    uvList.Add(new Vector2((float)du, 1.0f - (float)dv));
+                }
+            } else if (ln.StartsWith("f ")) {
+                List<string> tk = MorphableWardrobe.SplitWs(ln);
+                if (tk.Count >= 4) {
+                    int[] fp = new int[tk.Count - 1];
+                    int[] ft = new int[tk.Count - 1];
+                    for (int c = 1; c < tk.Count; c = c + 1) {
+                        string term = tk[c];
+                        int sl = term.IndexOf("/");
+                        int pi = 0; int ti = 0;
+                        if (sl < 0) {
+                            int.TryParse(term, out pi);
+                        } else {
+                            int.TryParse(term.Substring(0, sl), out pi);
+                            string rest = term.Substring(sl + 1);
+                            int sl2 = rest.IndexOf("/");
+                            string tStr = sl2 >= 0 ? rest.Substring(0, sl2) : rest;
+                            if (tStr != "") { int.TryParse(tStr, out ti); }
+                        }
+                        fp[c - 1] = Math.Clamp(pi - 1, 0, nv - 1);
+                        ft[c - 1] = Math.Max(0, ti - 1);
+                    }
+                    for (int q = 1; q + 1 < fp.Length; q = q + 1) {
+                        triData.Add(fp[0]); triData.Add(ft[0]);
+                        triData.Add(fp[q]); triData.Add(ft[q]);
+                        triData.Add(fp[q + 1]); triData.Add(ft[q + 1]);
+                    }
+                }
+            }
+        }
+        if (uvList.Count == 0) { uvList.Add(new Vector2(0.5f, 0.5f)); }
+        Vector2[] uvs = uvList.ToArray();
+        Vector3[] vNormals = new Vector3[nv];
+        for (int t = 0; t + 5 < triData.Count; t = t + 6) {
+            int p0 = triData[t]; int p1 = triData[t + 2]; int p2 = triData[t + 4];
+            Vector3 fc = Vector3.Cross(Vector3.Subtract(posedVerts[p1], posedVerts[p0]),
+                                       Vector3.Subtract(posedVerts[p2], posedVerts[p0]));
+            vNormals[p0] = Vector3.Add(vNormals[p0], fc);
+            vNormals[p1] = Vector3.Add(vNormals[p1], fc);
+            vNormals[p2] = Vector3.Add(vNormals[p2], fc);
+        }
+        for (int vi = 0; vi < nv; vi = vi + 1) {
+            vNormals[vi] = MorphableHuman.UnitNormal(vNormals[vi], Vector3.UnitY);
+        }
+
+        int rgb = p.ClayMode ? 0xEAE2D8 : p.TopRgb;
+        Vector3 linCol = new Vector3(
+            HumanoidHeadBuilder.LinearChannel(rgb >> 16),
+            HumanoidHeadBuilder.LinearChannel(rgb >> 8),
+            HumanoidHeadBuilder.LinearChannel(rgb));
+
+        Mesh3D dst = new Mesh3D();
+        Dictionary<long, int> vmap = new Dictionary<long, int>();
+        for (int t = 0; t + 5 < triData.Count; t = t + 6) {
+            MorphableWardrobe.EmitSafeItemTriangle(
+                dst, vmap, posedVerts, vNormals, uvs,
+                triData[t], Math.Min(uvs.Length - 1, triData[t + 1]),
+                triData[t + 2], Math.Min(uvs.Length - 1, triData[t + 3]),
+                triData[t + 4], Math.Min(uvs.Length - 1, triData[t + 5]),
+                1, linCol);
+        }
+        if (dst.IndexCount() > 0) {
+            model.EmitTexturedPart("CustomGarment_" + slotIdx.ToString(), dst, p.TopRgb, 0.72f, 0.0f, null, false, true);
+        }
+    }
+
+    private static void EmitSafeItemTriangle(Mesh3D dst, Dictionary<long, int> vmap,
+                                             Vector3[] posedVerts, Vector3[] vNormals, Vector2[] uvs,
+                                             int p0, int t0, int p1, int t1, int p2, int t2,
+                                             int role, Vector3 linCol) {
+        if (p0 == p1 || p1 == p2 || p0 == p2 || dst.VertexCount() > 64800) { return; }
+        Vector3 v0 = posedVerts[p0];
+        Vector3 v1 = posedVerts[p1];
+        Vector3 v2 = posedVerts[p2];
+        Vector3 e1 = Vector3.Subtract(v1, v0);
+        Vector3 e2 = Vector3.Subtract(v2, v0);
+        Vector3 fc = Vector3.Cross(e1, e2);
+        double sc2 = (double)e1.LengthSquared() * (double)e2.LengthSquared();
+        double fc2 = (double)fc.X * fc.X + (double)fc.Y * fc.Y + (double)fc.Z * fc.Z;
+        if (fc2 <= sc2 * 1.0e-11 || fc2 <= 1.0e-21) { return; }
+
+        Vector3 fn = Vector3.Divide(fc, (float)Math.Sqrt(fc2));
+        Vector3 n0 = vNormals[p0];
+        Vector3 n1 = vNormals[p1];
+        Vector3 n2 = vNormals[p2];
+        float dot = Vector3.Dot(fn, Vector3.Add(Vector3.Add(n0, n1), n2));
+        if (dot < 0.0f) {
+            int tp = p1; p1 = p2; p2 = tp;
+            int tt = t1; t1 = t2; t2 = tt;
+            Vector3 tv = v1; v1 = v2; v2 = tv;
+            Vector3 tn = n1; n1 = n2; n2 = tn;
+            fn = Vector3.Negate(fn);
+            dot = -dot;
+        }
+
+        bool split = dot < 0.35f;
+        int i0 = MorphableWardrobe.GetOrEmitVert(dst, vmap, p0, t0, role, v0, split ? MorphableHuman.SafeNormalBlend(n0, fn) : n0, uvs[t0], linCol, split);
+        int i1 = MorphableWardrobe.GetOrEmitVert(dst, vmap, p1, t1, role, v1, split ? MorphableHuman.SafeNormalBlend(n1, fn) : n1, uvs[t1], linCol, split);
+        int i2 = MorphableWardrobe.GetOrEmitVert(dst, vmap, p2, t2, role, v2, split ? MorphableHuman.SafeNormalBlend(n2, fn) : n2, uvs[t2], linCol, split);
+        dst.Triangle(i0, i1, i2);
+    }
+
+    private static int GetOrEmitVert(Mesh3D dst, Dictionary<long, int> vmap,
+                                     int pIdx, int tIdx, int role,
+                                     Vector3 pt, Vector3 nrm, Vector2 uv,
+                                     Vector3 col, bool forceUnique) {
+        long key = (((long)pIdx) << 24) | (((long)tIdx) << 4) | (long)(role & 15);
+        int ex = 0;
+        if (!forceUnique && vmap.TryGetValue(key, out ex)) {
+            return ex;
+        }
+        Vector3 un = MorphableHuman.UnitNormal(nrm, Vector3.UnitY);
+        int id = dst.VertexC(pt.X, pt.Y, pt.Z, un.X, un.Y, un.Z, uv.X, uv.Y, col.X, col.Y, col.Z, 1.0f);
+        if (!forceUnique) {
+            vmap[key] = id;
+        }
+        return id;
+    }
+
+    private static Vector3[] BuildRoleColorTable(HumanoidParams p, int primarySrgb, bool hasAlbedoTex) {
+        Vector3[] tbl = new Vector3[6];
+        if (p.ClayMode) {
+            Vector3 clay = new Vector3(
+                HumanoidHeadBuilder.LinearChannel(0xEA),
+                HumanoidHeadBuilder.LinearChannel(0xE2),
+                HumanoidHeadBuilder.LinearChannel(0xD8));
+            for (int i = 0; i < 6; i = i + 1) { tbl[i] = clay; }
+            return tbl;
+        }
+
+        // Neutralized CC0 grayscale garment/shoe albedos have median ~218 sRGB (~0.708 linear) -> gain 1.32 restores true sRGB!
+        float clothGain = hasAlbedoTex ? 1.32f : 1.0f;
+        float hairGain = hasAlbedoTex ? 1.72f : 1.0f;
+        float hairFloor = hasAlbedoTex ? 0.007f : 0.0f;
+
+        tbl[0] = Vector3.One;
+        tbl[1] = MorphableWardrobe.SrgbToTintedLinear(p.TopRgb, clothGain, 0.0f);
+        tbl[2] = MorphableWardrobe.SrgbToTintedLinear(p.BottomRgb, clothGain, 0.0f);
+        tbl[3] = MorphableWardrobe.SrgbToTintedLinear(p.AccentRgb, clothGain, 0.0f);
+        tbl[4] = MorphableWardrobe.SrgbToTintedLinear(p.ShoeRgb, clothGain, 0.0f);
+        tbl[5] = MorphableWardrobe.SrgbToTintedLinear(primarySrgb, hairGain, hairFloor);
+        return tbl;
+    }
+
+    private static Vector3 SrgbToTintedLinear(int srgb, float gain, float floorAdd) {
+        return new Vector3(
+            Math.Clamp(HumanoidHeadBuilder.LinearChannel(srgb >> 16) * gain + floorAdd, 0.0f, 1.35f),
+            Math.Clamp(HumanoidHeadBuilder.LinearChannel(srgb >> 8) * gain + floorAdd * 0.85f, 0.0f, 1.35f),
+            Math.Clamp(HumanoidHeadBuilder.LinearChannel(srgb) * gain + floorAdd * 0.75f, 0.0f, 1.35f));
+    }
+
+    private static PbrTextureSet LoadItemTextureSet(WardrobeBundle bundle, WardrobeItemEntry ie) {
+        if (ie.CachedTexSet != null) { return ie.CachedTexSet; }
+        if (ie.AlbLength <= 0 && ie.NrmLength <= 0 && ie.OrmLength <= 0) { return null; }
+
+        int w = ie.TexWidth;
+        int h = ie.TexHeight;
+        if (w <= 0 || h <= 0) { return null; }
+
+        byte[] albPng = ie.AlbLength > 0 ? MorphableWardrobe.SliceRawBytes(bundle.Raw, ie.AlbOffset, ie.AlbLength) : null;
+        byte[] nrmPng = ie.NrmLength > 0 ? MorphableWardrobe.SliceRawBytes(bundle.Raw, ie.NrmOffset, ie.NrmLength) : null;
+        byte[] ormPng = ie.OrmLength > 0 ? MorphableWardrobe.SliceRawBytes(bundle.Raw, ie.OrmOffset, ie.OrmLength) : null;
+        if (albPng == null && nrmPng == null && ormPng == null) { return null; }
+
+        PbrTextureSet ts = PbrTextureSet.FromEncodedPngs("CC0_" + ie.Key, w, h, albPng, nrmPng, ormPng);
+        if (usePersistentCache) {
+            ie.CachedTexSet = ts;
+        }
+        return ts;
+    }
+
+    private static byte[] SliceBundleTexPng(WardrobeBundle bundle, string key, out int w, out int h) {
+        w = 0;
+        h = 0;
+        WardrobeTexEntry te = null;
+        if (!bundle.Textures.TryGetValue(key, out te)) { return null; }
+        w = te.Width;
+        h = te.Height;
+        if (te.RawPng != null) {
+            return te.RawPng;
+        }
+        byte[] pngSlice = MorphableWardrobe.SliceRawBytes(bundle.Raw, te.PngOffset, te.PngLength);
+        if (usePersistentCache && pngSlice != null) {
+            te.RawPng = pngSlice;
+        }
+        return pngSlice;
+    }
+
+    private static byte[] SliceRawBytes(byte[] src, int offset, int length) {
+        if (length <= 0 || offset < 0 || offset + length > src.Length) { return null; }
+        byte[] slice = new byte[length];
+        NativeMemory.Copy((nint)slice, (nint)src + (nint)offset, length);
+        return slice;
+    }
+
+    private static List<string> SplitWs(string s) {
+        List<string> res = new List<string>(8);
+        int i = 0;
+        int n = s.Length;
+        while (i < n) {
+            while (i < n && (s[i] & 255) <= 32) { i = i + 1; }
+            if (i >= n) { break; }
+            int st = i;
+            while (i < n && (s[i] & 255) > 32) { i = i + 1; }
+            res.Add(s.Substring(st, i - st));
+        }
+        return res;
+    }
+
+    private static ushort ReadU16(byte[] b, ref int pos) {
+        ushort v = (ushort)(b[pos] | (b[pos + 1] << 8));
+        pos = pos + 2;
+        return v;
+    }
+
+    private static uint ReadU32(byte[] b, ref int pos) {
+        uint v = (uint)b[pos]
+               | ((uint)b[pos + 1] << 8)
+               | ((uint)b[pos + 2] << 16)
+               | ((uint)b[pos + 3] << 24);
+        pos = pos + 4;
+        return v;
+    }
+
+    private static float ReadF32(byte[] b, ref int pos) {
+        int bits = (int)MorphableWardrobe.ReadU32(b, ref pos);
+        return NativeMemory.AsF32(bits);
+    }
+
+    private static string ReadString(byte[] b, ref int pos) {
+        int len = (int)MorphableWardrobe.ReadU16(b, ref pos);
+        string s = len > 0 ? Encoding.UTF8.GetString(b, pos, len) : "";
+        pos = pos + len;
+        return s;
+    }
+}

@@ -1,0 +1,2798 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Threading;
+using Zan.Drawing.Imaging;
+using Zan.Game.Animation;
+using Zan.Game.Render3D;
+using Zan.Modeling.Scene;
+using Zan.Modeling.Textures;
+
+namespace Zan.Modeling.Preview;
+
+// Hardware-accelerated multi-material 16-bit HDR PBR Renderer:
+//   - Studio Multi-Softbox & Architectural Window Prefiltered HDRI Environment IBL (6 mip levels)
+//   - 2-Stage Blocker-Search PCSS (Percentage-Closer Soft Shadows) with per-pixel rotated 12-tap Vogel disk
+//   - 2-Pass Separable Bilateral Screen-Space Subsurface Scattering (SSSSS) with red-dominant human dermis profile
+//   - Dual-Layer Unattenuated Refractive Cornea/Clearcoat Transmission + Alpha-Feathered Hair Card Blending
+//   - Anisotropic Marschner/Kajiya-Kay Dual-Lobe Hair Specular + 12-Tap Bilateral Depth SSAO + AgX Filmic Tonemap.
+public static partial class GpuPbrSceneRenderer {
+    private const int ShadowMapSize = 2048;
+    private const int EnvBaseWidth = 512;
+    private const int EnvBaseHeight = 256;
+    private const int EnvMipLevels = 6;
+    private const int VertexStrideFloats = 16; // pos3 + nrm3 + uv2 + tan4 + col4 = 64 bytes
+
+    private sealed class SharedMeshTemplate {
+        public Mesh3D Mesh;
+        public Vector4[] LocalTangents;
+        public int[] ManagedIndices;
+        public int[] FlippedIndices;
+        public nint Indices32;
+        public nint FlippedIndices32;
+        public int IndexCount;
+    }
+
+    private sealed class PreparedDraw {
+        public nint Verts64;
+        public float[] ManagedVerts;
+        public int VertexCount;
+        public nint Indices32;
+        public bool OwnsIndices32 = true;
+        public int[] ManagedIndices;
+        public int IndexCount;
+        public ScenePbrMaterial Material;
+        public Vector3 Center;
+        public Vector3 WorldMin;
+        public Vector3 WorldMax;
+        public float SortDepth;
+    }
+
+    private sealed class ProjectedDraw {
+        public float[] Sx;
+        public float[] Sy;
+        public float[] Sz;
+        public float[] InvW;
+        public int MinY;
+        public int MaxY;
+    }
+
+    private static bool persistentCacheEnabled = false;
+    private static string cachedHdrPath = "";
+    private static float[] cachedHdrData = null;
+    private static int cachedHdrW = 0;
+    private static int cachedHdrH = 0;
+    private static List<byte[]> cachedFastEnvMips = null;
+
+    public static void SetPersistentCache(bool enable) {
+        persistentCacheEnabled = enable;
+        if (!enable) {
+            GpuPbrSceneRenderer.DisposePersistentCache();
+        }
+    }
+
+    public static void DisposePersistentCache() {
+        cachedHdrPath = "";
+        cachedHdrData = null;
+        cachedHdrW = 0;
+        cachedHdrH = 0;
+        cachedFastEnvMips = null;
+#if (MACOS || IOS) && ARM64
+        if (mtlOk) {
+            if (mtlCachedSkyDss != (nint)0) { NativeMemory.InvokeVoid(fnSend, mtlCachedSkyDss, selRelease); mtlCachedSkyDss = (nint)0; }
+            if (mtlCachedGlassDss != (nint)0) { NativeMemory.InvokeVoid(fnSend, mtlCachedGlassDss, selRelease); mtlCachedGlassDss = (nint)0; }
+            if (mtlCachedOpaqueDss != (nint)0) { NativeMemory.InvokeVoid(fnSend, mtlCachedOpaqueDss, selRelease); mtlCachedOpaqueDss = (nint)0; }
+            if (mtlCachedPostPso != (nint)0) { NativeMemory.InvokeVoid(fnSend, mtlCachedPostPso, selRelease); mtlCachedPostPso = (nint)0; }
+            if (mtlCachedGlassPso != (nint)0) { NativeMemory.InvokeVoid(fnSend, mtlCachedGlassPso, selRelease); mtlCachedGlassPso = (nint)0; }
+            if (mtlCachedOpaquePso != (nint)0) { NativeMemory.InvokeVoid(fnSend, mtlCachedOpaquePso, selRelease); mtlCachedOpaquePso = (nint)0; }
+            if (mtlCachedShadowPso != (nint)0) { NativeMemory.InvokeVoid(fnSend, mtlCachedShadowPso, selRelease); mtlCachedShadowPso = (nint)0; }
+            if (mtlCachedSkyPso != (nint)0) { NativeMemory.InvokeVoid(fnSend, mtlCachedSkyPso, selRelease); mtlCachedSkyPso = (nint)0; }
+            if (mtlCachedLib != (nint)0) { NativeMemory.InvokeVoid(fnSend, mtlCachedLib, selRelease); mtlCachedLib = (nint)0; }
+            if (mtlCachedQueue != (nint)0) { NativeMemory.InvokeVoid(fnSend, mtlCachedQueue, selRelease); mtlCachedQueue = (nint)0; }
+            if (mtlCachedDev != (nint)0) { NativeMemory.InvokeVoid(fnSend, mtlCachedDev, selRelease); mtlCachedDev = (nint)0; }
+        }
+#endif
+    }
+
+    public static bool IsHardwareGpuAvailable() {
+#if (MACOS || IOS) && ARM64
+        if (!EnsureMetalSelectors()) { return false; }
+        if (mtlCachedDev != (nint)0) { return true; }
+        nint dev = NativeMemory.Invoke<nint>(fnCreateDevice);
+        if (dev == (nint)0) { return false; }
+        NativeMemory.InvokeVoid(fnSend, dev, selRelease);
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    public static string ActiveBackendName() {
+#if (MACOS || IOS) && ARM64
+        if (EnsureMetalSelectors()) {
+            nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+            nint dev = mtlCachedDev != (nint)0 ? mtlCachedDev : NativeMemory.Invoke<nint>(fnCreateDevice);
+            if (dev != (nint)0) {
+                string label = "Apple Metal GPU";
+                nint ns = NativeMemory.Invoke<nint>(fnSend, dev, selName);
+                if (ns != (nint)0) {
+                    nint u8 = NativeMemory.Invoke<nint>(fnSend, ns, selUtf8String);
+                    if (u8 != (nint)0) {
+                        string? s = Marshal.PtrToStringUtf8(u8);
+                        if (s != null && s.Length > 0) { label = "Apple Metal (" + s + ")"; }
+                    }
+                }
+                if (dev != mtlCachedDev) {
+                    NativeMemory.InvokeVoid(fnSend, dev, selRelease);
+                }
+                if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+                return label;
+            }
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+#endif
+        return "Zan Multi-Threaded VisBuffer HDR PBR + PCSS + SSSSS + Bilateral SSAO Engine";
+    }
+
+    private static void SolveFocusCameraFrame(ModelViewOptions opt, float viewW, float viewH,
+                                              out Vector3 camEye, out Vector3 right, out Vector3 up, out Vector3 forward,
+                                              out float fx, out float fy) {
+        float yaw = opt.YawDeg * (float)Math.PI / 180.0f;
+        float pitch = opt.PitchDeg * (float)Math.PI / 180.0f;
+        float cy = (float)Math.Cos((double)yaw);
+        float sy = (float)Math.Sin((double)yaw);
+        float cp = (float)Math.Cos((double)pitch);
+        float sp = (float)Math.Sin((double)pitch);
+        right = new Vector3(cy, 0.0f, -sy);
+        forward = new Vector3(sy * cp, sp, cy * cp);
+        up = Vector3.Cross(forward, right);
+
+        float span = Math.Max(0.02f, opt.FocusRadius * 2.0f);
+        float aspect = Math.Max(1.0f, viewW) / Math.Max(1.0f, viewH);
+        float fovDeg = float.IsFinite(opt.FovDegrees) ? Math.Clamp(opt.FovDegrees, 12.0f, 75.0f) : 26.0f;
+        fy = 1.0f / (float)Math.Tan((double)fovDeg * Math.PI / 360.0);
+        fx = fy / aspect;
+        float fill = Math.Max(0.20f, opt.FrameFill);
+        float camDist = Math.Max(0.5f * span * fy, 0.5f * span * fx) / fill;
+        camEye = Vector3.Add(opt.FocusCenter, Vector3.Multiply(forward, camDist));
+    }
+
+    // Unprojects a 2D viewport pixel (0..viewWidth, 0..viewHeight) into an exact 3D world ray matching RenderScene/RenderSceneArgb.
+    public static void ComputeFocusCameraRay(ModelViewOptions opt, float pixelX, float pixelY, float viewWidth, float viewHeight,
+                                             out Vector3 rayOrigin, out Vector3 rayDirection) {
+        ModelViewOptions safeOpt = opt != null ? opt : new ModelViewOptions();
+        Vector3 camEye; Vector3 right; Vector3 up; Vector3 forward; float fx; float fy;
+        GpuPbrSceneRenderer.SolveFocusCameraFrame(safeOpt, viewWidth, viewHeight, out camEye, out right, out up, out forward, out fx, out fy);
+        float ndcX = ((pixelX + 0.5f) / Math.Max(1.0f, viewWidth)) * 2.0f - 1.0f;
+        float ndcY = 1.0f - ((pixelY + 0.5f) / Math.Max(1.0f, viewHeight)) * 2.0f;
+        rayOrigin = camEye;
+        Vector3 rawDir = Vector3.Add(Vector3.Negate(forward),
+            Vector3.Add(Vector3.Multiply(right, ndcX / Math.Max(fx, 0.05f)),
+                        Vector3.Multiply(up, ndcY / Math.Max(fy, 0.05f))));
+        rayDirection = rawDir.LengthSquared() > 1.0e-12f ? Vector3.Normalize(rawDir) : Vector3.Negate(forward);
+    }
+
+    // Projects a 3D world coordinate onto 2D viewport pixels (0..viewWidth, 0..viewHeight); returns true when inside the view frustum.
+    public static bool ProjectWorldToViewport(ModelViewOptions opt, Vector3 worldPoint, float viewWidth, float viewHeight,
+                                              out float outPixelX, out float outPixelY) {
+        ModelViewOptions safeOpt = opt != null ? opt : new ModelViewOptions();
+        Vector3 camEye; Vector3 right; Vector3 up; Vector3 forward; float fx; float fy;
+        GpuPbrSceneRenderer.SolveFocusCameraFrame(safeOpt, viewWidth, viewHeight, out camEye, out right, out up, out forward, out fx, out fy);
+        Vector3 rel = Vector3.Subtract(worldPoint, camEye);
+        float vz = -Vector3.Dot(rel, forward);
+        if (vz <= 0.01f) {
+            outPixelX = -1.0f;
+            outPixelY = -1.0f;
+            return false;
+        }
+        float ndcX = (Vector3.Dot(rel, right) * fx) / vz;
+        float ndcY = (Vector3.Dot(rel, up) * fy) / vz;
+        outPixelX = (ndcX * 0.5f + 0.5f) * Math.Max(1.0f, viewWidth);
+        outPixelY = (0.5f - ndcY * 0.5f) * Math.Max(1.0f, viewHeight);
+        return ndcX >= -1.0f && ndcX <= 1.0f && ndcY >= -1.0f && ndcY <= 1.0f;
+    }
+
+    public static byte[] RenderScene(SceneBuilder scene, ModelViewOptions options = null) {
+        int[] unusedArgb = null;
+        return GpuPbrSceneRenderer.RenderSceneCore(scene, options, true, null, out unusedArgb);
+    }
+
+    // Zero-PNG-overhead direct 0xFFRRGGBB pixel render for real-time Zan.Gui 3D viewports.
+    public static int[] RenderSceneArgb(SceneBuilder scene, ModelViewOptions options = null, int[] reuseArgb = null) {
+        int[] outArgb = null;
+        GpuPbrSceneRenderer.RenderSceneCore(scene, options, false, reuseArgb, out outArgb);
+        return outArgb;
+    }
+
+    private static ScenePbrMaterial CloneHighlightedMaterial(ScenePbrMaterial src) {
+        ScenePbrMaterial m = new ScenePbrMaterial();
+        m.Name = src.Name + "_hl";
+        m.BaseColorR = Math.Min(1.0f, src.BaseColorR * 1.04f + 0.01f);
+        m.BaseColorG = Math.Min(1.0f, src.BaseColorG * 1.05f + 0.02f);
+        m.BaseColorB = Math.Min(1.0f, src.BaseColorB * 1.06f + 0.04f);
+        m.BaseColorA = src.BaseColorA;
+        m.Metallic = src.Metallic;
+        m.Roughness = Math.Max(0.09f, src.Roughness * 0.78f);
+        m.Clearcoat = Math.Max(src.Clearcoat, 0.76f);
+        m.ClearcoatRoughness = Math.Min(src.ClearcoatRoughness, 0.07f);
+        m.Subsurface = src.Subsurface;
+        m.Sheen = src.Sheen;
+        m.NormalScale = src.NormalScale;
+        m.EmissiveR = src.EmissiveR + 0.010f;
+        m.EmissiveG = src.EmissiveG + 0.042f;
+        m.EmissiveB = src.EmissiveB + 0.078f;
+        m.DoubleSided = src.DoubleSided;
+        m.AlphaBlend = src.AlphaBlend;
+        m.CastShadows = src.CastShadows;
+        m.ScaleOrmWithFactors = src.ScaleOrmWithFactors;
+        m.Textures = src.Textures;
+        return m;
+    }
+
+    private static byte[] RenderSceneCore(SceneBuilder scene, ModelViewOptions options, bool encodePng, int[] reuseArgb, out int[] outArgb) {
+        outArgb = reuseArgb;
+        if (scene == null || scene.Entries.Count == 0) {
+            throw new ArgumentException("SceneBuilder must contain at least one entry.");
+        }
+        ModelViewOptions opt = options != null ? options : new ModelViewOptions();
+        if (opt.Width < 64 || opt.Width > 2048 || opt.Height < 64 || opt.Height > 2048) {
+            throw new ArgumentOutOfRangeException("RenderScene Width and Height must be within [64, 2048].");
+        }
+
+        bool needUnmanaged = GpuPbrSceneRenderer.IsHardwareGpuAvailable();
+        List<Transform3D> allWorlds = scene.ComputeAllWorldTransforms();
+        int estInstances = Math.Max(scene.Entries.Count, scene.TotalMeshInstanceCount());
+        List<Mesh3D> jobMeshes = new List<Mesh3D>(estInstances);
+        List<Transform3D> jobWorlds = new List<Transform3D>(estInstances);
+        List<ScenePbrMaterial> jobMats = new List<ScenePbrMaterial>(estInstances);
+        List<PbrTextureSet> uniqueTexSets = (!opt.ClayMode) ? new List<PbrTextureSet>(8) : null;
+        List<PbrTextureSet> decodeJobSets = (!opt.ClayMode) ? new List<PbrTextureSet>(16) : null;
+        List<int> decodeJobChannels = (!opt.ClayMode) ? new List<int>(16) : null;
+        string hlId = opt.HighlightSemanticId != null ? opt.HighlightSemanticId : "";
+        Dictionary<int, ScenePbrMaterial> hlMatCache = hlId.Length > 0 ? new Dictionary<int, ScenePbrMaterial>() : null;
+
+        for (int i = 0; i < scene.Entries.Count; i = i + 1) {
+            SceneEntry e = scene.Entries[i];
+            if (e.Mesh == null || e.Mesh.IndexCount() < 3 || e.Mesh.VertexCount() < 3) { continue; }
+            int mIdx = (e.MaterialIndex >= 0 && e.MaterialIndex < scene.Materials.Count) ? e.MaterialIndex : -1;
+            ScenePbrMaterial mat = mIdx >= 0 ? scene.Materials[mIdx] : new ScenePbrMaterial();
+            if (hlMatCache != null) {
+                string effSid = e.SemanticId;
+                int pWalk = e.ParentIndex;
+                int guard = 0;
+                while ((effSid == null || effSid == "") && pWalk >= 0 && pWalk < scene.Entries.Count && guard < 16) {
+                    effSid = scene.Entries[pWalk].SemanticId;
+                    pWalk = scene.Entries[pWalk].ParentIndex;
+                    guard = guard + 1;
+                }
+                if (effSid == hlId && !(mat.EmissiveR > 0.8f || mat.EmissiveG > 0.8f || mat.EmissiveB > 0.8f)) {
+                    ScenePbrMaterial hlMat = null;
+                    if (!hlMatCache.TryGetValue(mIdx, out hlMat)) {
+                        hlMat = GpuPbrSceneRenderer.CloneHighlightedMaterial(mat);
+                        hlMatCache[mIdx] = hlMat;
+                    }
+                    mat = hlMat;
+                }
+            }
+
+            if (!opt.ClayMode && mat.Textures != null) {
+                PbrTextureSet ts = mat.Textures;
+                bool seen = false;
+                for (int u = 0; u < uniqueTexSets.Count; u = u + 1) {
+                    if ((object)uniqueTexSets[u] == (object)ts) { seen = true; break; }
+                }
+                if (!seen) {
+                    uniqueTexSets.Add(ts);
+                    if (ts.AlbedoRgba == null && ts.HasAlbedo()) { decodeJobSets.Add(ts); decodeJobChannels.Add(0); }
+                    if (ts.NormalRgba == null && ts.HasNormal()) { decodeJobSets.Add(ts); decodeJobChannels.Add(1); }
+                    if (ts.OrmRgba == null && ts.HasOrm())       { decodeJobSets.Add(ts); decodeJobChannels.Add(2); }
+                }
+            }
+
+            Transform3D baseWorld = allWorlds[i];
+            if (e.InstanceTransforms != null && e.InstanceTransforms.Count > 0) {
+                for (int inst = 0; inst < e.InstanceTransforms.Count; inst = inst + 1) {
+                    jobMeshes.Add(e.Mesh);
+                    jobWorlds.Add(Transform3D.Compose(baseWorld, e.InstanceTransforms[inst]));
+                    jobMats.Add(mat);
+                }
+            } else {
+                jobMeshes.Add(e.Mesh);
+                jobWorlds.Add(baseWorld);
+                jobMats.Add(mat);
+            }
+        }
+        if (decodeJobSets != null && decodeJobSets.Count > 0) {
+            Parallel.ForRange(0, decodeJobSets.Count, (int js, int je) => {
+                for (int j = js; j < je; j = j + 1) {
+                    decodeJobSets[j].DecodeChannel(decodeJobChannels[j]);
+                }
+            });
+        }
+
+        List<SharedMeshTemplate> sharedTemplates = new List<SharedMeshTemplate>(32);
+        List<PreparedDraw> draws = new List<PreparedDraw>(jobMeshes.Count);
+        Vector3 minB = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 maxB = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+
+        try {
+            int jobCount = jobMeshes.Count;
+            SharedMeshTemplate[] jobTemplates = (!opt.HasClipPlane && jobCount > 0) ? new SharedMeshTemplate[jobCount] : null;
+            if (jobTemplates != null) {
+                List<bool> tplNeedTan = new List<bool>(32);
+                List<bool> tplNeedFlip = new List<bool>(32);
+                int[] jobTplIdx = new int[jobCount];
+                for (int k = 0; k < jobCount; k = k + 1) {
+                    Mesh3D mRef = jobMeshes[k];
+                    int found = -1;
+                    for (int t = 0; t < sharedTemplates.Count; t = t + 1) {
+                        if ((object)sharedTemplates[t].Mesh == (object)mRef) { found = t; break; }
+                    }
+                    if (found < 0) {
+                        SharedMeshTemplate tpl = new SharedMeshTemplate();
+                        tpl.Mesh = mRef;
+                        sharedTemplates.Add(tpl);
+                        tplNeedTan.Add(false);
+                        tplNeedFlip.Add(false);
+                        found = sharedTemplates.Count - 1;
+                    }
+                    ScenePbrMaterial jm = jobMats[k];
+                    if (needUnmanaged || (!opt.ClayMode && jm.Textures != null && jm.Textures.NormalRgba != null)) {
+                        tplNeedTan[found] = true;
+                    }
+                    Transform3D jw = jobWorlds[k];
+                    if ((jw.Scale.X * jw.Scale.Y * jw.Scale.Z) < 0.0f) {
+                        tplNeedFlip[found] = true;
+                    }
+                    jobTplIdx[k] = found;
+                }
+                for (int t = 0; t < sharedTemplates.Count; t = t + 1) {
+                    GpuPbrSceneRenderer.BuildSharedMeshTemplate(sharedTemplates[t], tplNeedTan[t], tplNeedFlip[t], needUnmanaged);
+                }
+                for (int k = 0; k < jobCount; k = k + 1) {
+                    jobTemplates[k] = sharedTemplates[jobTplIdx[k]];
+                }
+            }
+
+            PreparedDraw[] prepArr = new PreparedDraw[jobCount];
+            Vector3[] entryMin = new Vector3[jobCount];
+            Vector3[] entryMax = new Vector3[jobCount];
+            if (jobCount > 0) {
+                Parallel.ForRange(0, jobCount, (int s, int end) => {
+                    for (int k = s; k < end; k = k + 1) {
+                        Vector3 lMin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+                        Vector3 lMax = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+                        SharedMeshTemplate tpl = jobTemplates != null ? jobTemplates[k] : null;
+                        prepArr[k] = GpuPbrSceneRenderer.PrepareWorldDraw(
+                            jobMeshes[k], jobWorlds[k], jobMats[k], tpl, opt, needUnmanaged, ref lMin, ref lMax);
+                        entryMin[k] = lMin;
+                        entryMax[k] = lMax;
+                    }
+                });
+            }
+            for (int k = 0; k < jobCount; k = k + 1) {
+                if (prepArr[k] != null) {
+                    draws.Add(prepArr[k]);
+                    minB = Vector3.Min(minB, entryMin[k]);
+                    maxB = Vector3.Max(maxB, entryMax[k]);
+                }
+            }
+            if (draws.Count == 0) {
+                throw new ArgumentException("Scene contains no visible triangles.");
+            }
+
+            Vector3 center = opt.HasFocus ? opt.FocusCenter : Vector3.Multiply(Vector3.Add(minB, maxB), 0.5f);
+            Vector3 ext = Vector3.Subtract(maxB, minB);
+            float autoSpan = Math.Max(ext.X, Math.Max(ext.Y, ext.Z));
+            float span = opt.HasFocus ? Math.Max(0.02f, opt.FocusRadius * 2.0f) : Math.Max(0.01f, autoSpan);
+
+            float yaw = opt.YawDeg * (float)Math.PI / 180.0f;
+            float pitch = opt.PitchDeg * (float)Math.PI / 180.0f;
+            float cy = (float)Math.Cos((double)yaw);
+            float sy = (float)Math.Sin((double)yaw);
+            float cp = (float)Math.Cos((double)pitch);
+            float sp = (float)Math.Sin((double)pitch);
+
+            Vector3 right = new Vector3(cy, 0.0f, -sy);
+            Vector3 forward = new Vector3(sy * cp, sp, cy * cp);
+            Vector3 up = Vector3.Cross(forward, right);
+
+            // Classic 3/4 sculpting key light + opposite cool-silver back-rim light
+            Vector3 sunDir = Vector3.Normalize(Vector3.Add(
+                Vector3.Add(Vector3.Multiply(right, 0.72f), new Vector3(0.0f, 0.58f, 0.0f)),
+                Vector3.Multiply(forward, 0.36f)));
+            Vector3 rimDir = Vector3.Normalize(Vector3.Add(
+                Vector3.Add(Vector3.Multiply(right, -0.58f), new Vector3(0.0f, 0.44f, 0.0f)),
+                Vector3.Multiply(forward, -0.68f)));
+
+            Vector3 sunRef = Math.Abs(sunDir.Y) < 0.92f ? Vector3.UnitY : right;
+            Vector3 sunRight = Vector3.Normalize(Vector3.Cross(sunDir, sunRef));
+            Vector3 sunUp = Vector3.Cross(sunRight, sunDir);
+
+            float x0 = opt.HasFocus ? -span * 0.5f : float.MaxValue;
+            float x1 = opt.HasFocus ?  span * 0.5f : -float.MaxValue;
+            float y0 = opt.HasFocus ? -span * 0.5f : float.MaxValue;
+            float y1 = opt.HasFocus ?  span * 0.5f : -float.MaxValue;
+            float z0 = float.MaxValue;
+            float z1 = -float.MaxValue;
+            float sx0 = float.MaxValue; float sx1 = -float.MaxValue;
+            float sy0 = float.MaxValue; float sy1 = -float.MaxValue;
+            float sz0 = float.MaxValue; float sz1 = -float.MaxValue;
+
+            bool useFastBounds = draws.Count > 256;
+            if (useFastBounds) {
+                for (int d = 0; d < draws.Count; d = d + 1) {
+                    Vector3 bMin = draws[d].WorldMin;
+                    Vector3 bMax = draws[d].WorldMax;
+                    for (int c = 0; c < 8; c = c + 1) {
+                        Vector3 pt = new Vector3(
+                            (c & 1) != 0 ? bMax.X : bMin.X,
+                            (c & 2) != 0 ? bMax.Y : bMin.Y,
+                            (c & 4) != 0 ? bMax.Z : bMin.Z);
+                        Vector3 rel = Vector3.Subtract(pt, center);
+                        float px = Vector3.Dot(rel, right);
+                        float py = Vector3.Dot(rel, up);
+                        float pz = Vector3.Dot(rel, forward);
+                        if (!opt.HasFocus) {
+                            if (px < x0) { x0 = px; } if (px > x1) { x1 = px; }
+                            if (py < y0) { y0 = py; } if (py > y1) { y1 = py; }
+                        }
+                        if (pz < z0) { z0 = pz; }
+                        if (pz > z1) { z1 = pz; }
+
+                        float spx = Vector3.Dot(rel, sunRight);
+                        float spy = Vector3.Dot(rel, sunUp);
+                        float spz = Vector3.Dot(rel, sunDir);
+                        if (spx < sx0) { sx0 = spx; } if (spx > sx1) { sx1 = spx; }
+                        if (spy < sy0) { sy0 = spy; } if (spy > sy1) { sy1 = spy; }
+                        if (spz < sz0) { sz0 = spz; } if (spz > sz1) { sz1 = spz; }
+                    }
+                }
+            } else {
+                for (int d = 0; d < draws.Count; d = d + 1) {
+                    PreparedDraw pd = draws[d];
+                    float[] mv = pd.ManagedVerts;
+                    for (int vi = 0; vi < pd.VertexCount; vi = vi + 1) {
+                        int off = vi * 16;
+                        Vector3 rel = Vector3.Subtract(new Vector3(mv[off], mv[off + 1], mv[off + 2]), center);
+                        float px = Vector3.Dot(rel, right);
+                        float py = Vector3.Dot(rel, up);
+                        float pz = Vector3.Dot(rel, forward);
+                        if (!opt.HasFocus) {
+                            if (px < x0) { x0 = px; } if (px > x1) { x1 = px; }
+                            if (py < y0) { y0 = py; } if (py > y1) { y1 = py; }
+                        }
+                        if (pz < z0) { z0 = pz; }
+                        if (pz > z1) { z1 = pz; }
+
+                        float spx = Vector3.Dot(rel, sunRight);
+                        float spy = Vector3.Dot(rel, sunUp);
+                        float spz = Vector3.Dot(rel, sunDir);
+                        if (spx < sx0) { sx0 = spx; } if (spx > sx1) { sx1 = spx; }
+                        if (spy < sy0) { sy0 = spy; } if (spy > sy1) { sy1 = spy; }
+                        if (spz < sz0) { sz0 = spz; } if (spz > sz1) { sz1 = spz; }
+                    }
+                }
+            }
+
+            if (opt.HasFocus) {
+                float focusLim = (span * 2.40f) / Math.Max(0.25f, opt.FrameFill);
+                float zLim = focusLim * 1.45f;
+                sx0 = Math.Max(sx0, -focusLim); sx1 = Math.Min(sx1, focusLim);
+                sy0 = Math.Max(sy0, -focusLim); sy1 = Math.Min(sy1, focusLim);
+                sz0 = Math.Max(sz0, -zLim);     sz1 = Math.Min(sz1, zLim);
+                if (sx1 <= sx0 + 0.05f) { sx0 = -focusLim; sx1 = focusLim; }
+                if (sy1 <= sy0 + 0.05f) { sy0 = -focusLim; sy1 = focusLim; }
+                if (sz1 <= sz0 + 0.25f) { sz0 = -zLim;     sz1 = zLim; }
+            }
+
+            float aspect = (float)opt.Width / (float)opt.Height;
+            float midX = (x0 + x1) * 0.5f;
+            float midY = (y0 + y1) * 0.5f;
+            Vector3 camTarget = Vector3.Add(center, Vector3.Add(Vector3.Multiply(right, midX), Vector3.Multiply(up, midY)));
+
+            float fovDeg = float.IsFinite(opt.FovDegrees) ? Math.Clamp(opt.FovDegrees, 12.0f, 75.0f) : 26.0f;
+            float fy = 1.0f / (float)Math.Tan((double)fovDeg * Math.PI / 360.0);
+            float fx = fy / aspect;
+            float camDist;
+            if (opt.HasFocus) {
+                camDist = Math.Max(0.5f * span * fy, 0.5f * span * fx) / opt.FrameFill;
+            } else if (useFastBounds) {
+                camDist = z1 + span * 0.25f;
+                for (int d = 0; d < draws.Count; d = d + 1) {
+                    Vector3 bMin = draws[d].WorldMin;
+                    Vector3 bMax = draws[d].WorldMax;
+                    for (int c = 0; c < 8; c = c + 1) {
+                        Vector3 pt = new Vector3(
+                            (c & 1) != 0 ? bMax.X : bMin.X,
+                            (c & 2) != 0 ? bMax.Y : bMin.Y,
+                            (c & 4) != 0 ? bMax.Z : bMin.Z);
+                        Vector3 rel = Vector3.Subtract(pt, center);
+                        float xc = Math.Abs(Vector3.Dot(rel, right) - midX);
+                        float yc = Math.Abs(Vector3.Dot(rel, up) - midY);
+                        float pz = Vector3.Dot(rel, forward);
+                        float needX = pz + (fx * xc) / opt.FrameFill;
+                        float needY = pz + (fy * yc) / opt.FrameFill;
+                        if (needX > camDist) { camDist = needX; }
+                        if (needY > camDist) { camDist = needY; }
+                    }
+                }
+            } else {
+                camDist = z1 + span * 0.25f;
+                for (int d = 0; d < draws.Count; d = d + 1) {
+                    PreparedDraw pd = draws[d];
+                    float[] mv = pd.ManagedVerts;
+                    for (int vi = 0; vi < pd.VertexCount; vi = vi + 1) {
+                        int off = vi * 16;
+                        Vector3 rel = Vector3.Subtract(new Vector3(mv[off], mv[off + 1], mv[off + 2]), center);
+                        float xc = Math.Abs(Vector3.Dot(rel, right) - midX);
+                        float yc = Math.Abs(Vector3.Dot(rel, up) - midY);
+                        float pz = Vector3.Dot(rel, forward);
+                        float needX = pz + (fx * xc) / opt.FrameFill;
+                        float needY = pz + (fy * yc) / opt.FrameFill;
+                        if (needX > camDist) { camDist = needX; }
+                        if (needY > camDist) { camDist = needY; }
+                    }
+                }
+            }
+
+            Vector3 camEye = Vector3.Add(camTarget, Vector3.Multiply(forward, camDist));
+            float minDist = Math.Max(span * 0.02f, camDist - z1);
+            float maxDist = Math.Max(minDist + span * 0.5f, (camDist - z0) + span * 0.45f);
+            float nearZ = Math.Max(0.02f, minDist * 0.55f);
+            float farZ = Math.Max(nearZ + 1.0f, maxDist * 1.30f);
+
+            float orthoSpanX = (x1 - x0) / Math.Max(0.2f, opt.FrameFill);
+            float orthoSpanY = (y1 - y0) / Math.Max(0.2f, opt.FrameFill);
+            float[] viewProjCol = GpuPbrSceneRenderer.BuildViewProjZeroToOneColMajor(
+                camEye, right, up, forward, fx, fy, nearZ, farZ, opt.Perspective, orthoSpanX, orthoSpanY);
+            float[] lightVpCol = GpuPbrSceneRenderer.BuildSunOrthoZeroToOneColMajor(
+                center, sunRight, sunUp, sunDir, sx0, sx1, sy0, sy1, sz0, sz1);
+
+            for (int d = 0; d < draws.Count; d = d + 1) {
+                draws[d].SortDepth = Vector3.Dot(Vector3.Subtract(camEye, draws[d].Center), forward);
+            }
+
+#if (MACOS || IOS) && ARM64
+            bool metalDone = false;
+            byte[] gpuPng = GpuPbrSceneRenderer.TryRenderMetal(
+                draws, opt, viewProjCol, lightVpCol, camEye, right, up, forward, fx, fy, nearZ, farZ, sunDir, rimDir,
+                encodePng, reuseArgb, out outArgb, out metalDone);
+            if (metalDone) {
+                return gpuPng;
+            }
+#endif
+            return GpuPbrSceneRenderer.RenderVisBufferPbrCpu(
+                draws, opt, viewProjCol, lightVpCol, camEye, right, up, forward, fx, fy, nearZ, farZ, sunDir, rimDir,
+                encodePng, reuseArgb, out outArgb);
+        } finally {
+            for (int i = 0; i < draws.Count; i = i + 1) {
+                if (draws[i].Verts64 != (nint)0) { NativeMemory.Free(draws[i].Verts64); }
+                if (draws[i].OwnsIndices32 && draws[i].Indices32 != (nint)0) { NativeMemory.Free(draws[i].Indices32); }
+            }
+            for (int t = 0; t < sharedTemplates.Count; t = t + 1) {
+                if (sharedTemplates[t].Indices32 != (nint)0) { NativeMemory.Free(sharedTemplates[t].Indices32); }
+                if (sharedTemplates[t].FlippedIndices32 != (nint)0) { NativeMemory.Free(sharedTemplates[t].FlippedIndices32); }
+            }
+        }
+    }
+
+    private static void BuildSharedMeshTemplate(SharedMeshTemplate tpl, bool needTan, bool needFlip, bool allocUnmanaged) {
+        Mesh3D src = tpl.Mesh;
+        ushort[] ix = src.IndexArray();
+        int keptCount = (ix.Length / 3) * 3;
+        tpl.IndexCount = keptCount;
+        if (keptCount < 3) { return; }
+
+        int[] mIdx = new int[keptCount];
+        for (int k = 0; k < keptCount; k = k + 1) {
+            mIdx[k] = (int)ix[k];
+        }
+        tpl.ManagedIndices = mIdx;
+        if (allocUnmanaged) {
+            nint ptr = NativeMemory.Alloc((long)keptCount * 4L);
+            NativeMemory.Copy(ptr, (nint)mIdx, keptCount * 4);
+            tpl.Indices32 = ptr;
+        }
+        if (needFlip) {
+            int[] fIdx = new int[keptCount];
+            for (int t = 0; t + 2 < keptCount; t = t + 3) {
+                fIdx[t] = (int)ix[t];
+                fIdx[t + 1] = (int)ix[t + 2];
+                fIdx[t + 2] = (int)ix[t + 1];
+            }
+            tpl.FlippedIndices = fIdx;
+            if (allocUnmanaged) {
+                nint fPtr = NativeMemory.Alloc((long)keptCount * 4L);
+                NativeMemory.Copy(fPtr, (nint)fIdx, keptCount * 4);
+                tpl.FlippedIndices32 = fPtr;
+            }
+        }
+        if (needTan) {
+            tpl.LocalTangents = GlbExporter.ComputeMeshTangents(src.VertexArray(), src.StrideFloats(), src.VertexCount(), ix);
+        }
+    }
+
+    private static PreparedDraw PrepareWorldDraw(Mesh3D src, Transform3D world, ScenePbrMaterial mat,
+                                                 SharedMeshTemplate tpl, ModelViewOptions opt, bool allocUnmanaged,
+                                                 ref Vector3 minB, ref Vector3 maxB) {
+        float[] v = src.VertexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        bool colored = src.Colored();
+        bool oddFlip = (world.Scale.X * world.Scale.Y * world.Scale.Z) < 0.0f;
+        Vector3 invScale = new Vector3(
+            Math.Abs(world.Scale.X) > 1.0e-7f ? 1.0f / world.Scale.X : 1.0f,
+            Math.Abs(world.Scale.Y) > 1.0e-7f ? 1.0f / world.Scale.Y : 1.0f,
+            Math.Abs(world.Scale.Z) > 1.0e-7f ? 1.0f / world.Scale.Z : 1.0f);
+
+        if (tpl != null && !opt.HasClipPlane) {
+            if (tpl.IndexCount < 3) { return null; }
+            float[] mVertsFast = new float[vCount * 16];
+            Vector4[] locTan = tpl.LocalTangents;
+            Vector3 localMinFast = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+            Vector3 localMaxFast = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+
+            for (int i = 0; i < vCount; i = i + 1) {
+                int s = i * step;
+                int m = i * 16;
+                Vector3 p = world.TransformPoint(new Vector3(v[s], v[s + 1], v[s + 2]));
+                Vector3 ns = new Vector3(v[s + 3] * invScale.X, v[s + 4] * invScale.Y, v[s + 5] * invScale.Z);
+                if (oddFlip) { ns = Vector3.Negate(ns); }
+                Vector3 n = Quaternion.Rotate(ns, world.Rotation);
+                float nLenSq = n.LengthSquared();
+                n = nLenSq > 1.0e-10f ? Vector3.Multiply(n, 1.0f / (float)Math.Sqrt((double)nLenSq)) : Vector3.UnitY;
+
+                Vector3 tDir = Vector3.UnitX;
+                float tSign = 1.0f;
+                if (locTan != null) {
+                    Vector4 lt = locTan[i];
+                    Vector3 ts = new Vector3(lt.X * world.Scale.X, lt.Y * world.Scale.Y, lt.Z * world.Scale.Z);
+                    Vector3 tr = Quaternion.Rotate(ts, world.Rotation);
+                    float tLenSq = tr.LengthSquared();
+                    tDir = tLenSq > 1.0e-10f ? Vector3.Multiply(tr, 1.0f / (float)Math.Sqrt((double)tLenSq)) : Vector3.UnitX;
+                    tSign = oddFlip ? -lt.W : lt.W;
+                }
+
+                mVertsFast[m + 0] = p.X; mVertsFast[m + 1] = p.Y; mVertsFast[m + 2] = p.Z;
+                mVertsFast[m + 3] = n.X; mVertsFast[m + 4] = n.Y; mVertsFast[m + 5] = n.Z;
+                mVertsFast[m + 6] = v[s + 6]; mVertsFast[m + 7] = v[s + 7];
+                mVertsFast[m + 8] = tDir.X; mVertsFast[m + 9] = tDir.Y; mVertsFast[m + 10] = tDir.Z; mVertsFast[m + 11] = tSign;
+                mVertsFast[m + 12] = colored ? v[s + 8] : 1.0f;
+                mVertsFast[m + 13] = colored ? v[s + 9] : 1.0f;
+                mVertsFast[m + 14] = colored ? v[s + 10] : 1.0f;
+                mVertsFast[m + 15] = colored ? v[s + 11] : 1.0f;
+
+                localMinFast = Vector3.Min(localMinFast, p);
+                localMaxFast = Vector3.Max(localMaxFast, p);
+            }
+
+            minB = Vector3.Min(minB, localMinFast);
+            maxB = Vector3.Max(maxB, localMaxFast);
+
+            nint v64Fast = (nint)0;
+            if (allocUnmanaged) {
+                v64Fast = NativeMemory.Alloc((long)vCount * 64L);
+                NativeMemory.Copy(v64Fast, (nint)mVertsFast, vCount * 64);
+            }
+            PreparedDraw pdFast = new PreparedDraw();
+            pdFast.Verts64 = v64Fast;
+            pdFast.ManagedVerts = mVertsFast;
+            pdFast.VertexCount = vCount;
+            pdFast.Indices32 = oddFlip ? tpl.FlippedIndices32 : tpl.Indices32;
+            pdFast.OwnsIndices32 = false;
+            pdFast.ManagedIndices = oddFlip ? tpl.FlippedIndices : tpl.ManagedIndices;
+            pdFast.IndexCount = tpl.IndexCount;
+            pdFast.Material = mat;
+            pdFast.WorldMin = localMinFast;
+            pdFast.WorldMax = localMaxFast;
+            pdFast.Center = Vector3.Multiply(Vector3.Add(localMinFast, localMaxFast), 0.5f);
+            return pdFast;
+        }
+
+        ushort[] ix = src.IndexArray();
+        float[] worldV = new float[vCount * 12];
+        Vector3 localMin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 localMax = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+
+        for (int i = 0; i < vCount; i = i + 1) {
+            int s = i * step;
+            int d = i * 12;
+            Vector3 p = world.TransformPoint(new Vector3(v[s], v[s + 1], v[s + 2]));
+            Vector3 ns = new Vector3(v[s + 3] * invScale.X, v[s + 4] * invScale.Y, v[s + 5] * invScale.Z);
+            if (oddFlip) { ns = Vector3.Negate(ns); }
+            Vector3 n = Vector3.Normalize(Quaternion.Rotate(ns, world.Rotation));
+            if (n.LengthSquared() < 0.5f) { n = Vector3.UnitY; }
+
+            worldV[d + 0] = p.X; worldV[d + 1] = p.Y; worldV[d + 2] = p.Z;
+            worldV[d + 3] = n.X; worldV[d + 4] = n.Y; worldV[d + 5] = n.Z;
+            worldV[d + 6] = v[s + 6]; worldV[d + 7] = v[s + 7];
+            worldV[d + 8] = colored ? v[s + 8] : 1.0f;
+            worldV[d + 9] = colored ? v[s + 9] : 1.0f;
+            worldV[d + 10] = colored ? v[s + 10] : 1.0f;
+            worldV[d + 11] = colored ? v[s + 11] : 1.0f;
+
+            localMin = Vector3.Min(localMin, p);
+            localMax = Vector3.Max(localMax, p);
+        }
+
+        ushort[] shortIdx;
+        int[] mIdx;
+        int keptCount;
+        if (!opt.HasClipPlane && !oddFlip) {
+            keptCount = (ix.Length / 3) * 3;
+            if (keptCount < 3) { return null; }
+            shortIdx = ix;
+            mIdx = new int[keptCount];
+            for (int k = 0; k < keptCount; k = k + 1) {
+                mIdx[k] = (int)ix[k];
+            }
+        } else {
+            List<int> keptIdx = new List<int>(ix.Length);
+            int ax = opt.ClipAxis < 0 ? 0 : (opt.ClipAxis > 2 ? 2 : opt.ClipAxis);
+            for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+                int i0 = (int)ix[t];
+                int i1 = oddFlip ? (int)ix[t + 2] : (int)ix[t + 1];
+                int i2 = oddFlip ? (int)ix[t + 1] : (int)ix[t + 2];
+                if (opt.HasClipPlane) {
+                    if (worldV[i0 * 12 + ax] > opt.ClipMax
+                        && worldV[i1 * 12 + ax] > opt.ClipMax
+                        && worldV[i2 * 12 + ax] > opt.ClipMax) {
+                        continue;
+                    }
+                }
+                keptIdx.Add(i0);
+                keptIdx.Add(i1);
+                keptIdx.Add(i2);
+            }
+            if (keptIdx.Count < 3) { return null; }
+            keptCount = keptIdx.Count;
+            shortIdx = new ushort[keptCount];
+            mIdx = new int[keptCount];
+            for (int k = 0; k < keptCount; k = k + 1) {
+                shortIdx[k] = (ushort)keptIdx[k];
+                mIdx[k] = keptIdx[k];
+            }
+        }
+
+        minB = Vector3.Min(minB, localMin);
+        maxB = Vector3.Max(maxB, localMax);
+
+        bool needTangents = !opt.ClayMode && mat.Textures != null && mat.Textures.NormalRgba != null;
+        Vector4[] tans = (needTangents || allocUnmanaged)
+            ? GlbExporter.ComputeMeshTangents(worldV, 12, vCount, shortIdx)
+            : null;
+
+        float[] mVerts = new float[vCount * 16];
+        for (int i = 0; i < vCount; i = i + 1) {
+            int s = i * 12;
+            int m = i * 16;
+            Vector4 tg = tans != null ? tans[i] : new Vector4(1.0f, 0.0f, 0.0f, 1.0f);
+            mVerts[m + 0] = worldV[s + 0]; mVerts[m + 1] = worldV[s + 1]; mVerts[m + 2] = worldV[s + 2];
+            mVerts[m + 3] = worldV[s + 3]; mVerts[m + 4] = worldV[s + 4]; mVerts[m + 5] = worldV[s + 5];
+            mVerts[m + 6] = worldV[s + 6]; mVerts[m + 7] = worldV[s + 7];
+            mVerts[m + 8] = tg.X;          mVerts[m + 9] = tg.Y;          mVerts[m + 10] = tg.Z; mVerts[m + 11] = tg.W;
+            mVerts[m + 12] = worldV[s + 8]; mVerts[m + 13] = worldV[s + 9]; mVerts[m + 14] = worldV[s + 10]; mVerts[m + 15] = worldV[s + 11];
+        }
+
+        nint v64 = (nint)0;
+        nint idx32 = (nint)0;
+        if (allocUnmanaged) {
+            v64 = NativeMemory.Alloc((long)vCount * 64L);
+            NativeMemory.Copy(v64, (nint)mVerts, vCount * 64);
+            idx32 = NativeMemory.Alloc((long)keptCount * 4L);
+            NativeMemory.Copy(idx32, (nint)mIdx, keptCount * 4);
+        }
+
+        PreparedDraw pd = new PreparedDraw();
+        pd.Verts64 = v64;
+        pd.ManagedVerts = mVerts;
+        pd.VertexCount = vCount;
+        pd.Indices32 = idx32;
+        pd.OwnsIndices32 = true;
+        pd.ManagedIndices = mIdx;
+        pd.IndexCount = keptCount;
+        pd.Material = mat;
+        pd.WorldMin = localMin;
+        pd.WorldMax = localMax;
+        pd.Center = Vector3.Multiply(Vector3.Add(localMin, localMax), 0.5f);
+        return pd;
+    }
+
+    private static byte[] RenderVisBufferPbrCpu(List<PreparedDraw> draws, ModelViewOptions opt,
+                                                float[] viewProjCol, float[] lightVpCol,
+                                                Vector3 camEye, Vector3 right, Vector3 up, Vector3 forward,
+                                                float fx, float fy, float nearZ, float farZ,
+                                                Vector3 sunDir, Vector3 rimDir,
+                                                bool encodePng, int[] reuseArgb, out int[] outArgb) {
+        int ss = opt.InteractiveFast ? 1 : 2;
+        int rw = opt.Width * ss;
+        int rh = opt.Height * ss;
+        int nPix = rw * rh;
+
+        List<byte[]> envMips = GpuPbrSceneRenderer.BuildEnvironmentMips(opt, sunDir, rimDir, forward);
+
+        List<int> opaqueList = new List<int>(draws.Count);
+        List<int> glassList = new List<int>();
+        bool[] isTwoPassCard = new bool[draws.Count];
+        bool anySssDraw = false;
+        for (int i = 0; i < draws.Count; i = i + 1) {
+            ScenePbrMaterial dm = draws[i].Material;
+            if (!opt.ClayMode && dm.Subsurface > 0.05f && !dm.AlphaBlend) {
+                anySssDraw = true;
+            }
+            if (!opt.ClayMode && dm.AlphaBlend) {
+                if (dm.Clearcoat < 0.50f && dm.Textures != null && dm.Textures.AlbedoRgba != null) {
+                    // AAA Two-Pass Alpha-Card Architecture: solid strand core (alpha >= 0.78) writes VisBuffer + ShadowMap
+                    // with 1x deferred shading & true inter-lock depth occlusion; feathered tips (0.012 < alpha < 0.78) blend in Pass 2!
+                    isTwoPassCard[i] = true;
+                    opaqueList.Add(i);
+                }
+                glassList.Add(i);
+            } else {
+                opaqueList.Add(i);
+            }
+        }
+        for (int a = 0; a < glassList.Count; a = a + 1) {
+            for (int b = a + 1; b < glassList.Count; b = b + 1) {
+                if (draws[glassList[b]].SortDepth > draws[glassList[a]].SortDepth) {
+                    int tmp = glassList[a]; glassList[a] = glassList[b]; glassList[b] = tmp;
+                }
+            }
+        }
+
+        const int NumBands = 64;
+        List<int> shadowCasterList = new List<int>(opaqueList.Count);
+        if (opt.CastShadows) {
+            for (int k = 0; k < opaqueList.Count; k = k + 1) {
+                int di = opaqueList[k];
+                if (draws[di].Material.CastShadows) { shadowCasterList.Add(di); }
+            }
+        }
+        float[] shadowDepth = null;
+        if (opt.CastShadows && shadowCasterList.Count > 0) {
+            ProjectedDraw[] shProj = new ProjectedDraw[shadowCasterList.Count];
+            Parallel.ForRange(0, shadowCasterList.Count, (int ks, int ke) => {
+                for (int k = ks; k < ke; k = k + 1) {
+                    shProj[k] = GpuPbrSceneRenderer.ProjectShadowDraw(draws[shadowCasterList[k]], lightVpCol);
+                }
+            });
+            shadowDepth = new float[ShadowMapSize * ShadowMapSize];
+            int shBandH = (ShadowMapSize + NumBands - 1) / NumBands;
+            Parallel.ForRange(0, NumBands, (int bs, int be) => {
+                for (int b = bs; b < be; b = b + 1) {
+                    int y0 = b * shBandH;
+                    int y1 = Math.Min(ShadowMapSize, y0 + shBandH);
+                    if (y0 >= y1) { continue; }
+                    int rowStart = y0 * ShadowMapSize;
+                    int rowEnd = y1 * ShadowMapSize;
+                    for (int p = rowStart; p < rowEnd; p = p + 1) { shadowDepth[p] = 1.0001f; }
+                    int bandMaxY = y1 - 1;
+                    for (int k = 0; k < shadowCasterList.Count; k = k + 1) {
+                        int di = shadowCasterList[k];
+                        ProjectedDraw pr = shProj[k];
+                        if (pr.MaxY < y0 || pr.MinY > bandMaxY) { continue; }
+                        GpuPbrSceneRenderer.RasterizeShadowDrawBand(
+                            draws[di], pr, isTwoPassCard[di], shadowDepth, y0, bandMaxY);
+                    }
+                }
+            });
+        }
+
+        ProjectedDraw[] viewProjDraws = new ProjectedDraw[draws.Count];
+        Parallel.ForRange(0, draws.Count, (int ds, int de) => {
+            for (int d = ds; d < de; d = d + 1) {
+                viewProjDraws[d] = GpuPbrSceneRenderer.ProjectViewDraw(draws[d], viewProjCol, rw, rh);
+            }
+        });
+
+        float[] mainDepth = new float[nPix];
+        int[] visDraw = new int[nPix];
+        int[] visTri = new int[nPix];
+        float[] visB1 = new float[nPix];
+        float[] visB2 = new float[nPix];
+        int visBandH = (rh + NumBands - 1) / NumBands;
+        Parallel.ForRange(0, NumBands, (int bs, int be) => {
+            for (int b = bs; b < be; b = b + 1) {
+                int y0 = b * visBandH;
+                int y1 = Math.Min(rh, y0 + visBandH);
+                if (y0 >= y1) { continue; }
+                int pStart = y0 * rw;
+                int pEnd = y1 * rw;
+                for (int p = pStart; p < pEnd; p = p + 1) { mainDepth[p] = 1.0001f; }
+                int bandMaxY = y1 - 1;
+                for (int k = 0; k < opaqueList.Count; k = k + 1) {
+                    int di = opaqueList[k];
+                    ProjectedDraw pr = viewProjDraws[di];
+                    if (pr.MaxY < y0 || pr.MinY > bandMaxY) { continue; }
+                    GpuPbrSceneRenderer.RasterizeOpaqueVisDrawBand(
+                        draws[di], pr, di, isTwoPassCard[di], rw, y0, bandMaxY,
+                        mainDepth, visDraw, visTri, visB1, visB2);
+                }
+            }
+        });
+
+        float[] hdr2x = new float[nPix * 3];
+        float[] sssMask2x = anySssDraw ? new float[nPix] : null;
+        float bgLinR = ScenePbrMaterial.SrgbChannelToLinear((opt.BackgroundArgb >> 16) & 255);
+        float bgLinG = ScenePbrMaterial.SrgbChannelToLinear((opt.BackgroundArgb >> 8) & 255);
+        float bgLinB = ScenePbrMaterial.SrgbChannelToLinear(opt.BackgroundArgb & 255);
+        float invRw = 1.0f / (float)rw;
+        float invRh = 1.0f / (float)rh;
+        float shadowTexel = 1.0f / (float)ShadowMapSize;
+
+        Parallel.ForRange(0, rh, (int ys, int ye) => {
+            float[] vogelX = new float[] {
+                0.280f, -0.342f, 0.056f, 0.422f, -0.618f, 0.594f, -0.148f, -0.562f, 0.854f, -0.824f, 0.312f, 0.162f
+            };
+            float[] vogelY = new float[] {
+                0.082f, 0.258f, -0.512f, 0.448f, -0.228f, -0.456f, 0.784f, 0.618f, 0.194f, -0.522f, -0.912f, 0.968f
+            };
+
+            for (int y = ys; y < ye; y = y + 1) {
+                float ndcY = 1.0f - (((float)y + 0.5f) * invRh) * 2.0f;
+                int row = y * rw;
+                for (int x = 0; x < rw; x = x + 1) {
+                    int idx = row + x;
+                    int dst = idx * 3;
+                    int dPlus1 = visDraw[idx];
+
+                    if (dPlus1 == 0) {
+                        if (opt.DarkStudioBackdrop || opt.SkyGradient) {
+                            float ndcX = (((float)x + 0.5f) * invRw) * 2.0f - 1.0f;
+                            Vector3 ray = Vector3.Normalize(Vector3.Add(
+                                Vector3.Negate(forward),
+                                Vector3.Add(Vector3.Multiply(right, ndcX / Math.Max(fx, 0.1f)),
+                                            Vector3.Multiply(up, ndcY / Math.Max(fy, 0.1f)))));
+                            Vector3 env = opt.DarkStudioBackdrop
+                                ? GpuPbrSceneRenderer.SampleDarkStudioBackdropHdr(ray, sunDir)
+                                : GpuPbrSceneRenderer.SampleSkyBackdropHdr(ray, sunDir);
+                            hdr2x[dst + 0] = env.X;
+                            hdr2x[dst + 1] = env.Y;
+                            hdr2x[dst + 2] = env.Z;
+                        } else {
+                            hdr2x[dst + 0] = bgLinR;
+                            hdr2x[dst + 1] = bgLinG;
+                            hdr2x[dst + 2] = bgLinB;
+                        }
+                        continue;
+                    }
+
+                    PreparedDraw pd = draws[dPlus1 - 1];
+                    int triBase = visTri[idx] * 3;
+                    int i0 = pd.ManagedIndices[triBase + 0] * 16;
+                    int i1 = pd.ManagedIndices[triBase + 1] * 16;
+                    int i2 = pd.ManagedIndices[triBase + 2] * 16;
+                    float b1 = visB1[idx];
+                    float b2 = visB2[idx];
+                    float b0 = 1.0f - b1 - b2;
+
+                    float[] mv = pd.ManagedVerts;
+                    Vector3 wPos = new Vector3(
+                        mv[i0 + 0] * b0 + mv[i1 + 0] * b1 + mv[i2 + 0] * b2,
+                        mv[i0 + 1] * b0 + mv[i1 + 1] * b1 + mv[i2 + 1] * b2,
+                        mv[i0 + 2] * b0 + mv[i1 + 2] * b1 + mv[i2 + 2] * b2);
+                    Vector3 wNrm = new Vector3(
+                        mv[i0 + 3] * b0 + mv[i1 + 3] * b1 + mv[i2 + 3] * b2,
+                        mv[i0 + 4] * b0 + mv[i1 + 4] * b1 + mv[i2 + 4] * b2,
+                        mv[i0 + 5] * b0 + mv[i1 + 5] * b1 + mv[i2 + 5] * b2);
+                    float uvU = mv[i0 + 6] * b0 + mv[i1 + 6] * b1 + mv[i2 + 6] * b2;
+                    float uvV = mv[i0 + 7] * b0 + mv[i1 + 7] * b1 + mv[i2 + 7] * b2;
+                    Vector4 wTan = new Vector4(
+                        mv[i0 + 8] * b0 + mv[i1 + 8] * b1 + mv[i2 + 8] * b2,
+                        mv[i0 + 9] * b0 + mv[i1 + 9] * b1 + mv[i2 + 9] * b2,
+                        mv[i0 + 10] * b0 + mv[i1 + 10] * b1 + mv[i2 + 10] * b2,
+                        mv[i0 + 11]);
+                    Vector4 vCol = new Vector4(
+                        mv[i0 + 12] * b0 + mv[i1 + 12] * b1 + mv[i2 + 12] * b2,
+                        mv[i0 + 13] * b0 + mv[i1 + 13] * b1 + mv[i2 + 13] * b2,
+                        mv[i0 + 14] * b0 + mv[i1 + 14] * b1 + mv[i2 + 14] * b2,
+                        mv[i0 + 15] * b0 + mv[i1 + 15] * b1 + mv[i2 + 15] * b2);
+
+                    float outAlpha;
+                    Vector3 hdrLit = GpuPbrSceneRenderer.ShadeFragmentHdr(
+                        wPos, wNrm, uvU, uvV, wTan, vCol, pd.Material, opt,
+                        camEye, forward, sunDir, rimDir, lightVpCol, shadowDepth, shadowTexel,
+                        x, y, vogelX, vogelY, envMips, out outAlpha);
+
+                    hdr2x[dst + 0] = hdrLit.X;
+                    hdr2x[dst + 1] = hdrLit.Y;
+                    hdr2x[dst + 2] = hdrLit.Z;
+                    if (sssMask2x != null) {
+                        sssMask2x[idx] = pd.Material.Subsurface;
+                    }
+                }
+            }
+        });
+
+        // Pass 3: 2-Pass Separable Bilateral Screen-Space Subsurface Scattering (Jimenez Dermal Red-Diffusion)
+        // Executed prior to forward cornea/hair-card blending so transparent corneas & hair wisps stay razor-sharp!
+        if (sssMask2x != null && opt.Perspective && !opt.ClayMode) {
+            GpuPbrSceneRenderer.ApplySeparableBilateralSssssCpu(hdr2x, mainDepth, sssMask2x, rw, rh, fx, fy, nearZ, farZ);
+        }
+
+        if (glassList.Count > 0) {
+            Parallel.ForRange(0, NumBands, (int bs, int be) => {
+                float[] vogelX = new float[] {
+                    0.280f, -0.342f, 0.056f, 0.422f, -0.618f, 0.594f, -0.148f, -0.562f, 0.854f, -0.824f, 0.312f, 0.162f
+                };
+                float[] vogelY = new float[] {
+                    0.082f, 0.258f, -0.512f, 0.448f, -0.228f, -0.456f, 0.784f, 0.618f, 0.194f, -0.522f, -0.912f, 0.968f
+                };
+                for (int b = bs; b < be; b = b + 1) {
+                    int y0 = b * visBandH;
+                    int y1 = Math.Min(rh, y0 + visBandH);
+                    if (y0 >= y1) { continue; }
+                    int bandMaxY = y1 - 1;
+                    for (int k = 0; k < glassList.Count; k = k + 1) {
+                        int gi = glassList[k];
+                        ProjectedDraw pr = viewProjDraws[gi];
+                        if (pr.MaxY < y0 || pr.MinY > bandMaxY) { continue; }
+                        GpuPbrSceneRenderer.RasterizeForwardGlassDrawHdrBand(
+                            draws[gi], pr, isTwoPassCard[gi], opt, lightVpCol, rw, y0, bandMaxY, mainDepth, hdr2x,
+                            camEye, forward, sunDir, rimDir, shadowDepth, shadowTexel, vogelX, vogelY, envMips);
+                    }
+                }
+            });
+        }
+
+        // Pass 4: 12-Tap Bilateral SSAO + Planar Epoxy Floor SSR + SSAA HDR Resolve + Separable Optical Bloom + AgX Tonemap
+        int outW = opt.Width;
+        int outH = opt.Height;
+        int outCount = outW * outH;
+        float[] resolvedHdr = new float[outCount * 3];
+        byte[] outRgba = encodePng ? new byte[outCount * 4] : null;
+        int[] targetArgb = (!encodePng) ? ((reuseArgb != null && reuseArgb.Length >= outCount) ? reuseArgb : new int[outCount]) : null;
+        outArgb = targetArgb;
+        bool doSsao = !opt.InteractiveFast && opt.ContactShadow && opt.Perspective;
+        bool doFloorSsr = opt.DarkStudioBackdrop && !opt.InteractiveFast && opt.Perspective && camEye.Y > 0.15f;
+        float invOutW = 1.0f / (float)Math.Max(1, outW);
+        float invOutH = 1.0f / (float)Math.Max(1, outH);
+
+        Parallel.ForRange(0, outH, (int ys, int ye) => {
+            float[] vogelX = new float[] {
+                0.280f, -0.342f, 0.056f, 0.422f, -0.618f, 0.594f, -0.148f, -0.562f, 0.854f, -0.824f, 0.312f, 0.162f
+            };
+            float[] vogelY = new float[] {
+                0.082f, 0.258f, -0.512f, 0.448f, -0.228f, -0.456f, 0.784f, 0.618f, 0.194f, -0.522f, -0.912f, 0.968f
+            };
+            float[] ssrSteps = new float[] {
+                0.14f, 0.26f, 0.42f, 0.62f, 0.86f, 1.15f, 1.48f, 1.88f, 2.34f, 2.88f, 3.50f, 4.22f, 5.05f, 6.00f
+            };
+
+            for (int y = ys; y < ye; y = y + 1) {
+                int y2 = y * ss;
+                int pixRow = y * outW;
+                float ndcY = 1.0f - (((float)y + 0.5f) * invOutH) * 2.0f;
+                for (int x = 0; x < outW; x = x + 1) {
+                    int x2 = x * ss;
+                    int visId = visDraw[y2 * rw + x2];
+                    int p00 = (y2 * rw + x2) * 3;
+                    Vector3 hdrAvg;
+                    if (ss == 2) {
+                        int p10 = p00 + 3;
+                        int p01 = ((y2 + 1) * rw + x2) * 3;
+                        int p11 = p01 + 3;
+                        hdrAvg = new Vector3(
+                            (hdr2x[p00] + hdr2x[p10] + hdr2x[p01] + hdr2x[p11]) * 0.25f,
+                            (hdr2x[p00 + 1] + hdr2x[p10 + 1] + hdr2x[p01 + 1] + hdr2x[p11 + 1]) * 0.25f,
+                            (hdr2x[p00 + 2] + hdr2x[p10 + 2] + hdr2x[p01 + 2] + hdr2x[p11 + 2]) * 0.25f);
+                    } else {
+                        hdrAvg = new Vector3(hdr2x[p00], hdr2x[p00 + 1], hdr2x[p00 + 2]);
+                    }
+
+                    if (doSsao) {
+                        float ao = GpuPbrSceneRenderer.ComputeScreenSpaceAoCpu(
+                            mainDepth, rw, rh, x2, y2, fx, fy, nearZ, farZ, vogelX, vogelY);
+                        if (ao < 0.995f) {
+                            float omAo = 1.0f - ao;
+                            Vector3 warmAo = new Vector3(
+                                ao * (1.0f + 0.10f * omAo),
+                                ao * (1.0f - 0.04f * omAo),
+                                ao * (1.0f - 0.13f * omAo));
+                            float lum = hdrAvg.X * 0.2126f + hdrAvg.Y * 0.7152f + hdrAvg.Z * 0.0722f;
+                            float specProtect = Math.Clamp((lum - 1.08f) * 0.48f, 0.0f, 0.84f);
+                            Vector3 aoFactor = Vector3.Lerp(warmAo, Vector3.One, specProtect);
+                            hdrAvg = new Vector3(hdrAvg.X * aoFactor.X, hdrAvg.Y * aoFactor.Y, hdrAvg.Z * aoFactor.Z);
+                        }
+                    }
+
+                    // Planar Glossy Clearcoat Epoxy Floor Screen-Space Reflection (SSR)
+                    if (doFloorSsr && visId > 0) {
+                        PreparedDraw floorPd = draws[visId - 1];
+                        if (floorPd.Material.Clearcoat >= 0.42f && floorPd.WorldMax.Y <= 0.08f
+                            && (floorPd.WorldMax.Y - floorPd.WorldMin.Y) <= 0.18f) {
+                            float ndcX = (((float)x + 0.5f) * invOutW) * 2.0f - 1.0f;
+                            Vector3 ray = Vector3.Normalize(Vector3.Add(
+                                Vector3.Negate(forward),
+                                Vector3.Add(Vector3.Multiply(right, ndcX / Math.Max(fx, 0.1f)),
+                                            Vector3.Multiply(up, ndcY / Math.Max(fy, 0.1f)))));
+                            if (ray.Y < -0.025f) {
+                                float tFloor = -camEye.Y / ray.Y;
+                                if (tFloor > 0.2f && tFloor < 65.0f) {
+                                    Vector3 pFloor = Vector3.Add(camEye, Vector3.Multiply(ray, tFloor));
+                                    Vector3 reflDir = new Vector3(ray.X, -ray.Y, ray.Z);
+                                    float halfRw = (float)rw * 0.5f;
+                                    float halfRh = (float)rh * 0.5f;
+                                    for (int st = 0; st < ssrSteps.Length; st = st + 1) {
+                                        float dStep = ssrSteps[st];
+                                        Vector3 wp = Vector3.Add(pFloor, Vector3.Multiply(reflDir, dStep));
+                                        float cw = viewProjCol[3] * wp.X + viewProjCol[7] * wp.Y + viewProjCol[11] * wp.Z + viewProjCol[15];
+                                        if (cw <= 0.05f) { break; }
+                                        float iw = 1.0f / cw;
+                                        float sxF = ((viewProjCol[0] * wp.X + viewProjCol[4] * wp.Y + viewProjCol[8] * wp.Z + viewProjCol[12]) * iw + 1.0f) * halfRw;
+                                        float syF = (1.0f - (viewProjCol[1] * wp.X + viewProjCol[5] * wp.Y + viewProjCol[9] * wp.Z + viewProjCol[13]) * iw) * halfRh;
+                                        int sxI = (int)sxF;
+                                        int syI = (int)syF;
+                                        if (sxI < 2 || sxI >= rw - 2 || syI < 2 || syI >= rh - 2) { break; }
+                                        float zRay = (viewProjCol[2] * wp.X + viewProjCol[6] * wp.Y + viewProjCol[10] * wp.Z + viewProjCol[14]) * iw;
+                                        int sIdx = syI * rw + sxI;
+                                        float zBuf = mainDepth[sIdx];
+                                        if (zBuf < 0.9998f && zRay >= zBuf - 0.0004f) {
+                                            int hitVis = visDraw[sIdx];
+                                            if (hitVis > 0 && draws[hitVis - 1].WorldMax.Y > 0.12f) {
+                                                float vzRay = (farZ * nearZ) / Math.Max(1.0e-5f, farZ - zRay * (farZ - nearZ));
+                                                float vzBuf = (farZ * nearZ) / Math.Max(1.0e-5f, farZ - zBuf * (farZ - nearZ));
+                                                if (vzRay - vzBuf < 0.75f + dStep * 0.18f) {
+                                                    int c0 = sIdx * 3;
+                                                    int cL = (sIdx - 2) * 3;
+                                                    int cR = (sIdx + 2) * 3;
+                                                    int cU = (sIdx - rw * 2) * 3;
+                                                    int cD = (sIdx + rw * 2) * 3;
+                                                    Vector3 reflCol = new Vector3(
+                                                        (hdr2x[c0] * 0.40f + (hdr2x[cL] + hdr2x[cR] + hdr2x[cU] + hdr2x[cD]) * 0.15f),
+                                                        (hdr2x[c0 + 1] * 0.40f + (hdr2x[cL + 1] + hdr2x[cR + 1] + hdr2x[cU + 1] + hdr2x[cD + 1]) * 0.15f),
+                                                        (hdr2x[c0 + 2] * 0.40f + (hdr2x[cL + 2] + hdr2x[cR + 2] + hdr2x[cU + 2] + hdr2x[cD + 2]) * 0.15f));
+                                                    float omCos = Math.Clamp(1.0f + ray.Y, 0.0f, 1.0f);
+                                                    float fres = (0.14f + 0.42f * omCos * omCos * omCos) * floorPd.Material.Clearcoat;
+                                                    float distFade = (float)Math.Exp((double)(-dStep * 0.24f));
+                                                    float edgeX = Math.Clamp(Math.Min(sxF, (float)rw - sxF) * (1.0f / 48.0f), 0.0f, 1.0f);
+                                                    float edgeY = Math.Clamp(Math.Min(syF, (float)rh - syF) * (1.0f / 48.0f), 0.0f, 1.0f);
+                                                    float wSsr = Math.Clamp(fres * distFade * edgeX * edgeY, 0.0f, 0.46f);
+                                                    hdrAvg = new Vector3(
+                                                        hdrAvg.X * (1.0f - wSsr * 0.45f) + reflCol.X * wSsr,
+                                                        hdrAvg.Y * (1.0f - wSsr * 0.45f) + reflCol.Y * wSsr,
+                                                        hdrAvg.Z * (1.0f - wSsr * 0.45f) + reflCol.Z * wSsr);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    int ro = (pixRow + x) * 3;
+                    resolvedHdr[ro + 0] = hdrAvg.X;
+                    resolvedHdr[ro + 1] = hdrAvg.Y;
+                    resolvedHdr[ro + 2] = hdrAvg.Z;
+                }
+            }
+        });
+
+        // Pass 5: 2-Pass Separable Wide Optical HDR Bloom on Emissive Beacons, Reticles & Optical Guides
+        if (opt.DarkStudioBackdrop) {
+            GpuPbrSceneRenderer.ApplySeparableHdrBloomCpu(resolvedHdr, outW, outH);
+        }
+
+        Parallel.ForRange(0, outH, (int ys, int ye) => {
+            for (int y = ys; y < ye; y = y + 1) {
+                int y2 = y * ss;
+                int pixRow = y * outW;
+                int dRow = pixRow * 4;
+                for (int x = 0; x < outW; x = x + 1) {
+                    int x2 = x * ss;
+                    int ro = (pixRow + x) * 3;
+                    Vector3 hdrFinal = new Vector3(resolvedHdr[ro], resolvedHdr[ro + 1], resolvedHdr[ro + 2]);
+                    Vector3 srgb = opt.DarkStudioBackdrop || opt.SkyGradient || visDraw[y2 * rw + x2] != 0
+                        ? GpuPbrSceneRenderer.AgxFilmicTonemapSrgb(hdrFinal)
+                        : new Vector3(
+                            (float)((opt.BackgroundArgb >> 16) & 255) / 255.0f,
+                            (float)((opt.BackgroundArgb >> 8) & 255) / 255.0f,
+                            (float)(opt.BackgroundArgb & 255) / 255.0f);
+
+                    int r8 = Math.Clamp((int)(srgb.X * 255.0f + 0.5f), 0, 255);
+                    int g8 = Math.Clamp((int)(srgb.Y * 255.0f + 0.5f), 0, 255);
+                    int b8 = Math.Clamp((int)(srgb.Z * 255.0f + 0.5f), 0, 255);
+                    if (encodePng) {
+                        int d = dRow + x * 4;
+                        outRgba[d + 0] = (byte)r8;
+                        outRgba[d + 1] = (byte)g8;
+                        outRgba[d + 2] = (byte)b8;
+                        outRgba[d + 3] = 255;
+                    } else {
+                        targetArgb[pixRow + x] = unchecked((int)0xFF000000) | (r8 << 16) | (g8 << 8) | b8;
+                    }
+                }
+            }
+        });
+
+        return encodePng ? Png.Encode(opt.Width, opt.Height, outRgba) : null;
+    }
+
+    private static void ApplySeparableHdrBloomCpu(float[] hdrBuf, int w, int h) {
+        int count = w * h;
+        float[] bright = new float[count * 3];
+        float[] blurH = new float[count * 3];
+
+        Parallel.ForRange(0, h, (int ys, int ye) => {
+            for (int y = ys; y < ye; y = y + 1) {
+                int row = y * w;
+                for (int x = 0; x < w; x = x + 1) {
+                    int o = (row + x) * 3;
+                    float r = hdrBuf[o]; float g = hdrBuf[o + 1]; float b = hdrBuf[o + 2];
+                    float maxC = Math.Max(r, Math.Max(g, b));
+                    if (maxC > 1.06f) {
+                        float wKnee = Math.Min(1.0f, (maxC - 1.06f) / (maxC + 0.36f));
+                        bright[o]     = Math.Min(r * wKnee, 4.8f);
+                        bright[o + 1] = Math.Min(g * wKnee, 4.8f);
+                        bright[o + 2] = Math.Min(b * wKnee, 4.8f);
+                    }
+                }
+            }
+        });
+
+        int[] offs = new int[] { -16, -11, -7, -4, -2, 0, 2, 4, 7, 11, 16 };
+        float[] kw = new float[] { 0.028f, 0.054f, 0.092f, 0.132f, 0.164f, 0.180f, 0.164f, 0.132f, 0.092f, 0.054f, 0.028f };
+
+        Parallel.ForRange(0, h, (int ys, int ye) => {
+            for (int y = ys; y < ye; y = y + 1) {
+                int row = y * w;
+                for (int x = 0; x < w; x = x + 1) {
+                    float sr = 0.0f; float sg = 0.0f; float sb = 0.0f;
+                    for (int k = 0; k < 11; k = k + 1) {
+                        int sx = Math.Clamp(x + offs[k], 0, w - 1);
+                        int so = (row + sx) * 3;
+                        float wt = kw[k];
+                        sr = sr + bright[so] * wt;
+                        sg = sg + bright[so + 1] * wt;
+                        sb = sb + bright[so + 2] * wt;
+                    }
+                    int dst = (row + x) * 3;
+                    blurH[dst] = sr; blurH[dst + 1] = sg; blurH[dst + 2] = sb;
+                }
+            }
+        });
+
+        Parallel.ForRange(0, h, (int ys, int ye) => {
+            for (int y = ys; y < ye; y = y + 1) {
+                int row = y * w;
+                for (int x = 0; x < w; x = x + 1) {
+                    float sr = 0.0f; float sg = 0.0f; float sb = 0.0f;
+                    for (int k = 0; k < 11; k = k + 1) {
+                        int sy = Math.Clamp(y + offs[k], 0, h - 1);
+                        int so = (sy * w + x) * 3;
+                        float wt = kw[k];
+                        sr = sr + blurH[so] * wt;
+                        sg = sg + blurH[so + 1] * wt;
+                        sb = sb + blurH[so + 2] * wt;
+                    }
+                    int dst = (row + x) * 3;
+                    hdrBuf[dst]     = hdrBuf[dst] + sr * 0.58f;
+                    hdrBuf[dst + 1] = hdrBuf[dst + 1] + sg * 0.58f;
+                    hdrBuf[dst + 2] = hdrBuf[dst + 2] + sb * 0.58f;
+                }
+            }
+        });
+    }
+
+    // 2-Pass Separable Bilateral Screen-Space Subsurface Scattering (SSSSS):
+    // Diffuses dermal radiance across a physical ~4.0mm human dermis profile (Red wide, Green medium, Blue tight),
+    // strictly gated by view-space depth discontinuities while preserving high-frequency sub-mm Langer pores & catchlights!
+    private static void ApplySeparableBilateralSssssCpu(float[] hdr2x, float[] depthBuf, float[] sssMask,
+                                                        int rw, int rh, float fx, float fy, float nearZ, float farZ) {
+        int nPix = rw * rh;
+        float[] tempHdr = new float[nPix * 3];
+        float[] microDetail = new float[nPix * 3];
+
+        // Extract high-frequency sub-mm pore/specular micro-relief relative to immediate 4-neighbor skin cross
+        // so SSSSS softens polygon facets & warms shadow terminators without melting living skin texture into wax!
+        Parallel.ForRange(0, rh, (int ys, int ye) => {
+            for (int y = ys; y < ye; y = y + 1) {
+                int row = y * rw;
+                int ym = Math.Max(0, y - 1) * rw;
+                int yp = Math.Min(rh - 1, y + 1) * rw;
+                for (int x = 0; x < rw; x = x + 1) {
+                    int idx = row + x;
+                    int o = idx * 3;
+                    if (sssMask[idx] > 0.05f) {
+                        int xm = Math.Max(0, x - 1);
+                        int xp = Math.Min(rw - 1, x + 1);
+                        float rC = hdr2x[o]; float gC = hdr2x[o + 1]; float bC = hdr2x[o + 2];
+                        float sr = rC; float sg = gC; float sb = bC; float sw = 1.0f;
+                        int n0 = row + xm; if (sssMask[n0] > 0.05f) { int o0 = n0 * 3; sr = sr + hdr2x[o0]; sg = sg + hdr2x[o0 + 1]; sb = sb + hdr2x[o0 + 2]; sw = sw + 1.0f; }
+                        int n1 = row + xp; if (sssMask[n1] > 0.05f) { int o1 = n1 * 3; sr = sr + hdr2x[o1]; sg = sg + hdr2x[o1 + 1]; sb = sb + hdr2x[o1 + 2]; sw = sw + 1.0f; }
+                        int n2 = ym + x;   if (sssMask[n2] > 0.05f) { int o2 = n2 * 3; sr = sr + hdr2x[o2]; sg = sg + hdr2x[o2 + 1]; sb = sb + hdr2x[o2 + 2]; sw = sw + 1.0f; }
+                        int n3 = yp + x;   if (sssMask[n3] > 0.05f) { int o3 = n3 * 3; sr = sr + hdr2x[o3]; sg = sg + hdr2x[o3 + 1]; sb = sb + hdr2x[o3 + 2]; sw = sw + 1.0f; }
+                        float invW = 1.0f / sw;
+                        microDetail[o]     = Math.Clamp(rC - sr * invW, -0.08f, 0.25f) * 0.72f;
+                        microDetail[o + 1] = Math.Clamp(gC - sg * invW, -0.08f, 0.25f) * 0.72f;
+                        microDetail[o + 2] = Math.Clamp(bC - sb * invW, -0.08f, 0.25f) * 0.72f;
+                    }
+                }
+            }
+        });
+
+        float[] offsets = new float[] { -1.0f, -0.66f, -0.36f, -0.15f, 0.0f, 0.15f, 0.36f, 0.66f, 1.0f };
+        // Human dermis dipole RGB diffusion profile weights (Red hemoglobin widest, Green medium, Blue epidermis tight)
+        float[] wR = new float[] { 0.062f, 0.098f, 0.136f, 0.162f, 0.184f, 0.162f, 0.136f, 0.098f, 0.062f };
+        float[] wG = new float[] { 0.014f, 0.048f, 0.122f, 0.204f, 0.324f, 0.204f, 0.122f, 0.048f, 0.014f };
+        float[] wB = new float[] { 0.004f, 0.024f, 0.096f, 0.218f, 0.416f, 0.218f, 0.096f, 0.024f, 0.004f };
+
+        // Horizontal Pass (hdr2x -> tempHdr)
+        Parallel.ForRange(0, rh, (int ys, int ye) => {
+            for (int y = ys; y < ye; y = y + 1) {
+                int row = y * rw;
+                for (int x = 0; x < rw; x = x + 1) {
+                    int idx = row + x;
+                    int o = idx * 3;
+                    float sss = sssMask[idx];
+                    float zNdc = depthBuf[idx];
+                    if (sss <= 0.05f || zNdc >= 0.9999f) {
+                        tempHdr[o] = hdr2x[o];
+                        tempHdr[o + 1] = hdr2x[o + 1];
+                        tempHdr[o + 2] = hdr2x[o + 2];
+                        continue;
+                    }
+                    float vzC = (farZ * nearZ) / Math.Max(1.0e-5f, farZ - zNdc * (farZ - nearZ));
+                    float radWorld = 0.0040f * sss;
+                    float radPx = Math.Clamp((radWorld / vzC) * fx * (float)rw * 0.5f, 0.0f, 8.5f);
+                    if (radPx < 1.0f) {
+                        tempHdr[o] = hdr2x[o];
+                        tempHdr[o + 1] = hdr2x[o + 1];
+                        tempHdr[o + 2] = hdr2x[o + 2];
+                        continue;
+                    }
+
+                    float accR = 0.0f; float accG = 0.0f; float accB = 0.0f;
+                    float sumR = 0.0f; float sumG = 0.0f; float sumB = 0.0f;
+                    for (int k = 0; k < 9; k = k + 1) {
+                        int sx = Math.Clamp(x + (int)Math.Round((double)(offsets[k] * radPx)), 0, rw - 1);
+                        int sIdx = row + sx;
+                        float sMask = sssMask[sIdx];
+                        if (sMask <= 0.05f) { continue; }
+                        float szNdc = depthBuf[sIdx];
+                        if (szNdc >= 0.9999f) { continue; }
+                        float vzS = (farZ * nearZ) / Math.Max(1.0e-5f, farZ - szNdc * (farZ - nearZ));
+                        float dz = (vzS - vzC) / 0.009f;
+                        float bilateral = (float)Math.Exp((double)(-dz * dz)) * Math.Min(1.0f, sMask * 1.25f);
+                        int so = sIdx * 3;
+                        float kr = wR[k] * bilateral;
+                        float kg = wG[k] * bilateral;
+                        float kb = wB[k] * bilateral;
+                        accR = accR + (hdr2x[so] - microDetail[so]) * kr;         sumR = sumR + kr;
+                        accG = accG + (hdr2x[so + 1] - microDetail[so + 1]) * kg; sumG = sumG + kg;
+                        accB = accB + (hdr2x[so + 2] - microDetail[so + 2]) * kb; sumB = sumB + kb;
+                    }
+                    tempHdr[o]     = sumR > 1.0e-5f ? (accR / sumR) : hdr2x[o];
+                    tempHdr[o + 1] = sumG > 1.0e-5f ? (accG / sumG) : hdr2x[o + 1];
+                    tempHdr[o + 2] = sumB > 1.0e-5f ? (accB / sumB) : hdr2x[o + 2];
+                }
+            }
+        });
+
+        // Vertical Pass + High-Frequency Micro-Relief Re-Injection (tempHdr -> hdr2x)
+        Parallel.ForRange(0, rh, (int ys, int ye) => {
+            for (int y = ys; y < ye; y = y + 1) {
+                int row = y * rw;
+                for (int x = 0; x < rw; x = x + 1) {
+                    int idx = row + x;
+                    int o = idx * 3;
+                    float sss = sssMask[idx];
+                    float zNdc = depthBuf[idx];
+                    if (sss <= 0.05f || zNdc >= 0.9999f) {
+                        hdr2x[o] = tempHdr[o];
+                        hdr2x[o + 1] = tempHdr[o + 1];
+                        hdr2x[o + 2] = tempHdr[o + 2];
+                        continue;
+                    }
+                    float vzC = (farZ * nearZ) / Math.Max(1.0e-5f, farZ - zNdc * (farZ - nearZ));
+                    float radWorld = 0.0040f * sss;
+                    float radPx = Math.Clamp((radWorld / vzC) * fy * (float)rh * 0.5f, 0.0f, 8.5f);
+                    if (radPx < 1.0f) {
+                        continue;
+                    }
+
+                    float accR = 0.0f; float accG = 0.0f; float accB = 0.0f;
+                    float sumR = 0.0f; float sumG = 0.0f; float sumB = 0.0f;
+                    for (int k = 0; k < 9; k = k + 1) {
+                        int sy = Math.Clamp(y + (int)Math.Round((double)(offsets[k] * radPx)), 0, rh - 1);
+                        int sIdx = sy * rw + x;
+                        float sMask = sssMask[sIdx];
+                        if (sMask <= 0.05f) { continue; }
+                        float szNdc = depthBuf[sIdx];
+                        if (szNdc >= 0.9999f) { continue; }
+                        float vzS = (farZ * nearZ) / Math.Max(1.0e-5f, farZ - szNdc * (farZ - nearZ));
+                        float dz = (vzS - vzC) / 0.009f;
+                        float bilateral = (float)Math.Exp((double)(-dz * dz)) * Math.Min(1.0f, sMask * 1.25f);
+                        int so = sIdx * 3;
+                        float kr = wR[k] * bilateral;
+                        float kg = wG[k] * bilateral;
+                        float kb = wB[k] * bilateral;
+                        accR = accR + tempHdr[so] * kr;     sumR = sumR + kr;
+                        accG = accG + tempHdr[so + 1] * kg; sumG = sumG + kg;
+                        accB = accB + tempHdr[so + 2] * kb; sumB = sumB + kb;
+                    }
+                    float diffR = (sumR > 1.0e-5f ? (accR / sumR) : tempHdr[o]) + microDetail[o];
+                    float diffG = (sumG > 1.0e-5f ? (accG / sumG) : tempHdr[o + 1]) + microDetail[o + 1];
+                    float diffB = (sumB > 1.0e-5f ? (accB / sumB) : tempHdr[o + 2]) + microDetail[o + 2];
+                    float blend = Math.Clamp(sss * 0.44f, 0.0f, 0.40f);
+                    hdr2x[o]     = hdr2x[o] * (1.0f - blend) + diffR * blend;
+                    hdr2x[o + 1] = hdr2x[o + 1] * (1.0f - blend) + diffG * blend;
+                    hdr2x[o + 2] = hdr2x[o + 2] * (1.0f - blend) + diffB * blend;
+                }
+            }
+        });
+    }
+
+    private static Vector3 ViewPosFromDepthCpu(float[] depthBuf, int rw, int rh, int px, int py,
+                                               float fx, float fy, float nearZ, float farZ, out float zNdc) {
+        int cx = Math.Clamp(px, 0, rw - 1);
+        int cy = Math.Clamp(py, 0, rh - 1);
+        zNdc = depthBuf[cy * rw + cx];
+        float denom = Math.Max(1.0e-5f, farZ - zNdc * (farZ - nearZ));
+        float viewZ = (farZ * nearZ) / denom;
+        float ndcX = (((float)cx + 0.5f) / (float)rw) * 2.0f - 1.0f;
+        float ndcY = 1.0f - (((float)cy + 0.5f) / (float)rh) * 2.0f;
+        return new Vector3((ndcX / fx) * viewZ, (ndcY / fy) * viewZ, -viewZ);
+    }
+
+    private static float ComputeScreenSpaceAoCpu(float[] depthBuf, int rw, int rh, int cx, int cy,
+                                                 float fx, float fy, float nearZ, float farZ,
+                                                 float[] vogelX, float[] vogelY) {
+        float zC;
+        Vector3 pC = GpuPbrSceneRenderer.ViewPosFromDepthCpu(depthBuf, rw, rh, cx, cy, fx, fy, nearZ, farZ, out zC);
+        if (zC >= 0.9999f) { return 1.0f; }
+
+        float zL; float zR; float zU; float zD;
+        Vector3 pL = GpuPbrSceneRenderer.ViewPosFromDepthCpu(depthBuf, rw, rh, cx - 2, cy, fx, fy, nearZ, farZ, out zL);
+        Vector3 pR = GpuPbrSceneRenderer.ViewPosFromDepthCpu(depthBuf, rw, rh, cx + 2, cy, fx, fy, nearZ, farZ, out zR);
+        Vector3 pU = GpuPbrSceneRenderer.ViewPosFromDepthCpu(depthBuf, rw, rh, cx, cy - 2, fx, fy, nearZ, farZ, out zU);
+        Vector3 pD = GpuPbrSceneRenderer.ViewPosFromDepthCpu(depthBuf, rw, rh, cx, cy + 2, fx, fy, nearZ, farZ, out zD);
+
+        Vector3 dX = Math.Abs(pR.Z - pC.Z) < Math.Abs(pC.Z - pL.Z)
+            ? Vector3.Subtract(pR, pC) : Vector3.Subtract(pC, pL);
+        Vector3 dY = Math.Abs(pU.Z - pC.Z) < Math.Abs(pC.Z - pD.Z)
+            ? Vector3.Subtract(pU, pC) : Vector3.Subtract(pC, pD);
+        Vector3 nV = Vector3.Cross(dX, dY);
+        float nLenSq = nV.LengthSquared();
+        if (nLenSq < 1.0e-12f) { return 1.0f; }
+        nV = Vector3.Multiply(nV, 1.0f / (float)Math.Sqrt((double)nLenSq));
+        if (nV.Z < 0.0f) { nV = Vector3.Negate(nV); }
+
+        float viewDist = -pC.Z;
+        float radWorld = Math.Clamp(viewDist * 0.042f, 0.012f, 0.85f);
+        float radPxX = Math.Clamp((radWorld / viewDist) * fx * (float)rw * 0.5f, 3.0f, 44.0f);
+        float radPxY = Math.Clamp((radWorld / viewDist) * fy * (float)rh * 0.5f, 3.0f, 44.0f);
+        float bias = radWorld * 0.065f;
+
+        float hashAng = (float)(((cx * 73856093) ^ (cy * 19349663)) & 1023) * (6.2831853f / 1024.0f);
+        float ca = (float)Math.Cos((double)hashAng);
+        float sa = (float)Math.Sin((double)hashAng);
+
+        float occ = 0.0f;
+        for (int k = 0; k < 12; k = k + 1) {
+            float rx = vogelX[k] * ca - vogelY[k] * sa;
+            float ry = vogelX[k] * sa + vogelY[k] * ca;
+            int sx = cx + (int)Math.Round((double)(rx * radPxX));
+            int sy = cy + (int)Math.Round((double)(ry * radPxY));
+            float zS;
+            Vector3 pS = GpuPbrSceneRenderer.ViewPosFromDepthCpu(depthBuf, rw, rh, sx, sy, fx, fy, nearZ, farZ, out zS);
+            if (zS >= 0.9999f) { continue; }
+
+            Vector3 diff = Vector3.Subtract(pS, pC);
+            float dist = diff.Length();
+            if (dist <= 1.0e-5f || dist >= radWorld * 1.15f) { continue; }
+            float cosHoriz = Vector3.Dot(diff, nV) / dist;
+            float rangeW = 1.0f - Math.Clamp(dist / (radWorld * 1.15f), 0.0f, 1.0f);
+            if (Vector3.Dot(diff, nV) > bias) {
+                occ = occ + Math.Clamp(cosHoriz - 0.10f, 0.0f, 1.0f) * rangeW;
+            }
+        }
+        return Math.Clamp(1.0f - (occ / 12.0f) * 1.65f, 0.28f, 1.0f);
+    }
+
+    // 2-Stage Blocker-Search PCSS (Percentage-Closer Soft Shadows):
+    // Razor-crisp at contact points (collar/chin/shoes/wheels) and smoothly penumbra-softened on distant cast shadows.
+    private static float SamplePcssShadowCpu(float[] shadowDepth, float suvX, float suvY, float cmpZ,
+                                             float shadowTexel, int px, int py, float[] vogelX, float[] vogelY) {
+        // Fast 7-tap cardinal/diagonal early-out before Cos/Sin & 12-tap Vogel rotation (skips trigonometry on unshadowed pixels!)
+        int cx0 = Math.Clamp((int)(suvX * (float)ShadowMapSize), 0, ShadowMapSize - 1);
+        int cy0 = Math.Clamp((int)(suvY * (float)ShadowMapSize), 0, ShadowMapSize - 1);
+        int rPx = 5;
+        int xL = Math.Max(0, cx0 - rPx); int xR = Math.Min(ShadowMapSize - 1, cx0 + rPx);
+        int yU = Math.Max(0, cy0 - rPx); int yD = Math.Min(ShadowMapSize - 1, cy0 + rPx);
+        float dC = shadowDepth[cy0 * ShadowMapSize + cx0];
+        float dL = shadowDepth[cy0 * ShadowMapSize + xL];
+        float dR = shadowDepth[cy0 * ShadowMapSize + xR];
+        float dU = shadowDepth[yU * ShadowMapSize + cx0];
+        float dD = shadowDepth[yD * ShadowMapSize + cx0];
+        if (dC >= cmpZ && dL >= cmpZ && dR >= cmpZ && dU >= cmpZ && dD >= cmpZ) {
+            int xUL = Math.Max(0, cx0 - 3); int xDR = Math.Min(ShadowMapSize - 1, cx0 + 3);
+            int yUL = Math.Max(0, cy0 - 3); int yDR = Math.Min(ShadowMapSize - 1, cy0 + 3);
+            if (shadowDepth[yUL * ShadowMapSize + xUL] >= cmpZ && shadowDepth[yDR * ShadowMapSize + xDR] >= cmpZ) {
+                return 1.0f;
+            }
+        }
+
+        float hashAng = (float)(((px * 73856093) ^ (py * 19349663)) & 1023) * (6.2831853f / 1024.0f);
+        float ca = (float)Math.Cos((double)hashAng);
+        float sa = (float)Math.Sin((double)hashAng);
+
+        float searchRad = 5.4f * shadowTexel;
+        float blockerSum = dC < cmpZ ? dC : 0.0f;
+        int blockerCnt = dC < cmpZ ? 1 : 0;
+        for (int k = 0; k < 12; k = k + 2) {
+            float rx = (vogelX[k] * ca - vogelY[k] * sa) * searchRad;
+            float ry = (vogelX[k] * sa + vogelY[k] * ca) * searchRad;
+            int sx = Math.Clamp((int)((suvX + rx) * (float)ShadowMapSize), 0, ShadowMapSize - 1);
+            int sy = Math.Clamp((int)((suvY + ry) * (float)ShadowMapSize), 0, ShadowMapSize - 1);
+            float sz = shadowDepth[sy * ShadowMapSize + sx];
+            if (sz < cmpZ) {
+                blockerSum = blockerSum + sz;
+                blockerCnt = blockerCnt + 1;
+            }
+        }
+        if (blockerCnt == 0) {
+            return 1.0f;
+        }
+
+        float avgBlocker = blockerSum / (float)blockerCnt;
+        float penumbraTexels = Math.Clamp(((cmpZ - avgBlocker) / Math.Max(0.035f, avgBlocker)) * 26.0f, 0.85f, 5.80f);
+        float filterRad = penumbraTexels * shadowTexel;
+
+        float acc = 0.0f;
+        for (int k = 0; k < 12; k = k + 1) {
+            float rx = (vogelX[k] * ca - vogelY[k] * sa) * filterRad;
+            float ry = (vogelX[k] * sa + vogelY[k] * ca) * filterRad;
+            int sx = Math.Clamp((int)((suvX + rx) * (float)ShadowMapSize), 0, ShadowMapSize - 1);
+            int sy = Math.Clamp((int)((suvY + ry) * (float)ShadowMapSize), 0, ShadowMapSize - 1);
+            if (cmpZ <= shadowDepth[sy * ShadowMapSize + sx]) {
+                acc = acc + 1.0f;
+            }
+        }
+        return acc * (1.0f / 12.0f);
+    }
+
+    private static Vector3 ShadeFragmentHdr(Vector3 wPos, Vector3 rawNrm, float u, float v, Vector4 wTan, Vector4 vCol,
+                                            ScenePbrMaterial m, ModelViewOptions opt,
+                                            Vector3 camEye, Vector3 forward, Vector3 sunDir, Vector3 rimDir,
+                                            float[] lightVpCol, float[] shadowDepth, float shadowTexel,
+                                            int screenX, int screenY, float[] vogelX, float[] vogelY,
+                                            List<byte[]> envMips, out float outAlpha) {
+        Vector3 viewDir = opt.Perspective ? Vector3.Normalize(Vector3.Subtract(camEye, wPos)) : Vector3.Normalize(forward);
+        if (viewDir.LengthSquared() < 0.5f) { viewDir = forward; }
+
+        Vector3 geomN = rawNrm.LengthSquared() > 1.0e-8f ? Vector3.Normalize(rawNrm) : Vector3.UnitY;
+        if (m.DoubleSided && Vector3.Dot(geomN, viewDir) < 0.0f) { geomN = Vector3.Negate(geomN); }
+        Vector3 n = geomN;
+
+        Vector3 tVec = new Vector3(wTan.X, wTan.Y, wTan.Z);
+        tVec = Vector3.Subtract(tVec, Vector3.Multiply(geomN, Vector3.Dot(tVec, geomN)));
+        float tLenSq = tVec.LengthSquared();
+        Vector3 bVec = Vector3.UnitY;
+        if (tLenSq > 1.0e-8f) {
+            tVec = Vector3.Multiply(tVec, 1.0f / (float)Math.Sqrt((double)tLenSq));
+            bVec = Vector3.Multiply(Vector3.Cross(geomN, tVec), wTan.W < 0.0f ? -1.0f : 1.0f);
+        } else {
+            tVec = Vector3.UnitX;
+        }
+
+        PbrTextureSet ts = (!opt.ClayMode) ? m.Textures : null;
+        if (ts != null && ts.NormalRgba != null && tLenSq > 1.0e-8f) {
+            Vector4 tnSample = GpuPbrSceneRenderer.SampleTexBilinear(ts.NormalRgba, ts.Width, ts.Height, u, v);
+            float tnx = (tnSample.X * 2.0f - 1.0f) * m.NormalScale;
+            float tny = (tnSample.Y * 2.0f - 1.0f) * m.NormalScale;
+            float tnz = Math.Max(tnSample.Z * 2.0f - 1.0f, 0.08f);
+            n = Vector3.Normalize(Vector3.Add(
+                Vector3.Add(Vector3.Multiply(tVec, tnx), Vector3.Multiply(bVec, tny)),
+                Vector3.Multiply(geomN, tnz)));
+        }
+
+        Vector3 baseCol = new Vector3(vCol.X * m.BaseColorR, vCol.Y * m.BaseColorG, vCol.Z * m.BaseColorB);
+        float baseAlpha = vCol.W * m.BaseColorA;
+        if (ts != null && ts.AlbedoRgba != null) {
+            Vector4 alb = GpuPbrSceneRenderer.SampleTexBilinear(ts.AlbedoRgba, ts.Width, ts.Height, u, v);
+            float ax = alb.X > 0.0f ? alb.X : 0.0f;
+            float ay = alb.Y > 0.0f ? alb.Y : 0.0f;
+            float az = alb.Z > 0.0f ? alb.Z : 0.0f;
+            baseCol = new Vector3(
+                baseCol.X * (ax * (ax * (ax * 0.30530601f + 0.68217111f) + 0.01252288f)),
+                baseCol.Y * (ay * (ay * (ay * 0.30530601f + 0.68217111f) + 0.01252288f)),
+                baseCol.Z * (az * (az * (az * 0.30530601f + 0.68217111f) + 0.01252288f)));
+            baseAlpha = baseAlpha * alb.W;
+        }
+
+        float ao = 1.0f;
+        float rough = m.Roughness;
+        float metal = m.Metallic;
+        if (ts != null && ts.OrmRgba != null) {
+            Vector4 orm = GpuPbrSceneRenderer.SampleTexBilinear(ts.OrmRgba, ts.Width, ts.Height, u, v);
+            ao = orm.X;
+            if (m.ScaleOrmWithFactors) {
+                rough = m.Roughness * orm.Y;
+                metal = m.Metallic * orm.Z;
+            } else {
+                rough = orm.Y;
+                metal = orm.Z;
+            }
+        }
+
+        float clearcoat = m.Clearcoat;
+        float ccRough = Math.Clamp(m.ClearcoatRoughness, 0.014f, 1.0f);
+        float subsurf = m.Subsurface;
+        float sheen = m.Sheen;
+        float iblStr = opt.ClayMode ? 0.52f : 0.86f;
+
+        if (opt.ClayMode) {
+            baseCol = new Vector3(0.74f, 0.70f, 0.65f);
+            baseAlpha = 1.0f;
+            rough = 0.58f; metal = 0.0f; clearcoat = 0.0f; subsurf = 0.0f; sheen = 0.0f;
+        }
+        rough = Math.Clamp(rough, 0.025f, 1.0f);
+        metal = Math.Clamp(metal, 0.0f, 1.0f);
+
+        Vector3 halfV = Vector3.Normalize(Vector3.Add(sunDir, viewDir));
+        float rawNdl = Vector3.Dot(n, sunDir);
+        float ndl = Math.Max(rawNdl, 0.0f);
+        float ndv = Math.Max(Vector3.Dot(n, viewDir), 0.001f);
+        float ndh = Math.Max(Vector3.Dot(n, halfV), 0.0f);
+        float vdh = Math.Max(Vector3.Dot(viewDir, halfV), 0.0f);
+
+        float shadowVis = 1.0f;
+        if (shadowDepth != null && opt.CastShadows) {
+            float lx = lightVpCol[0] * wPos.X + lightVpCol[4] * wPos.Y + lightVpCol[8]  * wPos.Z + lightVpCol[12];
+            float ly = lightVpCol[1] * wPos.X + lightVpCol[5] * wPos.Y + lightVpCol[9]  * wPos.Z + lightVpCol[13];
+            float lz = lightVpCol[2] * wPos.X + lightVpCol[6] * wPos.Y + lightVpCol[10] * wPos.Z + lightVpCol[14];
+            float lw = lightVpCol[3] * wPos.X + lightVpCol[7] * wPos.Y + lightVpCol[11] * wPos.Z + lightVpCol[15];
+            float invLw = 1.0f / Math.Max(lw, 1.0e-6f);
+            float lnx = lx * invLw; float lny = ly * invLw; float lnz = lz * invLw;
+            float suvX = lnx * 0.5f + 0.5f;
+            float suvY = 0.5f - lny * 0.5f;
+            if (suvX > 0.002f && suvX < 0.998f && suvY > 0.002f && suvY < 0.998f && lnz >= 0.0f && lnz <= 1.0f) {
+                float cmpZ = lnz - 0.0018f * (1.0f + 1.5f * (1.0f - Math.Max(Vector3.Dot(geomN, sunDir), 0.0f)));
+                shadowVis = GpuPbrSceneRenderer.SamplePcssShadowCpu(
+                    shadowDepth, suvX, suvY, cmpZ, shadowTexel, screenX, screenY, vogelX, vogelY);
+            }
+        }
+
+        // Physical Stratum-Corneum Dual-Lobe Skin BRDF (F0=0.026) vs Keratin Hair (F0=0.018) vs Woven Cloth (F0=0.014) vs Standard GGX
+        bool isSkin = subsurf > 0.50f && clearcoat < 0.05f && metal < 0.05f;
+        bool isKeratinHair = sheen > 0.55f && clearcoat < 0.05f && subsurf < 0.05f;
+        bool isCloth = sheen > 0.08f && !isKeratinHair && clearcoat < 0.05f && metal < 0.05f && subsurf < 0.10f;
+        float a = rough * rough;
+        float a2 = a * a;
+        float dT = ndh * ndh * (a2 - 1.0f) + 1.0f;
+        float D = a2 / Math.Max(3.14159265f * dT * dT, 1.0e-6f);
+        float r1 = rough + 1.0f;
+        float kG = (r1 * r1) * 0.125f;
+        float G = (ndv / (ndv * (1.0f - kG) + kG)) * (ndl / (ndl * (1.0f - kG) + kG));
+        float dgProd = D * G;
+        if (isSkin) {
+            float roughB = Math.Min(1.0f, rough * 1.65f);
+            float aB = roughB * roughB;
+            float aB2 = aB * aB;
+            float dTB = ndh * ndh * (aB2 - 1.0f) + 1.0f;
+            float DB = aB2 / Math.Max(3.14159265f * dTB * dTB, 1.0e-6f);
+            float r1B = roughB + 1.0f;
+            float kGB = (r1B * r1B) * 0.125f;
+            float GB = (ndv / (ndv * (1.0f - kGB) + kGB)) * (ndl / (ndl * (1.0f - kGB) + kGB));
+            dgProd = 0.60f * dgProd + 0.40f * (DB * GB);
+        }
+
+        Vector3 dielF0 = isSkin
+            ? new Vector3(0.026f, 0.026f, 0.026f)
+            : (isKeratinHair ? new Vector3(0.018f, 0.018f, 0.018f)
+                             : (isCloth ? new Vector3(0.014f, 0.014f, 0.014f) : new Vector3(0.04f, 0.04f, 0.04f)));
+        Vector3 f0 = Vector3.Lerp(dielF0, baseCol, metal);
+        float omv = 1.0f - vdh;
+        float omv2 = omv * omv;
+        float omv5 = omv2 * omv2 * omv;
+        float fresAtten = isSkin ? (1.0f - 0.65f * rough) : (isCloth ? (1.0f - 0.88f * rough) : (isKeratinHair ? 0.25f : 1.0f));
+        Vector3 F = Vector3.Add(f0, Vector3.Multiply(Vector3.Subtract(Vector3.One, f0), omv5 * Math.Max(0.0f, fresAtten)));
+        Vector3 specBrdf = Vector3.Multiply(F, dgProd / Math.Max(4.0f * ndv * ndl, 0.001f));
+        if (isKeratinHair) { specBrdf = Vector3.Multiply(specBrdf, 0.22f); }
+        Vector3 kD = Vector3.Multiply(Vector3.Subtract(Vector3.One, F), 1.0f - metal);
+
+        // Energy-conserving Dermal Subsurface Scattering + Soft Studio Portrait Reflector Bounce
+        Vector3 diffTerm = new Vector3(ndl * shadowVis, ndl * shadowVis, ndl * shadowVis);
+        if (subsurf > 0.01f) {
+            float wrapR = Math.Clamp((rawNdl + 0.46f) / 1.46f, 0.0f, 1.0f);
+            float wrapG = Math.Clamp((rawNdl + 0.24f) / 1.24f, 0.0f, 1.0f);
+            float wrapB = Math.Clamp((rawNdl + 0.14f) / 1.14f, 0.0f, 1.0f);
+            float terminator = (float)Math.Exp((double)(-Math.Abs(rawNdl) * 4.2f)) * (0.40f + 0.60f * shadowVis);
+            float shMix = 0.28f + 0.72f * shadowVis;
+            Vector3 sssCol = new Vector3(
+                wrapR * shMix * 0.94f + 0.48f * terminator * 0.26f,
+                wrapG * shMix * 0.89f + 0.14f * terminator * 0.24f,
+                wrapB * shMix * 0.85f + 0.06f * terminator * 0.22f);
+            diffTerm = Vector3.Lerp(diffTerm, sssCol, subsurf);
+        }
+
+        Vector3 sunRad = new Vector3(1.66f, 1.60f, 1.53f);
+        Vector3 direct = new Vector3(
+            kD.X * baseCol.X * sunRad.X * diffTerm.X + specBrdf.X * sunRad.X * ndl * shadowVis,
+            kD.Y * baseCol.Y * sunRad.Y * diffTerm.Y + specBrdf.Y * sunRad.Y * ndl * shadowVis,
+            kD.Z * baseCol.Z * sunRad.Z * diffTerm.Z + specBrdf.Z * sunRad.Z * ndl * shadowVis);
+
+        if (isSkin || isCloth) {
+            float bounce = Math.Max(0.0f, -0.32f * n.Y + 0.50f * Math.Max(0.0f, -rawNdl)) * 0.095f * ao;
+            direct = new Vector3(
+                direct.X + kD.X * baseCol.X * bounce * 1.04f,
+                direct.Y + kD.Y * baseCol.Y * bounce * 1.00f,
+                direct.Z + kD.Z * baseCol.Z * bounce * 0.96f);
+        }
+        if (isSkin) {
+            float vellus = (float)Math.Pow((double)(1.0f - ndv), 4.6) * 0.038f * (0.35f + 0.65f * ndl * shadowVis);
+            direct = new Vector3(
+                direct.X + (baseCol.X * 0.72f + 0.28f) * vellus * sunRad.X,
+                direct.Y + (baseCol.Y * 0.72f + 0.26f) * vellus * sunRad.Y,
+                direct.Z + (baseCol.Z * 0.72f + 0.24f) * vellus * sunRad.Z);
+        }
+
+        // Anisotropic Marschner Dual-Lobe Specular for Keratin Hair Fibers + Dyed-Fiber Sheen for Woven Cloth
+        if (sheen > 0.01f) {
+            float rimSheen = (float)Math.Pow((double)(1.0f - ndv), 4.0) * sheen * (isKeratinHair ? 0.09f : 0.16f) * (0.35f + 0.65f * ndl * shadowVis);
+            Vector3 sheenTint = isKeratinHair
+                ? new Vector3(baseCol.X * 1.45f + 0.016f, baseCol.Y * 1.38f + 0.014f, baseCol.Z * 1.30f + 0.013f)
+                : new Vector3(baseCol.X * 0.88f + 0.032f, baseCol.Y * 0.88f + 0.032f, baseCol.Z * 0.88f + 0.032f);
+            direct = new Vector3(
+                direct.X + sheenTint.X * rimSheen * sunRad.X,
+                direct.Y + sheenTint.Y * rimSheen * sunRad.Y,
+                direct.Z + sheenTint.Z * rimSheen * sunRad.Z);
+
+            if (isKeratinHair && tLenSq > 1.0e-8f) {
+                Vector3 tShift1 = Vector3.Normalize(Vector3.Add(bVec, Vector3.Multiply(n, -0.10f)));
+                Vector3 tShift2 = Vector3.Normalize(Vector3.Add(bVec, Vector3.Multiply(n, 0.18f)));
+                float dotTH1 = Vector3.Dot(tShift1, halfV);
+                float dotTH2 = Vector3.Dot(tShift2, halfV);
+                float sinTH1 = (float)Math.Sqrt((double)Math.Max(0.0f, 1.0f - dotTH1 * dotTH1));
+                float sinTH2 = (float)Math.Sqrt((double)Math.Max(0.0f, 1.0f - dotTH2 * dotTH2));
+                float kk1 = (float)Math.Pow((double)sinTH1, 84.0) * 0.055f * ndl * shadowVis;
+                float kk2 = (float)Math.Pow((double)sinTH2, 24.0) * 0.36f * ndl * shadowVis;
+                direct = new Vector3(
+                    direct.X + (kk1 * 0.64f + kk2 * (baseCol.X * 1.85f + 0.018f)) * sunRad.X,
+                    direct.Y + (kk1 * 0.62f + kk2 * (baseCol.Y * 1.68f + 0.013f)) * sunRad.Y,
+                    direct.Z + (kk1 * 0.60f + kk2 * (baseCol.Z * 1.50f + 0.011f)) * sunRad.Z);
+            }
+        }
+
+        // Dedicated Cool-Silver 3D Back-Rim Light (damped on matte skin/fabric/hair so organic surfaces never turn plastic)
+        float rimNdl = Math.Max(Vector3.Dot(n, rimDir), 0.0f);
+        if (rimNdl > 0.001f) {
+            Vector3 rimHalf = Vector3.Normalize(Vector3.Add(rimDir, viewDir));
+            float rimNdh = Math.Max(Vector3.Dot(n, rimHalf), 0.0f);
+            float rimFres = (float)Math.Pow((double)(1.0f - ndv), 2.8);
+            float smoothFactor = Math.Max(0.14f, 1.0f - rough * 0.86f);
+            float rimSpecDamp = (isCloth || isKeratinHair) ? 0.06f : (isSkin ? 0.24f : 1.0f);
+            float rimSpec = (float)Math.Pow((double)rimNdh, Math.Clamp(18.0f / Math.Max(0.08f, rough), 4.0f, 160.0f))
+                          * (0.045f * smoothFactor * rimSpecDamp + 0.55f * metal + 0.25f * clearcoat);
+            Vector3 rimRad = new Vector3(0.42f, 0.48f, 0.58f);
+            float rimDiff = rimNdl * (0.16f + 0.64f * rimFres) * ao;
+            direct = new Vector3(
+                direct.X + rimRad.X * (kD.X * baseCol.X * rimDiff + rimSpec * rimNdl),
+                direct.Y + rimRad.Y * (kD.Y * baseCol.Y * rimDiff + rimSpec * rimNdl),
+                direct.Z + rimRad.Z * (kD.Z * baseCol.Z * rimDiff + rimSpec * rimNdl));
+        }
+
+        // Split-Sum Prefiltered Studio-Softbox HDRI Environment IBL with Micro-Cavity F90 Grazing Attenuation
+        Vector3 reflDir = Vector3.Subtract(Vector3.Multiply(n, 2.0f * Vector3.Dot(n, viewDir)), viewDir);
+        Vector3 envIrr = Vector3.Multiply(GpuPbrSceneRenderer.SampleEnvTrilinear(envMips, n, 0.92f), iblStr);
+        Vector3 envPref = Vector3.Multiply(GpuPbrSceneRenderer.SampleEnvTrilinear(envMips, reflDir, rough), iblStr);
+        Vector2 brdfLut = GpuPbrSceneRenderer.EnvBrdfApprox(rough, ndv);
+        float f90 = isCloth
+            ? Math.Clamp(1.0f - rough * 0.94f, 0.04f, 1.0f)
+            : (isKeratinHair ? 0.12f : (isSkin ? Math.Clamp(1.0f - rough * 0.74f, 0.16f, 1.0f) : 1.0f));
+        float hairIblScale = isKeratinHair ? 0.18f : 1.0f;
+        Vector3 iblSpec = new Vector3(
+            envPref.X * (f0.X * brdfLut.X + f90 * brdfLut.Y) * hairIblScale,
+            envPref.Y * (f0.Y * brdfLut.X + f90 * brdfLut.Y) * hairIblScale,
+            envPref.Z * (f0.Z * brdfLut.X + f90 * brdfLut.Y) * hairIblScale);
+        Vector3 iblDiff = new Vector3(
+            kD.X * baseCol.X * envIrr.X * 0.54f,
+            kD.Y * baseCol.Y * envIrr.Y * 0.54f,
+            kD.Z * baseCol.Z * envIrr.Z * 0.54f);
+        float specOcc = Math.Clamp((float)Math.Pow((double)(ndv + ao), (double)(a + 0.25f)) - 1.0f + ao, 0.15f, 1.0f);
+        Vector3 bodyHdr = Vector3.Add(direct, Vector3.Add(Vector3.Multiply(iblDiff, ao), Vector3.Multiply(iblSpec, specOcc)));
+
+        // Dual-Layer Clearcoat / Refractive Wet Cornea Tear-Film (IOR 1.376..1.50)
+        float ccFresnelView = 0.0f;
+        float ccSpecLum = 0.0f;
+        Vector3 ccSum = Vector3.Zero;
+        if (clearcoat > 0.005f) {
+            Vector3 nc = geomN;
+            float ndlC = Math.Max(Vector3.Dot(nc, sunDir), 0.0f);
+            float ndvC = Math.Max(Vector3.Dot(nc, viewDir), 0.001f);
+            float ndhC = Math.Max(Vector3.Dot(nc, halfV), 0.0f);
+            float ac = ccRough * ccRough;
+            float ac2 = ac * ac;
+            float dTc = ndhC * ndhC * (ac2 - 1.0f) + 1.0f;
+            float Dc = ac2 / Math.Max(3.14159265f * dTc * dTc, 1.0e-6f);
+            float kCc = ((ccRough + 1.0f) * (ccRough + 1.0f)) * 0.125f;
+            float Gc = (ndvC / (ndvC * (1.0f - kCc) + kCc)) * (ndlC / (ndlC * (1.0f - kCc) + kCc));
+            float Fc = (0.04f + 0.96f * omv5) * clearcoat;
+            float omVc = 1.0f - ndvC;
+            ccFresnelView = (0.04f + 0.96f * (omVc * omVc * omVc * omVc * omVc)) * clearcoat;
+            Vector3 rc = Vector3.Subtract(Vector3.Multiply(nc, 2.0f * Vector3.Dot(nc, viewDir)), viewDir);
+            Vector3 ccDirect = Vector3.Multiply(sunRad, ((Dc * Gc * Fc) / Math.Max(4.0f * ndvC * ndlC, 0.001f)) * ndlC * shadowVis);
+            Vector3 ccEnv = Vector3.Multiply(GpuPbrSceneRenderer.SampleEnvTrilinear(envMips, rc, ccRough),
+                                             iblStr * ccFresnelView * (0.50f + 0.50f * ao));
+            ccSum = Vector3.Add(ccDirect, ccEnv);
+            ccSpecLum = ccSum.X * 0.2126f + ccSum.Y * 0.7152f + ccSum.Z * 0.0722f;
+        }
+
+        Vector3 totalHdr = Vector3.Add(Vector3.Multiply(bodyHdr, 1.0f - ccFresnelView * 0.65f), ccSum);
+        totalHdr = Vector3.Add(totalHdr, new Vector3(m.EmissiveR, m.EmissiveG, m.EmissiveB));
+
+        outAlpha = baseAlpha;
+        if (m.AlphaBlend && !opt.ClayMode) {
+            if (clearcoat < 0.50f) {
+                // Alpha-feathered hair cards, eyelashes & brows: preserve exact 0.0..1.0 filament alpha feathering!
+                outAlpha = Math.Clamp(baseAlpha, 0.0f, 1.0f);
+            } else if (baseAlpha < 0.16f) {
+                // Crystal-clear refractive cornea / lens dome: unattenuated additive HDR softbox reflection + 96% center transmission!
+                float transLoss = Math.Clamp(baseAlpha + ccFresnelView * 0.85f, 0.025f, 0.96f);
+                float blendA = Math.Clamp(transLoss + Math.Min(ccSpecLum * 0.44f, 0.82f), 0.025f, 0.995f);
+                totalHdr = Vector3.Add(
+                    Vector3.Multiply(bodyHdr, transLoss / blendA),
+                    Vector3.Multiply(ccSum, 1.0f / blendA));
+                outAlpha = blendA;
+            } else if (baseAlpha < 0.97f) {
+                // Tinted architectural / vehicle safety glazing
+                outAlpha = Math.Clamp(baseAlpha + ccFresnelView * 0.82f + Math.Min(ccSpecLum * 0.45f, 0.55f), 0.12f, 0.995f);
+            }
+        }
+        return totalHdr;
+    }
+
+    private static bool IsAabbOutsideClipFrustum(Vector3 bMin, Vector3 bMax, float[] m) {
+        int commonOut = 127;
+        for (int c = 0; c < 8; c = c + 1) {
+            float x = (c & 1) != 0 ? bMax.X : bMin.X;
+            float y = (c & 2) != 0 ? bMax.Y : bMin.Y;
+            float z = (c & 4) != 0 ? bMax.Z : bMin.Z;
+            float cx = m[0] * x + m[4] * y + m[8]  * z + m[12];
+            float cy = m[1] * x + m[5] * y + m[9]  * z + m[13];
+            float cz = m[2] * x + m[6] * y + m[10] * z + m[14];
+            float cw = m[3] * x + m[7] * y + m[11] * z + m[15];
+            int outBits = 0;
+            if (cw <= 1.0e-4f)       { outBits = outBits | 1; }
+            if (cx < -cw - 1.0e-3f)  { outBits = outBits | 2; }
+            if (cx >  cw + 1.0e-3f)  { outBits = outBits | 4; }
+            if (cy < -cw - 1.0e-3f)  { outBits = outBits | 8; }
+            if (cy >  cw + 1.0e-3f)  { outBits = outBits | 16; }
+            if (cz < -1.0e-3f)       { outBits = outBits | 32; }
+            if (cz >  cw + 1.0e-3f)  { outBits = outBits | 64; }
+            commonOut = commonOut & outBits;
+            if (commonOut == 0) { return false; }
+        }
+        return commonOut != 0;
+    }
+
+    private static ProjectedDraw ProjectShadowDraw(PreparedDraw pd, float[] lvp) {
+        if (GpuPbrSceneRenderer.IsAabbOutsideClipFrustum(pd.WorldMin, pd.WorldMax, lvp)) {
+            ProjectedDraw culled = new ProjectedDraw();
+            culled.MinY = 1;
+            culled.MaxY = -1;
+            return culled;
+        }
+        int n = pd.VertexCount;
+        float[] mv = pd.ManagedVerts;
+        float[] sx = new float[n];
+        float[] sy = new float[n];
+        float[] sz = new float[n];
+        float halfS = (float)ShadowMapSize * 0.5f;
+        float minY = float.MaxValue;
+        float maxY = -float.MaxValue;
+
+        for (int v = 0; v < n; v = v + 1) {
+            int o = v * 16;
+            float x = mv[o]; float y = mv[o + 1]; float z = mv[o + 2];
+            float py = (1.0f - (lvp[1] * x + lvp[5] * y + lvp[9]  * z + lvp[13])) * halfS;
+            sx[v] = ((lvp[0] * x + lvp[4] * y + lvp[8]  * z + lvp[12]) + 1.0f) * halfS;
+            sy[v] = py;
+            sz[v] = lvp[2] * x + lvp[6] * y + lvp[10] * z + lvp[14];
+            if (py < minY) { minY = py; }
+            if (py > maxY) { maxY = py; }
+        }
+
+        ProjectedDraw pr = new ProjectedDraw();
+        pr.Sx = sx; pr.Sy = sy; pr.Sz = sz; pr.InvW = null;
+        if (minY > maxY || maxY < 0.0f || minY >= (float)ShadowMapSize) {
+            pr.MinY = 1; pr.MaxY = -1;
+        } else {
+            pr.MinY = Math.Max(0, (int)Math.Floor((double)minY));
+            pr.MaxY = Math.Min(ShadowMapSize - 1, (int)Math.Ceiling((double)maxY));
+        }
+        return pr;
+    }
+
+    private static ProjectedDraw ProjectViewDraw(PreparedDraw pd, float[] vp, int rw, int rh) {
+        if (GpuPbrSceneRenderer.IsAabbOutsideClipFrustum(pd.WorldMin, pd.WorldMax, vp)) {
+            ProjectedDraw culled = new ProjectedDraw();
+            culled.MinY = 1;
+            culled.MaxY = -1;
+            return culled;
+        }
+        int n = pd.VertexCount;
+        float[] mv = pd.ManagedVerts;
+        float[] sx = new float[n];
+        float[] sy = new float[n];
+        float[] sz = new float[n];
+        float[] invW = new float[n];
+        float halfW = (float)rw * 0.5f;
+        float halfH = (float)rh * 0.5f;
+        float minY = float.MaxValue;
+        float maxY = -float.MaxValue;
+
+        for (int v = 0; v < n; v = v + 1) {
+            int o = v * 16;
+            float x = mv[o]; float y = mv[o + 1]; float z = mv[o + 2];
+            float cw = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
+            if (cw <= 1.0e-4f) {
+                invW[v] = -1.0f;
+                continue;
+            }
+            float iw = 1.0f / cw;
+            float py = (1.0f - (vp[1] * x + vp[5] * y + vp[9]  * z + vp[13]) * iw) * halfH;
+            invW[v] = iw;
+            sx[v] = ((vp[0] * x + vp[4] * y + vp[8]  * z + vp[12]) * iw + 1.0f) * halfW;
+            sy[v] = py;
+            sz[v] = (vp[2] * x + vp[6] * y + vp[10] * z + vp[14]) * iw;
+            if (py < minY) { minY = py; }
+            if (py > maxY) { maxY = py; }
+        }
+
+        ProjectedDraw pr = new ProjectedDraw();
+        pr.Sx = sx; pr.Sy = sy; pr.Sz = sz; pr.InvW = invW;
+        if (minY > maxY || maxY < 0.0f || minY >= (float)rh) {
+            pr.MinY = 1; pr.MaxY = -1;
+        } else {
+            pr.MinY = Math.Max(0, (int)Math.Floor((double)minY));
+            pr.MaxY = Math.Min(rh - 1, (int)Math.Ceiling((double)maxY));
+        }
+        return pr;
+    }
+
+    private static void RasterizeShadowDrawBand(PreparedDraw pd, ProjectedDraw pr, bool alphaCutoutCard,
+                                                float[] shadowDepth, int bandMinY, int bandMaxY) {
+        int[] ix = pd.ManagedIndices;
+        float[] mv = pd.ManagedVerts;
+        float[] sx = pr.Sx; float[] sy = pr.Sy; float[] sz = pr.Sz;
+        float fBandMinY = (float)bandMinY;
+        float fBandMaxY = (float)(bandMaxY + 1);
+        byte[] cardAlb = alphaCutoutCard ? pd.Material.Textures.AlbedoRgba : null;
+        int cardW = cardAlb != null ? pd.Material.Textures.Width : 0;
+        int cardH = cardAlb != null ? pd.Material.Textures.Height : 0;
+
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            int v0 = ix[t]; int v1 = ix[t + 1]; int v2 = ix[t + 2];
+            float sy0 = sy[v0]; float sy1 = sy[v1]; float sy2 = sy[v2];
+            float minSy = sy0 < sy1 ? (sy0 < sy2 ? sy0 : sy2) : (sy1 < sy2 ? sy1 : sy2);
+            float maxSy = sy0 > sy1 ? (sy0 > sy2 ? sy0 : sy2) : (sy1 > sy2 ? sy1 : sy2);
+            if (maxSy < fBandMinY || minSy > fBandMaxY) { continue; }
+
+            float sx0 = sx[v0]; float sx1 = sx[v1]; float sx2 = sx[v2];
+            float area = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0);
+            if (Math.Abs(area) < 1.0e-5f) { continue; }
+            float invArea = 1.0f / area;
+
+            float minSx = sx0 < sx1 ? (sx0 < sx2 ? sx0 : sx2) : (sx1 < sx2 ? sx1 : sx2);
+            float maxSx = sx0 > sx1 ? (sx0 > sx2 ? sx0 : sx2) : (sx1 > sx2 ? sx1 : sx2);
+            int minX = Math.Max(0, (int)Math.Floor((double)minSx));
+            int maxX = Math.Min(ShadowMapSize - 1, (int)Math.Ceiling((double)maxSx));
+            int minY = Math.Max(bandMinY, (int)Math.Floor((double)minSy));
+            int maxY = Math.Min(bandMaxY, (int)Math.Ceiling((double)maxSy));
+            if (minX > maxX || minY > maxY) { continue; }
+
+            int i0 = v0 * 16; int i1 = v1 * 16; int i2 = v2 * 16;
+            float sz0 = sz[v0]; float sz1 = sz[v1]; float sz2 = sz[v2];
+            for (int py = minY; py <= maxY; py = py + 1) {
+                float fy = (float)py + 0.5f;
+                int row = py * ShadowMapSize;
+                for (int px = minX; px <= maxX; px = px + 1) {
+                    float fx = (float)px + 0.5f;
+                    float w0 = ((sx1 - fx) * (sy2 - fy) - (sy1 - fy) * (sx2 - fx)) * invArea;
+                    if (w0 < 0.0f) { continue; }
+                    float w1 = ((sx2 - fx) * (sy0 - fy) - (sy2 - fy) * (sx0 - fx)) * invArea;
+                    if (w1 < 0.0f) { continue; }
+                    float w2 = 1.0f - w0 - w1;
+                    if (w2 < 0.0f) { continue; }
+
+                    float z = w0 * sz0 + w1 * sz1 + w2 * sz2;
+                    if (z >= 0.0f && z <= 1.0f && z < shadowDepth[row + px]) {
+                        if (cardAlb != null) {
+                            float uvU = mv[i0 + 6] * w0 + mv[i1 + 6] * w1 + mv[i2 + 6] * w2;
+                            float uvV = mv[i0 + 7] * w0 + mv[i1 + 7] * w1 + mv[i2 + 7] * w2;
+                            if (GpuPbrSceneRenderer.SampleTexAlphaBilinear(cardAlb, cardW, cardH, uvU, uvV) < 0.52f) {
+                                continue;
+                            }
+                        }
+                        shadowDepth[row + px] = z;
+                    }
+                }
+            }
+        }
+    }
+
+    private static void RasterizeOpaqueVisDrawBand(PreparedDraw pd, ProjectedDraw pr, int drawIdx,
+                                                   bool alphaCutoutCard, int rw,
+                                                   int bandMinY, int bandMaxY,
+                                                   float[] mainDepth, int[] visDraw, int[] visTri,
+                                                   float[] visB1, float[] visB2) {
+        int[] ix = pd.ManagedIndices;
+        float[] mv = pd.ManagedVerts;
+        int triCount = ix.Length / 3;
+        float[] sx = pr.Sx; float[] sy = pr.Sy; float[] sz = pr.Sz; float[] iw = pr.InvW;
+        int dPlus1 = drawIdx + 1;
+        float fBandMinY = (float)bandMinY;
+        float fBandMaxY = (float)(bandMaxY + 1);
+        byte[] cardAlb = alphaCutoutCard ? pd.Material.Textures.AlbedoRgba : null;
+        int cardW = cardAlb != null ? pd.Material.Textures.Width : 0;
+        int cardH = cardAlb != null ? pd.Material.Textures.Height : 0;
+        float cardScaleA = pd.Material.BaseColorA;
+
+        for (int t = 0; t < triCount; t = t + 1) {
+            int b3 = t * 3;
+            int v0 = ix[b3]; int v1 = ix[b3 + 1]; int v2 = ix[b3 + 2];
+            float invW0 = iw[v0]; float invW1 = iw[v1]; float invW2 = iw[v2];
+            if (invW0 <= 0.0f || invW1 <= 0.0f || invW2 <= 0.0f) { continue; }
+
+            float sy0 = sy[v0]; float sy1 = sy[v1]; float sy2 = sy[v2];
+            float minSy = sy0 < sy1 ? (sy0 < sy2 ? sy0 : sy2) : (sy1 < sy2 ? sy1 : sy2);
+            float maxSy = sy0 > sy1 ? (sy0 > sy2 ? sy0 : sy2) : (sy1 > sy2 ? sy1 : sy2);
+            if (maxSy < fBandMinY || minSy > fBandMaxY) { continue; }
+
+            float ndcZ0 = sz[v0]; float ndcZ1 = sz[v1]; float ndcZ2 = sz[v2];
+            if (ndcZ0 < 0.0f && ndcZ1 < 0.0f && ndcZ2 < 0.0f) { continue; }
+
+            float sx0 = sx[v0]; float sx1 = sx[v1]; float sx2 = sx[v2];
+            float area = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0);
+            if (Math.Abs(area) < 1.0e-5f) { continue; }
+            float invArea = 1.0f / area;
+
+            float minSx = sx0 < sx1 ? (sx0 < sx2 ? sx0 : sx2) : (sx1 < sx2 ? sx1 : sx2);
+            float maxSx = sx0 > sx1 ? (sx0 > sx2 ? sx0 : sx2) : (sx1 > sx2 ? sx1 : sx2);
+            int minX = Math.Max(0, (int)Math.Floor((double)minSx));
+            int maxX = Math.Min(rw - 1, (int)Math.Ceiling((double)maxSx));
+            int minY = Math.Max(bandMinY, (int)Math.Floor((double)minSy));
+            int maxY = Math.Min(bandMaxY, (int)Math.Ceiling((double)maxSy));
+            if (minX > maxX || minY > maxY) { continue; }
+
+            int i0 = v0 * 16; int i1 = v1 * 16; int i2 = v2 * 16;
+            for (int py = minY; py <= maxY; py = py + 1) {
+                float fy = (float)py + 0.5f;
+                int row = py * rw;
+                for (int px = minX; px <= maxX; px = px + 1) {
+                    float fx = (float)px + 0.5f;
+                    float l0 = ((sx1 - fx) * (sy2 - fy) - (sy1 - fy) * (sx2 - fx)) * invArea;
+                    if (l0 < 0.0f) { continue; }
+                    float l1 = ((sx2 - fx) * (sy0 - fy) - (sy2 - fy) * (sx0 - fx)) * invArea;
+                    if (l1 < 0.0f) { continue; }
+                    float l2 = 1.0f - l0 - l1;
+                    if (l2 < 0.0f) { continue; }
+
+                    float z = l0 * ndcZ0 + l1 * ndcZ1 + l2 * ndcZ2;
+                    int idx = row + px;
+                    if (z >= 0.0f && z <= 1.0f && z < mainDepth[idx]) {
+                        float pw0 = l0 * invW0; float pw1 = l1 * invW1; float pw2 = l2 * invW2;
+                        float invPw = 1.0f / Math.Max(pw0 + pw1 + pw2, 1.0e-20f);
+                        float b1 = pw1 * invPw;
+                        float b2 = pw2 * invPw;
+                        if (cardAlb != null) {
+                            float b0 = 1.0f - b1 - b2;
+                            float uvU = mv[i0 + 6] * b0 + mv[i1 + 6] * b1 + mv[i2 + 6] * b2;
+                            float uvV = mv[i0 + 7] * b0 + mv[i1 + 7] * b1 + mv[i2 + 7] * b2;
+                            if (GpuPbrSceneRenderer.SampleTexAlphaBilinear(cardAlb, cardW, cardH, uvU, uvV) * cardScaleA < 0.78f) {
+                                continue;
+                            }
+                        }
+                        mainDepth[idx] = z;
+                        visDraw[idx] = dPlus1;
+                        visTri[idx] = t;
+                        visB1[idx] = b1;
+                        visB2[idx] = b2;
+                    }
+                }
+            }
+        }
+    }
+
+    private static void RasterizeForwardGlassDrawHdrBand(PreparedDraw pd, ProjectedDraw pr, bool twoPassFringeOnly,
+                                                         ModelViewOptions opt, float[] lightVpCol, int rw,
+                                                         int bandMinY, int bandMaxY,
+                                                         float[] mainDepth, float[] hdr2x,
+                                                         Vector3 camEye, Vector3 forward, Vector3 sunDir, Vector3 rimDir,
+                                                         float[] shadowDepth, float shadowTexel,
+                                                         float[] vogelX, float[] vogelY, List<byte[]> envMips) {
+        float[] mv = pd.ManagedVerts;
+        int[] ix = pd.ManagedIndices;
+        int triCount = ix.Length / 3;
+        float[] sx = pr.Sx; float[] sy = pr.Sy; float[] sz = pr.Sz; float[] iw = pr.InvW;
+        float fBandMinY = (float)bandMinY;
+        float fBandMaxY = (float)(bandMaxY + 1);
+
+        ScenePbrMaterial mat = pd.Material;
+        bool doubleSided = mat.DoubleSided;
+        byte[] cardAlbRgba = (!opt.ClayMode && mat.Clearcoat < 0.50f && mat.Textures != null) ? mat.Textures.AlbedoRgba : null;
+        int cardTexW = cardAlbRgba != null ? mat.Textures.Width : 0;
+        int cardTexH = cardAlbRgba != null ? mat.Textures.Height : 0;
+        float cardAlphaScale = mat.BaseColorA;
+        float zBias = twoPassFringeOnly ? -1.0e-5f : 0.0f;
+
+        for (int t = 0; t < triCount; t = t + 1) {
+            int b3 = t * 3;
+            int v0 = ix[b3]; int v1 = ix[b3 + 1]; int v2 = ix[b3 + 2];
+            float invW0 = iw[v0]; float invW1 = iw[v1]; float invW2 = iw[v2];
+            if (invW0 <= 0.0f || invW1 <= 0.0f || invW2 <= 0.0f) { continue; }
+
+            float sy0 = sy[v0]; float sy1 = sy[v1]; float sy2 = sy[v2];
+            float minSy = sy0 < sy1 ? (sy0 < sy2 ? sy0 : sy2) : (sy1 < sy2 ? sy1 : sy2);
+            float maxSy = sy0 > sy1 ? (sy0 > sy2 ? sy0 : sy2) : (sy1 > sy2 ? sy1 : sy2);
+            if (maxSy < fBandMinY || minSy > fBandMaxY) { continue; }
+
+            float sx0 = sx[v0]; float sx1 = sx[v1]; float sx2 = sx[v2];
+            float area = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0);
+            if (Math.Abs(area) < 1.0e-5f) { continue; }
+            if (!doubleSided && area < 0.0f) { continue; }
+            float invArea = 1.0f / area;
+
+            float minSx = sx0 < sx1 ? (sx0 < sx2 ? sx0 : sx2) : (sx1 < sx2 ? sx1 : sx2);
+            float maxSx = sx0 > sx1 ? (sx0 > sx2 ? sx0 : sx2) : (sx1 > sx2 ? sx1 : sx2);
+            int minX = Math.Max(0, (int)Math.Floor((double)minSx));
+            int maxX = Math.Min(rw - 1, (int)Math.Ceiling((double)maxSx));
+            int minY = Math.Max(bandMinY, (int)Math.Floor((double)minSy));
+            int maxY = Math.Min(bandMaxY, (int)Math.Ceiling((double)maxSy));
+            if (minX > maxX || minY > maxY) { continue; }
+
+            int i0 = v0 * 16; int i1 = v1 * 16; int i2 = v2 * 16;
+            float ndcZ0 = sz[v0]; float ndcZ1 = sz[v1]; float ndcZ2 = sz[v2];
+
+            for (int py = minY; py <= maxY; py = py + 1) {
+                float fy = (float)py + 0.5f;
+                int row = py * rw;
+                for (int px = minX; px <= maxX; px = px + 1) {
+                    float fx = (float)px + 0.5f;
+                    float l0 = ((sx1 - fx) * (sy2 - fy) - (sy1 - fy) * (sx2 - fx)) * invArea;
+                    if (l0 < 0.0f) { continue; }
+                    float l1 = ((sx2 - fx) * (sy0 - fy) - (sy2 - fy) * (sx0 - fx)) * invArea;
+                    if (l1 < 0.0f) { continue; }
+                    float l2 = 1.0f - l0 - l1;
+                    if (l2 < 0.0f) { continue; }
+
+                    float z = l0 * ndcZ0 + l1 * ndcZ1 + l2 * ndcZ2;
+                    int idx = row + px;
+                    if (z >= 0.0f && z <= 1.0f && z <= mainDepth[idx] + zBias) {
+                        float pw0 = l0 * invW0; float pw1 = l1 * invW1; float pw2 = l2 * invW2;
+                        float invPw = 1.0f / Math.Max(pw0 + pw1 + pw2, 1.0e-20f);
+                        float b1 = pw1 * invPw; float b2 = pw2 * invPw; float b0 = 1.0f - b1 - b2;
+
+                        float uvU = mv[i0 + 6] * b0 + mv[i1 + 6] * b1 + mv[i2 + 6] * b2;
+                        float uvV = mv[i0 + 7] * b0 + mv[i1 + 7] * b1 + mv[i2 + 7] * b2;
+                        if (cardAlbRgba != null) {
+                            float earlyA = GpuPbrSceneRenderer.SampleTexAlphaBilinear(cardAlbRgba, cardTexW, cardTexH, uvU, uvV) * cardAlphaScale;
+                            if (earlyA <= 0.012f) { continue; }
+                            if (twoPassFringeOnly && earlyA >= 0.78f) { continue; }
+                        }
+
+                        Vector3 wPos = new Vector3(
+                            mv[i0] * b0 + mv[i1] * b1 + mv[i2] * b2,
+                            mv[i0 + 1] * b0 + mv[i1 + 1] * b1 + mv[i2 + 1] * b2,
+                            mv[i0 + 2] * b0 + mv[i1 + 2] * b1 + mv[i2 + 2] * b2);
+                        Vector3 wNrm = new Vector3(
+                            mv[i0 + 3] * b0 + mv[i1 + 3] * b1 + mv[i2 + 3] * b2,
+                            mv[i0 + 4] * b0 + mv[i1 + 4] * b1 + mv[i2 + 4] * b2,
+                            mv[i0 + 5] * b0 + mv[i1 + 5] * b1 + mv[i2 + 5] * b2);
+                        Vector3 vCheck = opt.Perspective ? Vector3.Subtract(camEye, wPos) : forward;
+                        if (!doubleSided && Vector3.Dot(wNrm, vCheck) < 0.0f) { continue; }
+
+                        Vector4 wTan = new Vector4(
+                            mv[i0 + 8] * b0 + mv[i1 + 8] * b1 + mv[i2 + 8] * b2,
+                            mv[i0 + 9] * b0 + mv[i1 + 9] * b1 + mv[i2 + 9] * b2,
+                            mv[i0 + 10] * b0 + mv[i1 + 10] * b1 + mv[i2 + 10] * b2,
+                            mv[i0 + 11]);
+                        Vector4 vCol = new Vector4(
+                            mv[i0 + 12] * b0 + mv[i1 + 12] * b1 + mv[i2 + 12] * b2,
+                            mv[i0 + 13] * b0 + mv[i1 + 13] * b1 + mv[i2 + 13] * b2,
+                            mv[i0 + 14] * b0 + mv[i1 + 14] * b1 + mv[i2 + 14] * b2,
+                            mv[i0 + 15] * b0 + mv[i1 + 15] * b1 + mv[i2 + 15] * b2);
+
+                        float alpha;
+                        Vector3 glassHdr = GpuPbrSceneRenderer.ShadeFragmentHdr(
+                            wPos, wNrm, uvU, uvV, wTan, vCol, mat, opt,
+                            camEye, forward, sunDir, rimDir, lightVpCol, shadowDepth, shadowTexel,
+                            px, py, vogelX, vogelY, envMips, out alpha);
+                        if (alpha <= 0.004f) { continue; }
+
+                        int dst = idx * 3;
+                        float invA = 1.0f - alpha;
+                        hdr2x[dst + 0] = glassHdr.X * alpha + hdr2x[dst + 0] * invA;
+                        hdr2x[dst + 1] = glassHdr.Y * alpha + hdr2x[dst + 1] * invA;
+                        hdr2x[dst + 2] = glassHdr.Z * alpha + hdr2x[dst + 2] * invA;
+                    }
+                }
+            }
+        }
+    }
+
+    private static float SampleTexAlphaBilinear(byte[] rgba, int w, int h, float u, float v) {
+        int iu = (int)u;
+        int iv = (int)v;
+        float wu = u - (float)(u < (float)iu ? iu - 1 : iu);
+        float wv = v - (float)(v < (float)iv ? iv - 1 : iv);
+        float fx = wu * (float)w - 0.5f;
+        float fy = wv * (float)h - 0.5f;
+        int ix0 = (int)fx;
+        int x0 = fx < (float)ix0 ? ix0 - 1 : ix0;
+        int iy0 = (int)fy;
+        int y0 = fy < (float)iy0 ? iy0 - 1 : iy0;
+        float tx = fx - (float)x0;
+        float ty = fy - (float)y0;
+
+        int x0w; int x1w; int y0w; int y1w;
+        if (((w & (w - 1)) == 0) && ((h & (h - 1)) == 0)) {
+            int wm = w - 1;
+            int hm = h - 1;
+            x0w = x0 & wm;
+            x1w = (x0 + 1) & wm;
+            y0w = y0 & hm;
+            y1w = (y0 + 1) & hm;
+        } else {
+            x0w = ((x0 % w) + w) % w;
+            x1w = (x0w + 1) % w;
+            y0w = ((y0 % h) + h) % h;
+            y1w = (y0w + 1) % h;
+        }
+
+        int p00 = (y0w * w + x0w) * 4 + 3;
+        int p10 = (y0w * w + x1w) * 4 + 3;
+        int p01 = (y1w * w + x0w) * 4 + 3;
+        int p11 = (y1w * w + x1w) * 4 + 3;
+
+        float omsx = 1.0f - tx;
+        float omsy = 1.0f - ty;
+        return ((float)rgba[p00] * omsx * omsy
+              + (float)rgba[p10] * tx * omsy
+              + (float)rgba[p01] * omsx * ty
+              + (float)rgba[p11] * tx * ty) * (1.0f / 255.0f);
+    }
+
+    private static Vector4 SampleTexBilinear(byte[] rgba, int w, int h, float u, float v) {
+        int iu = (int)u;
+        int iv = (int)v;
+        float wu = u - (float)(u < (float)iu ? iu - 1 : iu);
+        float wv = v - (float)(v < (float)iv ? iv - 1 : iv);
+        float fx = wu * (float)w - 0.5f;
+        float fy = wv * (float)h - 0.5f;
+        int ix0 = (int)fx;
+        int x0 = fx < (float)ix0 ? ix0 - 1 : ix0;
+        int iy0 = (int)fy;
+        int y0 = fy < (float)iy0 ? iy0 - 1 : iy0;
+        float tx = fx - (float)x0;
+        float ty = fy - (float)y0;
+
+        int x0w; int x1w; int y0w; int y1w;
+        if (((w & (w - 1)) == 0) && ((h & (h - 1)) == 0)) {
+            int wm = w - 1;
+            int hm = h - 1;
+            x0w = x0 & wm;
+            x1w = (x0 + 1) & wm;
+            y0w = y0 & hm;
+            y1w = (y0 + 1) & hm;
+        } else {
+            x0w = ((x0 % w) + w) % w;
+            x1w = (x0w + 1) % w;
+            y0w = ((y0 % h) + h) % h;
+            y1w = (y0w + 1) % h;
+        }
+
+        int p00 = (y0w * w + x0w) * 4;
+        int p10 = (y0w * w + x1w) * 4;
+        int p01 = (y1w * w + x0w) * 4;
+        int p11 = (y1w * w + x1w) * 4;
+
+        float w00 = (1.0f - tx) * (1.0f - ty) * (1.0f / 255.0f);
+        float w10 = tx * (1.0f - ty) * (1.0f / 255.0f);
+        float w01 = (1.0f - tx) * ty * (1.0f / 255.0f);
+        float w11 = tx * ty * (1.0f / 255.0f);
+
+        return new Vector4(
+            (float)rgba[p00] * w00 + (float)rgba[p10] * w10 + (float)rgba[p01] * w01 + (float)rgba[p11] * w11,
+            (float)rgba[p00 + 1] * w00 + (float)rgba[p10 + 1] * w10 + (float)rgba[p01 + 1] * w01 + (float)rgba[p11 + 1] * w11,
+            (float)rgba[p00 + 2] * w00 + (float)rgba[p10 + 2] * w10 + (float)rgba[p01 + 2] * w01 + (float)rgba[p11 + 2] * w11,
+            (float)rgba[p00 + 3] * w00 + (float)rgba[p10 + 3] * w10 + (float)rgba[p01 + 3] * w01 + (float)rgba[p11 + 3] * w11);
+    }
+
+    private static Vector3 SampleEnvTrilinear(List<byte[]> mips, Vector3 dir, float rough) {
+        Vector3 n = dir.LengthSquared() > 1.0e-8f ? Vector3.Normalize(dir) : Vector3.UnitY;
+        float phi = (float)Math.Atan2((double)n.X, (double)n.Z);
+        float theta = (float)Math.Acos((double)Math.Clamp(n.Y, -1.0f, 1.0f));
+        float u = phi * (0.5f / 3.14159265f) + 0.5f;
+        float v = Math.Clamp(theta * (1.0f / 3.14159265f), 0.005f, 0.995f);
+
+        float lod = Math.Clamp(rough, 0.0f, 1.0f) * (float)(EnvMipLevels - 1);
+        int lv0 = (int)lod;
+        if (lv0 >= EnvMipLevels) { lv0 = EnvMipLevels - 1; }
+        int lv1 = lv0 + 1 < EnvMipLevels ? lv0 + 1 : lv0;
+        float frac = lod - (float)lv0;
+
+        Vector3 s0 = GpuPbrSceneRenderer.SampleEnvLevelHdr(mips[lv0], EnvBaseWidth >> lv0, EnvBaseHeight >> lv0, u, v);
+        if (lv0 == lv1 || frac <= 1.0e-4f) { return s0; }
+        Vector3 s1 = GpuPbrSceneRenderer.SampleEnvLevelHdr(mips[lv1], EnvBaseWidth >> lv1, EnvBaseHeight >> lv1, u, v);
+        return Vector3.Lerp(s0, s1, frac);
+    }
+
+    private static Vector3 SampleEnvLevelHdr(byte[] encRgba, int w, int h, float u, float v) {
+        Vector4 e = GpuPbrSceneRenderer.SampleTexBilinear(encRgba, w > 1 ? w : 1, h > 1 ? h : 1, u, v);
+        return new Vector3(
+            e.X / Math.Max(1.0f - e.X, 0.006f),
+            e.Y / Math.Max(1.0f - e.Y, 0.006f),
+            e.Z / Math.Max(1.0f - e.Z, 0.006f));
+    }
+
+    private static Vector3 SampleDarkStudioBackdropHdr(Vector3 ray, Vector3 sunDir) {
+        float elev = ray.Y + 0.16f;
+        float hz = (float)Math.Exp((double)(-Math.Abs(elev) * 8.5f));
+        float sDot = Math.Max(0.0f, Vector3.Dot(ray, sunDir));
+        float keyGlow = (float)Math.Pow((double)sDot, 9.0) * 0.026f;
+        if (elev >= 0.0f) {
+            float zMix = (float)Math.Sqrt((double)Math.Clamp(elev / 1.16f, 0.0f, 1.0f));
+            float r = 0.022f * (1.0f - zMix) + 0.008f * zMix + hz * 0.016f + keyGlow * 0.85f;
+            float g = 0.038f * (1.0f - zMix) + 0.013f * zMix + hz * 0.034f + keyGlow * 1.05f;
+            float b = 0.064f * (1.0f - zMix) + 0.024f * zMix + hz * 0.058f + keyGlow * 1.32f;
+            return new Vector3(r, g, b);
+        }
+        float d = Math.Clamp(-elev * 2.8f, 0.0f, 1.0f);
+        return new Vector3(
+            (0.020f * (1.0f - d) + 0.007f * d) + hz * 0.012f,
+            (0.034f * (1.0f - d) + 0.011f * d) + hz * 0.026f,
+            (0.056f * (1.0f - d) + 0.019f * d) + hz * 0.044f);
+    }
+
+    private static Vector3 SampleSkyBackdropHdr(Vector3 ray, Vector3 sunDir) {
+        float elev = ray.Y + 0.24f;
+        if (elev >= 0.0f) {
+            float eNorm = Math.Clamp(elev * (1.0f / 1.24f), 0.0f, 1.0f);
+            float zMix = (float)Math.Sqrt((double)eNorm);
+            float r = 0.68f * (1.0f - zMix) + 0.11f * zMix;
+            float g = 0.75f * (1.0f - zMix) + 0.28f * zMix;
+            float b = 0.92f * (1.0f - zMix) + 0.68f * zMix;
+            float hz = (float)Math.Exp((double)(-elev * 14.0f));
+            r = r + hz * 0.34f;
+            g = g + hz * 0.34f;
+            b = b + hz * 0.33f;
+            float sDot = Math.Max(0.0f, Vector3.Dot(ray, sunDir));
+            float glow = (float)Math.Pow((double)sDot, 16.0) * 0.55f;
+            return new Vector3(r + glow * 1.05f, g + glow * 0.96f, b + glow * 0.84f);
+        }
+        float d = Math.Clamp(-elev * 3.2f, 0.0f, 1.0f);
+        return new Vector3(
+            0.70f * (1.0f - d) + 0.36f * d,
+            0.74f * (1.0f - d) + 0.39f * d,
+            0.80f * (1.0f - d) + 0.44f * d);
+    }
+
+    private static Vector2 EnvBrdfApprox(float rough, float ndv) {
+        float rx = rough * -1.0f + 1.0f;
+        float ry = rough * -0.0275f + 0.0425f;
+        float rz = rough * -0.572f + 1.04f;
+        float rw = rough * 0.022f - 0.04f;
+        float expTerm = (float)Math.Pow(2.0, -9.28 * (double)ndv);
+        float a004 = Math.Min(rx * rx, expTerm) * rx + ry;
+        return new Vector2(-1.04f * a004 + rz, 1.04f * a004 + rw);
+    }
+
+    private static Vector3 AgxFilmicTonemapSrgb(Vector3 hdr) {
+        float rx = Math.Max(hdr.X, 0.0f) * 1.04f;
+        float gx = Math.Max(hdr.Y, 0.0f) * 1.04f;
+        float bx = Math.Max(hdr.Z, 0.0f) * 1.04f;
+
+        float ir = 0.856f * rx + 0.095f * gx + 0.049f * bx;
+        float ig = 0.070f * rx + 0.878f * gx + 0.052f * bx;
+        float ib = 0.074f * rx + 0.078f * gx + 0.848f * bx;
+
+        float tr = Math.Clamp((ir * (2.36f * ir + 0.045f)) / (ir * (2.28f * ir + 0.72f) + 0.16f), 0.0f, 1.0f);
+        float tg = Math.Clamp((ig * (2.36f * ig + 0.045f)) / (ig * (2.28f * ig + 0.72f) + 0.16f), 0.0f, 1.0f);
+        float tb = Math.Clamp((ib * (2.36f * ib + 0.045f)) / (ib * (2.28f * ib + 0.72f) + 0.16f), 0.0f, 1.0f);
+
+        float lum = tr * 0.2126f + tg * 0.7152f + tb * 0.0722f;
+        float sat = 1.05f;
+        float or = Math.Clamp(lum + (tr - lum) * sat, 0.0f, 1.0f);
+        float og = Math.Clamp(lum + (tg - lum) * sat, 0.0f, 1.0f);
+        float ob = Math.Clamp(lum + (tb - lum) * sat, 0.0f, 1.0f);
+
+        float sr1 = (float)Math.Sqrt((double)or); float sr2 = (float)Math.Sqrt((double)sr1);
+        float sg1 = (float)Math.Sqrt((double)og); float sg2 = (float)Math.Sqrt((double)sg1);
+        float sb1 = (float)Math.Sqrt((double)ob); float sb2 = (float)Math.Sqrt((double)sb1);
+        return new Vector3(
+            0.822f * sr1 + 0.178f * sr2,
+            0.822f * sg1 + 0.178f * sg2,
+            0.822f * sb1 + 0.178f * sb2);
+    }
+
+    private static float[] BuildViewProjZeroToOneColMajor(Vector3 eye, Vector3 right, Vector3 up, Vector3 forward,
+                                                          float fx, float fy, float nearZ, float farZ,
+                                                          bool perspective, float orthoSpanX, float orthoSpanY) {
+        float tx = -Vector3.Dot(eye, right);
+        float ty = -Vector3.Dot(eye, up);
+        float tz = Vector3.Dot(eye, forward);
+
+        float[] m = new float[16];
+        if (perspective) {
+            float q = farZ / (farZ - nearZ);
+            float qn = -(farZ * nearZ) / (farZ - nearZ);
+            m[0] = right.X * fx;    m[4] = right.Y * fx;    m[8]  = right.Z * fx;    m[12] = tx * fx;
+            m[1] = up.X * fy;       m[5] = up.Y * fy;       m[9]  = up.Z * fy;       m[13] = ty * fy;
+            m[2] = -forward.X * q;  m[6] = -forward.Y * q;  m[10] = -forward.Z * q;  m[14] = tz * q + qn;
+            m[3] = -forward.X;      m[7] = -forward.Y;      m[11] = -forward.Z;      m[15] = tz;
+        } else {
+            float sx = 2.0f / Math.Max(0.01f, orthoSpanX);
+            float sy = 2.0f / Math.Max(0.01f, orthoSpanY);
+            float sz = 1.0f / Math.Max(0.1f, farZ - nearZ);
+            m[0] = right.X * sx;    m[4] = right.Y * sx;    m[8]  = right.Z * sx;    m[12] = tx * sx;
+            m[1] = up.X * sy;       m[5] = up.Y * sy;       m[9]  = up.Z * sy;       m[13] = ty * sy;
+            m[2] = -forward.X * sz; m[6] = -forward.Y * sz; m[10] = -forward.Z * sz; m[14] = (tz - nearZ) * sz;
+            m[3] = 0.0f;            m[7] = 0.0f;            m[11] = 0.0f;            m[15] = 1.0f;
+        }
+        return m;
+    }
+
+    private static float[] BuildSunOrthoZeroToOneColMajor(Vector3 center, Vector3 sunRight, Vector3 sunUp, Vector3 sunDir,
+                                                          float sx0, float sx1, float sy0, float sy1, float sz0, float sz1) {
+        float padXY = Math.Max(0.05f, Math.Max(sx1 - sx0, sy1 - sy0) * 0.04f);
+        float padZ = Math.Max(0.15f, (sz1 - sz0) * 0.12f);
+        float lx0 = sx0 - padXY; float lx1 = sx1 + padXY;
+        float ly0 = sy0 - padXY; float ly1 = sy1 + padXY;
+        float lz0 = sz0 - padZ;  float lz1 = sz1 + padZ;
+
+        float scaleX = 2.0f / Math.Max(0.04f, lx1 - lx0);
+        float scaleY = 2.0f / Math.Max(0.04f, ly1 - ly0);
+        float scaleZ = 1.0f / Math.Max(0.04f, lz1 - lz0);
+        float midX = (lx0 + lx1) * 0.5f + Vector3.Dot(center, sunRight);
+        float midY = (ly0 + ly1) * 0.5f + Vector3.Dot(center, sunUp);
+        float maxD = lz1 + Vector3.Dot(center, sunDir);
+
+        float[] m = new float[16];
+        m[0] = sunRight.X * scaleX; m[4] = sunRight.Y * scaleX; m[8]  = sunRight.Z * scaleX; m[12] = -midX * scaleX;
+        m[1] = sunUp.X * scaleY;    m[5] = sunUp.Y * scaleY;    m[9]  = sunUp.Z * scaleY;    m[13] = -midY * scaleY;
+        m[2] = -sunDir.X * scaleZ;  m[6] = -sunDir.Y * scaleZ;  m[10] = -sunDir.Z * scaleZ;  m[14] = maxD * scaleZ;
+        m[3] = 0.0f;                m[7] = 0.0f;                m[11] = 0.0f;                m[15] = 1.0f;
+        return m;
+    }
+
+    private static float EvalStudioWindowPanel(Vector3 dir, Vector3 panelAxis, Vector3 panelU, Vector3 panelV,
+                                               float halfW, float halfH, float edgeSoft, bool windowMullion) {
+        float dz = Vector3.Dot(dir, panelAxis);
+        if (dz <= 0.05f) { return 0.0f; }
+        float pu = Vector3.Dot(dir, panelU) / dz;
+        float pv = Vector3.Dot(dir, panelV) / dz;
+        float du = Math.Abs(pu) - halfW;
+        float dv = Math.Abs(pv) - halfH;
+        if (du >= edgeSoft || dv >= edgeSoft) { return 0.0f; }
+        float wu = 1.0f - Math.Clamp((du + edgeSoft) / (2.0f * edgeSoft), 0.0f, 1.0f);
+        float wv = 1.0f - Math.Clamp((dv + edgeSoft) / (2.0f * edgeSoft), 0.0f, 1.0f);
+        float box = (wu * wu * (3.0f - 2.0f * wu)) * (wv * wv * (3.0f - 2.0f * wv));
+        if (windowMullion && box > 0.01f) {
+            float barU = (float)Math.Exp((double)(-pu * pu * 1600.0f));
+            float barV = (float)Math.Exp((double)(-(pv - 0.02f) * (pv - 0.02f) * 1800.0f));
+            box = box * (1.0f - 0.48f * Math.Max(barU, barV));
+        }
+        return box;
+    }
+
+    // Resolves photographed CC0 Radiance `.hdr` studio portrait lighting (`studio_small_09_1k.hdr` or custom `EnvironmentHdrPath`)
+    // aligned automatically to `sunDir`, falling back to analytical studio softbox HDRI only if no `.hdr` file is present.
+    private static List<byte[]> BuildEnvironmentMips(ModelViewOptions opt, Vector3 sunDir, Vector3 rimDir, Vector3 camForward) {
+        if (opt != null && opt.DarkStudioBackdrop) {
+            return GpuPbrSceneRenderer.BuildDarkShowroomHdriMips(sunDir, rimDir, camForward);
+        }
+        if (opt != null && opt.InteractiveFast && persistentCacheEnabled) {
+            if (cachedFastEnvMips != null && cachedFastEnvMips.Count == EnvMipLevels) {
+                return cachedFastEnvMips;
+            }
+            cachedFastEnvMips = GpuPbrSceneRenderer.BuildPrefilteredHdriMips(sunDir, rimDir, camForward);
+            return cachedFastEnvMips;
+        }
+        string hdrPath = (opt != null && opt.EnvironmentHdrPath != null && opt.EnvironmentHdrPath != "")
+            ? opt.EnvironmentHdrPath
+            : RadianceHdr.ResolveDefaultStudioHdrPath();
+        if (hdrPath != "") {
+            float[] hdrData = null;
+            int hw = 0;
+            int hh = 0;
+            if (persistentCacheEnabled && cachedHdrData != null && cachedHdrPath == hdrPath) {
+                hdrData = cachedHdrData;
+                hw = cachedHdrW;
+                hh = cachedHdrH;
+            } else {
+                hdrData = RadianceHdr.DecodeFile(hdrPath, out hw, out hh);
+                if (persistentCacheEnabled && hdrData != null) {
+                    cachedHdrPath = hdrPath;
+                    cachedHdrData = hdrData;
+                    cachedHdrW = hw;
+                    cachedHdrH = hh;
+                }
+            }
+            if (hdrData != null && hw >= 8 && hh >= 4) {
+                List<byte[]> realMips = RadianceHdr.BuildPrefilteredMipsFromHdr(
+                    hdrData, hw, hh, sunDir, EnvBaseWidth, EnvBaseHeight, EnvMipLevels);
+                if (realMips != null && realMips.Count == EnvMipLevels) {
+                    return realMips;
+                }
+            }
+        }
+        return GpuPbrSceneRenderer.BuildPrefilteredHdriMips(sunDir, rimDir, camForward);
+    }
+
+    // Deep midnight-sapphire industrial showroom HDRI with crisp overhead architectural LED softbox light strips.
+    // Keeps dark clearcoat epoxy floors rich and deep instead of washing them out with a white daytime sky!
+    private static List<byte[]> BuildDarkShowroomHdriMips(Vector3 sunDir, Vector3 rimDir, Vector3 camForward) {
+        int w0 = EnvBaseWidth;
+        int h0 = EnvBaseHeight;
+        float[] hdr = new float[w0 * h0 * 3];
+
+        Vector3 keyU = Vector3.Normalize(Vector3.Cross(Math.Abs(sunDir.Y) < 0.92f ? Vector3.UnitY : Vector3.UnitX, sunDir));
+        Vector3 keyV = Vector3.Cross(sunDir, keyU);
+        Vector3 rimU = Vector3.Normalize(Vector3.Cross(Math.Abs(rimDir.Y) < 0.92f ? Vector3.UnitY : Vector3.UnitX, rimDir));
+        Vector3 rimV = Vector3.Cross(rimDir, rimU);
+        Vector3 fillDir = Vector3.Normalize(Vector3.Add(
+            Vector3.Add(Vector3.Multiply(keyU, -0.76f), new Vector3(0.0f, 0.36f, 0.0f)),
+            Vector3.Multiply(camForward, 0.52f)));
+        Vector3 fillU = Vector3.Normalize(Vector3.Cross(Vector3.UnitY, fillDir));
+        Vector3 fillV = Vector3.Cross(fillDir, fillU);
+
+        for (int y = 0; y < h0; y = y + 1) {
+            float v = ((float)y + 0.5f) / (float)h0;
+            float theta = v * (float)Math.PI;
+            float sinT = (float)Math.Sin((double)theta);
+            float cosT = (float)Math.Cos((double)theta);
+            for (int x = 0; x < w0; x = x + 1) {
+                float u = ((float)x + 0.5f) / (float)w0;
+                float phi = (u * 2.0f - 1.0f) * (float)Math.PI;
+                Vector3 dir = new Vector3(sinT * (float)Math.Sin((double)phi), cosT, sinT * (float)Math.Cos((double)phi));
+
+                float r; float g; float b;
+                if (dir.Y >= 0.0f) {
+                    float elev = dir.Y;
+                    r = 0.155f * (1.0f - elev) + 0.075f * elev;
+                    g = 0.235f * (1.0f - elev) + 0.115f * elev;
+                    b = 0.355f * (1.0f - elev) + 0.185f * elev;
+
+                    float hz = (float)Math.Exp((double)(-elev * 12.0f));
+                    r = r + hz * 0.115f;
+                    g = g + hz * 0.185f;
+                    b = b + hz * 0.285f;
+
+                    float keyBox = GpuPbrSceneRenderer.EvalStudioWindowPanel(dir, sunDir, keyU, keyV, 0.21f, 0.15f, 0.042f, true);
+                    r = r + keyBox * 11.2f;
+                    g = g + keyBox * 10.9f;
+                    b = b + keyBox * 10.4f;
+
+                    float fillBox = GpuPbrSceneRenderer.EvalStudioWindowPanel(dir, fillDir, fillU, fillV, 0.30f, 0.22f, 0.075f, false);
+                    r = r + fillBox * 3.60f;
+                    g = g + fillBox * 4.10f;
+                    b = b + fillBox * 4.85f;
+
+                    float rimStrip = GpuPbrSceneRenderer.EvalStudioWindowPanel(dir, rimDir, rimU, rimV, 0.11f, 0.32f, 0.050f, false);
+                    r = r + rimStrip * 3.10f;
+                    g = g + rimStrip * 4.15f;
+                    b = b + rimStrip * 5.40f;
+                } else {
+                    float down = -dir.Y;
+                    r = 0.065f * (1.0f - down) + 0.028f * down;
+                    g = 0.098f * (1.0f - down) + 0.042f * down;
+                    b = 0.148f * (1.0f - down) + 0.066f * down;
+                }
+                int o = (y * w0 + x) * 3;
+                hdr[o + 0] = Math.Max(0.0f, r);
+                hdr[o + 1] = Math.Max(0.0f, g);
+                hdr[o + 2] = Math.Max(0.0f, b);
+            }
+        }
+
+        List<byte[]> mips = new List<byte[]>(EnvMipLevels);
+        int curW = w0;
+        int curH = h0;
+        float[] curHdr = hdr;
+        for (int lv = 0; lv < EnvMipLevels; lv = lv + 1) {
+            byte[] enc = new byte[curW * curH * 4];
+            for (int i = 0; i < curW * curH; i = i + 1) {
+                float hr = curHdr[i * 3 + 0];
+                float hg = curHdr[i * 3 + 1];
+                float hb = curHdr[i * 3 + 2];
+                enc[i * 4 + 0] = (byte)Math.Clamp((int)((hr / (1.0f + hr)) * 255.0f + 0.5f), 0, 254);
+                enc[i * 4 + 1] = (byte)Math.Clamp((int)((hg / (1.0f + hg)) * 255.0f + 0.5f), 0, 254);
+                enc[i * 4 + 2] = (byte)Math.Clamp((int)((hb / (1.0f + hb)) * 255.0f + 0.5f), 0, 254);
+                enc[i * 4 + 3] = 255;
+            }
+            mips.Add(enc);
+            if (lv + 1 < EnvMipLevels) {
+                if (lv == 0) {
+                    float[] softSrc = new float[curHdr.Length];
+                    for (int s = 0; s < curHdr.Length; s = s + 1) {
+                        float val = curHdr[s];
+                        softSrc[s] = val > 2.2f ? (2.2f + (val - 2.2f) * 0.22f) : val;
+                    }
+                    curHdr = softSrc;
+                }
+                int nextW = Math.Max(1, curW / 2);
+                int nextH = Math.Max(1, curH / 2);
+                curHdr = GpuPbrSceneRenderer.DownsampleBlurLatLong(curHdr, curW, curH, nextW, nextH, lv + 1);
+                curW = nextW;
+                curH = nextH;
+            }
+        }
+        return mips;
+    }
+
+    // Analytical fallback 6-mip Split-Sum HDRI Environment
+    private static List<byte[]> BuildPrefilteredHdriMips(Vector3 sunDir, Vector3 rimDir, Vector3 camForward) {
+        int w0 = EnvBaseWidth;
+        int h0 = EnvBaseHeight;
+        float[] hdr = new float[w0 * h0 * 3];
+
+        Vector3 keyU = Vector3.Normalize(Vector3.Cross(Math.Abs(sunDir.Y) < 0.92f ? Vector3.UnitY : Vector3.UnitX, sunDir));
+        Vector3 keyV = Vector3.Cross(sunDir, keyU);
+
+        Vector3 rimU = Vector3.Normalize(Vector3.Cross(Math.Abs(rimDir.Y) < 0.92f ? Vector3.UnitY : Vector3.UnitX, rimDir));
+        Vector3 rimV = Vector3.Cross(rimDir, rimU);
+
+        Vector3 fillDir = Vector3.Normalize(Vector3.Add(
+            Vector3.Add(Vector3.Multiply(keyU, -0.78f), new Vector3(0.0f, 0.30f, 0.0f)),
+            Vector3.Multiply(camForward, 0.54f)));
+        Vector3 fillU = Vector3.Normalize(Vector3.Cross(Vector3.UnitY, fillDir));
+        Vector3 fillV = Vector3.Cross(fillDir, fillU);
+
+        Vector3 bounceDir = Vector3.Normalize(Vector3.Add(Vector3.Multiply(camForward, 0.88f), new Vector3(0.0f, -0.46f, 0.0f)));
+        Vector3 bounceU = Vector3.Normalize(Vector3.Cross(Vector3.UnitY, bounceDir));
+        Vector3 bounceV = Vector3.Cross(bounceDir, bounceU);
+
+        for (int y = 0; y < h0; y = y + 1) {
+            float v = ((float)y + 0.5f) / (float)h0;
+            float theta = v * (float)Math.PI;
+            float sinT = (float)Math.Sin((double)theta);
+            float cosT = (float)Math.Cos((double)theta);
+            for (int x = 0; x < w0; x = x + 1) {
+                float u = ((float)x + 0.5f) / (float)w0;
+                float phi = (u * 2.0f - 1.0f) * (float)Math.PI;
+                Vector3 dir = new Vector3(sinT * (float)Math.Sin((double)phi), cosT, sinT * (float)Math.Cos((double)phi));
+
+                float r; float g; float b;
+                if (dir.Y >= 0.0f) {
+                    float elev = dir.Y;
+                    float zenithMix = (float)Math.Pow((double)elev, 0.58);
+                    r = 0.72f * (1.0f - zenithMix) + 0.14f * zenithMix;
+                    g = 0.78f * (1.0f - zenithMix) + 0.33f * zenithMix;
+                    b = 0.96f * (1.0f - zenithMix) + 0.76f * zenithMix;
+
+                    float hz = (float)Math.Exp((double)(-elev * 18.0f));
+                    r = r + hz * 0.58f;
+                    g = g + hz * 0.56f;
+                    b = b + hz * 0.53f;
+
+                    // 1. Rectangular Studio Window Key Softbox (main 3/4 sculpting highlight on vehicles & clearcoat)
+                    float keyBox = GpuPbrSceneRenderer.EvalStudioWindowPanel(dir, sunDir, keyU, keyV, 0.21f, 0.16f, 0.045f, true);
+                    float sDot = Math.Max(0.0f, Vector3.Dot(dir, sunDir));
+                    float aureole = (float)Math.Pow((double)sDot, 14.0) * 0.95f + keyBox * 10.5f;
+                    r = r + aureole * 1.05f;
+                    g = g + aureole * 0.99f;
+                    b = b + aureole * 0.90f;
+
+                    // 1b. Portrait Near-Axis Window Catchlight Panel (compact mirror-cornea catchlight without flooding rough skin/fabric!)
+                    Vector3 catchDir = Vector3.Normalize(Vector3.Add(
+                        Vector3.Add(Vector3.Multiply(camForward, 0.85f), Vector3.Multiply(keyU, -0.34f)),
+                        new Vector3(0.0f, 0.39f, 0.0f)));
+                    Vector3 catchU = Vector3.Normalize(Vector3.Cross(Vector3.UnitY, catchDir));
+                    Vector3 catchV = Vector3.Cross(catchDir, catchU);
+                    float catchBox = GpuPbrSceneRenderer.EvalStudioWindowPanel(dir, catchDir, catchU, catchV, 0.068f, 0.056f, 0.018f, true);
+                    r = r + catchBox * 7.8f;
+                    g = g + catchBox * 7.6f;
+                    b = b + catchBox * 7.4f;
+
+                    // 2. Front-Left Fill Softbox Panel (soft secondary catchlight & metallic gradient roll-off)
+                    float fillBox = GpuPbrSceneRenderer.EvalStudioWindowPanel(dir, fillDir, fillU, fillV, 0.28f, 0.22f, 0.08f, false);
+                    r = r + fillBox * 1.45f;
+                    g = g + fillBox * 1.52f;
+                    b = b + fillBox * 1.66f;
+
+                    // 3. Tall Vertical Rim Strip-Light Softbox
+                    float rimStrip = GpuPbrSceneRenderer.EvalStudioWindowPanel(dir, rimDir, rimU, rimV, 0.11f, 0.34f, 0.055f, false);
+                    r = r + rimStrip * 2.10f;
+                    g = g + rimStrip * 2.40f;
+                    b = b + rimStrip * 2.88f;
+
+                    float cloud = (float)Math.Sin((double)(phi * 3.0f + 0.7f)) * (float)Math.Cos((double)(elev * 9.0f));
+                    float cloudMask = Math.Max(0.0f, cloud) * (float)Math.Exp((double)(-Math.Abs(elev - 0.26f) * 7.0f));
+                    r = r + cloudMask * 0.42f;
+                    g = g + cloudMask * 0.43f;
+                    b = b + cloudMask * 0.45f;
+                } else {
+                    // Low-albedo sculptural shadow floor + subtle lower reflector card for lower corneal tear-meniscus gleam
+                    float down = -dir.Y;
+                    float contactDark = 1.0f - (float)Math.Exp((double)(-down * 14.0f)) * 0.65f;
+                    r = (0.105f + 0.075f * down) * contactDark;
+                    g = (0.100f + 0.070f * down) * contactDark;
+                    b = (0.096f + 0.066f * down) * contactDark;
+
+                    float bCard = GpuPbrSceneRenderer.EvalStudioWindowPanel(dir, bounceDir, bounceU, bounceV, 0.32f, 0.12f, 0.07f, false);
+                    r = r + bCard * 0.56f;
+                    g = g + bCard * 0.58f;
+                    b = b + bCard * 0.62f;
+                }
+
+                int o = (y * w0 + x) * 3;
+                hdr[o + 0] = Math.Max(0.0f, r);
+                hdr[o + 1] = Math.Max(0.0f, g);
+                hdr[o + 2] = Math.Max(0.0f, b);
+            }
+        }
+
+        List<byte[]> mips = new List<byte[]>(EnvMipLevels);
+        int curW = w0;
+        int curH = h0;
+        float[] curHdr = hdr;
+
+        for (int lv = 0; lv < EnvMipLevels; lv = lv + 1) {
+            byte[] enc = new byte[curW * curH * 4];
+            for (int i = 0; i < curW * curH; i = i + 1) {
+                float hr = curHdr[i * 3 + 0];
+                float hg = curHdr[i * 3 + 1];
+                float hb = curHdr[i * 3 + 2];
+                enc[i * 4 + 0] = (byte)Math.Clamp((int)((hr / (1.0f + hr)) * 255.0f + 0.5f), 0, 254);
+                enc[i * 4 + 1] = (byte)Math.Clamp((int)((hg / (1.0f + hg)) * 255.0f + 0.5f), 0, 254);
+                enc[i * 4 + 2] = (byte)Math.Clamp((int)((hb / (1.0f + hb)) * 255.0f + 0.5f), 0, 254);
+                enc[i * 4 + 3] = 255;
+            }
+            mips.Add(enc);
+
+            if (lv + 1 < EnvMipLevels) {
+                if (lv == 0) {
+                    float[] softSrc = new float[curHdr.Length];
+                    for (int s = 0; s < curHdr.Length; s = s + 1) {
+                        float v = curHdr[s];
+                        softSrc[s] = v > 2.2f ? (2.2f + (v - 2.2f) * 0.16f) : v;
+                    }
+                    curHdr = softSrc;
+                }
+                int nextW = Math.Max(1, curW / 2);
+                int nextH = Math.Max(1, curH / 2);
+                curHdr = GpuPbrSceneRenderer.DownsampleBlurLatLong(curHdr, curW, curH, nextW, nextH, lv + 1);
+                curW = nextW;
+                curH = nextH;
+            }
+        }
+        return mips;
+    }
+
+    private static float[] DownsampleBlurLatLong(float[] src, int sw, int sh, int dw, int dh, int blurRadius) {
+        float[] dst = new float[dw * dh * 3];
+        int rad = Math.Min(6, blurRadius * 2);
+        for (int y = 0; y < dh; y = y + 1) {
+            int cy = y * 2;
+            for (int x = 0; x < dw; x = x + 1) {
+                int cx = x * 2;
+                float sr = 0.0f; float sg = 0.0f; float sb = 0.0f; float wSum = 0.0f;
+                for (int dy = -rad; dy <= rad; dy = dy + 1) {
+                    int sy = Math.Clamp(cy + dy, 0, sh - 1);
+                    for (int dx = -rad; dx <= rad; dx = dx + 1) {
+                        int sx = (cx + dx + sw * 4) % sw;
+                        float wt = 1.0f / (1.0f + (float)(dx * dx + dy * dy) * 0.35f);
+                        int o = (sy * sw + sx) * 3;
+                        sr = sr + src[o + 0] * wt;
+                        sg = sg + src[o + 1] * wt;
+                        sb = sb + src[o + 2] * wt;
+                        wSum = wSum + wt;
+                    }
+                }
+                int d = (y * dw + x) * 3;
+                float inv = 1.0f / Math.Max(1.0e-6f, wSum);
+                dst[d + 0] = sr * inv;
+                dst[d + 1] = sg * inv;
+                dst[d + 2] = sb * inv;
+            }
+        }
+        return dst;
+    }
+}

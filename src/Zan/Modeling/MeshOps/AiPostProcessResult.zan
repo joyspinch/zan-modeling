@@ -1,0 +1,51 @@
+using System;
+using Zan.Game.Render3D;
+using Zan.Json;
+using Zan.Modeling.Scene;
+using Zan.Modeling.Textures;
+
+namespace Zan.Modeling.MeshOps;
+
+// Result of AiMeshPostProcessor: holds cleaned manifold high-poly source, QEM multi-LOD chain (Lod0/Lod1/Lod2),
+// auto-unwrapped UV atlas status, mesh-baked PBR texture set (Albedo + Micro-Relief Normal + Cavity-AO ORM),
+// a ready-to-export/render SceneBuilder, and topology repair telemetry.
+public sealed class AiPostProcessResult {
+    public string Name = "AiAsset";
+    public Mesh3D CleanedHighMesh;
+    public Mesh3D Lod0;
+    public Mesh3D Lod1;
+    public Mesh3D Lod2;
+    public PbrTextureSet BakedTextures;
+    public SceneBuilder Scene;
+
+    public int InputVertices;
+    public int InputTriangles;
+    public int WeldedVertices;
+    public int DegenerateTrianglesRemoved;
+    public int FlippedComponentsFixed;
+    public int OutputVertices;
+    public int OutputTriangles;
+    public int Lod1Triangles;
+    public int Lod2Triangles;
+    public bool GeneratedAtlasUvs;
+
+    public string ToJson() {
+        JsonValue obj = JsonValue.NewObject();
+        obj.PutStr("name", this.Name != null ? this.Name : "AiAsset");
+        obj.PutInt("inputVertices", this.InputVertices);
+        obj.PutInt("inputTriangles", this.InputTriangles);
+        obj.PutInt("weldedVertices", this.WeldedVertices);
+        obj.PutInt("degenerateTrianglesRemoved", this.DegenerateTrianglesRemoved);
+        obj.PutInt("flippedComponentsFixed", this.FlippedComponentsFixed);
+        obj.PutInt("outputVertices", this.OutputVertices);
+        obj.PutInt("outputTriangles", this.OutputTriangles);
+        obj.PutInt("lod1Triangles", this.Lod1Triangles);
+        obj.PutInt("lod2Triangles", this.Lod2Triangles);
+        obj.PutBool("generatedAtlasUvs", this.GeneratedAtlasUvs);
+        if (this.BakedTextures != null) {
+            obj.PutInt("bakedTextureWidth", this.BakedTextures.Width);
+            obj.PutInt("bakedTextureHeight", this.BakedTextures.Height);
+        }
+        return obj.ToJson();
+    }
+}

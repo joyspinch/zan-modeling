@@ -1,0 +1,450 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+
+namespace Zan.Modeling.MeshOps;
+
+// Garland & Heckbert Quadric Error Metrics (QEM) edge-collapse mesh simplifier & multi-LOD generator.
+// Preserves boundary rims, UV/color attributes, and rejects triangle normal flips.
+public static class MeshSimplifier {
+    private struct HeapItem {
+        public double Cost;
+        public int U;
+        public int V;
+        public int StampU;
+        public int StampV;
+        public Vector3 TargetPos;
+        public float TargetFactor;
+    }
+
+    private sealed class MinHeap {
+        private List<HeapItem> items = new List<HeapItem>(4096);
+
+        public int Count() { return this.items.Count; }
+
+        public void Push(HeapItem item) {
+            int idx = this.items.Count;
+            this.items.Add(item);
+            while (idx > 0) {
+                int parent = (idx - 1) >> 1;
+                if (this.items[parent].Cost <= this.items[idx].Cost) { break; }
+                HeapItem tmp = this.items[parent];
+                this.items[parent] = this.items[idx];
+                this.items[idx] = tmp;
+                idx = parent;
+            }
+        }
+
+        public HeapItem Pop() {
+            HeapItem top = this.items[0];
+            int last = this.items.Count - 1;
+            this.items[0] = this.items[last];
+            this.items.RemoveAt(last);
+            int count = this.items.Count;
+            int idx = 0;
+            while (true) {
+                int l = idx * 2 + 1;
+                int r = l + 1;
+                int smallest = idx;
+                if (l < count && this.items[l].Cost < this.items[smallest].Cost) { smallest = l; }
+                if (r < count && this.items[r].Cost < this.items[smallest].Cost) { smallest = r; }
+                if (smallest == idx) { break; }
+                HeapItem tmp = this.items[idx];
+                this.items[idx] = this.items[smallest];
+                this.items[smallest] = tmp;
+                idx = smallest;
+            }
+            return top;
+        }
+    }
+
+    public static List<Mesh3D> BuildLodChain(Mesh3D src, float[] ratios, float creaseAngleDeg = 42.0f) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        if (ratios == null || ratios.Length == 0) {
+            throw new ArgumentException("At least one LOD ratio is required.");
+        }
+        int baseTris = src.IndexCount() / 3;
+        List<Mesh3D> chain = new List<Mesh3D>(ratios.Length);
+        for (int i = 0; i < ratios.Length; i = i + 1) {
+            float r = Math.Clamp(ratios[i], 0.02f, 1.0f);
+            if (r >= 0.999f) {
+                chain.Add(src);
+            } else {
+                int target = Math.Max(4, (int)Math.Round((double)baseTris * (double)r));
+                chain.Add(MeshSimplifier.Simplify(src, target, 1.0e9f, creaseAngleDeg));
+            }
+        }
+        return chain;
+    }
+
+    public static Mesh3D SimplifyRatio(Mesh3D src, float ratio, float creaseAngleDeg = 42.0f) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        float r = Math.Clamp(ratio, 0.02f, 1.0f);
+        int target = Math.Max(4, (int)Math.Round((double)(src.IndexCount() / 3) * (double)r));
+        return MeshSimplifier.Simplify(src, target, 1.0e9f, creaseAngleDeg);
+    }
+
+    public static Mesh3D Simplify(Mesh3D src, int targetTriangles, float maxQuadricError = 1.0e9f,
+                                  float creaseAngleDeg = 42.0f) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        int origTris = src.IndexCount() / 3;
+        if (targetTriangles >= origTris || origTris <= 4) { return src; }
+
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        bool colored = src.Colored();
+
+        int[] vToW;
+        List<Vector3> wPosList = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
+        int wCount = wPosList.Count;
+        Vector3[] wPos = wPosList.ToArray();
+
+        //Representative attribute (UV + RGBA) per welded vertex
+        Vector2[] wUv = new Vector2[wCount];
+        Vector4[] wCol = new Vector4[wCount];
+        bool[] wAttrInit = new bool[wCount];
+        for (int vi = 0; vi < vCount; vi = vi + 1) {
+            int w = vToW[vi];
+            if (!wAttrInit[w]) {
+                int o = vi * step;
+                wUv[w] = new Vector2(v[o + 6], v[o + 7]);
+                wCol[w] = colored
+                    ? new Vector4(v[o + 8], v[o + 9], v[o + 10], v[o + 11])
+                    : new Vector4(0.8f, 0.8f, 0.8f, 1.0f);
+                wAttrInit[w] = true;
+            }
+        }
+
+        int[] triA = new int[origTris];
+        int[] triB = new int[origTris];
+        int[] triC = new int[origTris];
+        bool[] triAlive = new bool[origTris];
+        List<List<int>> vertTris = new List<List<int>>(wCount);
+        for (int i = 0; i < wCount; i = i + 1) { vertTris.Add(new List<int>(6)); }
+
+        // Symmetric 4x4 quadric stored as 10 doubles per vertex:
+        // [0]=q00,[1]=q01,[2]=q02,[3]=q03,[4]=q11,[5]=q12,[6]=q13,[7]=q22,[8]=q23,[9]=q33
+        double[] quadrics = new double[wCount * 10];
+        Dictionary<long, int> dirEdgeTri = new Dictionary<long, int>();
+
+        int aliveTris = 0;
+        for (int t = 0; t < origTris; t = t + 1) {
+            int a = vToW[(int)ix[t * 3 + 0]];
+            int b = vToW[(int)ix[t * 3 + 1]];
+            int c = vToW[(int)ix[t * 3 + 2]];
+            if (a == b || b == c || c == a) { continue; }
+            Vector3 pa = wPos[a]; Vector3 pb = wPos[b]; Vector3 pc = wPos[c];
+            Vector3 cross = Vector3.Cross(Vector3.Subtract(pb, pa), Vector3.Subtract(pc, pa));
+            double area2 = (double)cross.Length();
+            if (area2 <= 1.0e-14) { continue; }
+
+            triA[t] = a; triB[t] = b; triC[t] = c;
+            triAlive[t] = true;
+            aliveTris = aliveTris + 1;
+            vertTris[a].Add(t);
+            vertTris[b].Add(t);
+            vertTris[c].Add(t);
+
+            double inv = 1.0 / area2;
+            double nx = (double)cross.X * inv;
+            double ny = (double)cross.Y * inv;
+            double nz = (double)cross.Z * inv;
+            double d = -(nx * (double)pa.X + ny * (double)pa.Y + nz * (double)pa.Z);
+            double weight = Math.Max(1.0e-8, area2 * 0.5);
+            MeshSimplifier.AddPlaneQuadric(quadrics, a, nx, ny, nz, d, weight);
+            MeshSimplifier.AddPlaneQuadric(quadrics, b, nx, ny, nz, d, weight);
+            MeshSimplifier.AddPlaneQuadric(quadrics, c, nx, ny, nz, d, weight);
+
+            dirEdgeTri[((long)a << 32) | (long)(uint)b] = t + 1;
+            dirEdgeTri[((long)b << 32) | (long)(uint)c] = t + 1;
+            dirEdgeTri[((long)c << 32) | (long)(uint)a] = t + 1;
+        }
+
+        // Add boundary preservation penalty planes on open edges
+        for (int t = 0; t < origTris; t = t + 1) {
+            if (!triAlive[t]) { continue; }
+            int[] tv = new int[] { triA[t], triB[t], triC[t] };
+            Vector3 fn = MeshRefiner.SafeUnit(Vector3.Cross(
+                Vector3.Subtract(wPos[tv[1]], wPos[tv[0]]),
+                Vector3.Subtract(wPos[tv[2]], wPos[tv[0]])));
+            for (int e = 0; e < 3; e = e + 1) {
+                int u = tv[e];
+                int w = tv[(e + 1) % 3];
+                if (!dirEdgeTri.ContainsKey(((long)w << 32) | (long)(uint)u)) {
+                    Vector3 edgeVec = Vector3.Subtract(wPos[w], wPos[u]);
+                    Vector3 bn = Vector3.Cross(edgeVec, fn);
+                    float bLen = bn.Length();
+                    if (bLen > 1.0e-9f) {
+                        double bnx = (double)(bn.X / bLen);
+                        double bny = (double)(bn.Y / bLen);
+                        double bnz = (double)(bn.Z / bLen);
+                        double bd = -(bnx * (double)wPos[u].X + bny * (double)wPos[u].Y + bnz * (double)wPos[u].Z);
+                        double pen = (double)edgeVec.LengthSquared() * 64.0;
+                        MeshSimplifier.AddPlaneQuadric(quadrics, u, bnx, bny, bnz, bd, pen);
+                        MeshSimplifier.AddPlaneQuadric(quadrics, w, bnx, bny, bnz, bd, pen);
+                    }
+                }
+            }
+        }
+
+        bool[] vertAlive = new bool[wCount];
+        int[] vertStamp = new int[wCount];
+        for (int i = 0; i < wCount; i = i + 1) { vertAlive[i] = true; vertStamp[i] = 1; }
+
+        MinHeap heap = new MinHeap();
+        HashSet<long> initEdges = new HashSet<long>();
+        for (int t = 0; t < origTris; t = t + 1) {
+            if (!triAlive[t]) { continue; }
+            MeshSimplifier.PushEdgeIfNew(heap, initEdges, triA[t], triB[t], wPos, quadrics, vertStamp);
+            MeshSimplifier.PushEdgeIfNew(heap, initEdges, triB[t], triC[t], wPos, quadrics, vertStamp);
+            MeshSimplifier.PushEdgeIfNew(heap, initEdges, triC[t], triA[t], wPos, quadrics, vertStamp);
+        }
+
+        int goalTris = Math.Max(4, targetTriangles);
+        while (aliveTris > goalTris && heap.Count() > 0) {
+            HeapItem item = heap.Pop();
+            if (item.Cost > (double)maxQuadricError) { break; }
+            int u = item.U;
+            int w = item.V;
+            if (!vertAlive[u] || !vertAlive[w]) { continue; }
+            if (vertStamp[u] != item.StampU || vertStamp[w] != item.StampV) { continue; }
+
+            if (MeshSimplifier.WouldFlipOrCollapse(u, w, item.TargetPos, wPos, vertTris[u], triA, triB, triC, triAlive)
+                || MeshSimplifier.WouldFlipOrCollapse(w, u, item.TargetPos, wPos, vertTris[w], triA, triB, triC, triAlive)) {
+                continue;
+            }
+
+            // Commit edge contraction w -> u at TargetPos
+            wPos[u] = item.TargetPos;
+            wUv[u] = Vector2.Lerp(wUv[u], wUv[w], item.TargetFactor);
+            wCol[u] = Vector4.Lerp(wCol[u], wCol[w], item.TargetFactor);
+            for (int q = 0; q < 10; q = q + 1) {
+                quadrics[u * 10 + q] = quadrics[u * 10 + q] + quadrics[w * 10 + q];
+            }
+            vertAlive[w] = false;
+            vertStamp[u] = vertStamp[u] + 1;
+            vertStamp[w] = vertStamp[w] + 1;
+
+            List<int> wInc = vertTris[w];
+            List<int> uInc = vertTris[u];
+            for (int k = 0; k < wInc.Count; k = k + 1) {
+                int ti = wInc[k];
+                if (!triAlive[ti]) { continue; }
+                int a = triA[ti]; int b = triB[ti]; int c = triC[ti];
+                if (a == u || b == u || c == u) {
+                    triAlive[ti] = false;
+                    aliveTris = aliveTris - 1;
+                } else {
+                    if (a == w) { triA[ti] = u; }
+                    if (b == w) { triB[ti] = u; }
+                    if (c == w) { triC[ti] = u; }
+                    uInc.Add(ti);
+                }
+            }
+            wInc.Clear();
+
+            // Compact dead triangles on u and push updated neighbor edges
+            HashSet<int> nbrs = new HashSet<int>();
+            int write = 0;
+            for (int k = 0; k < uInc.Count; k = k + 1) {
+                int ti = uInc[k];
+                if (!triAlive[ti]) { continue; }
+                uInc[write] = ti;
+                write = write + 1;
+                if (triA[ti] != u) { nbrs.Add(triA[ti]); }
+                if (triB[ti] != u) { nbrs.Add(triB[ti]); }
+                if (triC[ti] != u) { nbrs.Add(triC[ti]); }
+            }
+            while (uInc.Count > write) { uInc.RemoveAt(uInc.Count - 1); }
+
+            foreach (int nb in nbrs) {
+                if (vertAlive[nb]) {
+                    heap.Push(MeshSimplifier.EvaluateEdge(u, nb, wPos, quadrics, vertStamp));
+                }
+            }
+        }
+
+        // Emit compacted simplified Mesh3D
+        Mesh3D dst = new Mesh3D();
+        int[] remap = new int[wCount];
+        for (int i = 0; i < wCount; i = i + 1) { remap[i] = -1; }
+
+        for (int t = 0; t < origTris; t = t + 1) {
+            if (!triAlive[t]) { continue; }
+            int a = triA[t]; int b = triB[t]; int c = triC[t];
+            if (a == b || b == c || c == a) { continue; }
+            Vector3 pa = wPos[a]; Vector3 pb = wPos[b]; Vector3 pc = wPos[c];
+            double ux = (double)pb.X - pa.X; double uy = (double)pb.Y - pa.Y; double uz = (double)pb.Z - pa.Z;
+            double vx = (double)pc.X - pa.X; double vy = (double)pc.Y - pa.Y; double vz = (double)pc.Z - pa.Z;
+            double cx = uy * vz - uz * vy;
+            double cy = uz * vx - ux * vz;
+            double cz = ux * vy - uy * vx;
+            double scale = (ux * ux + uy * uy + uz * uz) * (vx * vx + vy * vy + vz * vz);
+            if (scale <= 0.0 || (cx * cx + cy * cy + cz * cz) <= scale * 1.0e-12) { continue; }
+
+            int ia = MeshSimplifier.EnsureOutVert(dst, remap, a, wPos, wUv, wCol, colored);
+            int ib = MeshSimplifier.EnsureOutVert(dst, remap, b, wPos, wUv, wCol, colored);
+            int ic = MeshSimplifier.EnsureOutVert(dst, remap, c, wPos, wUv, wCol, colored);
+            dst.Triangle(ia, ib, ic);
+        }
+
+        if (dst.IndexCount() < 3) { return src; }
+        return MeshRefiner.RecomputeNormals(dst, creaseAngleDeg);
+    }
+
+    private static int EnsureOutVert(Mesh3D dst, int[] remap, int w, Vector3[] pos,
+                                     Vector2[] uv, Vector4[] col, bool colored) {
+        if (remap[w] >= 0) { return remap[w]; }
+        Vector3 p = pos[w];
+        Vector2 t = uv[w];
+        int id;
+        if (colored) {
+            Vector4 c = col[w];
+            id = dst.VertexC(p.X, p.Y, p.Z, 0.0f, 1.0f, 0.0f, t.X, t.Y,
+                             Math.Clamp(c.X, 0.0f, 1.0f),
+                             Math.Clamp(c.Y, 0.0f, 1.0f),
+                             Math.Clamp(c.Z, 0.0f, 1.0f),
+                             Math.Clamp(c.W, 0.0f, 1.0f));
+        } else {
+            id = dst.Vertex(p.X, p.Y, p.Z, 0.0f, 1.0f, 0.0f, t.X, t.Y);
+        }
+        remap[w] = id;
+        return id;
+    }
+
+    private static bool WouldFlipOrCollapse(int moving, int collapsedOther, Vector3 target, Vector3[] wPos,
+                                            List<int> inc, int[] triA, int[] triB, int[] triC, bool[] triAlive) {
+        for (int k = 0; k < inc.Count; k = k + 1) {
+            int ti = inc[k];
+            if (!triAlive[ti]) { continue; }
+            int a = triA[ti]; int b = triB[ti]; int c = triC[ti];
+            if (a == collapsedOther || b == collapsedOther || c == collapsedOther) { continue; }
+
+            Vector3 oa = wPos[a]; Vector3 ob = wPos[b]; Vector3 oc = wPos[c];
+            Vector3 na = a == moving ? target : oa;
+            Vector3 nb = b == moving ? target : ob;
+            Vector3 nc = c == moving ? target : oc;
+
+            Vector3 oldN = Vector3.Cross(Vector3.Subtract(ob, oa), Vector3.Subtract(oc, oa));
+            Vector3 newN = Vector3.Cross(Vector3.Subtract(nb, na), Vector3.Subtract(nc, na));
+            float oldSq = oldN.LengthSquared();
+            float newSq = newN.LengthSquared();
+            if (newSq <= 1.0e-15f) { return true; }
+            if (oldSq > 1.0e-15f) {
+                float dot = Vector3.Dot(oldN, newN) / (float)Math.Sqrt((double)oldSq * (double)newSq);
+                if (dot < 0.15f) { return true; }
+            }
+            // Reject extreme needle slivers (compactness ratio check)
+            float e0 = Vector3.Subtract(nb, na).LengthSquared();
+            float e1 = Vector3.Subtract(nc, nb).LengthSquared();
+            float e2 = Vector3.Subtract(na, nc).LengthSquared();
+            float perimSq = e0 + e1 + e2;
+            if (perimSq > 0.0f && ((double)newSq / ((double)perimSq * (double)perimSq)) < 1.0e-7) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void PushEdgeIfNew(MinHeap heap, HashSet<long> seen, int a, int b,
+                                      Vector3[] wPos, double[] quadrics, int[] stamps) {
+        int lo = Math.Min(a, b);
+        int hi = Math.Max(a, b);
+        long key = ((long)lo << 32) | (long)(uint)hi;
+        if (seen.Add(key)) {
+            heap.Push(MeshSimplifier.EvaluateEdge(lo, hi, wPos, quadrics, stamps));
+        }
+    }
+
+    private static HeapItem EvaluateEdge(int u, int v, Vector3[] wPos, double[] quadrics, int[] stamps) {
+        int ou = u * 10;
+        int ov = v * 10;
+        double q00 = quadrics[ou + 0] + quadrics[ov + 0];
+        double q01 = quadrics[ou + 1] + quadrics[ov + 1];
+        double q02 = quadrics[ou + 2] + quadrics[ov + 2];
+        double q03 = quadrics[ou + 3] + quadrics[ov + 3];
+        double q11 = quadrics[ou + 4] + quadrics[ov + 4];
+        double q12 = quadrics[ou + 5] + quadrics[ov + 5];
+        double q13 = quadrics[ou + 6] + quadrics[ov + 6];
+        double q22 = quadrics[ou + 7] + quadrics[ov + 7];
+        double q23 = quadrics[ou + 8] + quadrics[ov + 8];
+        double q33 = quadrics[ou + 9] + quadrics[ov + 9];
+
+        Vector3 pu = wPos[u];
+        Vector3 pv = wPos[v];
+        Vector3 pm = Vector3.Multiply(Vector3.Add(pu, pv), 0.5f);
+
+        double cu = MeshSimplifier.QuadricCost(q00, q01, q02, q03, q11, q12, q13, q22, q23, q33, pu);
+        double cv = MeshSimplifier.QuadricCost(q00, q01, q02, q03, q11, q12, q13, q22, q23, q33, pv);
+        double cm = MeshSimplifier.QuadricCost(q00, q01, q02, q03, q11, q12, q13, q22, q23, q33, pm);
+
+        Vector3 bestPos = pm;
+        double bestCost = cm;
+        float bestFactor = 0.5f;
+        if (cu < bestCost) { bestCost = cu; bestPos = pu; bestFactor = 0.0f; }
+        if (cv < bestCost) { bestCost = cv; bestPos = pv; bestFactor = 1.0f; }
+
+        // Solve 3x3 symmetric linear system for analytic QEM minimum
+        double det = q00 * (q11 * q22 - q12 * q12)
+                   - q01 * (q01 * q22 - q12 * q02)
+                   + q02 * (q01 * q12 - q11 * q02);
+        if (Math.Abs(det) > 1.0e-11) {
+            double invDet = 1.0 / det;
+            double rx = -q03; double ry = -q13; double rz = -q23;
+            double sx = (rx * (q11 * q22 - q12 * q12) - q01 * (ry * q22 - q12 * rz) + q02 * (ry * q12 - q11 * rz)) * invDet;
+            double sy = (q00 * (ry * q22 - q12 * rz) - rx * (q01 * q22 - q12 * q02) + q02 * (q01 * rz - ry * q02)) * invDet;
+            double sz = (q00 * (q11 * rz - ry * q12) - q01 * (q01 * rz - ry * q02) + rx * (q01 * q12 - q11 * q02)) * invDet;
+            Vector3 cand = new Vector3((float)sx, (float)sy, (float)sz);
+            float segSq = Vector3.Subtract(pv, pu).LengthSquared();
+            if (float.IsFinite(cand.X) && float.IsFinite(cand.Y) && float.IsFinite(cand.Z)
+                && Vector3.Subtract(cand, pm).LengthSquared() <= segSq * 1.5f) {
+                double cs = MeshSimplifier.QuadricCost(q00, q01, q02, q03, q11, q12, q13, q22, q23, q33, cand);
+                if (cs < bestCost) {
+                    bestCost = cs;
+                    bestPos = cand;
+                    bestFactor = segSq > 1.0e-12f
+                        ? Math.Clamp(Vector3.Dot(Vector3.Subtract(cand, pu), Vector3.Subtract(pv, pu)) / segSq, 0.0f, 1.0f)
+                        : 0.5f;
+                }
+            }
+        }
+
+        HeapItem h = new HeapItem();
+        h.Cost = Math.Max(0.0, bestCost) + (double)Vector3.Subtract(pv, pu).LengthSquared() * 1.0e-7;
+        h.U = u;
+        h.V = v;
+        h.StampU = stamps[u];
+        h.StampV = stamps[v];
+        h.TargetPos = bestPos;
+        h.TargetFactor = bestFactor;
+        return h;
+    }
+
+    private static void AddPlaneQuadric(double[] q, int v, double a, double b, double c, double d, double w) {
+        int o = v * 10;
+        q[o + 0] = q[o + 0] + w * a * a;
+        q[o + 1] = q[o + 1] + w * a * b;
+        q[o + 2] = q[o + 2] + w * a * c;
+        q[o + 3] = q[o + 3] + w * a * d;
+        q[o + 4] = q[o + 4] + w * b * b;
+        q[o + 5] = q[o + 5] + w * b * c;
+        q[o + 6] = q[o + 6] + w * b * d;
+        q[o + 7] = q[o + 7] + w * c * c;
+        q[o + 8] = q[o + 8] + w * c * d;
+        q[o + 9] = q[o + 9] + w * d * d;
+    }
+
+    private static double QuadricCost(double q00, double q01, double q02, double q03,
+                                      double q11, double q12, double q13,
+                                      double q22, double q23, double q33, Vector3 p) {
+        double x = (double)p.X;
+        double y = (double)p.Y;
+        double z = (double)p.Z;
+        return q00 * x * x + 2.0 * q01 * x * y + 2.0 * q02 * x * z + 2.0 * q03 * x
+             + q11 * y * y + 2.0 * q12 * y * z + 2.0 * q13 * y
+             + q22 * z * z + 2.0 * q23 * z + q33;
+    }
+}

@@ -1,0 +1,214 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Animation;
+using Zan.Game.Assets;
+using Zan.Game.Render3D;
+using Zan.Modeling.Factory;
+using Zan.Modeling.Inspection;
+using Zan.Modeling.Preview;
+using Zan.Modeling.Scene;
+
+class ModelingDigitalTwinTest {
+    public static int Main() {
+        try {
+            return ModelingDigitalTwinTest.Run();
+        } catch (Exception ex) {
+            Console.WriteLine("FAIL: " + ex.Message);
+            return 99;
+        }
+    }
+
+    private static int Run() {
+        // 1. Audit all procedural Factory, Robot, Conveyor, AGV, CNC, MEP, and SafetyHelmet meshes
+        List<Mesh3D> kitMeshes = new List<Mesh3D>() {
+            FactoryBuilding.BuildHColumnMesh(8.2f, 0.36f, 0.38f, 1),
+            FactoryBuilding.BuildRoofTrussMesh(26.0f, 2.2f, 10),
+            FactoryBuilding.BuildGuardrailMesh(3.0f, 1.06f),
+            FactoryBuilding.BuildRollerShutterMesh(4.2f, 3.8f),
+            RoboticArm6Axis.BuildPedestalMesh(),
+            RoboticArm6Axis.BuildTurretLink1Mesh(),
+            RoboticArm6Axis.BuildServoMotorPackMesh(),
+            RoboticArm6Axis.BuildUpperArmLink2Mesh(),
+            RoboticArm6Axis.BuildElbowLink3Mesh(),
+            RoboticArm6Axis.BuildForearmLink4Mesh(),
+            RoboticArm6Axis.BuildWristLink5Mesh(),
+            RoboticArm6Axis.BuildGripperHousingMesh(),
+            RoboticArm6Axis.BuildGripperJawMesh(),
+            ConveyorAndAgv.BuildRollerMesh(),
+            ConveyorAndAgv.BuildEuroPalletMesh(),
+            ConveyorAndAgv.BuildWorkpieceToteMesh(),
+            ConveyorAndAgv.BuildAgvChassisMesh(),
+            MepAndMachinery.BuildBoltedFlangeMesh(0.068f),
+            MepAndMachinery.BuildValveHandwheelMesh(0.14f),
+            MepAndMachinery.BuildCncEnclosureMesh(),
+            FactoryTwinBuilder.BuildSafetyHelmetMesh()
+        };
+        MeshReport kitRep = MeshInspector.Check(kitMeshes);
+        if (!kitRep.Valid() || kitRep.NonUnitNormals != 0 || kitRep.ReversedFaces != 0) {
+            Console.WriteLine("FAIL 1: " + kitRep.ToJson());
+            return 1;
+        }
+
+        // 2. Verify O(1) Rigid-Body Forward Kinematics & HDR Andon Stack-Light Telemetry (zero mesh reallocation)
+        SceneBuilder kinScene = new SceneBuilder("KinematicsCell");
+        FactoryBuilding.AddHall(kinScene, "HALL_01", 24.0f, 28.0f, 8.2f, 5, true);
+        RoboticArm6Axis.AddRobot(kinScene, "ROB_01", new Vector3(-2.5f, 0.0f, 0.0f), 0.0f, 1.0f, 0xEA580C);
+        MepAndMachinery.AddCncCenter(kinScene, "CNC_01", new Vector3(2.5f, 0.0f, 0.0f), -90.0f, "RUN");
+        ConveyorAndAgv.AddAgv(kinScene, "AGV_01", new Vector3(0.0f, 0.0f, 3.0f), 0.0f, true);
+
+        int entryCountBefore = kinScene.Entries.Count;
+        int tipIdx = RoboticArm6Axis.GetToolTipNode(kinScene, "ROB_01");
+        int doorIdx = kinScene.FindJointNode("CNC_01.Door");
+        int liftIdx = kinScene.FindJointNode("AGV_01.Lift");
+        int hoistIdx = kinScene.FindJointNode("HALL_01_CRANE_01.HoistY");
+        if (tipIdx < 0 || doorIdx < 0 || liftIdx < 0 || hoistIdx < 0) {
+            return 2;
+        }
+
+        Vector3 tipPos0 = kinScene.ComputeWorldTransform(tipIdx).Position;
+        Vector3 hoistPos0 = kinScene.ComputeWorldTransform(hoistIdx).Position;
+
+        int updated = kinScene.ApplyTelemetry(
+            "ROB_01.J1=68;ROB_01.J2=-36;ROB_01.J3=42;ROB_01.J4=25;ROB_01.J5=-48;ROB_01.J6=90;"
+          + "ROB_01.GripperL=0.032;ROB_01.GripperR=0.032;"
+          + "CNC_01.Door=0.80;CNC_01.SpindleZ=-0.36;CNC_01.Andon=ALARM;"
+          + "HALL_01_CRANE_01.BridgeZ=5.5;HALL_01_CRANE_01.TrolleyX=3.2;HALL_01_CRANE_01.HoistY=-2.4;"
+          + "AGV_01.Lift=0.115;HALL_01_DOOR_01.OpenY=3.1");
+
+        Vector3 tipPos1 = kinScene.ComputeWorldTransform(tipIdx).Position;
+        Vector3 hoistPos1 = kinScene.ComputeWorldTransform(hoistIdx).Position;
+        if (updated < 15 || kinScene.Entries.Count != entryCountBefore) {
+            return 3;
+        }
+        if (Vector3.Distance(tipPos0, tipPos1) < 0.65f || Vector3.Distance(hoistPos0, hoistPos1) < 5.5f) {
+            return 4;
+        }
+        if (Math.Abs(kinScene.GetJointValue("CNC_01.Door") - 0.80f) > 1.0e-4f
+            || Math.Abs(kinScene.GetJointValue("AGV_01.Lift") - 0.115f) > 1.0e-4f) {
+            return 5;
+        }
+
+        // Verify Andon HDR emissive state toggled to ALARM (Red active, Green dimmed) and back to RUN
+        float maxRedEmissive = 0.0f;
+        float maxGreenEmissive = 0.0f;
+        for (int m = 0; m < kinScene.Materials.Count; m = m + 1) {
+            ScenePbrMaterial mat = kinScene.Materials[m];
+            if (mat.Name == "CNC_01_AndonRed") { maxRedEmissive = mat.EmissiveR; }
+            if (mat.Name == "CNC_01_AndonGreen") { maxGreenEmissive = mat.EmissiveG; }
+        }
+        if (maxRedEmissive < 2.5f || maxGreenEmissive > 0.3f) {
+            return 6;
+        }
+        kinScene.SetAndonStatus("CNC_01", "RUN");
+        for (int m = 0; m < kinScene.Materials.Count; m = m + 1) {
+            ScenePbrMaterial mat = kinScene.Materials[m];
+            if (mat.Name == "CNC_01_AndonRed") { maxRedEmissive = mat.EmissiveR; }
+            if (mat.Name == "CNC_01_AndonGreen") { maxGreenEmissive = mat.EmissiveG; }
+        }
+        if (maxGreenEmissive < 2.5f || maxRedEmissive > 0.3f) {
+            return 7;
+        }
+
+        // 3. Verify 10,000+ Shared-Mesh Component Instancing + Sub-Millimeter 3D Ray-Picking (`PickRay`)
+        SceneBuilder hdFactory = FactoryTwinBuilder.BuildSmartFactoryDemo(true);
+        int totalInst = hdFactory.TotalMeshInstanceCount();
+        if (totalInst < 10000 || hdFactory.Entries.Count > 600) {
+            Console.WriteLine("FAIL 3: totalInst=" + totalInst.ToString() + " entries=" + hdFactory.Entries.Count.ToString());
+            return 8;
+        }
+
+        // Ray 1: Aim horizontally at ROB_01 pedestal at (-4.1, 0.22, -5.4)
+        SceneRayHit hitRob = null;
+        bool okRob = hdFactory.PickRay(new Vector3(-4.1f, 0.22f, -3.5f), new Vector3(0.0f, 0.0f, -1.0f), out hitRob);
+        if (!okRob || hitRob == null || hitRob.SemanticId != "ROB_01" || hitRob.Category != "RoboticArm6Axis") {
+            int rn = hdFactory.FindEquipmentNode("ROB_01");
+            Vector3 rp = rn >= 0 ? hdFactory.ComputeWorldTransform(rn).Position : Vector3.Zero;
+            Console.WriteLine("FAIL 3a: ok=" + okRob.ToString() + " node=" + (hitRob != null ? hitRob.NodeName : "null")
+                + " sem=" + (hitRob != null ? hitRob.SemanticId : "null") + " robNode=" + rn.ToString() + " robPos=" + rp.ToString());
+            return 9;
+        }
+
+        // Ray 2: Aim horizontally into CNC_01 cast-iron base at (-6.8, 0.30, -5.4) from aisle X=-4.9
+        SceneRayHit hitCnc = null;
+        bool okCnc = hdFactory.PickRay(new Vector3(-4.9f, 0.30f, -5.4f), new Vector3(-1.0f, 0.0f, 0.0f), out hitCnc);
+        if (!okCnc || hitCnc == null || hitCnc.SemanticId != "CNC_01" || hitCnc.Category != "Cnc5AxisCenter") {
+            Console.WriteLine("FAIL 3b: cnc hit=" + (hitCnc != null ? hitCnc.SemanticId : "null"));
+            return 10;
+        }
+
+        // Ray 3: Aim horizontally at AGV_01 chassis at (1.8, 0.14, -2.8) from (1.8, 0.14, -0.8)
+        SceneRayHit hitAgv = null;
+        bool okAgv = hdFactory.PickRay(new Vector3(1.8f, 0.14f, -0.8f), new Vector3(0.0f, 0.0f, -1.0f), out hitAgv);
+        if (!okAgv || hitAgv == null || hitAgv.SemanticId != "AGV_01" || hitAgv.Category != "LaserSlamAgv") {
+            Console.WriteLine("FAIL 3c: agv hit=" + (hitAgv != null ? hitAgv.SemanticId : "null"));
+            return 11;
+        }
+
+        // Ray 4: Aim directly at instanced step beam / upright / tote inside RACK_01 at X=7.4, Z=-2.5
+        SceneRayHit hitRack = null;
+        bool okRack = hdFactory.PickRay(new Vector3(4.5f, 0.23f, -2.5f), new Vector3(1.0f, 0.0f, 0.0f), out hitRack);
+        if (!okRack || hitRack == null || hitRack.SemanticId != "RACK_01" || hitRack.InstanceIndex < 0) {
+            Console.WriteLine("FAIL 3d: rack hit=" + (hitRack != null ? (hitRack.SemanticId + "#" + hitRack.InstanceIndex.ToString()) : "null"));
+            return 12;
+        }
+
+        // 4. Verify 2D CAD DXF -> 3D Digital Twin (with Safety-Helmeted CC0 Engineers) + .twin Script + GLB & PBR Render
+        SceneBuilder stdFactory = FactoryTwinBuilder.BuildSmartFactoryDemo(false);
+        if (stdFactory.FindEquipmentNode("ENG_01") < 0 || stdFactory.FindEquipmentNode("ENG_02") < 0
+            || stdFactory.FindEquipmentNode("PIPE_AIR_01") < 0 || stdFactory.FindEquipmentNode("TRAY_MAIN_01") < 0) {
+            return 13;
+        }
+
+        // Audit every unique Mesh3D inside the full Smart Factory scene (including CC0 Engineers + Fitted SafetyHelmets)
+        List<Mesh3D> uniqueSceneMeshes = new List<Mesh3D>();
+        for (int i = 0; i < stdFactory.Entries.Count; i = i + 1) {
+            Mesh3D em = stdFactory.Entries[i].Mesh;
+            if (em == null) { continue; }
+            bool seen = false;
+            for (int u = 0; u < uniqueSceneMeshes.Count; u = u + 1) {
+                if ((object)uniqueSceneMeshes[u] == (object)em) { seen = true; break; }
+            }
+            if (!seen) { uniqueSceneMeshes.Add(em); }
+        }
+        MeshReport fullSceneRep = MeshInspector.Check(uniqueSceneMeshes);
+        if (!fullSceneRep.Valid() || fullSceneRep.NonUnitNormals != 0 || fullSceneRep.ReversedFaces != 0) {
+            Console.WriteLine("FAIL 4a: " + fullSceneRep.ToJson());
+            return 14;
+        }
+
+        string miniTwinScript =
+            "# Minimal declarative Digital Twin cell\n"
+          + "hall CELL_HALL 16 18 7.2 3\n"
+          + "cnc CNC_A -3.2 0 -1.5 90 RUN\n"
+          + "robot ROB_A -0.6 0 -1.5 45 #EA580C\n"
+          + "conveyor CONV_A 0.9 -5.0 0.9 4.0 0.78 4\n"
+          + "agv AGV_A 3.0 0.5 180\n"
+          + "rack RACK_A 5.6 0.0 90 3 3 0.85\n"
+          + "telemetry ROB_A.J1=30;ROB_A.J2=-22;CNC_A.Door=0.52\n";
+        SceneBuilder miniTwin = FactoryTwinBuilder.BuildFromTwinScript(miniTwinScript);
+        byte[] glbBytes = GlbExporter.Export(miniTwin);
+        GltfModel glbLoaded = GltfLoader.LoadGlb(glbBytes);
+        if (glbBytes == null || glbBytes.Length < 4096 || glbLoaded == null || glbLoaded.Primitives.Count < 12) {
+            return 15;
+        }
+
+        ModelViewOptions renderOpt = new ModelViewOptions();
+        renderOpt.Width = 240;
+        renderOpt.Height = 160;
+        renderOpt.YawDeg = 38.0f;
+        renderOpt.PitchDeg = 24.0f;
+        renderOpt.FovDegrees = 28.0f;
+        renderOpt.SkyGradient = true;
+        renderOpt.CastShadows = true;
+        byte[] pngBytes = GpuPbrSceneRenderer.RenderScene(miniTwin, renderOpt);
+        if (pngBytes == null || pngBytes.Length < 2500
+            || pngBytes[0] != (byte)137 || pngBytes[1] != (byte)80 || pngBytes[2] != (byte)78 || pngBytes[3] != (byte)71) {
+            return 16;
+        }
+
+        Console.WriteLine("PASS Digital Twin Smart Factory: 21 procedural meshes zero-defect, O(1) 15-DOF telemetry kinematics & HDR Andon, "
+            + totalInst.ToString() + " shared-mesh instances, 4/4 PickRay semantic hits, 2D DXF + .twin -> 3D GLB/PBR round-trip");
+        return 0;
+    }
+}

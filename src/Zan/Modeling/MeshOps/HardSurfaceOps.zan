@@ -1,0 +1,818 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+
+namespace Zan.Modeling.MeshOps;
+
+// General-purpose Hard-Surface CAD, Automotive, Aerospace & Industrial Surfacing Operators:
+//   - BuildLoftedShellWithApertures: general N-station x M-point Catmull-Clark creased quad-shell lofting with
+//     arbitrary rectangular window/door/headlight/void cutouts, automatic uncut G2 master-guide normal locking,
+//     flush glazing/insert extraction, and corner-pinned 3D beveled aperture reveal frames.
+//   - TransferNormalsFromGuide: axis-adaptive spatial-bucketed G2 normal transfer from any uncut master guide shell.
+//   - BuildBeveledApertureFrame & SubdivideApertureLoop: corner-aware 3D chamfered window/hatch frames.
+//   - RevolveAnnulus & BuildHelicalSpring: watertight hollow machined rings/wheels/flanges and 3D coil springs.
+public static class HardSurfaceOps {
+    // General-purpose multi-station lofted Catmull-Clark quad shell with arbitrary non-destructive cutouts.
+    // apertureRects5 holds 5-tuples [s0, s1, c0, c1, kind]:
+    //   kind = 0 -> open void cutout (bogie bay, wheel arch, intake, open doorway)
+    //   kind = 1 -> primary flush glazing patch (windshield, cabin window, canopy glass) + beveled frame
+    //   kind = 2 -> secondary flush lens/panel insert (headlight cover, display glass, hatch) + beveled frame
+    public static Mesh3D BuildLoftedShellWithApertures(
+        Vector3[][] stationRings,
+        float[] stationUvU,
+        float[] ringUvV,
+        int[] creaseCols,
+        float[] creaseSharpness,
+        int[] apertureRects5,
+        int subdivLevels,
+        bool capFront,
+        float frontBulgeAlongAxis,
+        float frontRimCrease,
+        bool capRear,
+        float rearBulgeAlongAxis,
+        float rearRimCrease,
+        float frameLipWidth,
+        float frameBevelSize,
+        float frameRecessDepth,
+        out Mesh3D primaryGlazing,
+        out Mesh3D secondaryInserts,
+        out List<Mesh3D> beveledFrames) {
+
+        if (stationRings == null || stationRings.Length < 2 || stationRings[0] == null || stationRings[0].Length < 4) {
+            throw new ArgumentException("stationRings requires at least 2 cross-section rings with >= 4 points each.");
+        }
+        int numS = stationRings.Length;
+        int ringN = stationRings[0].Length;
+        for (int s = 1; s < numS; s = s + 1) {
+            if (stationRings[s] == null || stationRings[s].Length != ringN) {
+                throw new ArgumentException("All stationRings must have identical point count.");
+            }
+        }
+        int lv = Math.Clamp(subdivLevels, 0, 3);
+
+        CatmullClarkCage guideCage = new CatmullClarkCage();
+        CatmullClarkCage cutCage = new CatmullClarkCage();
+        CatmullClarkCage glassCage = new CatmullClarkCage();
+        CatmullClarkCage insertCage = new CatmullClarkCage();
+
+        int[,] gVid = new int[numS, ringN];
+        int[,] cVid = new int[numS, ringN];
+        int[,] wVid = new int[numS, ringN];
+        int[,] iVid = new int[numS, ringN];
+
+        for (int s = 0; s < numS; s = s + 1) {
+            float u = (stationUvU != null && s < stationUvU.Length)
+                ? stationUvU[s]
+                : ((float)s / (float)(numS - 1));
+            Vector3 ringCenter = HardSurfaceOps.RingCentroid(stationRings[s]);
+
+            for (int c = 0; c < ringN; c = c + 1) {
+                float v = (ringUvV != null && c < ringUvV.Length)
+                    ? ringUvV[c]
+                    : ((float)c / (float)ringN);
+                Vector3 p = stationRings[s][c];
+                Vector2 uv = new Vector2(u, v);
+                gVid[s, c] = guideCage.AddPoint(p, uv);
+                cVid[s, c] = cutCage.AddPoint(p, uv);
+
+                Vector3 radOut = HardSurfaceOps.EstimateRingOutwardNormal(stationRings[s], c, ringCenter);
+                Vector3 pInset = Vector3.Subtract(p, Vector3.Multiply(radOut, 0.0022f));
+                wVid[s, c] = glassCage.AddPoint(pInset, uv);
+                iVid[s, c] = insertCage.AddPoint(pInset, uv);
+            }
+        }
+
+        if (creaseCols != null && creaseSharpness != null) {
+            int ccCount = Math.Min(creaseCols.Length, creaseSharpness.Length);
+            for (int k = 0; k < ccCount; k = k + 1) {
+                int col = ((creaseCols[k] % ringN) + ringN) % ringN;
+                float sharp = creaseSharpness[k];
+                if (sharp <= 0.0f) { continue; }
+                for (int s = 0; s + 1 < numS; s = s + 1) {
+                    guideCage.SetEdgeCrease(gVid[s, col], gVid[s + 1, col], sharp);
+                    cutCage.SetEdgeCrease(cVid[s, col], cVid[s + 1, col], sharp);
+                }
+            }
+        }
+
+        Vector3 spineDir = MeshRefiner.SafeUnit(Vector3.Subtract(
+            HardSurfaceOps.RingCentroid(stationRings[0]),
+            HardSurfaceOps.RingCentroid(stationRings[numS - 1])));
+
+        // Verify side quad orientation so side faces ALWAYS point away from ring centroids!
+        Vector3 midCen = Vector3.Lerp(HardSurfaceOps.RingCentroid(stationRings[0]), HardSurfaceOps.RingCentroid(stationRings[1]), 0.5f);
+        Vector3 sideTestCross = Vector3.Cross(
+            Vector3.Subtract(stationRings[1][0], stationRings[0][0]),
+            Vector3.Subtract(stationRings[1][1], stationRings[0][0]));
+        Vector3 sideOutRef = Vector3.Subtract(stationRings[0][0], midCen);
+        bool reverseSideWinding = Vector3.Dot(sideTestCross, sideOutRef) < 0.0f;
+
+        if (capFront) {
+            HardSurfaceOps.AddGeneralEndCap(guideCage, stationRings[0], gVid, 0, spineDir, true, frontBulgeAlongAxis, frontRimCrease);
+            HardSurfaceOps.AddGeneralEndCap(cutCage, stationRings[0], cVid, 0, spineDir, true, frontBulgeAlongAxis, frontRimCrease);
+        }
+        if (capRear) {
+            HardSurfaceOps.AddGeneralEndCap(guideCage, stationRings[numS - 1], gVid, numS - 1, Vector3.Negate(spineDir), false, rearBulgeAlongAxis, rearRimCrease);
+            HardSurfaceOps.AddGeneralEndCap(cutCage, stationRings[numS - 1], cVid, numS - 1, Vector3.Negate(spineDir), false, rearBulgeAlongAxis, rearRimCrease);
+        }
+
+        int apCount = (apertureRects5 != null) ? (apertureRects5.Length / 5) : 0;
+        int[,] cellKind = new int[numS - 1, ringN];
+        int[,] cellApIdx = new int[numS - 1, ringN];
+        for (int s = 0; s < numS - 1; s = s + 1) {
+            for (int c = 0; c < ringN; c = c + 1) {
+                cellKind[s, c] = -1;
+                cellApIdx[s, c] = -1;
+            }
+        }
+
+        beveledFrames = new List<Mesh3D>();
+        for (int a = 0; a < apCount; a = a + 1) {
+            int s0 = Math.Clamp(apertureRects5[a * 5 + 0], 0, numS - 2);
+            int s1 = Math.Clamp(apertureRects5[a * 5 + 1], s0 + 1, numS - 1);
+            int c0 = apertureRects5[a * 5 + 2];
+            int c1 = apertureRects5[a * 5 + 3];
+            int kind = apertureRects5[a * 5 + 4];
+            if (c1 <= c0) { continue; }
+
+            for (int s = s0; s < s1; s = s + 1) {
+                for (int c = c0; c < c1; c = c + 1) {
+                    int wc = ((c % ringN) + ringN) % ringN;
+                    cellKind[s, wc] = kind;
+                    cellApIdx[s, wc] = a;
+                }
+            }
+
+            if ((kind == 1 || kind == 2) && frameLipWidth > 0.0f) {
+                beveledFrames.Add(HardSurfaceOps.BuildPatchApertureFrame(
+                    stationRings, s0, s1, c0, c1, lv, frameLipWidth, frameBevelSize, frameRecessDepth));
+            }
+        }
+
+        bool hasGlass = false;
+        bool hasInsert = false;
+        for (int s = 0; s + 1 < numS; s = s + 1) {
+            for (int c = 0; c < ringN; c = c + 1) {
+                int nc = (c + 1) % ringN;
+                if (reverseSideWinding) {
+                    guideCage.AddQuad(gVid[s, c], gVid[s, nc], gVid[s + 1, nc], gVid[s + 1, c]);
+                } else {
+                    guideCage.AddQuad(gVid[s, c], gVid[s + 1, c], gVid[s + 1, nc], gVid[s, nc]);
+                }
+
+                int kind = cellKind[s, c];
+                if (kind == 0) {
+                    continue;
+                }
+                if (kind == 1 || kind == 2) {
+                    int ap = cellApIdx[s, c];
+                    int as0 = apertureRects5[ap * 5 + 0];
+                    int as1 = Math.Max(as0 + 1, apertureRects5[ap * 5 + 1]);
+                    int ac0 = apertureRects5[ap * 5 + 2];
+                    int ac1 = Math.Max(ac0 + 1, apertureRects5[ap * 5 + 3]);
+
+                    float su0 = (float)(s - as0) / (float)(as1 - as0);
+                    float su1 = (float)(s + 1 - as0) / (float)(as1 - as0);
+                    int relC = ((c - ac0) % ringN + ringN) % ringN;
+                    float cv0 = (float)relC / (float)(ac1 - ac0);
+                    float cv1 = (float)(relC + 1) / (float)(ac1 - ac0);
+
+                    if (kind == 1) {
+                        hasGlass = true;
+                        if (reverseSideWinding) {
+                            glassCage.AddQuadMapped(
+                                wVid[s, c], wVid[s, nc], wVid[s + 1, nc], wVid[s + 1, c],
+                                new Vector2(su0, cv0), new Vector2(su0, cv1), new Vector2(su1, cv1), new Vector2(su1, cv0));
+                        } else {
+                            glassCage.AddQuadMapped(
+                                wVid[s, c], wVid[s + 1, c], wVid[s + 1, nc], wVid[s, nc],
+                                new Vector2(su0, cv0), new Vector2(su1, cv0), new Vector2(su1, cv1), new Vector2(su0, cv1));
+                        }
+                    } else {
+                        hasInsert = true;
+                        if (reverseSideWinding) {
+                            insertCage.AddQuadMapped(
+                                iVid[s, c], iVid[s, nc], iVid[s + 1, nc], iVid[s + 1, c],
+                                new Vector2(su0, cv0), new Vector2(su0, cv1), new Vector2(su1, cv1), new Vector2(su1, cv0));
+                        } else {
+                            insertCage.AddQuadMapped(
+                                iVid[s, c], iVid[s + 1, c], iVid[s + 1, nc], iVid[s, nc],
+                                new Vector2(su0, cv0), new Vector2(su1, cv0), new Vector2(su1, cv1), new Vector2(su0, cv1));
+                        }
+                    }
+                    continue;
+                }
+
+                if (reverseSideWinding) {
+                    cutCage.AddQuad(cVid[s, c], cVid[s, nc], cVid[s + 1, nc], cVid[s + 1, c]);
+                } else {
+                    cutCage.AddQuad(cVid[s, c], cVid[s + 1, c], cVid[s + 1, nc], cVid[s, nc]);
+                }
+            }
+        }
+
+        Mesh3D guideMesh = guideCage.Build(lv, 0.55f);
+        Vector3 bMin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 bMax = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+        for (int s = 0; s < numS; s = s + 1) {
+            for (int c = 0; c < ringN; c = c + 1) {
+                bMin = Vector3.Min(bMin, stationRings[s][c]);
+                bMax = Vector3.Max(bMax, stationRings[s][c]);
+            }
+        }
+        float snapDist = Math.Max(0.02f, Vector3.Distance(bMin, bMax) * 0.012f);
+
+        Mesh3D outerShell = HardSurfaceOps.TransferNormalsFromGuide(cutCage.Build(lv, 0.55f), guideMesh, snapDist, 0.50f);
+        primaryGlazing = hasGlass
+            ? HardSurfaceOps.TransferNormalsFromGuide(glassCage.Build(lv, 0.55f), guideMesh, snapDist, 0.50f)
+            : new Mesh3D();
+        secondaryInserts = hasInsert
+            ? HardSurfaceOps.TransferNormalsFromGuide(insertCage.Build(lv, 0.55f), guideMesh, snapDist, 0.50f)
+            : new Mesh3D();
+        return outerShell;
+    }
+
+    public static Mesh3D BuildPatchApertureFrame(Vector3[][] rings, int s0, int s1, int c0, int c1,
+                                                 int subdivLevels, float lipWidth = 0.020f,
+                                                 float bevelSize = 0.004f, float recessDepth = 0.032f) {
+        int ringN = rings[0].Length;
+        List<Vector3> loop = new List<Vector3>();
+        List<Vector3> nrms = new List<Vector3>();
+        List<bool> isCorner = new List<bool>();
+
+        for (int s = s0; s < s1; s = s + 1) {
+            int ic = ((c0 % ringN) + ringN) % ringN;
+            loop.Add(rings[s][ic]);
+            nrms.Add(HardSurfaceOps.EstimateRingOutwardNormal(rings[s], ic, HardSurfaceOps.RingCentroid(rings[s])));
+            isCorner.Add(s == s0);
+        }
+        Vector3 cenS1 = HardSurfaceOps.RingCentroid(rings[s1]);
+        for (int c = c0; c < c1; c = c + 1) {
+            int ic = ((c % ringN) + ringN) % ringN;
+            loop.Add(rings[s1][ic]);
+            nrms.Add(HardSurfaceOps.EstimateRingOutwardNormal(rings[s1], ic, cenS1));
+            isCorner.Add(c == c0);
+        }
+        for (int s = s1; s > s0; s = s - 1) {
+            int ic = ((c1 % ringN) + ringN) % ringN;
+            loop.Add(rings[s][ic]);
+            nrms.Add(HardSurfaceOps.EstimateRingOutwardNormal(rings[s], ic, HardSurfaceOps.RingCentroid(rings[s])));
+            isCorner.Add(s == s1);
+        }
+        Vector3 cenS0 = HardSurfaceOps.RingCentroid(rings[s0]);
+        for (int c = c1; c > c0; c = c - 1) {
+            int ic = ((c % ringN) + ringN) % ringN;
+            loop.Add(rings[s0][ic]);
+            nrms.Add(HardSurfaceOps.EstimateRingOutwardNormal(rings[s0], ic, cenS0));
+            isCorner.Add(c == c1);
+        }
+
+        Vector3[] curP = loop.ToArray();
+        Vector3[] curN = nrms.ToArray();
+        bool[] curC = isCorner.ToArray();
+        HardSurfaceOps.SubdivideApertureLoop(ref curP, ref curN, ref curC, subdivLevels);
+
+        Vector3 cen = Vector3.Zero;
+        for (int i = 0; i < curP.Length; i = i + 1) { cen = Vector3.Add(cen, curP[i]); }
+        cen = Vector3.Multiply(cen, 1.0f / (float)curP.Length);
+        return HardSurfaceOps.BuildBeveledApertureFrame(curP, curN, cen, lipWidth, bevelSize, recessDepth);
+    }
+
+    public static void SubdivideApertureLoop(ref Vector3[] curP, ref Vector3[] curN, ref bool[] curC, int levels) {
+        int lvCount = Math.Clamp(levels, 0, 4);
+        for (int lv = 0; lv < lvCount; lv = lv + 1) {
+            int m = curP.Length;
+            Vector3[] nextP = new Vector3[m * 2];
+            Vector3[] nextN = new Vector3[m * 2];
+            bool[] nextC = new bool[m * 2];
+            for (int i = 0; i < m; i = i + 1) {
+                int prev = (i - 1 + m) % m;
+                int next = (i + 1) % m;
+                Vector3 bSpline = Vector3.Add(
+                    Vector3.Multiply(curP[i], 0.75f),
+                    Vector3.Multiply(Vector3.Add(curP[prev], curP[next]), 0.125f));
+                nextP[i * 2] = curC[i] ? Vector3.Lerp(bSpline, curP[i], 0.68f) : bSpline;
+                nextN[i * 2] = MeshRefiner.SafeUnit(Vector3.Add(
+                    Vector3.Multiply(curN[i], 0.75f),
+                    Vector3.Multiply(Vector3.Add(curN[prev], curN[next]), 0.125f)));
+                nextC[i * 2] = curC[i];
+
+                nextP[i * 2 + 1] = Vector3.Multiply(Vector3.Add(curP[i], curP[next]), 0.5f);
+                nextN[i * 2 + 1] = MeshRefiner.SafeUnit(Vector3.Add(curN[i], curN[next]));
+                nextC[i * 2 + 1] = false;
+            }
+            curP = nextP;
+            curN = nextN;
+            curC = nextC;
+        }
+    }
+
+    public static Mesh3D TransferNormalsFromGuide(Mesh3D target, Mesh3D guideShell,
+                                                  float maxSnapDistance = 0.06f,
+                                                  float minNormalAlignCos = 0.52f) {
+        if (target == null) { throw new ArgumentNullException("target"); }
+        if (guideShell == null || guideShell.IndexCount() < 3 || maxSnapDistance <= 0.0f) {
+            return target;
+        }
+
+        float[] gv = guideShell.VertexArray();
+        ushort[] gix = guideShell.IndexArray();
+        int gStep = guideShell.StrideFloats();
+        int gTriCount = gix.Length / 3;
+
+        Vector3[] ga = new Vector3[gTriCount];
+        Vector3[] gb = new Vector3[gTriCount];
+        Vector3[] gc = new Vector3[gTriCount];
+        Vector3[] gna = new Vector3[gTriCount];
+        Vector3[] gnb = new Vector3[gTriCount];
+        Vector3[] gnc = new Vector3[gTriCount];
+        Vector3[] gMin = new Vector3[gTriCount];
+        Vector3[] gMax = new Vector3[gTriCount];
+
+        Vector3 pad = new Vector3(maxSnapDistance, maxSnapDistance, maxSnapDistance);
+        Vector3 allMin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 allMax = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+
+        for (int t = 0; t < gTriCount; t = t + 1) {
+            int i0 = (int)gix[t * 3 + 0] * gStep;
+            int i1 = (int)gix[t * 3 + 1] * gStep;
+            int i2 = (int)gix[t * 3 + 2] * gStep;
+            Vector3 p0 = new Vector3(gv[i0], gv[i0 + 1], gv[i0 + 2]);
+            Vector3 p1 = new Vector3(gv[i1], gv[i1 + 1], gv[i1 + 2]);
+            Vector3 p2 = new Vector3(gv[i2], gv[i2 + 1], gv[i2 + 2]);
+            ga[t] = p0; gb[t] = p1; gc[t] = p2;
+            gna[t] = MeshRefiner.SafeUnit(new Vector3(gv[i0 + 3], gv[i0 + 4], gv[i0 + 5]));
+            gnb[t] = MeshRefiner.SafeUnit(new Vector3(gv[i1 + 3], gv[i1 + 4], gv[i1 + 5]));
+            gnc[t] = MeshRefiner.SafeUnit(new Vector3(gv[i2 + 3], gv[i2 + 4], gv[i2 + 5]));
+            gMin[t] = Vector3.Subtract(Vector3.Min(p0, Vector3.Min(p1, p2)), pad);
+            gMax[t] = Vector3.Add(Vector3.Max(p0, Vector3.Max(p1, p2)), pad);
+            allMin = Vector3.Min(allMin, gMin[t]);
+            allMax = Vector3.Max(allMax, gMax[t]);
+        }
+
+        Vector3 span = Vector3.Subtract(allMax, allMin);
+        int domAxis = (span.X >= span.Y && span.X >= span.Z) ? 0 : (span.Y >= span.Z ? 1 : 2);
+        float domMin = domAxis == 0 ? allMin.X : (domAxis == 1 ? allMin.Y : allMin.Z);
+        float domMax = domAxis == 0 ? allMax.X : (domAxis == 1 ? allMax.Y : allMax.Z);
+
+        int numBuckets = 32;
+        float invSpan = (domMax > domMin + 1.0e-4f) ? ((float)numBuckets / (domMax - domMin)) : 0.0f;
+        List<int>[] buckets = new List<int>[numBuckets];
+        for (int b = 0; b < numBuckets; b = b + 1) { buckets[b] = new List<int>(); }
+        for (int t = 0; t < gTriCount; t = t + 1) {
+            float c0 = domAxis == 0 ? gMin[t].X : (domAxis == 1 ? gMin[t].Y : gMin[t].Z);
+            float c1 = domAxis == 0 ? gMax[t].X : (domAxis == 1 ? gMax[t].Y : gMax[t].Z);
+            int b0 = Math.Clamp((int)Math.Floor((double)((c0 - domMin) * invSpan)), 0, numBuckets - 1);
+            int b1 = Math.Clamp((int)Math.Floor((double)((c1 - domMin) * invSpan)), 0, numBuckets - 1);
+            for (int b = b0; b <= b1; b = b + 1) { buckets[b].Add(t); }
+        }
+
+        float[] tv = target.VertexArray();
+        ushort[] tix = target.IndexArray();
+        int tStep = target.StrideFloats();
+        int tCount = target.VertexCount();
+        bool colored = target.Colored();
+
+        List<Vector3>[] incCross = new List<Vector3>[tCount];
+        for (int i = 0; i < tCount; i = i + 1) { incCross[i] = new List<Vector3>(4); }
+        for (int t = 0; t + 2 < tix.Length; t = t + 3) {
+            int a = (int)tix[t]; int b = (int)tix[t + 1]; int c = (int)tix[t + 2];
+            Vector3 pa = new Vector3(tv[a * tStep], tv[a * tStep + 1], tv[a * tStep + 2]);
+            Vector3 pb = new Vector3(tv[b * tStep], tv[b * tStep + 1], tv[b * tStep + 2]);
+            Vector3 pc = new Vector3(tv[c * tStep], tv[c * tStep + 1], tv[c * tStep + 2]);
+            Vector3 cr = Vector3.Cross(Vector3.Subtract(pb, pa), Vector3.Subtract(pc, pa));
+            if (cr.LengthSquared() > 1.0e-14f) {
+                incCross[a].Add(cr);
+                incCross[b].Add(cr);
+                incCross[c].Add(cr);
+            }
+        }
+
+        float maxDistSq = maxSnapDistance * maxSnapDistance;
+        Mesh3D dst = new Mesh3D();
+
+        for (int i = 0; i < tCount; i = i + 1) {
+            int o = i * tStep;
+            Vector3 p = new Vector3(tv[o], tv[o + 1], tv[o + 2]);
+            Vector3 curN = MeshRefiner.SafeUnit(new Vector3(tv[o + 3], tv[o + 4], tv[o + 5]));
+
+            float domCoord = domAxis == 0 ? p.X : (domAxis == 1 ? p.Y : p.Z);
+            int bIdx = Math.Clamp((int)Math.Floor((double)((domCoord - domMin) * invSpan)), 0, numBuckets - 1);
+            List<int> cand = buckets[bIdx];
+            float bestD2 = maxDistSq;
+            Vector3 bestN = curN;
+            bool found = false;
+
+            for (int k = 0; k < cand.Count; k = k + 1) {
+                int gt = cand[k];
+                if (p.X < gMin[gt].X || p.X > gMax[gt].X
+                    || p.Y < gMin[gt].Y || p.Y > gMax[gt].Y
+                    || p.Z < gMin[gt].Z || p.Z > gMax[gt].Z) {
+                    continue;
+                }
+                float w0; float w1; float w2;
+                Vector3 q = HardSurfaceOps.ClosestPointOnTriangle(p, ga[gt], gb[gt], gc[gt], out w0, out w1, out w2);
+                float d2 = Vector3.Subtract(p, q).LengthSquared();
+                if (d2 < bestD2) {
+                    Vector3 interpN = MeshRefiner.SafeUnit(Vector3.Add(
+                        Vector3.Add(Vector3.Multiply(gna[gt], w0), Vector3.Multiply(gnb[gt], w1)),
+                        Vector3.Multiply(gnc[gt], w2)));
+                    if (Vector3.Dot(curN, interpN) >= minNormalAlignCos) {
+                        bestD2 = d2;
+                        bestN = interpN;
+                        found = true;
+                    }
+                }
+            }
+
+            Vector3 finalN = curN;
+            if (found) {
+                bool safe = true;
+                List<Vector3> inc = incCross[i];
+                for (int c = 0; c < inc.Count; c = c + 1) {
+                    if (Vector3.Dot(inc[c], bestN) <= 1.0e-7f) {
+                        safe = false;
+                        break;
+                    }
+                }
+                if (safe) { finalN = bestN; }
+            }
+
+            if (colored) {
+                dst.VertexC(p.X, p.Y, p.Z, finalN.X, finalN.Y, finalN.Z, tv[o + 6], tv[o + 7],
+                            tv[o + 8], tv[o + 9], tv[o + 10], tv[o + 11]);
+            } else {
+                dst.Vertex(p.X, p.Y, p.Z, finalN.X, finalN.Y, finalN.Z, tv[o + 6], tv[o + 7]);
+            }
+        }
+
+        for (int t = 0; t + 2 < tix.Length; t = t + 3) {
+            dst.Triangle((int)tix[t], (int)tix[t + 1], (int)tix[t + 2]);
+        }
+        return dst;
+    }
+
+    public static Mesh3D BuildBeveledApertureFrame(Vector3[] loopPts, Vector3[] outwardNormals,
+                                                   Vector3 apertureCenter,
+                                                   float lipWidth = 0.018f,
+                                                   float bevelSize = 0.004f,
+                                                   float recessDepth = 0.032f) {
+        if (loopPts == null || outwardNormals == null || loopPts.Length < 4 || loopPts.Length != outwardNormals.Length) {
+            throw new ArgumentException("Aperture frame requires matching loopPts and outwardNormals arrays (N >= 4).");
+        }
+        int n = loopPts.Length;
+        Vector3[][] rings = new Vector3[4][];
+        for (int r = 0; r < 4; r = r + 1) { rings[r] = new Vector3[n]; }
+
+        for (int i = 0; i < n; i = i + 1) {
+            Vector3 p = loopPts[i];
+            Vector3 nrm = MeshRefiner.SafeUnit(outwardNormals[i]);
+            Vector3 prev = loopPts[(i - 1 + n) % n];
+            Vector3 next = loopPts[(i + 1) % n];
+            Vector3 tang = MeshRefiner.SafeUnit(Vector3.Subtract(next, prev));
+
+            Vector3 toCenter = Vector3.Subtract(apertureCenter, p);
+            Vector3 sideA = MeshRefiner.SafeUnit(Vector3.Cross(nrm, tang));
+            Vector3 inward = Vector3.Dot(sideA, toCenter) >= 0.0f ? sideA : Vector3.Negate(sideA);
+
+            rings[0][i] = Vector3.Add(p, Vector3.Multiply(nrm, 0.0012f));
+            rings[1][i] = Vector3.Add(
+                Vector3.Add(p, Vector3.Multiply(inward, bevelSize)),
+                Vector3.Multiply(nrm, -bevelSize + 0.0012f));
+            rings[2][i] = Vector3.Add(
+                Vector3.Add(p, Vector3.Multiply(inward, bevelSize + 0.003f)),
+                Vector3.Multiply(nrm, -recessDepth));
+            rings[3][i] = Vector3.Add(
+                Vector3.Add(p, Vector3.Multiply(inward, bevelSize + lipWidth)),
+                Vector3.Multiply(nrm, -recessDepth));
+        }
+
+        Vector3 testAvg = Vector3.Zero;
+        Vector3 nrmAvg = Vector3.Zero;
+        for (int i = 0; i < n; i = i + 1) {
+            int j = (i + 1) % n;
+            Vector3 c = Vector3.Cross(
+                Vector3.Subtract(rings[0][j], rings[0][i]),
+                Vector3.Subtract(rings[1][i], rings[0][i]));
+            testAvg = Vector3.Add(testAvg, c);
+            nrmAvg = Vector3.Add(nrmAvg, outwardNormals[i]);
+        }
+        bool flipLoop = Vector3.Dot(testAvg, nrmAvg) < 0.0f;
+
+        Mesh3D raw = new Mesh3D();
+        for (int r = 0; r < 3; r = r + 1) {
+            float v0 = (float)r / 3.0f;
+            float v1 = (float)(r + 1) / 3.0f;
+            for (int i = 0; i < n; i = i + 1) {
+                int j = (i + 1) % n;
+                float u0 = (float)i / (float)n;
+                float u1 = (float)(i + 1) / (float)n;
+
+                Vector3 a = rings[r][i];
+                Vector3 b = flipLoop ? rings[r + 1][i] : rings[r][j];
+                Vector3 c = rings[r + 1][j];
+                Vector3 d = flipLoop ? rings[r][j] : rings[r + 1][i];
+
+                Vector3 fn = MeshRefiner.SafeUnit(Vector3.Cross(Vector3.Subtract(b, a), Vector3.Subtract(c, a)));
+                int ia = raw.Vertex(a.X, a.Y, a.Z, fn.X, fn.Y, fn.Z, u0, v0);
+                int ib = raw.Vertex(b.X, b.Y, b.Z, fn.X, fn.Y, fn.Z, flipLoop ? u0 : u1, flipLoop ? v1 : v0);
+                int ic = raw.Vertex(c.X, c.Y, c.Z, fn.X, fn.Y, fn.Z, u1, v1);
+                int id = raw.Vertex(d.X, d.Y, d.Z, fn.X, fn.Y, fn.Z, flipLoop ? u1 : u0, flipLoop ? v0 : v1);
+                raw.Triangle(ia, ib, ic);
+                raw.Triangle(ia, ic, id);
+            }
+        }
+        return MeshRefiner.RecomputeNormals(raw, 42.0f);
+    }
+
+    // Revolves any closed 2D (radius > 0, y) section around +Y to build a watertight hollow machined ring/tire/flange/bearing.
+    public static Mesh3D RevolveAnnulus(Vector2[] rySection, int radialSegs = 36) {
+        if (rySection == null || rySection.Length < 3) {
+            throw new ArgumentException("RevolveAnnulus requires >= 3 2D profile points with X (radius) > 0.");
+        }
+        int segs = Math.Clamp(radialSegs, 6, 256);
+        int m = rySection.Length;
+        double area2 = 0.0;
+        float maxR = 0.01f;
+        for (int i = 0; i < m; i = i + 1) {
+            Vector2 a = rySection[i];
+            Vector2 b = rySection[(i + 1) % m];
+            area2 = area2 + ((double)a.X * b.Y - (double)b.X * a.Y);
+            if (a.X > maxR) { maxR = a.X; }
+        }
+        bool isCcw = area2 > 0.0;
+        Vector2[] ccw = new Vector2[m];
+        for (int i = 0; i < m; i = i + 1) {
+            ccw[i] = isCcw ? rySection[i] : rySection[m - 1 - i];
+        }
+
+        float[] cs = new float[segs + 1];
+        float[] sn = new float[segs + 1];
+        for (int j = 0; j <= segs; j = j + 1) {
+            double ang = 2.0 * Math.PI * (double)j / (double)segs;
+            cs[j] = (float)Math.Cos(ang);
+            sn[j] = (float)Math.Sin(ang);
+        }
+
+        Mesh3D mesh = new Mesh3D();
+        float invMaxR = 1.0f / maxR;
+        for (int i = 0; i < m; i = i + 1) {
+            Vector2 a = ccw[i];
+            Vector2 b = ccw[(i + 1) % m];
+            Vector2 edge = Vector2.Subtract(b, a);
+            Vector2 outRY = Vector2.Normalize(new Vector2(edge.Y, -edge.X));
+
+            int rowA = mesh.VertexCount();
+            for (int j = 0; j <= segs; j = j + 1) {
+                Vector3 pA = new Vector3(a.X * cs[j], a.Y, a.X * sn[j]);
+                Vector3 nA = new Vector3(outRY.X * cs[j], outRY.Y, outRY.X * sn[j]);
+                mesh.Vertex(pA.X, pA.Y, pA.Z, nA.X, nA.Y, nA.Z,
+                            0.5f + 0.48f * cs[j] * (a.X * invMaxR), 0.5f + 0.48f * sn[j] * (a.X * invMaxR));
+            }
+            int rowB = mesh.VertexCount();
+            for (int j = 0; j <= segs; j = j + 1) {
+                Vector3 pB = new Vector3(b.X * cs[j], b.Y, b.X * sn[j]);
+                Vector3 nB = new Vector3(outRY.X * cs[j], outRY.Y, outRY.X * sn[j]);
+                mesh.Vertex(pB.X, pB.Y, pB.Z, nB.X, nB.Y, nB.Z,
+                            0.5f + 0.48f * cs[j] * (b.X * invMaxR), 0.5f + 0.48f * sn[j] * (b.X * invMaxR));
+            }
+            for (int j = 0; j < segs; j = j + 1) {
+                int a0 = rowA + j;
+                int a1 = rowA + j + 1;
+                int b0 = rowB + j;
+                int b1 = rowB + j + 1;
+                mesh.Triangle(a0, b0, b1);
+                mesh.Triangle(a0, b1, a1);
+            }
+        }
+        return mesh;
+    }
+
+    // General 3D helical coil spring along +Y (reusable for suspension struts, valves, mechanical assemblies).
+    public static Mesh3D BuildHelicalSpring(float coilRadius, float height, float wireRadius,
+                                            float turns = 4.5f, int pathSamples = 64, int wireSegs = 8) {
+        int n = Math.Clamp(pathSamples, 12, 512);
+        Vector3[] pts = new Vector3[n + 1];
+        for (int i = 0; i <= n; i = i + 1) {
+            float t = (float)i / (float)n;
+            double ang = (double)t * (double)turns * 2.0 * Math.PI;
+            pts[i] = new Vector3(
+                coilRadius * (float)Math.Cos(ang),
+                t * height,
+                coilRadius * (float)Math.Sin(ang));
+        }
+        return Shapes.SweepTube(pts, wireRadius, Math.Clamp(wireSegs, 6, 32), true);
+    }
+
+    private static void AddGeneralEndCap(CatmullClarkCage cage, Vector3[] ring, int[,] vidGrid,
+                                         int stationIdx, Vector3 outwardDir, bool isStartStation,
+                                         float bulge, float rimCrease) {
+        int n = ring.Length;
+        Vector3 cen = HardSurfaceOps.RingCentroid(ring);
+        Vector3 apex = Vector3.Add(cen, Vector3.Multiply(outwardDir, bulge));
+        float uCap = isStartStation ? 0.01f : 0.99f;
+
+        if (rimCrease > 0.01f) {
+            for (int c = 0; c < n; c = c + 1) {
+                cage.SetEdgeCrease(vidGrid[stationIdx, c], vidGrid[stationIdx, (c + 1) % n], rimCrease);
+            }
+        }
+
+        Vector3 crossSum = Vector3.Zero;
+        for (int c = 0; c < n; c = c + 1) {
+            Vector3 a = Vector3.Subtract(ring[c], cen);
+            Vector3 b = Vector3.Subtract(ring[(c + 1) % n], cen);
+            crossSum = Vector3.Add(crossSum, Vector3.Cross(a, b));
+        }
+        bool ccwOutward = Vector3.Dot(crossSum, outwardDir) >= 0.0f;
+
+        int[] innerRing = new int[n];
+        for (int c = 0; c < n; c = c + 1) {
+            Vector3 pMid = Vector3.Add(Vector3.Lerp(cen, ring[c], 0.52f), Vector3.Multiply(outwardDir, bulge * 0.74f));
+            innerRing[c] = cage.AddPoint(pMid, new Vector2(uCap, 0.5f));
+        }
+        for (int c = 0; c < n; c = c + 1) {
+            int nc = (c + 1) % n;
+            int o0 = vidGrid[stationIdx, c];
+            int o1 = vidGrid[stationIdx, nc];
+            int m0 = innerRing[c];
+            int m1 = innerRing[nc];
+            if (ccwOutward) {
+                cage.AddQuad(o0, o1, m1, m0);
+            } else {
+                cage.AddQuad(o0, m0, m1, o1);
+            }
+        }
+
+        int apexId = cage.AddPoint(apex, new Vector2(uCap, 0.5f));
+        if ((n & 1) == 0) {
+            int half = n / 2;
+            for (int k = 0; k < half; k = k + 1) {
+                int i0 = innerRing[k * 2];
+                int i1 = innerRing[k * 2 + 1];
+                int i2 = innerRing[(k * 2 + 2) % n];
+                if (ccwOutward) {
+                    cage.AddQuad(i0, i1, i2, apexId);
+                } else {
+                    cage.AddQuad(i0, apexId, i2, i1);
+                }
+            }
+        } else {
+            int pairs = (n - 1) / 2;
+            for (int k = 0; k < pairs - 1; k = k + 1) {
+                int i0 = innerRing[k * 2];
+                int i1 = innerRing[k * 2 + 1];
+                int i2 = innerRing[k * 2 + 2];
+                if (ccwOutward) {
+                    cage.AddQuad(i0, i1, i2, apexId);
+                } else {
+                    cage.AddQuad(i0, apexId, i2, i1);
+                }
+            }
+            int lastStart = (pairs - 1) * 2;
+            Vector3 pLast = Vector3.Add(Vector3.Lerp(cen, Vector3.Lerp(ring[n - 1], ring[0], 0.5f), 0.28f),
+                                        Vector3.Multiply(outwardDir, bulge * 0.90f));
+            int subApex = cage.AddPoint(pLast, new Vector2(uCap, 0.5f));
+            int a0 = innerRing[lastStart];
+            int a1 = innerRing[lastStart + 1];
+            int a2 = innerRing[n - 1];
+            int a3 = innerRing[0];
+            if (ccwOutward) {
+                cage.AddQuad(a0, a1, a2, apexId);
+                cage.AddQuad(a2, a3, subApex, apexId);
+            } else {
+                cage.AddQuad(a0, apexId, a2, a1);
+                cage.AddQuad(a2, apexId, subApex, a3);
+            }
+        }
+    }
+
+    private static Vector3 RingCentroid(Vector3[] ring) {
+        Vector3 s = Vector3.Zero;
+        for (int i = 0; i < ring.Length; i = i + 1) { s = Vector3.Add(s, ring[i]); }
+        return Vector3.Multiply(s, 1.0f / (float)ring.Length);
+    }
+
+    private static Vector3 EstimateRingOutwardNormal(Vector3[] ring, int idx, Vector3 ringCenter) {
+        return MeshRefiner.SafeUnit(Vector3.Subtract(ring[idx], ringCenter));
+    }
+
+    private static Vector3 ClosestPointOnTriangle(Vector3 p, Vector3 a, Vector3 b, Vector3 c,
+                                                  out float w0, out float w1, out float w2) {
+        Vector3 ab = Vector3.Subtract(b, a);
+        Vector3 ac = Vector3.Subtract(c, a);
+        Vector3 ap = Vector3.Subtract(p, a);
+        float d1 = Vector3.Dot(ab, ap);
+        float d2 = Vector3.Dot(ac, ap);
+        if (d1 <= 0.0f && d2 <= 0.0f) {
+            w0 = 1.0f; w1 = 0.0f; w2 = 0.0f;
+            return a;
+        }
+
+        Vector3 bp = Vector3.Subtract(p, b);
+        float d3 = Vector3.Dot(ab, bp);
+        float d4 = Vector3.Dot(ac, bp);
+        if (d3 >= 0.0f && d4 <= d3) {
+            w0 = 0.0f; w1 = 1.0f; w2 = 0.0f;
+            return b;
+        }
+
+        float vc = d1 * d4 - d3 * d2;
+        if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+            float v = d1 / Math.Max(d1 - d3, 1.0e-12f);
+            w0 = 1.0f - v; w1 = v; w2 = 0.0f;
+            return Vector3.Add(a, Vector3.Multiply(ab, v));
+        }
+
+        Vector3 cp = Vector3.Subtract(p, c);
+        float d5 = Vector3.Dot(ab, cp);
+        float d6 = Vector3.Dot(ac, cp);
+        if (d6 >= 0.0f && d5 <= d6) {
+            w0 = 0.0f; w1 = 0.0f; w2 = 1.0f;
+            return c;
+        }
+
+        float vb = d5 * d2 - d1 * d6;
+        if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+            float w = d2 / Math.Max(d2 - d6, 1.0e-12f);
+            w0 = 1.0f - w; w1 = 0.0f; w2 = w;
+            return Vector3.Add(a, Vector3.Multiply(ac, w));
+        }
+
+        float va = d3 * d6 - d5 * d4;
+        if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
+            float w = (d4 - d3) / Math.Max((d4 - d3) + (d5 - d6), 1.0e-12f);
+            w0 = 0.0f; w1 = 1.0f - w; w2 = w;
+            return Vector3.Add(b, Vector3.Multiply(Vector3.Subtract(c, b), w));
+        }
+
+        float denom = 1.0f / Math.Max(va + vb + vc, 1.0e-12f);
+        float vBary = vb * denom;
+        float wBary = vc * denom;
+        w0 = 1.0f - vBary - wBary;
+        w1 = vBary;
+        w2 = wBary;
+        return Vector3.Add(a, Vector3.Add(Vector3.Multiply(ab, vBary), Vector3.Multiply(ac, wBary)));
+    }
+
+    // General-purpose metric world-space dominant-axis box UV mapper:
+    // Eliminates stretched bevel zebra-stripes and giant low-texel-density stone/concrete tiles on arbitrary boxes,
+    // architectural slabs, retaining walls, plinths, and CSG hard-surface solids.
+    public static Mesh3D ApplyMetricBoxUvs(Mesh3D src, float metersPerTile = 1.60f) {
+        if (src == null || src.IndexCount() < 3) { return src; }
+        float invTile = 1.0f / Math.Max(0.02f, metersPerTile);
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        bool colored = src.Colored();
+
+        Mesh3D dst = new Mesh3D();
+        Dictionary<long, int> map = new Dictionary<long, int>();
+
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            int i0 = (int)ix[t];
+            int i1 = (int)ix[t + 1];
+            int i2 = (int)ix[t + 2];
+            Vector3 p0 = new Vector3(v[i0 * step], v[i0 * step + 1], v[i0 * step + 2]);
+            Vector3 p1 = new Vector3(v[i1 * step], v[i1 * step + 1], v[i1 * step + 2]);
+            Vector3 p2 = new Vector3(v[i2 * step], v[i2 * step + 1], v[i2 * step + 2]);
+            Vector3 fn = Vector3.Cross(Vector3.Subtract(p1, p0), Vector3.Subtract(p2, p0));
+            float ax = Math.Abs(fn.X);
+            float ay = Math.Abs(fn.Y);
+            float az = Math.Abs(fn.Z);
+            int plane = (ay >= ax && ay >= az) ? 1 : (ax >= az ? 0 : 2);
+
+            int[] corners = new int[] { i0, i1, i2 };
+            int[] outIdx = new int[3];
+            for (int c = 0; c < 3; c = c + 1) {
+                int vi = corners[c];
+                long key = ((long)plane << 20) | (long)vi;
+                int nvi = -1;
+                if (!map.TryGetValue(key, out nvi)) {
+                    if (dst.VertexCount() >= 65530) { return src; }
+                    int o = vi * step;
+                    float px = v[o]; float py = v[o + 1]; float pz = v[o + 2];
+                    float tu; float tv;
+                    if (plane == 1) {
+                        tu = px * invTile; tv = pz * invTile;
+                    } else if (plane == 0) {
+                        tu = pz * invTile; tv = -py * invTile;
+                    } else {
+                        tu = px * invTile; tv = -py * invTile;
+                    }
+                    if (colored) {
+                        nvi = dst.VertexC(px, py, pz, v[o + 3], v[o + 4], v[o + 5], tu, tv,
+                                          v[o + 8], v[o + 9], v[o + 10], v[o + 11]);
+                    } else {
+                        nvi = dst.Vertex(px, py, pz, v[o + 3], v[o + 4], v[o + 5], tu, tv);
+                    }
+                    map[key] = nvi;
+                }
+                outIdx[c] = nvi;
+            }
+            dst.Triangle(outIdx[0], outIdx[1], outIdx[2]);
+        }
+        return dst;
+    }
+}

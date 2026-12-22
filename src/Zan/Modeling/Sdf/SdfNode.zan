@@ -1,0 +1,20 @@
+using System.Numerics;
+
+namespace Zan.Modeling.Sdf;
+
+internal struct SdfNode {
+    public SdfOp Op;
+    public Vector3 A;
+    public Vector3 B;
+    public Vector3 PrimMin;
+    public Vector3 PrimMax;
+    public Quaternion InvRotation;
+    public float RadiusA;
+    public float RadiusB;
+    public float Smoothness;
+    public float LowerBoundScale;
+    public float Red;
+    public float Green;
+    public float Blue;
+    public bool HasRotation;
+}

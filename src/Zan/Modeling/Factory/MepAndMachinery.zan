@@ -1,0 +1,654 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Animation;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.Scene;
+
+namespace Zan.Modeling.Factory;
+
+// Parametric 5-axis CNC vertical machining center, 3-color HDR Andon signal towers,
+// ISO-14726 flanged & valved MEP pipe galleries, perforated cable trays, and high-bay AS/RS pallet racks.
+public static class MepAndMachinery {
+    private static Mesh3D sharedFlangeTemplate;
+    private static Mesh3D sharedRackUprightTemplate;
+    private static Mesh3D sharedRackBeamTemplate;
+
+    // Builds an annular bolted pipe flange with 8 hex bolt heads using HardSurfaceOps.RevolveAnnulus.
+    public static Mesh3D BuildBoltedFlangeMesh(float pipeRadius = 0.065f) {
+        float rIn = Math.Max(0.016f, pipeRadius * 0.94f);
+        float rNeck = pipeRadius * 1.18f;
+        float rOut = pipeRadius * 1.68f;
+        float halfW = Math.Max(0.014f, pipeRadius * 0.24f);
+
+        Vector2[] sec = new Vector2[] {
+            new Vector2(rIn,  -halfW * 1.45f),
+            new Vector2(rNeck, -halfW * 1.45f),
+            new Vector2(rNeck, -halfW),
+            new Vector2(rOut,  -halfW),
+            new Vector2(rOut,   halfW),
+            new Vector2(rNeck,  halfW),
+            new Vector2(rNeck,  halfW * 1.45f),
+            new Vector2(rIn,    halfW * 1.45f)
+        };
+        Mesh3D m = HardSurfaceOps.RevolveAnnulus(sec, 24);
+
+        float rBolt = (rNeck + rOut) * 0.50f;
+        float boltD = Math.Max(0.008f, (rOut - rNeck) * 0.34f);
+        Mesh3D boltPin = FactoryBuilding.SafeBox(boltD, halfW * 2.7f, boltD, boltD * 0.22f);
+        for (int b = 0; b < 8; b = b + 1) {
+            double ang = ((double)b / 8.0) * (Math.PI * 2.0);
+            float bx = rBolt * (float)Math.Cos(ang);
+            float bz = rBolt * (float)Math.Sin(ang);
+            FactoryBuilding.AppendAt(m, boltPin, new Vector3(bx, 0.0f, bz), (float)b * 45.0f);
+        }
+        return m;
+    }
+
+    // Builds an industrial toroidal valve handwheel with 4 radial spokes and central stem hub.
+    public static Mesh3D BuildValveHandwheelMesh(float wheelRadius = 0.14f) {
+        float rCenter = Math.Max(0.06f, wheelRadius);
+        float rTube = Math.Max(0.010f, rCenter * 0.11f);
+        int ringPts = 12;
+        Vector2[] sec = new Vector2[ringPts];
+        for (int i = 0; i < ringPts; i = i + 1) {
+            double a = ((double)i / (double)ringPts) * (Math.PI * 2.0);
+            sec[i] = new Vector2(rCenter + rTube * (float)Math.Cos(a), rTube * (float)Math.Sin(a));
+        }
+        Mesh3D m = HardSurfaceOps.RevolveAnnulus(sec, 28);
+
+        // Central hub + 4 spokes
+        FactoryBuilding.AppendAt(m, FactoryBuilding.SafeBox(rCenter * 0.34f, rTube * 2.4f, rCenter * 0.34f, 0.004f), Vector3.Zero);
+        Mesh3D spoke = FactoryBuilding.SafeBox(rCenter * 1.88f, rTube * 1.15f, rTube * 1.25f, 0.003f);
+        FactoryBuilding.AppendAt(m, spoke, Vector3.Zero, 0.0f);
+        FactoryBuilding.AppendAt(m, spoke, Vector3.Zero, 90.0f);
+        return m;
+    }
+
+    // Builds the main sheet-metal cabin enclosure (excluding kinematic sliding door & spindle) of a 5-axis CNC center.
+    public static Mesh3D BuildCncEnclosureMesh(float widthX = 2.60f, float heightY = 2.48f, float depthZ = 2.20f) {
+        float wx = Math.Max(1.60f, widthX);
+        float hy = Math.Max(1.80f, heightY);
+        float dz = Math.Max(1.40f, depthZ);
+        float baseH = 0.58f;
+        float topH = 0.34f;
+        float openH = hy - baseH - topH;
+
+        Mesh3D m = new Mesh3D();
+        // Sculpted upper satin-white operator armor columns with angled front ergonomics
+        Mesh3D leftPillar = FactoryBuilding.SafeBox(0.46f, openH, dz - 0.36f, 0.018f);
+        Mesh3D rightPillar = FactoryBuilding.SafeBox(0.38f, openH, dz - 0.36f, 0.018f);
+        FactoryBuilding.AppendAt(m, leftPillar, new Vector3(-wx * 0.5f + 0.23f, baseH + openH * 0.5f, 0.14f));
+        FactoryBuilding.AppendAt(m, rightPillar, new Vector3( wx * 0.5f - 0.19f, baseH + openH * 0.5f, 0.14f));
+
+        // Angled front-left ATC magazine fascia bevel
+        FactoryBuilding.AppendPart(m,
+            FactoryBuilding.SafeBox(0.44f, openH * 0.94f, 0.16f, 0.014f),
+            new Vector3(-wx * 0.5f + 0.24f, baseH + openH * 0.5f, dz * 0.5f + 0.02f),
+            Quaternion.FromEulerDegrees(-5.5f, 8.0f, 0.0f), Vector3.One);
+
+        // Rear column & electrical cabinet body
+        FactoryBuilding.AppendAt(m, FactoryBuilding.SafeBox(wx - 0.04f, openH, 0.50f, 0.014f),
+                                 new Vector3(0.0f, baseH + openH * 0.5f, -dz * 0.5f + 0.25f));
+
+        // Sloped top canopy crown + mist-collector turbine unit
+        FactoryBuilding.AppendAt(m, FactoryBuilding.SafeBox(wx + 0.06f, topH, dz + 0.08f, 0.018f),
+                                 new Vector3(0.0f, hy - topH * 0.5f, 0.02f));
+        FactoryBuilding.AppendPart(m,
+            FactoryBuilding.SafeBox(wx + 0.05f, 0.18f, 0.22f, 0.012f),
+            new Vector3(0.0f, hy - 0.15f, dz * 0.5f + 0.06f),
+            Quaternion.FromEulerDegrees(16.0f, 0.0f, 0.0f), Vector3.One);
+        FactoryBuilding.AppendAt(m, FactoryBuilding.SafeBox(0.62f, 0.28f, 0.62f, 0.014f),
+                                 new Vector3(-wx * 0.24f, hy + 0.14f, -0.20f));
+        return HardSurfaceOps.ApplyMetricBoxUvs(m, 1.4f);
+    }
+
+    // Mounts a high-visibility 3-color HDR Andon signal stack light (Red / Amber / Green) registered with SceneBuilder telemetry.
+    public static int AddAndonTower(SceneBuilder scene, string equipmentId, Vector3 localPos, int parentNode = -1,
+                                    string initialStatus = "RUN") {
+        if (scene == null) { throw new ArgumentNullException("scene"); }
+        string id = (equipmentId != null && equipmentId != "") ? equipmentId : "EQUIP_01";
+
+        int towerRoot = scene.AddEmptyNode(id + "_AndonRoot",
+            new Transform3D(localPos, Quaternion.Identity, Vector3.One), parentNode);
+
+        int matPole = scene.AddSrgbMaterial(id + "_AndonPole", 0xCBD5E1, 0.22f, 0.88f, false);
+        int matCap = scene.AddSrgbMaterial(id + "_AndonCap", 0x0F172A, 0.36f, 0.45f, false);
+        int matRed = scene.AddEmissiveMaterial(id + "_AndonRed", 0xEF4444, 0.08f, 0.01f, 0.01f, 0.18f);
+        int matAmber = scene.AddEmissiveMaterial(id + "_AndonAmber", 0xF59E0B, 0.09f, 0.05f, 0.005f, 0.18f);
+        int matGreen = scene.AddEmissiveMaterial(id + "_AndonGreen", 0x10B981, 0.14f, 3.35f, 0.68f, 0.18f);
+
+        Vector2[] lensProf = new Vector2[] {
+            new Vector2(0.054f, 0.000f),
+            new Vector2(0.056f, 0.092f),
+            new Vector2(0.000f, 0.095f)
+        };
+        Mesh3D lensMesh = Shapes.Revolve(lensProf, 22, true);
+
+        Mesh3D poleMesh = new Mesh3D();
+        FactoryBuilding.AppendAt(poleMesh, FactoryBuilding.SafeBox(0.130f, 0.028f, 0.130f, 0.006f), new Vector3(0.0f, 0.014f, 0.0f));
+        Vector2[] mastProf = new Vector2[] {
+            new Vector2(0.020f, 0.022f),
+            new Vector2(0.020f, 0.260f),
+            new Vector2(0.000f, 0.262f)
+        };
+        FactoryBuilding.AppendAt(poleMesh, Shapes.Revolve(mastProf, 16, true), Vector3.Zero);
+        scene.AddMesh(id + "_AndonMast", poleMesh, Transform3D.Identity, matPole, towerRoot);
+
+        Mesh3D baseCapMesh = new Mesh3D();
+        FactoryBuilding.AppendAt(baseCapMesh, FactoryBuilding.SafeBox(0.116f, 0.034f, 0.116f, 0.010f), new Vector3(0.0f, 0.272f, 0.0f));
+        FactoryBuilding.AppendAt(baseCapMesh, FactoryBuilding.SafeBox(0.114f, 0.014f, 0.114f, 0.004f), new Vector3(0.0f, 0.386f, 0.0f));
+        FactoryBuilding.AppendAt(baseCapMesh, FactoryBuilding.SafeBox(0.114f, 0.014f, 0.114f, 0.004f), new Vector3(0.0f, 0.492f, 0.0f));
+        FactoryBuilding.AppendAt(baseCapMesh, FactoryBuilding.SafeBox(0.118f, 0.032f, 0.118f, 0.010f), new Vector3(0.0f, 0.604f, 0.0f));
+        scene.AddMesh(id + "_AndonCaps", baseCapMesh, Transform3D.Identity, matCap, towerRoot);
+
+        scene.AddMeshAt(id + "_AndonGreenLens", lensMesh, new Vector3(0.0f, 0.289f, 0.0f), 0.0f, 1.0f, matGreen, towerRoot);
+        scene.AddMeshAt(id + "_AndonAmberLens", lensMesh, new Vector3(0.0f, 0.394f, 0.0f), 0.0f, 1.0f, matAmber, towerRoot);
+        scene.AddMeshAt(id + "_AndonRedLens",   lensMesh, new Vector3(0.0f, 0.500f, 0.0f), 0.0f, 1.0f, matRed,   towerRoot);
+
+        scene.RegisterAndonTower(id, matRed, matAmber, matGreen);
+        scene.SetAndonStatus(id, initialStatus);
+        return towerRoot;
+    }
+
+    // Mounts a DMG-MORI style 5-axis CNC machining center with sculpted two-tone industrial armor, panoramic corner glazing,
+    // stainless telescopic way-covers, 5-axis U-trunnion rotary table + turbine impeller billet, glowing cyan LED brow, and HMI console.
+    public static int AddCncCenter(SceneBuilder scene, string cncId, Vector3 position,
+                                   float yawDeg = 0.0f, string andonStatus = "RUN") {
+        if (scene == null) { throw new ArgumentNullException("scene"); }
+        string id = (cncId != null && cncId != "") ? cncId : "CNC_01";
+        float wx = 2.60f;
+        float hy = 2.48f;
+        float dz = 2.20f;
+
+        int root = scene.AddEmptyNode(
+            id,
+            new Transform3D(position, Quaternion.FromEulerDegrees(0.0f, yawDeg, 0.0f), Vector3.One),
+            -1);
+        scene.TagEquipment(root, id, "Cnc5AxisCenter", "SPINDLE 14200 RPM | " + andonStatus);
+
+        ScenePbrMaterial whiteSheet = ScenePbrMaterial.FromClearcoat(id + "_CabinetWhite", 0xE8EEF5, 0.24f, 0.14f, 0.68f, 0.10f, null);
+        int matWhite = scene.AddMaterial(whiteSheet);
+        ScenePbrMaterial darkArmor = ScenePbrMaterial.FromClearcoat(id + "_CabinetDark", 0x16202E, 0.34f, 0.52f, 0.46f, 0.16f, null);
+        int matAnthracite = scene.AddMaterial(darkArmor);
+        int matBrowLed = scene.AddEmissiveMaterial(id + "_BrowStatusLed", 0x38BDF8, 0.16f, 1.75f, 2.75f, 0.16f);
+        int matSafetyTrim = scene.AddSrgbMaterial(id + "_PodiumYellow", 0xFACC15, 0.32f, 0.08f, false);
+        int matSteel = scene.AddSrgbMaterial(id + "_PrecisionSteel", 0xCBD5E1, 0.18f, 0.92f, false);
+        int matWorkpiece = scene.AddSrgbMaterial(id + "_ImpellerAlloy", 0xF59E0B, 0.20f, 0.88f, false);
+        int matCabinLamp = scene.AddEmissiveMaterial(id + "_WorkLamp", 0xF8FAFC, 2.85f, 2.95f, 3.10f, 0.18f);
+        int matHmiScreen = scene.AddEmissiveMaterial(id + "_HmiDisplay", 0x0EA5E9, 0.24f, 1.85f, 2.85f, 0.14f);
+        int matEstopRed = scene.AddSrgbMaterial(id + "_EstopRed", 0xEF4444, 0.28f, 0.10f, false);
+
+        ScenePbrMaterial glassMat = ScenePbrMaterial.FromSrgb(id + "_SafetyGlass", 0x7DD3FC, 0.05f, 0.0f, true);
+        glassMat.BaseColorA = 0.26f;
+        glassMat.Clearcoat = 0.94f;
+        glassMat.ClearcoatRoughness = 0.03f;
+        int matGlass = scene.AddMaterial(glassMat);
+
+        // Main pearl-white sculpted upper enclosure
+        scene.AddMesh(id + "_Enclosure", MepAndMachinery.BuildCncEnclosureMesh(wx, hy, dz), Transform3D.Identity, matWhite, root);
+
+        // Heavy dark-anthracite cast base bed, recessed toe-kick channel, chip conveyor, ATC drum housing & operator podium
+        Mesh3D darkBody = new Mesh3D();
+        FactoryBuilding.AppendAt(darkBody, FactoryBuilding.SafeBox(wx - 0.12f, 0.12f, dz - 0.12f, 0.008f), new Vector3(0.0f, 0.06f, 0.0f));
+        FactoryBuilding.AppendAt(darkBody, FactoryBuilding.SafeBox(wx + 0.03f, 0.48f, dz + 0.03f, 0.016f), new Vector3(0.0f, 0.35f, 0.0f));
+        // Side cooling louvers & electrical cabinet ribs
+        for (int lv = 0; lv < 4; lv = lv + 1) {
+            float ly = 0.92f + (float)lv * 0.14f;
+            FactoryBuilding.AppendAt(darkBody, FactoryBuilding.SafeBox(0.03f, 0.05f, 0.72f, 0.004f),
+                                     new Vector3(-wx * 0.5f - 0.01f, ly, -0.32f));
+        }
+        // Side chip-conveyor discharge chute + hopper barrel
+        FactoryBuilding.AppendStrut(darkBody,
+            new Vector3(wx * 0.5f - 0.04f, 0.24f, -0.10f),
+            new Vector3(wx * 0.5f + 0.58f, 0.84f, -0.10f),
+            0.30f, 0.38f, 0.010f);
+        // Anti-fatigue operator floor platform in front of sliding door
+        FactoryBuilding.AppendAt(darkBody, FactoryBuilding.SafeBox(1.56f, 0.036f, 0.54f, 0.008f),
+                                 new Vector3(0.12f, 0.018f, dz * 0.5f + 0.34f));
+        // Upper dark visor trim band
+        FactoryBuilding.AppendAt(darkBody, FactoryBuilding.SafeBox(wx + 0.08f, 0.11f, dz + 0.10f, 0.008f),
+                                 new Vector3(0.0f, hy - 0.06f, 0.02f));
+        scene.AddMesh(id + "_DarkTrim", darkBody, Transform3D.Identity, matAnthracite, root);
+
+        // Safety-yellow beveled warning border on operator floor podium
+        scene.AddMeshAt(id + "_PodiumSafetyEdge", FactoryBuilding.SafeBox(1.60f, 0.018f, 0.045f, 0.004f),
+                        new Vector3(0.12f, 0.010f, dz * 0.5f + 0.62f), 0.0f, 1.0f, matSafetyTrim, root);
+
+        // Full-width glowing HDR cyan status lightbar across front canopy visor
+        scene.AddMeshAt(id + "_AccentStripe", FactoryBuilding.SafeBox(wx - 0.16f, 0.038f, 0.045f, 0.006f),
+                        new Vector3(0.0f, hy - 0.28f, dz * 0.5f + 0.14f), 0.0f, 1.0f, matBrowLed, root);
+
+        // Side tinted ATC tool-changer inspection window
+        scene.AddMeshAt(id + "_AtcSideWindow", FactoryBuilding.SafeBox(0.024f, 0.86f, 0.68f, 0.003f),
+                        new Vector3(-wx * 0.5f + 0.01f, 1.48f, 0.36f), 0.0f, 1.0f, matGlass, root);
+
+        // Interior high-output LED work chamber floodlights (top & side)
+        scene.AddMeshAt(id + "_InteriorLamp", FactoryBuilding.SafeBox(1.42f, 0.035f, 0.18f, 0.005f),
+                        new Vector3(0.04f, hy - 0.36f, 0.20f), 0.0f, 1.0f, matCabinLamp, root);
+
+        // Stepped stainless-steel telescopic X/Y way-covers + dual-axis 5-axis U-trunnion rotary table
+        Mesh3D tableMesh = new Mesh3D();
+        for (int s = 0; s < 3; s = s + 1) {
+            float wStep = 1.62f - (float)s * 0.16f;
+            FactoryBuilding.AppendAt(tableMesh, FactoryBuilding.SafeBox(wStep, 0.045f, 0.92f - (float)s * 0.06f, 0.005f),
+                                     new Vector3(0.04f, 0.61f + (float)s * 0.032f, 0.10f));
+        }
+        // Trunnion U-cradle side yokes + precision T-slot rotary platter
+        FactoryBuilding.AppendAt(tableMesh, FactoryBuilding.SafeBox(0.14f, 0.26f, 0.42f, 0.010f), new Vector3(-0.42f, 0.78f, 0.10f));
+        FactoryBuilding.AppendAt(tableMesh, FactoryBuilding.SafeBox(0.14f, 0.26f, 0.42f, 0.010f), new Vector3( 0.50f, 0.78f, 0.10f));
+        Vector2[] rotaryProf = new Vector2[] {
+            new Vector2(0.35f, 0.73f),
+            new Vector2(0.35f, 0.84f),
+            new Vector2(0.29f, 0.87f),
+            new Vector2(0.00f, 0.872f)
+        };
+        FactoryBuilding.AppendAt(tableMesh, Shapes.Revolve(rotaryProf, 28, true), new Vector3(0.04f, 0.0f, 0.10f));
+        scene.AddMesh(id + "_RotaryTable", tableMesh, Transform3D.Identity, matSteel, root);
+
+        // Sculpted 8-blade 5-axis aerospace turbine impeller workpiece mounted on rotary trunnion
+        Mesh3D billetMesh = new Mesh3D();
+        Vector2[] hubProf = new Vector2[] {
+            new Vector2(0.00f, 0.870f),
+            new Vector2(0.22f, 0.872f),
+            new Vector2(0.21f, 0.925f),
+            new Vector2(0.12f, 1.020f),
+            new Vector2(0.07f, 1.115f),
+            new Vector2(0.00f, 1.120f)
+        };
+        FactoryBuilding.AppendAt(billetMesh, Shapes.Revolve(hubProf, 24, true), new Vector3(0.04f, 0.0f, 0.10f));
+        Mesh3D blade = FactoryBuilding.SafeBox(0.19f, 0.14f, 0.022f, 0.004f);
+        for (int b = 0; b < 8; b = b + 1) {
+            float angDeg = (float)b * 45.0f;
+            double rad = (double)angDeg * Math.PI / 180.0;
+            Vector3 bp = new Vector3(0.04f + 0.11f * (float)Math.Cos(rad), 0.97f, 0.10f + 0.11f * (float)Math.Sin(rad));
+            FactoryBuilding.AppendPart(billetMesh, blade, bp,
+                Quaternion.FromEulerDegrees(24.0f, -angDeg, 0.0f), Vector3.One);
+        }
+        scene.AddMesh(id + "_MachinedWorkpiece", billetMesh, Transform3D.Identity, matWorkpiece, root);
+
+        // Kinematic Z-axis vertical spindle head (`<cncId>.SpindleZ`, stroke [-0.48m, +0.20m]) with coolant ring
+        int spindleJoint = scene.AddPrismaticJoint(
+            id + "_SpindleZ", id + ".SpindleZ",
+            new Transform3D(new Vector3(0.04f, 1.58f, 0.10f), Quaternion.Identity, Vector3.One),
+            Vector3.UnitY, -0.48f, 0.20f, -0.14f, root);
+        Mesh3D spindleHead = new Mesh3D();
+        FactoryBuilding.AppendAt(spindleHead, FactoryBuilding.SafeBox(0.44f, 0.58f, 0.48f, 0.016f), new Vector3(0.0f, 0.25f, 0.0f));
+        Vector2[] toolProf = new Vector2[] {
+            new Vector2(0.014f, -0.28f),
+            new Vector2(0.016f, -0.15f),
+            new Vector2(0.052f, -0.11f),
+            new Vector2(0.058f, -0.03f),
+            new Vector2(0.115f,  0.00f),
+            new Vector2(0.000f,  0.01f)
+        };
+        FactoryBuilding.AppendAt(spindleHead, Shapes.Revolve(toolProf, 24, true), Vector3.Zero);
+        scene.AddMesh(id + "_SpindleAssembly", spindleHead, Transform3D.Identity, matSteel, spindleJoint);
+
+        // Kinematic front panoramic sliding safety-glass door (`<cncId>.Door`, stroke [0.0m, 0.88m] along +X)
+        int doorJoint = scene.AddPrismaticJoint(
+            id + "_SlidingDoor", id + ".Door",
+            new Transform3D(new Vector3(0.02f, 1.36f, dz * 0.5f + 0.04f), Quaternion.Identity, Vector3.One),
+            Vector3.UnitX, 0.0f, 0.88f, 0.38f, root);
+        Mesh3D doorFrame = new Mesh3D();
+        FactoryBuilding.AppendAt(doorFrame, FactoryBuilding.SafeBox(1.48f, 0.085f, 0.055f, 0.006f), new Vector3(0.0f,  0.73f, 0.0f));
+        FactoryBuilding.AppendAt(doorFrame, FactoryBuilding.SafeBox(1.48f, 0.130f, 0.055f, 0.006f), new Vector3(0.0f, -0.71f, 0.0f));
+        FactoryBuilding.AppendAt(doorFrame, FactoryBuilding.SafeBox(0.095f, 1.52f, 0.055f, 0.006f), new Vector3(-0.69f, 0.0f, 0.0f));
+        FactoryBuilding.AppendAt(doorFrame, FactoryBuilding.SafeBox(0.095f, 1.52f, 0.055f, 0.006f), new Vector3( 0.69f, 0.0f, 0.0f));
+        scene.AddMesh(id + "_DoorFrame", doorFrame, Transform3D.Identity, matAnthracite, doorJoint);
+        // Brushed stainless ergonomic grab handle bar
+        scene.AddMeshAt(id + "_DoorGrabBar", FactoryBuilding.SafeBox(0.032f, 0.52f, 0.075f, 0.008f),
+                        new Vector3(-0.61f, 0.02f, 0.045f), 0.0f, 1.0f, matSteel, doorJoint);
+        scene.AddMeshAt(id + "_DoorGlass", FactoryBuilding.SafeBox(1.30f, 1.34f, 0.018f, 0.002f),
+                        new Vector3(0.0f, 0.02f, 0.0f), 0.0f, 1.0f, matGlass, doorJoint);
+
+        // Ergonomic Swivel CELOS/SmoothG HMI touchscreen operator console with keyboard deck & E-Stop button
+        int hmiNode = scene.AddEmptyNode(id + "_HmiConsole",
+            new Transform3D(new Vector3(wx * 0.5f + 0.26f, 1.36f, dz * 0.5f + 0.22f),
+                            Quaternion.FromEulerDegrees(0.0f, -24.0f, 0.0f), Vector3.One), root);
+        Mesh3D hmiBody = new Mesh3D();
+        FactoryBuilding.AppendStrut(hmiBody, new Vector3(-0.26f, -0.06f, -0.20f), Vector3.Zero, 0.065f, 0.065f, 0.006f);
+        FactoryBuilding.AppendAt(hmiBody, FactoryBuilding.SafeBox(0.52f, 0.64f, 0.095f, 0.012f), Vector3.Zero);
+        FactoryBuilding.AppendPart(hmiBody, FactoryBuilding.SafeBox(0.50f, 0.045f, 0.22f, 0.008f),
+                                   new Vector3(0.0f, -0.29f, 0.11f), Quaternion.FromEulerDegrees(12.0f, 0.0f, 0.0f), Vector3.One);
+        scene.AddMesh(id + "_HmiHousing", hmiBody, Transform3D.Identity, matAnthracite, hmiNode);
+        scene.AddMeshAt(id + "_HmiScreen", FactoryBuilding.SafeBox(0.42f, 0.34f, 0.016f, 0.003f),
+                        new Vector3(0.0f, 0.11f, 0.050f), 0.0f, 1.0f, matHmiScreen, hmiNode);
+        scene.AddMeshAt(id + "_HmiEstop", FactoryBuilding.SafeBox(0.048f, 0.036f, 0.048f, 0.012f),
+                        new Vector3(0.17f, -0.25f, 0.16f), 0.0f, 1.0f, matEstopRed, hmiNode);
+
+        // Top high-visibility 3-color HDR Andon telemetry stack light
+        MepAndMachinery.AddAndonTower(scene, id, new Vector3(wx * 0.5f - 0.20f, hy, dz * 0.5f - 0.16f), root, andonStatus);
+        return root;
+    }
+
+    private static int ResolveIsoMediumColor(string medium) {
+        string k = medium != null ? medium.Trim().ToLower() : "air";
+        if (k == "fire" || k == "water_fire" || k == "sprinkler") { return 0xDC2626; } // ISO Fire Red
+        if (k == "coolant" || k == "water" || k == "chilled")     { return 0x16A34A; } // ISO Water Green
+        if (k == "steam" || k == "exhaust")                       { return 0x94A3B8; } // ISO Silver Grey
+        if (k == "gas" || k == "oil" || k == "hydraulic")         { return 0xEAB308; } // ISO Ochre Yellow
+        return 0x0284C7;                                                               // ISO Compressed Air Blue
+    }
+
+    private static Mesh3D GetSharedUnitFlangeMesh() {
+        if (MepAndMachinery.sharedFlangeTemplate == null) {
+            MepAndMachinery.sharedFlangeTemplate = MepAndMachinery.BuildBoltedFlangeMesh(1.0f);
+        }
+        return MepAndMachinery.sharedFlangeTemplate;
+    }
+
+    // Builds an overhead/wall ISO-colored MEP piping run with smooth rounded elbows, instanced bolted flanges,
+    // ceiling clevis hangers, and a kinematic Revolute isolation valve handwheel (`<pipeId>.Valve`).
+    public static int AddMepPipeRun(SceneBuilder scene, string pipeId, List<Vector3> waypoints,
+                                    float radius = 0.065f, string medium = "air",
+                                    float hangerCeilingY = 0.0f) {
+        if (scene == null) { throw new ArgumentNullException("scene"); }
+        if (waypoints == null || waypoints.Count < 2) {
+            throw new ArgumentException("AddMepPipeRun requires at least 2 waypoints.");
+        }
+        string id = (pipeId != null && pipeId != "") ? pipeId : "PIPE_01";
+        float r = Math.Clamp(radius, 0.018f, 0.35f);
+
+        int root = scene.AddEmptyNode(id, Transform3D.Identity, -1);
+        scene.TagEquipment(root, id, "MepPipeRun:" + medium, "PRESSURE 6.8 BAR");
+
+        int isoRgb = MepAndMachinery.ResolveIsoMediumColor(medium);
+        ScenePbrMaterial pipeMat = ScenePbrMaterial.FromClearcoat(id + "_IsoCoat", isoRgb, 0.28f, 0.32f, 0.48f, 0.14f, null);
+        int matPipe = scene.AddMaterial(pipeMat);
+        int matFlange = scene.AddSrgbMaterial(id + "_ForgedSteel", 0x94A3B8, 0.32f, 0.84f, false);
+        int matValveRed = scene.AddSrgbMaterial(id + "_ValveWheel", 0xEF4444, 0.32f, 0.24f, false);
+
+        // Expand polyline corners into smooth 5-point circular elbows so SweepTube maintains smooth normals
+        List<Vector3> smoothPath = new List<Vector3>(waypoints.Count * 5);
+        smoothPath.Add(waypoints[0]);
+        float bendR = Math.Max(r * 3.0f, 0.24f);
+        for (int i = 1; i < waypoints.Count - 1; i = i + 1) {
+            Vector3 pPrev = waypoints[i - 1];
+            Vector3 pCur = waypoints[i];
+            Vector3 pNext = waypoints[i + 1];
+            Vector3 vIn = Vector3.Subtract(pCur, pPrev);
+            Vector3 vOut = Vector3.Subtract(pNext, pCur);
+            float lenIn = vIn.Length();
+            float lenOut = vOut.Length();
+            if (lenIn < 0.05f || lenOut < 0.05f) { continue; }
+            Vector3 dIn = Vector3.Multiply(vIn, 1.0f / lenIn);
+            Vector3 dOut = Vector3.Multiply(vOut, 1.0f / lenOut);
+            if (Vector3.Dot(dIn, dOut) > 0.995f) {
+                smoothPath.Add(pCur);
+                continue;
+            }
+            float trim = Math.Min(bendR, Math.Min(lenIn * 0.40f, lenOut * 0.40f));
+            Vector3 a = Vector3.Subtract(pCur, Vector3.Multiply(dIn, trim));
+            Vector3 b = Vector3.Add(pCur, Vector3.Multiply(dOut, trim));
+            for (int s = 0; s <= 4; s = s + 1) {
+                float t = (float)s * 0.25f;
+                float omt = 1.0f - t;
+                Vector3 q = Vector3.Add(
+                    Vector3.Add(Vector3.Multiply(a, omt * omt), Vector3.Multiply(pCur, 2.0f * omt * t)),
+                    Vector3.Multiply(b, t * t));
+                if (Vector3.DistanceSquared(smoothPath[smoothPath.Count - 1], q) > 1.0e-5f) {
+                    smoothPath.Add(q);
+                }
+            }
+        }
+        Vector3 lastPt = waypoints[waypoints.Count - 1];
+        if (Vector3.DistanceSquared(smoothPath[smoothPath.Count - 1], lastPt) > 1.0e-5f) {
+            smoothPath.Add(lastPt);
+        }
+
+        Mesh3D tubeMesh = Shapes.SweepTube(smoothPath.ToArray(), r, 16, true);
+        scene.AddMesh(id + "_Tube", tubeMesh, Transform3D.Identity, matPipe, root);
+
+        // Place instanced bolted flanges & optional ceiling hangers every ~3.2m along straight segments
+        List<Transform3D> flangeInst = new List<Transform3D>();
+        Mesh3D hangerMesh = hangerCeilingY > 0.1f ? new Mesh3D() : null;
+        bool placedValve = false;
+
+        for (int i = 0; i < waypoints.Count - 1; i = i + 1) {
+            Vector3 p0 = waypoints[i];
+            Vector3 p1 = waypoints[i + 1];
+            Vector3 seg = Vector3.Subtract(p1, p0);
+            float segLen = seg.Length();
+            if (segLen < 0.80f) { continue; }
+            Vector3 dir = Vector3.Multiply(seg, 1.0f / segLen);
+            Quaternion qRot = FactoryBuilding.RotationFromUnitY(dir);
+
+            int nFlanges = Math.Max(1, (int)(segLen / 3.2f));
+            for (int f = 0; f < nFlanges; f = f + 1) {
+                float u = ((float)f + 0.5f) / (float)nFlanges;
+                Vector3 fp = Vector3.Lerp(p0, p1, u);
+                flangeInst.Add(new Transform3D(fp, qRot, new Vector3(r, r, r)));
+
+                if (hangerMesh != null && hangerCeilingY > fp.Y + 0.15f) {
+                    float rodH = hangerCeilingY - fp.Y;
+                    FactoryBuilding.AppendAt(hangerMesh,
+                        FactoryBuilding.SafeBox(0.018f, rodH, 0.018f, 0.002f),
+                        new Vector3(fp.X, fp.Y + rodH * 0.5f, fp.Z));
+                    FactoryBuilding.AppendPart(hangerMesh,
+                        FactoryBuilding.SafeBox(r * 2.5f, 0.036f, r * 2.5f, 0.004f),
+                        fp, qRot, Vector3.One);
+                }
+            }
+
+            if (!placedValve && segLen >= 1.6f) {
+                placedValve = true;
+                Vector3 vp = Vector3.Lerp(p0, p1, 0.28f);
+                Vector3 stemDir = Math.Abs(dir.Y) > 0.8f ? Vector3.UnitX : Vector3.UnitY;
+                Mesh3D valveBody = new Mesh3D();
+                FactoryBuilding.AppendPart(valveBody,
+                    FactoryBuilding.SafeBox(r * 3.1f, r * 3.8f, r * 3.1f, 0.006f), vp, qRot, Vector3.One);
+                FactoryBuilding.AppendStrut(valveBody, vp, Vector3.Add(vp, Vector3.Multiply(stemDir, r * 3.4f)),
+                    r * 0.65f, r * 0.65f, 0.003f);
+                scene.AddMesh(id + "_ValveBody", valveBody, Transform3D.Identity, matFlange, root);
+
+                Vector3 wheelPos = Vector3.Add(vp, Vector3.Multiply(stemDir, r * 3.5f));
+                Quaternion wheelBase = FactoryBuilding.RotationFromUnitY(stemDir);
+                int vJoint = scene.AddRevoluteJoint(
+                    id + "_ValveJoint", id + ".Valve",
+                    new Transform3D(wheelPos, wheelBase, Vector3.One),
+                    Vector3.UnitY, 0.0f, 360.0f, 0.0f, root);
+                scene.AddMesh(id + "_ValveWheel", MepAndMachinery.BuildValveHandwheelMesh(Math.Max(0.11f, r * 2.1f)),
+                    Transform3D.Identity, matValveRed, vJoint);
+            }
+        }
+
+        if (flangeInst.Count > 0) {
+            scene.AddInstancedMesh(id + "_Flanges", MepAndMachinery.GetSharedUnitFlangeMesh(), flangeInst, matFlange, root);
+        }
+        if (hangerMesh != null && hangerMesh.IndexCount() >= 3) {
+            scene.AddMesh(id + "_Hangers", hangerMesh, Transform3D.Identity, matFlange, root);
+        }
+        return root;
+    }
+
+    // Adds an overhead galvanized cable-tray gallery with side channels, instanced cross rungs, and power cables.
+    public static int AddCableTrayRun(SceneBuilder scene, string trayId, Vector3 startPos, Vector3 endPos,
+                                      float width = 0.48f, float hangerCeilingY = 0.0f) {
+        if (scene == null) { throw new ArgumentNullException("scene"); }
+        string id = (trayId != null && trayId != "") ? trayId : "TRAY_01";
+        Vector3 delta = Vector3.Subtract(endPos, startPos);
+        float len = delta.Length();
+        if (len < 0.30f) { len = 2.0f; delta = new Vector3(0.0f, 0.0f, len); }
+        float w = Math.Max(0.20f, width);
+
+        float yawDeg = (float)Math.Atan2((double)delta.X, (double)delta.Z) * (180.0f / (float)Math.PI);
+        Vector3 mid = Vector3.Multiply(Vector3.Add(startPos, endPos), 0.5f);
+
+        int root = scene.AddEmptyNode(
+            id,
+            new Transform3D(mid, Quaternion.FromEulerDegrees(0.0f, yawDeg, 0.0f), Vector3.One),
+            -1);
+        scene.TagEquipment(root, id, "CableTrayGallery", "400V 3-PHASE + PROFINET");
+
+        int matGalv = scene.AddSrgbMaterial(id + "_GalvTray", 0x94A3B8, 0.34f, 0.80f, false);
+        int matPower = scene.AddSrgbMaterial(id + "_PowerCable", 0x1E293B, 0.62f, 0.06f, false);
+        int matProfinet = scene.AddSrgbMaterial(id + "_ProfinetGreen", 0x16A34A, 0.45f, 0.05f, false);
+
+        Mesh3D rails = new Mesh3D();
+        Mesh3D sideRail = FactoryBuilding.SafeBox(0.024f, 0.095f, len, 0.003f);
+        FactoryBuilding.AppendAt(rails, sideRail, new Vector3(-w * 0.5f, 0.048f, 0.0f));
+        FactoryBuilding.AppendAt(rails, sideRail, new Vector3( w * 0.5f, 0.048f, 0.0f));
+
+        if (hangerCeilingY > mid.Y + 0.15f) {
+            float rodH = hangerCeilingY - mid.Y;
+            int nSupports = Math.Max(2, (int)(len / 3.0f) + 1);
+            Mesh3D trapeze = FactoryBuilding.SafeBox(w + 0.16f, 0.032f, 0.036f, 0.003f);
+            Mesh3D rod = FactoryBuilding.SafeBox(0.016f, rodH, 0.016f, 0.002f);
+            for (int s = 0; s < nSupports; s = s + 1) {
+                float z = -len * 0.46f + (len * 0.92f) * ((float)s / (float)(nSupports - 1));
+                FactoryBuilding.AppendAt(rails, trapeze, new Vector3(0.0f, -0.016f, z));
+                FactoryBuilding.AppendAt(rails, rod, new Vector3(-w * 0.5f - 0.05f, rodH * 0.5f, z));
+                FactoryBuilding.AppendAt(rails, rod, new Vector3( w * 0.5f + 0.05f, rodH * 0.5f, z));
+            }
+        }
+        scene.AddMesh(id + "_SideChannels", rails, Transform3D.Identity, matGalv, root);
+
+        int nRungs = Math.Max(4, (int)(len / 0.28f));
+        Mesh3D rungMesh = FactoryBuilding.SafeBox(w - 0.02f, 0.016f, 0.030f, 0.002f);
+        List<Transform3D> rungInst = new List<Transform3D>(nRungs);
+        for (int r = 0; r < nRungs; r = r + 1) {
+            float z = -len * 0.49f + (len * 0.98f) * ((float)r / (float)(nRungs - 1));
+            rungInst.Add(new Transform3D(new Vector3(0.0f, 0.012f, z), Quaternion.Identity, Vector3.One));
+        }
+        scene.AddInstancedMesh(id + "_Rungs", rungMesh, rungInst, matGalv, root);
+
+        // Bundled high-voltage + Profinet industrial ethernet cables inside tray
+        Mesh3D powerBundle = new Mesh3D();
+        Mesh3D cab = FactoryBuilding.SafeBox(0.038f, 0.038f, len * 0.99f, 0.012f);
+        FactoryBuilding.AppendAt(powerBundle, cab, new Vector3(-w * 0.26f, 0.040f, 0.0f));
+        FactoryBuilding.AppendAt(powerBundle, cab, new Vector3(-w * 0.10f, 0.040f, 0.0f));
+        FactoryBuilding.AppendAt(powerBundle, cab, new Vector3( w * 0.06f, 0.040f, 0.0f));
+        scene.AddMesh(id + "_PowerCables", powerBundle, Transform3D.Identity, matPower, root);
+        scene.AddMeshAt(id + "_ProfinetCable", FactoryBuilding.SafeBox(0.028f, 0.028f, len * 0.99f, 0.009f),
+                        new Vector3(w * 0.28f, 0.035f, 0.0f), 0.0f, 1.0f, matProfinet, root);
+        return root;
+    }
+
+    private static Mesh3D GetSharedRackUpright(float height, float depth) {
+        if (MepAndMachinery.sharedRackUprightTemplate != null
+            && Math.Abs(height - 5.4f) < 1.0e-3f && Math.Abs(depth - 1.10f) < 1.0e-3f) {
+            return MepAndMachinery.sharedRackUprightTemplate;
+        }
+        Mesh3D m = new Mesh3D();
+        Mesh3D post = FactoryBuilding.SafeBox(0.090f, height, 0.090f, 0.004f);
+        Mesh3D foot = FactoryBuilding.SafeBox(0.160f, 0.018f, 0.160f, 0.003f);
+        FactoryBuilding.AppendAt(m, post, new Vector3(0.0f, height * 0.5f, -depth * 0.5f));
+        FactoryBuilding.AppendAt(m, post, new Vector3(0.0f, height * 0.5f,  depth * 0.5f));
+        FactoryBuilding.AppendAt(m, foot, new Vector3(0.0f, 0.009f, -depth * 0.5f));
+        FactoryBuilding.AppendAt(m, foot, new Vector3(0.0f, 0.009f,  depth * 0.5f));
+
+        int nBraces = Math.Max(4, (int)(height / 0.85f));
+        float stepY = (height - 0.30f) / (float)nBraces;
+        for (int b = 0; b < nBraces; b = b + 1) {
+            float y0 = 0.15f + (float)b * stepY;
+            float y1 = y0 + stepY;
+            float zA = (b % 2 == 0) ? -depth * 0.46f : depth * 0.46f;
+            float zB = -zA;
+            FactoryBuilding.AppendStrut(m, new Vector3(0.0f, y0, zA), new Vector3(0.0f, y1, zB), 0.032f, 0.032f, 0.002f);
+        }
+        if (Math.Abs(height - 5.4f) < 1.0e-3f && Math.Abs(depth - 1.10f) < 1.0e-3f) {
+            MepAndMachinery.sharedRackUprightTemplate = m;
+        }
+        return m;
+    }
+
+    private static Mesh3D GetSharedRackBeam(float bayLength) {
+        if (MepAndMachinery.sharedRackBeamTemplate != null && Math.Abs(bayLength - 2.70f) < 1.0e-3f) {
+            return MepAndMachinery.sharedRackBeamTemplate;
+        }
+        Mesh3D m = FactoryBuilding.SafeBox(bayLength, 0.115f, 0.055f, 0.004f);
+        if (Math.Abs(bayLength - 2.70f) < 1.0e-3f) {
+            MepAndMachinery.sharedRackBeamTemplate = m;
+        }
+        return m;
+    }
+
+    // Adds a high-bay AS/RS heavy-duty selective pallet rack using hardware/multi-core instanced upright frames,
+    // safety-orange step beams, EUR-1 wooden pallets, and stacked ESD industrial totes.
+    public static int AddHighBayRack(SceneBuilder scene, string rackId, Vector3 position,
+                                     float yawDeg = 0.0f, int bays = 4, int levels = 4,
+                                     float bayWidth = 2.70f, float levelHeight = 1.28f,
+                                     float depth = 1.10f, float occupancy = 0.85f) {
+        if (scene == null) { throw new ArgumentNullException("scene"); }
+        string id = (rackId != null && rackId != "") ? rackId : "RACK_01";
+        int nBays = Math.Clamp(bays, 1, 64);
+        int nLevels = Math.Clamp(levels, 1, 16);
+        float bw = Math.Max(1.20f, bayWidth);
+        float lh = Math.Max(0.75f, levelHeight);
+        float dp = Math.Max(0.80f, depth);
+        float totalW = (float)nBays * bw;
+        float totalH = (float)nLevels * lh + 0.28f;
+
+        int root = scene.AddEmptyNode(
+            id,
+            new Transform3D(position, Quaternion.FromEulerDegrees(0.0f, yawDeg, 0.0f), Vector3.One),
+            -1);
+        scene.TagEquipment(root, id, "HighBayPalletRack",
+            "BAYS " + nBays.ToString() + "x" + nLevels.ToString() + " | OCC " + ((int)(occupancy * 100.0f)).ToString() + "%");
+
+        int matUprightBlue = scene.AddSrgbMaterial(id + "_RackBlue", 0x1D4ED8, 0.40f, 0.52f, false);
+        int matBeamOrange = scene.AddSrgbMaterial(id + "_BeamOrange", 0xEA580C, 0.36f, 0.34f, false);
+        int matPalletWood = scene.AddSrgbMaterial(id + "_EuroPallet", 0xB98952, 0.76f, 0.0f, false);
+        int matToteBlue = scene.AddSrgbMaterial(id + "_EsdToteBlue", 0x2563EB, 0.42f, 0.12f, false);
+        int matToteSlate = scene.AddSrgbMaterial(id + "_EsdToteSlate", 0x334155, 0.44f, 0.16f, false);
+
+        List<Transform3D> uprightInst = new List<Transform3D>(nBays + 1);
+        for (int b = 0; b <= nBays; b = b + 1) {
+            float x = -totalW * 0.5f + (float)b * bw;
+            uprightInst.Add(new Transform3D(new Vector3(x, 0.0f, 0.0f), Quaternion.Identity, Vector3.One));
+        }
+        scene.AddInstancedMesh(id + "_Uprights", MepAndMachinery.GetSharedRackUpright(totalH, dp), uprightInst, matUprightBlue, root);
+
+        List<Transform3D> beamInst = new List<Transform3D>(nBays * nLevels * 2);
+        List<Transform3D> palletInst = new List<Transform3D>(nBays * nLevels * 2);
+        List<Transform3D> toteBlueInst = new List<Transform3D>(nBays * nLevels * 4);
+        List<Transform3D> toteSlateInst = new List<Transform3D>(nBays * nLevels * 4);
+
+        int slotsPerBay = Math.Max(1, (int)Math.Floor((double)((bw - 0.18f) / 0.96f)));
+        int slotHash = id.Length * 17 + 5;
+
+        for (int b = 0; b < nBays; b = b + 1) {
+            float bayCenterX = -totalW * 0.5f + ((float)b + 0.5f) * bw;
+            for (int lv = 0; lv < nLevels; lv = lv + 1) {
+                float beamY = 0.22f + (float)lv * lh;
+                beamInst.Add(new Transform3D(new Vector3(bayCenterX, beamY, -dp * 0.48f), Quaternion.Identity, Vector3.One));
+                beamInst.Add(new Transform3D(new Vector3(bayCenterX, beamY,  dp * 0.48f), Quaternion.Identity, Vector3.One));
+
+                float deckY = beamY + 0.058f;
+                for (int s = 0; s < slotsPerBay; s = s + 1) {
+                    slotHash = (slotHash * 1103515245 + 12345) & 0x7FFFFFFF;
+                    float r01 = (float)(slotHash % 1000) * 0.001f;
+                    if (r01 > occupancy) { continue; }
+
+                    float sx = bayCenterX + ((float)s - (float)(slotsPerBay - 1) * 0.5f) * (bw / (float)slotsPerBay);
+                    palletInst.Add(new Transform3D(new Vector3(sx, deckY, 0.0f), Quaternion.Identity, Vector3.One));
+
+                    float toteBaseY = deckY + 0.144f;
+                    bool useBlue = ((b + lv + s) % 2) == 0;
+                    List<Transform3D> targetTotes = useBlue ? toteBlueInst : toteSlateInst;
+                    targetTotes.Add(new Transform3D(new Vector3(sx, toteBaseY, -0.27f), Quaternion.Identity, Vector3.One));
+                    targetTotes.Add(new Transform3D(new Vector3(sx, toteBaseY,  0.27f), Quaternion.Identity, Vector3.One));
+                    if (r01 < occupancy * 0.72f) {
+                        targetTotes.Add(new Transform3D(new Vector3(sx, toteBaseY + 0.22f, -0.27f), Quaternion.Identity, Vector3.One));
+                        targetTotes.Add(new Transform3D(new Vector3(sx, toteBaseY + 0.22f,  0.27f), Quaternion.Identity, Vector3.One));
+                    }
+                }
+            }
+        }
+
+        scene.AddInstancedMesh(id + "_StepBeams", MepAndMachinery.GetSharedRackBeam(bw - 0.09f), beamInst, matBeamOrange, root);
+        if (palletInst.Count > 0) {
+            scene.AddInstancedMesh(id + "_Pallets", ConveyorAndAgv.GetSharedPalletMesh(), palletInst, matPalletWood, root);
+        }
+        if (toteBlueInst.Count > 0) {
+            scene.AddInstancedMesh(id + "_BlueTotes", ConveyorAndAgv.GetSharedToteMesh(), toteBlueInst, matToteBlue, root);
+        }
+        if (toteSlateInst.Count > 0) {
+            scene.AddInstancedMesh(id + "_SlateTotes", ConveyorAndAgv.GetSharedToteMesh(), toteSlateInst, matToteSlate, root);
+        }
+        return root;
+    }
+}

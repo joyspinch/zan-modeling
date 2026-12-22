@@ -1,0 +1,12 @@
+CC0 1.0 Universal (CC0 1.0) Public Domain Dedication
+
+1. assets/hdri/studio_small_09_1k.hdr
+   Source: Poly Haven (https://polyhaven.com/a/studio_small_09)
+   License: CC0 1.0 Universal (Public Domain, no attribution or restrictions required).
+
+2. assets/human/cc0_hm08.zhm & assets/human/cc0_wardrobe.zhw
+   Source: MakeHuman Community / MPFB2 Official CC0 Asset Packs
+           (makehuman_system_assets_cc0, skins01_cc0, skins02_cc0, eyebrows01_cc0,
+            eyelashes01_cc0, hair01_cc0, suits01_cc0, dress01_cc0, shirts01_cc0,
+            pants01_cc0, shoes01_cc0 — https://static.makehumancommunity.org/assets/assetpacks/)
+   License: CC0 1.0 Universal (Public Domain).

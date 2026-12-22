@@ -1,0 +1,631 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Drawing.Imaging;
+using Zan.Game.Render3D;
+using Zan.Render3D.Software;
+
+namespace Zan.Modeling.Preview;
+
+// Arbitrary-angle 2x2 SSAA soft-raster studio & architectural camera with true perspective projection,
+// 1536x1536 directional sun shadow map (9-tap Poisson PCF), Blinn-Phong specular + Fresnel rim +
+// sky/ground hemisphere GI, symmetric depth contact AO, clay inspection, and cross-section clipping.
+public static class ModelCameraPreview {
+    private const int MaxParts = 8192;
+    private const int MaxVertices = 4194304;
+    private const int MaxTriangles = 8388608;
+    private const int ShadowMapSize = 1536;
+    private const int ClayTint = unchecked((int)0xFFEAE2D8);
+    private const int DefaultTint = unchecked((int)0xFF8AA4C0);
+
+    public static byte[] Render(List<Mesh3D> parts, ModelViewOptions options = null) {
+        ModelViewOptions opt = options != null ? options : new ModelViewOptions();
+        if (opt.Width < 64 || opt.Width > 2560 || opt.Height < 64 || opt.Height > 2560) {
+            throw new ArgumentOutOfRangeException("Width and Height must be within [64, 2560].");
+        }
+        if (parts == null || parts.Count == 0 || parts.Count > MaxParts) {
+            throw new ArgumentException("Camera preview requires 1 to 8192 mesh parts.");
+        }
+        if (!float.IsFinite(opt.YawDeg) || !float.IsFinite(opt.PitchDeg)
+            || !float.IsFinite(opt.FrameFill) || opt.FrameFill <= 0.1f || opt.FrameFill > 1.5f) {
+            throw new ArgumentException("Invalid camera angles or FrameFill.");
+        }
+
+        List<Mesh3D> filtered = opt.HasClipPlane
+            ? ModelCameraPreview.ClipParts(parts, opt.ClipAxis, opt.ClipMax)
+            : parts;
+
+        long totalVerts = 0L;
+        long totalIndices = 0L;
+        Vector3 minB = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 maxB = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+
+        for (int i = 0; i < filtered.Count; i = i + 1) {
+            Mesh3D m = filtered[i];
+            if (m == null || m.IndexCount() == 0) { continue; }
+            if (m.IndexCount() % 3 != 0) {
+                throw new ArgumentException("Every mesh part must contain complete triangles.");
+            }
+            totalVerts = totalVerts + m.VertexCount();
+            totalIndices = totalIndices + m.IndexCount();
+            float[] v = m.VertexArray();
+            int step = m.StrideFloats();
+            for (int p = 0; p < v.Length; p = p + step) {
+                Vector3 pt = new Vector3(v[p], v[p + 1], v[p + 2]);
+                minB = Vector3.Min(minB, pt);
+                maxB = Vector3.Max(maxB, pt);
+            }
+        }
+        if (totalIndices == 0L) {
+            throw new ArgumentException("No visible triangles remain for camera preview.");
+        }
+        if (totalVerts > MaxVertices || totalIndices > MaxTriangles * 3L) {
+            throw new ArgumentException("Geometry exceeds camera preview budget.");
+        }
+
+        Vector3 center = opt.HasFocus ? opt.FocusCenter : Vector3.Multiply(Vector3.Add(minB, maxB), 0.5f);
+        Vector3 ext = Vector3.Subtract(maxB, minB);
+        float autoSpan = Math.Max(ext.X, Math.Max(ext.Y, ext.Z));
+        float span = opt.HasFocus ? Math.Max(0.01f, opt.FocusRadius * 2.0f) : Math.Max(0.001f, autoSpan);
+        float invSpan = 1.0f / span;
+
+        float yaw = opt.YawDeg * (float)Math.PI / 180.0f;
+        float pitch = opt.PitchDeg * (float)Math.PI / 180.0f;
+        float cy = (float)Math.Cos((double)yaw);
+        float sy = (float)Math.Sin((double)yaw);
+        float cp = (float)Math.Cos((double)pitch);
+        float sp = (float)Math.Sin((double)pitch);
+
+        Vector3 right = new Vector3(cy, 0.0f, -sy);
+        Vector3 forward = new Vector3(sy * cp, sp, cy * cp);
+        Vector3 up = Vector3.Cross(forward, right);
+
+        // Elevated 3/4 key sun direction + sun shadow-map basis in normalized space
+        Vector3 sunDir = Vector3.Normalize(Vector3.Add(
+            Vector3.Add(Vector3.Multiply(right, 0.48f), new Vector3(0.0f, 0.72f, 0.0f)),
+            Vector3.Multiply(forward, 0.46f)));
+        if (sunDir.LengthSquared() < 0.5f) {
+            sunDir = Vector3.Normalize(new Vector3(0.45f, 0.76f, 0.46f));
+        }
+        Vector3 sunRef = Math.Abs(sunDir.Y) < 0.92f ? Vector3.UnitY : right;
+        Vector3 sunRight = Vector3.Normalize(Vector3.Cross(sunDir, sunRef));
+        Vector3 sunUp = Vector3.Cross(sunRight, sunDir);
+
+        float x0 = -0.5f;
+        float x1 = 0.5f;
+        float y0 = -0.5f;
+        float y1 = 0.5f;
+        float z0 = float.MaxValue;
+        float z1 = -float.MaxValue;
+        float sx0 = float.MaxValue;
+        float sx1 = -float.MaxValue;
+        float sy0 = float.MaxValue;
+        float sy1 = -float.MaxValue;
+        float sz0 = float.MaxValue;
+        float sz1 = -float.MaxValue;
+
+        if (!opt.HasFocus) {
+            x0 = float.MaxValue;
+            x1 = -float.MaxValue;
+            y0 = float.MaxValue;
+            y1 = -float.MaxValue;
+        }
+
+        for (int i = 0; i < filtered.Count; i = i + 1) {
+            Mesh3D m = filtered[i];
+            if (m == null || m.IndexCount() == 0) { continue; }
+            float[] v = m.VertexArray();
+            int step = m.StrideFloats();
+            for (int p = 0; p < v.Length; p = p + step) {
+                Vector3 rel = Vector3.Multiply(Vector3.Subtract(new Vector3(v[p], v[p + 1], v[p + 2]), center), invSpan);
+                float px = Vector3.Dot(rel, right);
+                float py = Vector3.Dot(rel, up);
+                float pz = Vector3.Dot(rel, forward);
+                if (!opt.HasFocus) {
+                    if (px < x0) { x0 = px; }
+                    if (px > x1) { x1 = px; }
+                    if (py < y0) { y0 = py; }
+                    if (py > y1) { y1 = py; }
+                }
+                if (pz < z0) { z0 = pz; }
+                if (pz > z1) { z1 = pz; }
+
+                float spx = Vector3.Dot(rel, sunRight);
+                float spy = Vector3.Dot(rel, sunUp);
+                float spz = Vector3.Dot(rel, sunDir);
+                if (spx < sx0) { sx0 = spx; }
+                if (spx > sx1) { sx1 = spx; }
+                if (spy < sy0) { sy0 = spy; }
+                if (spy > sy1) { sy1 = spy; }
+                if (spz < sz0) { sz0 = spz; }
+                if (spz > sz1) { sz1 = spz; }
+            }
+        }
+
+        if (opt.HasFocus) {
+            float focusLim = 0.88f / Math.Max(0.25f, opt.FrameFill);
+            sx0 = Math.Max(sx0, -focusLim);
+            sx1 = Math.Min(sx1, focusLim);
+            sy0 = Math.Max(sy0, -focusLim);
+            sy1 = Math.Min(sy1, focusLim);
+            if (sx1 <= sx0 + 0.05f) { sx0 = -focusLim; sx1 = focusLim; }
+            if (sy1 <= sy0 + 0.05f) { sy0 = -focusLim; sy1 = focusLim; }
+        }
+
+        float aspect = (float)opt.Width / (float)opt.Height;
+        float projW = Math.Max(x1 - x0, 1.0e-5f);
+        float projH = Math.Max(y1 - y0, 1.0e-5f);
+        float midX = (x0 + x1) * 0.5f;
+        float midY = (y0 + y1) * 0.5f;
+        float midZ = (z0 + z1) * 0.5f;
+
+        bool usePersp = opt.Perspective;
+        float fovDeg = float.IsFinite(opt.FovDegrees) ? Math.Clamp(opt.FovDegrees, 12.0f, 75.0f) : 26.0f;
+        float fy = 1.0f / (float)Math.Tan((double)fovDeg * Math.PI / 360.0);
+        float fx = fy / aspect;
+        float camDist = 2.6f;
+        float perspA = 1.0f;
+        float perspB = -1.0f;
+        float scaleY = 2.0f * opt.FrameFill / Math.Max(projH, projW / aspect);
+        float scaleX = scaleY / aspect;
+        float depthScale = 1.80f / Math.Max(0.25f, z1 - z0);
+        float[] mvp = null;
+
+        if (usePersp) {
+            if (opt.HasFocus) {
+                camDist = Math.Max(0.5f * fy, 0.5f * fx) / opt.FrameFill;
+                if (camDist < z1 + 0.08f) {
+                    // Keep focus framing while ensuring near plane clears closest foreground
+                    z1 = Math.Min(z1, camDist - 0.08f);
+                }
+            } else {
+                camDist = z1 + 0.25f;
+                for (int i = 0; i < filtered.Count; i = i + 1) {
+                    Mesh3D m = filtered[i];
+                    if (m == null || m.IndexCount() == 0) { continue; }
+                    float[] v = m.VertexArray();
+                    int step = m.StrideFloats();
+                    for (int p = 0; p < v.Length; p = p + step) {
+                        Vector3 rel = Vector3.Multiply(Vector3.Subtract(new Vector3(v[p], v[p + 1], v[p + 2]), center), invSpan);
+                        float xc = Math.Abs(Vector3.Dot(rel, right) - midX);
+                        float yc = Math.Abs(Vector3.Dot(rel, up) - midY);
+                        float pz = Vector3.Dot(rel, forward);
+                        float needX = pz + (fx * xc) / opt.FrameFill;
+                        float needY = pz + (fy * yc) / opt.FrameFill;
+                        if (needX > camDist) { camDist = needX; }
+                        if (needY > camDist) { camDist = needY; }
+                    }
+                }
+            }
+            float nearZ = Math.Max(0.025f, (camDist - z1) * 0.62f);
+            float farZ = Math.Max(nearZ + 0.50f, (camDist - z0) * 1.35f + 0.35f);
+            perspA = (farZ + nearZ) / (farZ - nearZ);
+            perspB = (-2.0f * farZ * nearZ) / (farZ - nearZ);
+
+            mvp = new float[] {
+                right.X * fx,        right.Y * fx,        right.Z * fx,        -midX * fx,
+                up.X * fy,           up.Y * fy,           up.Z * fy,           -midY * fy,
+                -forward.X * perspA, -forward.Y * perspA, -forward.Z * perspA, perspA * camDist + perspB,
+                -forward.X,          -forward.Y,          -forward.Z,          camDist
+            };
+        } else {
+            mvp = new float[] {
+                right.X * scaleX,    right.Y * scaleX,    right.Z * scaleX,    -midX * scaleX,
+                up.X * scaleY,       up.Y * scaleY,       up.Z * scaleY,       -midY * scaleY,
+                -forward.X * depthScale, -forward.Y * depthScale, -forward.Z * depthScale, midZ * depthScale,
+                0.0f,                0.0f,                0.0f,                1.0f
+            };
+        }
+
+        Vector3 camTarget = Vector3.Add(Vector3.Multiply(right, midX), Vector3.Multiply(up, midY));
+        Vector3 camEye = Vector3.Add(camTarget, Vector3.Multiply(forward, camDist));
+        Vector3 fillDir = Vector3.Normalize(Vector3.Add(
+            Vector3.Add(Vector3.Multiply(right, -0.56f), Vector3.Multiply(up, 0.22f)),
+            Vector3.Multiply(forward, 0.42f)));
+        Vector3 rimDir = Vector3.Normalize(Vector3.Add(
+            Vector3.Add(Vector3.Multiply(right, -0.58f), Vector3.Multiply(up, 0.46f)),
+            Vector3.Multiply(forward, -0.66f)));
+
+        float clayLinR = ModelCameraPreview.SrgbByteToLinear((ClayTint >> 16) & 255);
+        float clayLinG = ModelCameraPreview.SrgbByteToLinear((ClayTint >> 8) & 255);
+        float clayLinB = ModelCameraPreview.SrgbByteToLinear(ClayTint & 255);
+        float defLinR = ModelCameraPreview.SrgbByteToLinear((DefaultTint >> 16) & 255);
+        float defLinG = ModelCameraPreview.SrgbByteToLinear((DefaultTint >> 8) & 255);
+        float defLinB = ModelCameraPreview.SrgbByteToLinear(DefaultTint & 255);
+
+        // Pre-normalize & pre-shade meshes once (reused across shadow map pass & 2x2 SSAA camera pass)
+        List<float[]> shadedVerts = new List<float[]>(filtered.Count);
+        List<int[]> meshIndices = new List<int[]>(filtered.Count);
+        for (int i = 0; i < filtered.Count; i = i + 1) {
+            Mesh3D m = filtered[i];
+            if (m == null || m.IndexCount() == 0) { continue; }
+            int step = m.StrideFloats();
+            bool hasCol = !opt.ClayMode && step == 12;
+            float[] srcV = m.VertexArray();
+            int vCount = srcV.Length / step;
+            float[] litV = new float[vCount * 12];
+
+            for (int vk = 0; vk < vCount; vk = vk + 1) {
+                int sOff = vk * step;
+                int dOff = vk * 12;
+                float px = (srcV[sOff] - center.X) * invSpan;
+                float py = (srcV[sOff + 1] - center.Y) * invSpan;
+                float pz = (srcV[sOff + 2] - center.Z) * invSpan;
+                Vector3 n = Vector3.Normalize(new Vector3(srcV[sOff + 3], srcV[sOff + 4], srcV[sOff + 5]));
+                if (n.LengthSquared() < 0.5f) { n = Vector3.UnitY; }
+
+                float br = opt.ClayMode ? clayLinR : (hasCol ? srcV[sOff + 8] : defLinR);
+                float bg = opt.ClayMode ? clayLinG : (hasCol ? srcV[sOff + 9] : defLinG);
+                float bb = opt.ClayMode ? clayLinB : (hasCol ? srcV[sOff + 10] : defLinB);
+
+                Vector3 viewDir = usePersp
+                    ? Vector3.Normalize(Vector3.Subtract(camEye, new Vector3(px, py, pz)))
+                    : forward;
+                if (viewDir.LengthSquared() < 0.5f) { viewDir = forward; }
+
+                float ndl = Vector3.Dot(n, sunDir);
+                float keyDiff = Math.Max(0.0f, ndl) * 0.66f + (ndl * 0.5f + 0.5f) * 0.05f;
+                float fillDiff = Math.Max(0.0f, Vector3.Dot(n, fillDir)) * 0.17f;
+                float rimDiff = Math.Max(0.0f, Vector3.Dot(n, rimDir)) * 0.22f;
+
+                // Cool sky (+Y) to warm ground (-Y) hemisphere global illumination bounce
+                float hemi = n.Y * 0.5f + 0.5f;
+                float ambR = 0.205f + 0.085f * hemi + 0.048f * (1.0f - hemi);
+                float ambG = 0.212f + 0.092f * hemi + 0.036f * (1.0f - hemi);
+                float ambB = 0.224f + 0.115f * hemi + 0.020f * (1.0f - hemi);
+
+                float lr = br * (ambR + keyDiff * 1.03f + fillDiff * 0.92f + rimDiff * 1.02f);
+                float lg = bg * (ambG + keyDiff * 1.00f + fillDiff * 0.96f + rimDiff * 0.99f);
+                float lb = bb * (ambB + keyDiff * 0.95f + fillDiff * 1.05f + rimDiff * 0.94f);
+
+                if (opt.Specular && !opt.ClayMode) {
+                    Vector3 halfV = Vector3.Normalize(Vector3.Add(sunDir, viewDir));
+                    float ndh = Math.Max(0.0f, Vector3.Dot(n, halfV));
+                    float specCore = (float)Math.Pow((double)ndh, 26.0) * 0.085f;
+                    float specBroad = (float)Math.Pow((double)ndh, 7.0) * 0.026f;
+                    float spec = (ndl > -0.1f) ? (specCore + specBroad) : 0.0f;
+
+                    float ndv = Math.Clamp(Vector3.Dot(n, viewDir), 0.0f, 1.0f);
+                    float fresnel = (float)Math.Pow((double)(1.0f - ndv), 3.4) * (0.045f + 0.035f * hemi);
+
+                    lr = lr + spec * (0.72f + 0.28f * br) + fresnel * (0.55f + 0.45f * br);
+                    lg = lg + spec * (0.71f + 0.29f * bg) + fresnel * (0.57f + 0.43f * bg);
+                    lb = lb + spec * (0.69f + 0.31f * bb) + fresnel * (0.62f + 0.38f * bb);
+                }
+
+                litV[dOff] = px;
+                litV[dOff + 1] = py;
+                litV[dOff + 2] = pz;
+                litV[dOff + 3] = n.X;
+                litV[dOff + 4] = n.Y;
+                litV[dOff + 5] = n.Z;
+                litV[dOff + 6] = srcV[sOff + 6];
+                litV[dOff + 7] = srcV[sOff + 7];
+                litV[dOff + 8] = Math.Clamp(lr, 0.0f, 1.0f);
+                litV[dOff + 9] = Math.Clamp(lg, 0.0f, 1.0f);
+                litV[dOff + 10] = Math.Clamp(lb, 0.0f, 1.0f);
+                litV[dOff + 11] = 1.0f;
+            }
+
+            ushort[] rawIdx = m.IndexArray();
+            int[] idx = new int[rawIdx.Length];
+            for (int k = 0; k < rawIdx.Length; k = k + 1) { idx[k] = (int)rawIdx[k]; }
+            shadedVerts.Add(litV);
+            meshIndices.Add(idx);
+        }
+
+        // Optional 1536x1536 Sun Orthographic Shadow Map Pass
+        float sScaleX = 1.92f / Math.Max(0.04f, sx1 - sx0);
+        float sScaleY = 1.92f / Math.Max(0.04f, sy1 - sy0);
+        float sScaleZ = 1.88f / Math.Max(0.04f, sz1 - sz0);
+        float sMidX = (sx0 + sx1) * 0.5f;
+        float sMidY = (sy0 + sy1) * 0.5f;
+        float sMidZ = (sz0 + sz1) * 0.5f;
+        float texelWorld = Math.Max(sx1 - sx0, sy1 - sy0) / (float)ShadowMapSize;
+        float shadowBias = Math.Max(0.0024f, 2.6f * texelWorld * sScaleZ);
+
+        SoftRaster3D shadowRaster = null;
+        if (opt.CastShadows) {
+            shadowRaster = new SoftRaster3D();
+            shadowRaster.ParallelRaster = false;
+            if (shadowRaster.Resize(ShadowMapSize, ShadowMapSize)) {
+                float[] sunMvp = new float[] {
+                    sunRight.X * sScaleX, sunRight.Y * sScaleX, sunRight.Z * sScaleX, -sMidX * sScaleX,
+                    sunUp.X * sScaleY,    sunUp.Y * sScaleY,    sunUp.Z * sScaleY,    -sMidY * sScaleY,
+                    -sunDir.X * sScaleZ,  -sunDir.Y * sScaleZ,  -sunDir.Z * sScaleZ,  sMidZ * sScaleZ,
+                    0.0f,                 0.0f,                 0.0f,                 1.0f
+                };
+                shadowRaster.ShadeMode = SoftRaster3D.ShadeUnlit;
+                shadowRaster.TintArgb = unchecked((int)0xFFFFFFFF);
+                shadowRaster.SetMvp(sunMvp);
+                shadowRaster.Clear(unchecked((int)0xFF000000));
+                for (int i = 0; i < shadedVerts.Count; i = i + 1) {
+                    shadowRaster.DrawTrianglesArray(shadedVerts[i], 12, 0, -1, -1, meshIndices[i]);
+                }
+            } else {
+                shadowRaster.Dispose();
+                shadowRaster = null;
+            }
+        }
+
+        int rw = opt.Width * 2;
+        int rh = opt.Height * 2;
+        byte[] srgb = ModelCameraPreview.BuildSrgbTable();
+        byte[] rgba = new byte[opt.Width * opt.Height * 4];
+        SoftRaster3D raster = new SoftRaster3D();
+        try {
+            raster.ParallelRaster = false;
+            if (!raster.Resize(rw, rh)) {
+                throw new InvalidOperationException("Failed to allocate SoftRaster3D buffer.");
+            }
+            raster.ClearLights();
+            raster.ShadeMode = SoftRaster3D.ShadeUnlit;
+            raster.TintArgb = -1;
+            raster.SetMvp(mvp);
+            raster.Clear(opt.BackgroundArgb);
+
+            for (int i = 0; i < shadedVerts.Count; i = i + 1) {
+                raster.DrawTrianglesArray(shadedVerts[i], 12, 0, 3, 8, meshIndices[i]);
+            }
+
+            float[] contact = opt.ContactShadow
+                ? ModelCameraPreview.ComputeContactShadow(
+                    raster, opt.Width, opt.Height,
+                    usePersp, perspA, perspB, fy,
+                    (2.0f * depthScale) / (scaleY * (float)opt.Height))
+                : null;
+
+            Span<int> samples = new Span<int>(raster.ColorPtr, rw * rh);
+            float invRw = 1.0f / (float)rw;
+            float invRh = 1.0f / (float)rh;
+
+            // 9-tap rotated Poisson disk offsets (in shadow-map texels) for soft sun penumbrae
+            float[] pcfDx = new float[] { 0.0f, -1.25f, 1.25f, -0.55f, 0.55f, -2.10f, 2.10f, -1.45f, 1.45f };
+            float[] pcfDy = new float[] { 0.0f, -0.55f, 0.55f, 1.25f, -1.25f, 1.45f, -1.45f, -2.10f, 2.10f };
+            float[] pcfW  = new float[] { 0.24f, 0.12f, 0.12f, 0.12f,  0.12f, 0.07f,  0.07f,  0.07f, 0.07f };
+
+            for (int y = 0; y < opt.Height; y = y + 1) {
+                int srcRow = y * 2 * rw;
+                int dstOff = y * opt.Width * 4;
+                int rowIdx = y * opt.Width;
+
+                int skyArgb = opt.SkyGradient
+                    ? ModelCameraPreview.SampleSkyGradientArgb(y, opt.Height)
+                    : opt.BackgroundArgb;
+                int skyR = (skyArgb >> 16) & 255;
+                int skyG = (skyArgb >> 8) & 255;
+                int skyB = skyArgb & 255;
+
+                for (int x = 0; x < opt.Width; x = x + 1) {
+                    int p = srcRow + x * 2;
+                    int sx2 = x * 2;
+                    int sy2 = y * 2;
+
+                    float z00 = raster.ReadDepth(sx2, sy2);
+                    float z10 = raster.ReadDepth(sx2 + 1, sy2);
+                    float z01 = raster.ReadDepth(sx2, sy2 + 1);
+                    float z11 = raster.ReadDepth(sx2 + 1, sy2 + 1);
+
+                    bool f00 = z00 <= 1.0001f;
+                    bool f10 = z10 <= 1.0001f;
+                    bool f01 = z01 <= 1.0001f;
+                    bool f11 = z11 <= 1.0001f;
+
+                    // Pick nearest foreground subpixel for crisp silhouette-clean PCF shadow lookup
+                    float bestZ = 3.0e38f;
+                    int bestSubX = sx2;
+                    int bestSubY = sy2;
+                    if (f00 && z00 < bestZ) { bestZ = z00; bestSubX = sx2; bestSubY = sy2; }
+                    if (f10 && z10 < bestZ) { bestZ = z10; bestSubX = sx2 + 1; bestSubY = sy2; }
+                    if (f01 && z01 < bestZ) { bestZ = z01; bestSubX = sx2; bestSubY = sy2 + 1; }
+                    if (f11 && z11 < bestZ) { bestZ = z11; bestSubX = sx2 + 1; bestSubY = sy2 + 1; }
+
+                    float shadowR = 1.0f;
+                    float shadowG = 1.0f;
+                    float shadowB = 1.0f;
+                    if (shadowRaster != null && bestZ <= 1.0001f) {
+                        float xNdc = (((float)bestSubX + 0.5f) * invRw) * 2.0f - 1.0f;
+                        float yNdc = 1.0f - (((float)bestSubY + 0.5f) * invRh) * 2.0f;
+                        Vector3 worldPt;
+                        if (usePersp) {
+                            float denom = bestZ - perspA;
+                            float zc = Math.Abs(denom) > 1.0e-6f ? (perspB / denom) : camDist;
+                            float xc = (xNdc * zc) / fx;
+                            float yc = (yNdc * zc) / fy;
+                            worldPt = Vector3.Add(
+                                camTarget,
+                                Vector3.Add(
+                                    Vector3.Add(Vector3.Multiply(right, xc), Vector3.Multiply(up, yc)),
+                                    Vector3.Multiply(forward, camDist - zc)));
+                        } else {
+                            float xc = xNdc / scaleX;
+                            float yc = yNdc / scaleY;
+                            float pz = midZ - bestZ / depthScale;
+                            worldPt = Vector3.Add(
+                                camTarget,
+                                Vector3.Add(
+                                    Vector3.Add(Vector3.Multiply(right, xc), Vector3.Multiply(up, yc)),
+                                    Vector3.Multiply(forward, pz)));
+                        }
+
+                        float sunX = (Vector3.Dot(worldPt, sunRight) - sMidX) * sScaleX;
+                        float sunY = (Vector3.Dot(worldPt, sunUp) - sMidY) * sScaleY;
+                        float sunZ = (sMidZ - Vector3.Dot(worldPt, sunDir)) * sScaleZ;
+                        float uTex = (sunX * 0.5f + 0.5f) * (float)ShadowMapSize;
+                        float vTex = (0.5f - sunY * 0.5f) * (float)ShadowMapSize;
+
+                        if (uTex >= 2.5f && uTex < (float)(ShadowMapSize - 3)
+                            && vTex >= 2.5f && vTex < (float)(ShadowMapSize - 3)) {
+                            float litAcc = 0.0f;
+                            for (int tap = 0; tap < 9; tap = tap + 1) {
+                                int tx = (int)(uTex + pcfDx[tap]);
+                                int ty = (int)(vTex + pcfDy[tap]);
+                                float smZ = shadowRaster.ReadDepth(tx, ty);
+                                if (sunZ - shadowBias <= smZ) {
+                                    litAcc = litAcc + pcfW[tap];
+                                }
+                            }
+                            float occ = 1.0f - litAcc;
+                            // Cool skylight shadow tint: warm sun blocked, cool blue sky remains
+                            shadowR = 1.0f - occ * 0.40f;
+                            shadowG = 1.0f - occ * 0.37f;
+                            shadowB = 1.0f - occ * 0.31f;
+                        }
+                    }
+
+                    float ao = contact != null ? (1.0f - contact[rowIdx + x]) : 1.0f;
+                    float fgMulR = ao * shadowR;
+                    float fgMulG = ao * shadowG;
+                    float fgMulB = ao * shadowB;
+
+                    int a = samples[p];
+                    int b = samples[p + 1];
+                    int c = samples[p + rw];
+                    int d = samples[p + rw + 1];
+
+                    float rAcc = (f00 ? ((a >> 16) & 255) * fgMulR : (float)skyR)
+                               + (f10 ? ((b >> 16) & 255) * fgMulR : (float)skyR)
+                               + (f01 ? ((c >> 16) & 255) * fgMulR : (float)skyR)
+                               + (f11 ? ((d >> 16) & 255) * fgMulR : (float)skyR);
+                    float gAcc = (f00 ? ((a >> 8) & 255) * fgMulG : (float)skyG)
+                               + (f10 ? ((b >> 8) & 255) * fgMulG : (float)skyG)
+                               + (f01 ? ((c >> 8) & 255) * fgMulG : (float)skyG)
+                               + (f11 ? ((d >> 8) & 255) * fgMulG : (float)skyG);
+                    float bAcc = (f00 ? (a & 255) * fgMulB : (float)skyB)
+                               + (f10 ? (b & 255) * fgMulB : (float)skyB)
+                               + (f01 ? (c & 255) * fgMulB : (float)skyB)
+                               + (f11 ? (d & 255) * fgMulB : (float)skyB);
+
+                    rgba[dstOff] = srgb[Math.Clamp((int)(rAcc + 0.5f), 0, 1020)];
+                    rgba[dstOff + 1] = srgb[Math.Clamp((int)(gAcc + 0.5f), 0, 1020)];
+                    rgba[dstOff + 2] = srgb[Math.Clamp((int)(bAcc + 0.5f), 0, 1020)];
+                    rgba[dstOff + 3] = 255;
+                    dstOff = dstOff + 4;
+                }
+            }
+        } finally {
+            raster.Dispose();
+            if (shadowRaster != null) { shadowRaster.Dispose(); }
+        }
+        return Png.Encode(opt.Width, opt.Height, rgba);
+    }
+
+    // Perspective- and orthographic-calibrated symmetric depth contact darkening: planar slopes cancel out,
+    // while crevices, nostrils, eyelids, lips, knuckles, collars, and stone joints gain crisp contact AO.
+    private static float[] ComputeContactShadow(SoftRaster3D raster, int w, int h,
+                                                bool usePersp, float perspA, float perspB, float fy,
+                                                float orthoPixelDepthScale) {
+        float[] z = new float[w * h];
+        float[] outcome = new float[w * h];
+        if (w < 24 || h < 24) { return outcome; }
+        for (int j = 0; j < h; j = j + 1) {
+            int row = j * w;
+            for (int i = 0; i < w; i = i + 1) {
+                z[row + i] = raster.ReadDepth(2 * i, 2 * j);
+            }
+        }
+        int[] axis = new int[] { 1, w, w + 1, w - 1 };
+        for (int j = 10; j < h - 10; j = j + 1) {
+            int row = j * w;
+            for (int i = 10; i < w - 10; i = i + 1) {
+                int k = row + i;
+                float zk = z[k];
+                if (zk > 1.0001f) { continue; }
+                float pixScale = orthoPixelDepthScale;
+                if (usePersp) {
+                    float denom = zk - perspA;
+                    if (Math.Abs(denom) < 1.0e-6f) { continue; }
+                    float zc = perspB / denom;
+                    pixScale = (-2.0f * perspB) / Math.Max(1.0e-6f, zc * fy * (float)h);
+                }
+                if (pixScale <= 1.0e-8f) { continue; }
+                float maxJump = Math.Max(0.010f, pixScale * 18.0f);
+                float sum = 0.0f;
+                for (int n = 0; n < 4; n = n + 1) {
+                    for (int r = 2; r <= 8; r = r * 2) {
+                        int step = r * axis[n];
+                        if (z[k - step] > 1.0001f || z[k + step] > 1.0001f) { continue; }
+                        float a = zk - z[k - step];
+                        float b = zk - z[k + step];
+                        if (Math.Abs(a) > maxJump) { a = 0.0f; }
+                        if (Math.Abs(b) > maxJump) { b = 0.0f; }
+                        sum = sum + Math.Clamp((a + b) / (pixScale * (float)r) - 0.09f, 0.0f, 1.0f);
+                    }
+                }
+                outcome[k] = Math.Clamp(sum * 0.028f, 0.0f, 0.44f);
+            }
+        }
+        return outcome;
+    }
+
+    // Returns linear-space packed 0xFFRRGGBB (matching SoftRaster3D ColorPtr 0..255 linear storage)
+    // for a daylight sky-to-warm-horizon backdrop.
+    private static int SampleSkyGradientArgb(int y, int height) {
+        float t = Math.Clamp((float)y / (float)Math.Max(1, height - 1), 0.0f, 1.0f);
+        float horizon = (float)Math.Pow((double)t, 1.35);
+        float lr = 0.255f + (0.640f - 0.255f) * horizon;
+        float lg = 0.375f + (0.665f - 0.375f) * horizon;
+        float lb = 0.560f + (0.710f - 0.560f) * horizon;
+        int ri = Math.Clamp((int)(lr * 255.0f + 0.5f), 0, 255);
+        int gi = Math.Clamp((int)(lg * 255.0f + 0.5f), 0, 255);
+        int bi = Math.Clamp((int)(lb * 255.0f + 0.5f), 0, 255);
+        return unchecked((int)0xFF000000) | (ri << 16) | (gi << 8) | bi;
+    }
+
+    private static float SrgbByteToLinear(int c) {
+        double s = (double)(c & 255) / 255.0;
+        return (float)(s <= 0.04045 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4));
+    }
+
+    private static List<Mesh3D> ClipParts(List<Mesh3D> parts, int axis, float maxCoord) {
+        int ax = axis < 0 ? 0 : (axis > 2 ? 2 : axis);
+        List<Mesh3D> outParts = new List<Mesh3D>();
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            Mesh3D src = parts[i];
+            if (src == null || src.IndexCount() == 0) { continue; }
+            float[] v = src.VertexArray();
+            ushort[] ix = src.IndexArray();
+            int step = src.StrideFloats();
+            bool colored = src.Colored();
+            Mesh3D dst = new Mesh3D();
+            int[] remap = new int[src.VertexCount()];
+            for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+                int i0 = (int)ix[t];
+                int i1 = (int)ix[t + 1];
+                int i2 = (int)ix[t + 2];
+                float c0 = v[i0 * step + ax];
+                float c1 = v[i1 * step + ax];
+                float c2 = v[i2 * step + ax];
+                if (c0 > maxCoord && c1 > maxCoord && c2 > maxCoord) { continue; }
+                int[] tri = new int[] { i0, i1, i2 };
+                for (int k = 0; k < 3; k = k + 1) {
+                    int id = tri[k];
+                    if (remap[id] == 0) {
+                        int o = id * step;
+                        if (colored) {
+                            remap[id] = dst.VertexC(v[o], v[o + 1], v[o + 2], v[o + 3], v[o + 4], v[o + 5],
+                                                    v[o + 6], v[o + 7], v[o + 8], v[o + 9], v[o + 10], v[o + 11]) + 1;
+                        } else {
+                            remap[id] = dst.Vertex(v[o], v[o + 1], v[o + 2], v[o + 3], v[o + 4], v[o + 5],
+                                                   v[o + 6], v[o + 7]) + 1;
+                        }
+                    }
+                    tri[k] = remap[id] - 1;
+                }
+                dst.Triangle(tri[0], tri[1], tri[2]);
+            }
+            if (dst.IndexCount() > 0) { outParts.Add(dst); }
+        }
+        return outParts;
+    }
+
+    private static byte[] BuildSrgbTable() {
+        byte[] table = new byte[1021];
+        for (int i = 0; i < table.Length; i = i + 1) {
+            double linear = (double)i / 1020.0;
+            double srgb = linear <= 0.0031308 ? linear * 12.92 : 1.055 * Math.Pow(linear, 1.0 / 2.4) - 0.055;
+            table[i] = (byte)(srgb * 255.0 + 0.5);
+        }
+        return table;
+    }
+}

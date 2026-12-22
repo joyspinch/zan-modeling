@@ -1,0 +1,1047 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+
+namespace Zan.Modeling.MeshOps;
+
+internal struct BspVertex {
+    public double X, Y, Z;
+    public float U, V;
+    public float R, G, B, A;
+
+    public static BspVertex Lerp(BspVertex a, BspVertex b, double t) {
+        float ft = (float)t;
+        BspVertex r = new BspVertex();
+        r.X = a.X + (b.X - a.X) * t;
+        r.Y = a.Y + (b.Y - a.Y) * t;
+        r.Z = a.Z + (b.Z - a.Z) * t;
+        r.U = a.U + (b.U - a.U) * ft;
+        r.V = a.V + (b.V - a.V) * ft;
+        r.R = a.R + (b.R - a.R) * ft;
+        r.G = a.G + (b.G - a.G) * ft;
+        r.B = a.B + (b.B - a.B) * ft;
+        r.A = a.A + (b.A - a.A) * ft;
+        return r;
+    }
+}
+
+internal sealed class BspPoly {
+    public BspVertex[] Verts;
+    public double Nx, Ny, Nz, W;
+    public int TagPayload;
+
+    public BspPoly(BspVertex[] verts, double nx, double ny, double nz, double w, int tagPayload) {
+        this.Verts = verts;
+        this.Nx = nx;
+        this.Ny = ny;
+        this.Nz = nz;
+        this.W = w;
+        this.TagPayload = tagPayload;
+    }
+
+    public BspPoly Clone() {
+        BspVertex[] copy = new BspVertex[this.Verts.Length];
+        for (int i = 0; i < this.Verts.Length; i = i + 1) {
+            copy[i] = this.Verts[i];
+        }
+        return new BspPoly(copy, this.Nx, this.Ny, this.Nz, this.W, this.TagPayload);
+    }
+
+    public static BspPoly FromTriangle(BspVertex a, BspVertex b, BspVertex c, int tagPayload) {
+        double ux = b.X - a.X; double uy = b.Y - a.Y; double uz = b.Z - a.Z;
+        double vx = c.X - a.X; double vy = c.Y - a.Y; double vz = c.Z - a.Z;
+        double cx = uy * vz - uz * vy;
+        double cy = uz * vx - ux * vz;
+        double cz = ux * vy - uy * vx;
+        double lenSq = cx * cx + cy * cy + cz * cz;
+        if (lenSq <= 1.0e-22) { return null; }
+        double inv = 1.0 / Math.Sqrt(lenSq);
+        double nx = cx * inv;
+        double ny = cy * inv;
+        double nz = cz * inv;
+        double w = nx * a.X + ny * a.Y + nz * a.Z;
+        return new BspPoly(new BspVertex[] { a, b, c }, nx, ny, nz, w, tagPayload);
+    }
+
+    public void Flip() {
+        int lo = 0;
+        int hi = this.Verts.Length - 1;
+        while (lo < hi) {
+            BspVertex tmp = this.Verts[lo];
+            this.Verts[lo] = this.Verts[hi];
+            this.Verts[hi] = tmp;
+            lo = lo + 1;
+            hi = hi - 1;
+        }
+        this.Nx = -this.Nx;
+        this.Ny = -this.Ny;
+        this.Nz = -this.Nz;
+        this.W = -this.W;
+        this.TagPayload = this.TagPayload ^ 1;
+    }
+}
+
+// Flat integer-indexed BSP tree arena (zero self-referential class fields -> zero ARC retain cycles).
+internal sealed class BspTree {
+    private const double Eps = 1.0e-6;
+    private const int MaxDepth = 72;
+
+    private List<bool> hasPlane = new List<bool>(256);
+    private List<double> nx = new List<double>(256);
+    private List<double> ny = new List<double>(256);
+    private List<double> nz = new List<double>(256);
+    private List<double> pw = new List<double>(256);
+    private List<int> frontIdx = new List<int>(256);
+    private List<int> backIdx = new List<int>(256);
+    private List<List<BspPoly>> nodePolys = new List<List<BspPoly>>(256);
+
+    public int Root;
+
+    public BspTree() {
+        this.Root = this.AllocNode();
+    }
+
+    private int AllocNode() {
+        int id = this.hasPlane.Count;
+        this.hasPlane.Add(false);
+        this.nx.Add(0.0);
+        this.ny.Add(0.0);
+        this.nz.Add(0.0);
+        this.pw.Add(0.0);
+        this.frontIdx.Add(-1);
+        this.backIdx.Add(-1);
+        this.nodePolys.Add(new List<BspPoly>());
+        return id;
+    }
+
+    public void Invert() {
+        this.InvertNode(this.Root);
+    }
+
+    private void InvertNode(int node) {
+        if (node < 0) { return; }
+        List<BspPoly> ps = this.nodePolys[node];
+        for (int i = 0; i < ps.Count; i = i + 1) { ps[i].Flip(); }
+        if (this.hasPlane[node]) {
+            this.nx[node] = -this.nx[node];
+            this.ny[node] = -this.ny[node];
+            this.nz[node] = -this.nz[node];
+            this.pw[node] = -this.pw[node];
+        }
+        int f = this.frontIdx[node];
+        int b = this.backIdx[node];
+        if (f >= 0) { this.InvertNode(f); }
+        if (b >= 0) { this.InvertNode(b); }
+        this.frontIdx[node] = b;
+        this.backIdx[node] = f;
+    }
+
+    public static void SplitPolygon(double pnx, double pny, double pnz, double pwVal, BspPoly poly,
+                                    List<BspPoly> coplanarFront, List<BspPoly> coplanarBack,
+                                    List<BspPoly> front, List<BspPoly> back) {
+        BspVertex[] vs = poly.Verts;
+        int n = vs.Length;
+        if (n < 3) { return; }
+
+        int polyType = 0;
+        int[] types = new int[n];
+        double[] dists = new double[n];
+        for (int i = 0; i < n; i = i + 1) {
+            double d = pnx * vs[i].X + pny * vs[i].Y + pnz * vs[i].Z - pwVal;
+            dists[i] = d;
+            int ty = d < -Eps ? 2 : (d > Eps ? 1 : 0);
+            polyType = polyType | ty;
+            types[i] = ty;
+        }
+
+        if (polyType == 0) {
+            double dot = pnx * poly.Nx + pny * poly.Ny + pnz * poly.Nz;
+            if (dot >= 0.0) { coplanarFront.Add(poly); } else { coplanarBack.Add(poly); }
+        } else if (polyType == 1) {
+            front.Add(poly);
+        } else if (polyType == 2) {
+            back.Add(poly);
+        } else {
+            List<BspVertex> f = new List<BspVertex>(n + 2);
+            List<BspVertex> b = new List<BspVertex>(n + 2);
+            for (int i = 0; i < n; i = i + 1) {
+                int j = (i + 1) % n;
+                int ti = types[i];
+                int tj = types[j];
+                BspVertex vi = vs[i];
+                BspVertex vj = vs[j];
+                if (ti != 2) { f.Add(vi); }
+                if (ti != 1) { b.Add(vi); }
+                if ((ti | tj) == 3) {
+                    double denom = dists[i] - dists[j];
+                    double t = Math.Abs(denom) > 1.0e-14 ? Math.Clamp(dists[i] / denom, 0.0, 1.0) : 0.5;
+                    BspVertex mid = BspVertex.Lerp(vi, vj, t);
+                    f.Add(mid);
+                    b.Add(mid);
+                }
+            }
+            if (f.Count >= 3) { front.Add(new BspPoly(f.ToArray(), poly.Nx, poly.Ny, poly.Nz, poly.W, poly.TagPayload)); }
+            if (b.Count >= 3) { back.Add(new BspPoly(b.ToArray(), poly.Nx, poly.Ny, poly.Nz, poly.W, poly.TagPayload)); }
+        }
+    }
+
+    public List<BspPoly> ClipPolygons(int node, List<BspPoly> polys) {
+        if (node < 0 || !this.hasPlane[node]) {
+            return new List<BspPoly>(polys);
+        }
+        List<BspPoly> front = new List<BspPoly>();
+        List<BspPoly> back = new List<BspPoly>();
+        double pnx = this.nx[node];
+        double pny = this.ny[node];
+        double pnz = this.nz[node];
+        double pwVal = this.pw[node];
+        for (int i = 0; i < polys.Count; i = i + 1) {
+            BspTree.SplitPolygon(pnx, pny, pnz, pwVal, polys[i], front, back, front, back);
+        }
+        int fChild = this.frontIdx[node];
+        int bChild = this.backIdx[node];
+        if (fChild >= 0) { front = this.ClipPolygons(fChild, front); }
+        if (bChild >= 0) { back = this.ClipPolygons(bChild, back); } else { back.Clear(); }
+        for (int i = 0; i < back.Count; i = i + 1) { front.Add(back[i]); }
+        return front;
+    }
+
+    public void ClipTo(BspTree other) {
+        this.ClipNodeTo(this.Root, other);
+    }
+
+    private void ClipNodeTo(int node, BspTree other) {
+        if (node < 0) { return; }
+        this.nodePolys[node] = other.ClipPolygons(other.Root, this.nodePolys[node]);
+        int fChild = this.frontIdx[node];
+        int bChild = this.backIdx[node];
+        if (fChild >= 0) { this.ClipNodeTo(fChild, other); }
+        if (bChild >= 0) { this.ClipNodeTo(bChild, other); }
+    }
+
+    public void Collect(List<BspPoly> dst) {
+        this.CollectNode(this.Root, dst);
+    }
+
+    private void CollectNode(int node, List<BspPoly> dst) {
+        if (node < 0) { return; }
+        List<BspPoly> ps = this.nodePolys[node];
+        for (int i = 0; i < ps.Count; i = i + 1) { dst.Add(ps[i]); }
+        int fChild = this.frontIdx[node];
+        int bChild = this.backIdx[node];
+        if (fChild >= 0) { this.CollectNode(fChild, dst); }
+        if (bChild >= 0) { this.CollectNode(bChild, dst); }
+    }
+
+    public void Build(List<BspPoly> src) {
+        this.BuildNode(this.Root, src, 0);
+    }
+
+    private void BuildNode(int node, List<BspPoly> src, int depth) {
+        if (src.Count == 0) { return; }
+        if (!this.hasPlane[node]) {
+            BspPoly seed = src[src.Count / 2];
+            this.nx[node] = seed.Nx;
+            this.ny[node] = seed.Ny;
+            this.nz[node] = seed.Nz;
+            this.pw[node] = seed.W;
+            this.hasPlane[node] = true;
+        }
+        List<BspPoly> own = this.nodePolys[node];
+        if (depth >= MaxDepth) {
+            for (int i = 0; i < src.Count; i = i + 1) { own.Add(src[i]); }
+            return;
+        }
+        List<BspPoly> front = new List<BspPoly>();
+        List<BspPoly> back = new List<BspPoly>();
+        double pnx = this.nx[node];
+        double pny = this.ny[node];
+        double pnz = this.nz[node];
+        double pwVal = this.pw[node];
+        for (int i = 0; i < src.Count; i = i + 1) {
+            BspTree.SplitPolygon(pnx, pny, pnz, pwVal, src[i], own, own, front, back);
+        }
+        if (front.Count > 0) {
+            int fChild = this.frontIdx[node];
+            if (fChild < 0) {
+                fChild = this.AllocNode();
+                this.frontIdx[node] = fChild;
+            }
+            this.BuildNode(fChild, front, depth + 1);
+        }
+        if (back.Count > 0) {
+            int bChild = this.backIdx[node];
+            if (bChild < 0) {
+                bChild = this.AllocNode();
+                this.backIdx[node] = bChild;
+            }
+            this.BuildNode(bChild, back, depth + 1);
+        }
+    }
+}
+
+// AABB-localized, T-junction-stitched double-precision BSP watertight CSG booleans (Union, Subtract, Intersect).
+// Preserves per-vertex UVs, linear RGBA colors, per-triangle analytic surface payloads, and strict 2-manifold topology.
+public static class MeshBoolean {
+    public static Mesh3D Union(Mesh3D a, Mesh3D b, float creaseAngleDeg = 35.0f) {
+        return MeshBoolean.Apply(a, b, CsgOp.Union, creaseAngleDeg);
+    }
+
+    public static Mesh3D Subtract(Mesh3D a, Mesh3D b, float creaseAngleDeg = 35.0f) {
+        return MeshBoolean.Apply(a, b, CsgOp.Subtract, creaseAngleDeg);
+    }
+
+    public static Mesh3D Intersect(Mesh3D a, Mesh3D b, float creaseAngleDeg = 35.0f) {
+        return MeshBoolean.Apply(a, b, CsgOp.Intersect, creaseAngleDeg);
+    }
+
+    public static Mesh3D Apply(Mesh3D meshA, Mesh3D meshB, CsgOp op, float creaseAngleDeg = 35.0f) {
+        List<Mesh3D> parts = MeshBoolean.ApplyParts(meshA, meshB, op, creaseAngleDeg, 65535);
+        if (parts.Count == 0) {
+            throw new InvalidOperationException("CSG boolean produced an empty solid.");
+        }
+        if (parts.Count == 1) { return parts[0]; }
+        throw new InvalidOperationException("CSG boolean exceeds 65535 vertices; use ApplyParts.");
+    }
+
+    public static List<Mesh3D> ApplyParts(Mesh3D meshA, Mesh3D meshB, CsgOp op,
+                                          float creaseAngleDeg = 35.0f, int maxVertsPerChunk = 60000) {
+        List<int[]> unusedTags;
+        return MeshBoolean.ApplyPartsTagged(meshA, null, meshB, null, op, out unusedTags, creaseAngleDeg, maxVertsPerChunk);
+    }
+
+    // Performs CSG boolean while propagating per-triangle integer payloads (`(slot << 1) | flippedBit`).
+    // Bit 0 of each returned payload toggles whenever a face's orientation is inverted (e.g. inner cavity walls from Subtract).
+    public static List<Mesh3D> ApplyPartsTagged(Mesh3D meshA, int[] triPayloadsA,
+                                                Mesh3D meshB, int[] triPayloadsB,
+                                                CsgOp op, out List<int[]> outChunkPayloads,
+                                                float creaseAngleDeg = 35.0f, int maxVertsPerChunk = 60000) {
+        if (meshA == null || meshB == null) { throw new ArgumentNullException("meshA/meshB"); }
+        outChunkPayloads = new List<int[]>();
+        bool colored = meshA.Colored() || meshB.Colored();
+        List<BspPoly> pa = MeshBoolean.MeshToPolys(meshA, triPayloadsA);
+        List<BspPoly> pb = MeshBoolean.MeshToPolys(meshB, triPayloadsB);
+
+        if (pa.Count == 0) {
+            List<Mesh3D> fb = new List<Mesh3D>();
+            if (op == CsgOp.Union && pb.Count > 0) {
+                fb.Add(meshB);
+                outChunkPayloads.Add(MeshBoolean.CopyOrZeroPayloads(triPayloadsB, meshB.IndexCount() / 3));
+            }
+            return fb;
+        }
+        if (pb.Count == 0) {
+            List<Mesh3D> fa = new List<Mesh3D>();
+            if (op != CsgOp.Intersect) {
+                fa.Add(meshA);
+                outChunkPayloads.Add(MeshBoolean.CopyOrZeroPayloads(triPayloadsA, meshA.IndexCount() / 3));
+            }
+            return fa;
+        }
+
+        double[] minA; double[] maxA;
+        double[] minB; double[] maxB;
+        MeshBoolean.ComputePolysBounds(pa, out minA, out maxA);
+        MeshBoolean.ComputePolysBounds(pb, out minB, out maxB);
+
+        double dx = Math.Max(maxA[0], maxB[0]) - Math.Min(minA[0], minB[0]);
+        double dy = Math.Max(maxA[1], maxB[1]) - Math.Min(minA[1], minB[1]);
+        double dz = Math.Max(maxA[2], maxB[2]) - Math.Min(minA[2], minB[2]);
+        double diag = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+        double pad = Math.Max(1.0e-4, diag * 2.0e-4);
+
+        // Fast disjoint-AABB exit: zero BSP construction when the two solids do not overlap in 3D space.
+        if (maxA[0] + pad < minB[0] || minA[0] - pad > maxB[0]
+            || maxA[1] + pad < minB[1] || minA[1] - pad > maxB[1]
+            || maxA[2] + pad < minB[2] || minA[2] - pad > maxB[2]) {
+            if (op == CsgOp.Intersect) {
+                return new List<Mesh3D>();
+            }
+            List<BspPoly> disjointRes = new List<BspPoly>(pa.Count + (op == CsgOp.Union ? pb.Count : 0));
+            for (int i = 0; i < pa.Count; i = i + 1) { disjointRes.Add(pa[i]); }
+            if (op == CsgOp.Union) {
+                for (int i = 0; i < pb.Count; i = i + 1) { disjointRes.Add(pb[i]); }
+            }
+            return MeshBoolean.PolysToMeshes(disjointRes, colored, creaseAngleDeg, maxVertsPerChunk, out outChunkPayloads);
+        }
+
+        // Partition A's and B's triangles against the overlap AABB so distant faces are never shattered by infinite BSP planes.
+        double[] ovMin = new double[] {
+            Math.Max(minA[0], minB[0]) - pad,
+            Math.Max(minA[1], minB[1]) - pad,
+            Math.Max(minA[2], minB[2]) - pad
+        };
+        double[] ovMax = new double[] {
+            Math.Min(maxA[0], maxB[0]) + pad,
+            Math.Min(maxA[1], maxB[1]) + pad,
+            Math.Min(maxA[2], maxB[2]) + pad
+        };
+
+        List<BspPoly> paNear = new List<BspPoly>();
+        List<BspPoly> paFar = new List<BspPoly>();
+        MeshBoolean.PartitionPolysByBox(pa, ovMin, ovMax, paNear, paFar);
+
+        List<BspPoly> pbNear = new List<BspPoly>();
+        List<BspPoly> pbFar = new List<BspPoly>();
+        MeshBoolean.PartitionPolysByBox(pb, ovMin, ovMax, pbNear, pbFar);
+
+        BspTree bFull = new BspTree();
+        bFull.Build(MeshBoolean.ClonePolys(pb));
+
+        List<BspPoly> res = new List<BspPoly>(pa.Count + pb.Count);
+
+        if (op == CsgOp.Union) {
+            List<BspPoly> aKept = new List<BspPoly>(paFar.Count + paNear.Count);
+            for (int i = 0; i < paFar.Count; i = i + 1) { aKept.Add(paFar[i]); }
+            if (paNear.Count > 0) {
+                BspTree aNear = new BspTree();
+                aNear.Build(paNear);
+                aNear.ClipTo(bFull);
+                aNear.Collect(aKept);
+            }
+            for (int i = 0; i < aKept.Count; i = i + 1) { res.Add(aKept[i]); }
+            for (int i = 0; i < pbFar.Count; i = i + 1) { res.Add(pbFar[i]); }
+            if (pbNear.Count > 0) {
+                BspTree aClassifier = new BspTree();
+                aClassifier.Build(MeshBoolean.ClonePolys(aKept));
+                BspTree bNear = new BspTree();
+                bNear.Build(pbNear);
+                bNear.ClipTo(aClassifier);
+                bNear.Invert();
+                bNear.ClipTo(aClassifier);
+                bNear.Invert();
+                bNear.Collect(res);
+            }
+        } else if (op == CsgOp.Subtract) {
+            // Keep paFar untouched (outside B); clip paNear against B, then clip pbNear against inverted A\B.
+            List<BspPoly> aInvKept = new List<BspPoly>(paFar.Count + paNear.Count);
+            for (int i = 0; i < paFar.Count; i = i + 1) {
+                BspPoly invFar = paFar[i].Clone();
+                invFar.Flip();
+                aInvKept.Add(invFar);
+            }
+            List<BspPoly> aNearOutward = new List<BspPoly>();
+            if (paNear.Count > 0) {
+                BspTree aNear = new BspTree();
+                aNear.Build(paNear);
+                aNear.Invert();
+                aNear.ClipTo(bFull);
+                List<BspPoly> aNearInv = new List<BspPoly>();
+                aNear.Collect(aNearInv);
+                for (int i = 0; i < aNearInv.Count; i = i + 1) {
+                    aInvKept.Add(aNearInv[i].Clone());
+                    BspPoly outP = aNearInv[i];
+                    outP.Flip();
+                    aNearOutward.Add(outP);
+                }
+            }
+            for (int i = 0; i < paFar.Count; i = i + 1) { res.Add(paFar[i]); }
+            for (int i = 0; i < aNearOutward.Count; i = i + 1) { res.Add(aNearOutward[i]); }
+
+            if (pbNear.Count > 0) {
+                BspTree aInvClassifier = new BspTree();
+                aInvClassifier.Build(aInvKept);
+                BspTree bNear = new BspTree();
+                bNear.Build(pbNear);
+                bNear.ClipTo(aInvClassifier);
+                bNear.Invert();
+                bNear.ClipTo(aInvClassifier);
+                // Leave bNear inverted so cavity walls point outward from the remaining solid!
+                bNear.Collect(res);
+            }
+        } else {
+            // Intersect: paFar and pbFar are outside overlap AABB and discarded immediately.
+            BspTree aFull = new BspTree();
+            aFull.Build(MeshBoolean.ClonePolys(pa));
+            aFull.Invert();
+
+            BspTree bNear = new BspTree();
+            bNear.Build(pbNear);
+            bNear.ClipTo(aFull);
+            bNear.Invert();
+
+            if (paNear.Count > 0) {
+                BspTree bFullInv = new BspTree();
+                bFullInv.Build(MeshBoolean.ClonePolys(pb));
+                bFullInv.ClipTo(aFull);
+                bFullInv.Invert();
+
+                BspTree aNear = new BspTree();
+                aNear.Build(paNear);
+                aNear.Invert();
+                aNear.ClipTo(bFullInv);
+                List<BspPoly> aNearKeptInv = new List<BspPoly>();
+                aNear.Collect(aNearKeptInv);
+
+                BspTree aIntClassifier = new BspTree();
+                aIntClassifier.Build(MeshBoolean.ClonePolys(aNearKeptInv));
+                bNear.ClipTo(aIntClassifier);
+
+                for (int i = 0; i < aNearKeptInv.Count; i = i + 1) {
+                    aNearKeptInv[i].Flip();
+                    res.Add(aNearKeptInv[i]);
+                }
+                List<BspPoly> bIntInv = new List<BspPoly>();
+                bNear.Collect(bIntInv);
+                for (int i = 0; i < bIntInv.Count; i = i + 1) {
+                    bIntInv[i].Flip();
+                    res.Add(bIntInv[i]);
+                }
+            }
+        }
+
+        return MeshBoolean.PolysToMeshes(res, colored, creaseAngleDeg, maxVertsPerChunk, out outChunkPayloads);
+    }
+
+    private static int[] CopyOrZeroPayloads(int[] src, int triCount) {
+        int[] dst = new int[triCount];
+        if (src != null) {
+            int n = Math.Min(src.Length, triCount);
+            for (int i = 0; i < n; i = i + 1) { dst[i] = src[i]; }
+        }
+        return dst;
+    }
+
+    private static List<BspPoly> ClonePolys(List<BspPoly> src) {
+        List<BspPoly> dst = new List<BspPoly>(src.Count);
+        for (int i = 0; i < src.Count; i = i + 1) { dst.Add(src[i].Clone()); }
+        return dst;
+    }
+
+    private static void ComputePolysBounds(List<BspPoly> polys, out double[] minB, out double[] maxB) {
+        minB = new double[] { double.MaxValue, double.MaxValue, double.MaxValue };
+        maxB = new double[] { -double.MaxValue, -double.MaxValue, -double.MaxValue };
+        for (int i = 0; i < polys.Count; i = i + 1) {
+            BspVertex[] vs = polys[i].Verts;
+            for (int k = 0; k < vs.Length; k = k + 1) {
+                BspVertex v = vs[k];
+                if (v.X < minB[0]) { minB[0] = v.X; } if (v.X > maxB[0]) { maxB[0] = v.X; }
+                if (v.Y < minB[1]) { minB[1] = v.Y; } if (v.Y > maxB[1]) { maxB[1] = v.Y; }
+                if (v.Z < minB[2]) { minB[2] = v.Z; } if (v.Z > maxB[2]) { maxB[2] = v.Z; }
+            }
+        }
+    }
+
+    private static void PartitionPolysByBox(List<BspPoly> src, double[] boxMin, double[] boxMax,
+                                            List<BspPoly> nearList, List<BspPoly> farList) {
+        for (int i = 0; i < src.Count; i = i + 1) {
+            BspPoly p = src[i];
+            BspVertex[] vs = p.Verts;
+            double lx = vs[0].X; double ly = vs[0].Y; double lz = vs[0].Z;
+            double hx = lx; double hy = ly; double hz = lz;
+            for (int k = 1; k < vs.Length; k = k + 1) {
+                BspVertex v = vs[k];
+                if (v.X < lx) { lx = v.X; } if (v.X > hx) { hx = v.X; }
+                if (v.Y < ly) { ly = v.Y; } if (v.Y > hy) { hy = v.Y; }
+                if (v.Z < lz) { lz = v.Z; } if (v.Z > hz) { hz = v.Z; }
+            }
+            if (hx < boxMin[0] || lx > boxMax[0]
+                || hy < boxMin[1] || ly > boxMax[1]
+                || hz < boxMin[2] || lz > boxMax[2]) {
+                farList.Add(p);
+            } else {
+                nearList.Add(p);
+            }
+        }
+    }
+
+    private static List<BspPoly> MeshToPolys(Mesh3D m, int[] triPayloads) {
+        int triCount = m.IndexCount() / 3;
+        List<BspPoly> list = new List<BspPoly>(triCount);
+        float[] v = m.VertexArray();
+        ushort[] ix = m.IndexArray();
+        int step = m.StrideFloats();
+        bool col = m.Colored();
+        bool hasTags = triPayloads != null && triPayloads.Length == triCount;
+        for (int t = 0; t < triCount; t = t + 1) {
+            int bi = t * 3;
+            BspVertex va = MeshBoolean.ReadVert(v, (int)ix[bi] * step, col);
+            BspVertex vb = MeshBoolean.ReadVert(v, (int)ix[bi + 1] * step, col);
+            BspVertex vc = MeshBoolean.ReadVert(v, (int)ix[bi + 2] * step, col);
+            int payload = hasTags ? triPayloads[t] : 0;
+            BspPoly poly = BspPoly.FromTriangle(va, vb, vc, payload);
+            if (poly != null) { list.Add(poly); }
+        }
+        return list;
+    }
+
+    private static BspVertex ReadVert(float[] v, int o, bool col) {
+        BspVertex bv = new BspVertex();
+        bv.X = (double)v[o + 0];
+        bv.Y = (double)v[o + 1];
+        bv.Z = (double)v[o + 2];
+        bv.U = v[o + 6];
+        bv.V = v[o + 7];
+        if (col) {
+            bv.R = v[o + 8];
+            bv.G = v[o + 9];
+            bv.B = v[o + 10];
+            bv.A = v[o + 11];
+        } else {
+            bv.R = 0.8f;
+            bv.G = 0.8f;
+            bv.B = 0.8f;
+            bv.A = 1.0f;
+        }
+        return bv;
+    }
+
+    // Welds double-precision BSP polygon corners, inserts collinear T-junction split vertices along unmatched edges,
+    // and triangulates convex polygons without dropping collinear boundary segments so output is a strict 2-manifold.
+    private static List<Mesh3D> PolysToMeshes(List<BspPoly> polys, bool colored, float creaseAngleDeg,
+                                              int maxVerts, out List<int[]> outChunkPayloads) {
+        outChunkPayloads = new List<int[]>();
+        if (polys == null || polys.Count == 0) { return new List<Mesh3D>(); }
+
+        double[] minB; double[] maxB;
+        MeshBoolean.ComputePolysBounds(polys, out minB, out maxB);
+        double dx = maxB[0] - minB[0];
+        double dy = maxB[1] - minB[1];
+        double dz = maxB[2] - minB[2];
+        double diag = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+        double weldTol = Math.Max(1.0e-6, diag * 2.5e-5);
+        double weldTolSq = weldTol * weldTol;
+        double invCell = 1.0 / (weldTol * 2.0);
+
+        List<double> cx = new List<double>(polys.Count * 2);
+        List<double> cy = new List<double>(polys.Count * 2);
+        List<double> cz = new List<double>(polys.Count * 2);
+        Dictionary<long, List<int>> grid = new Dictionary<long, List<int>>();
+
+        List<BspPoly> cleanPolys = new List<BspPoly>(polys.Count);
+        List<int[]> polyIds = new List<int[]>(polys.Count);
+
+        for (int pIdx = 0; pIdx < polys.Count; pIdx = pIdx + 1) {
+            BspPoly p = polys[pIdx];
+            BspVertex[] vs = p.Verts;
+            if (vs == null || vs.Length < 3) { continue; }
+
+            List<BspVertex> ringV = new List<BspVertex>(vs.Length);
+            List<int> ringId = new List<int>(vs.Length);
+
+            for (int k = 0; k < vs.Length; k = k + 1) {
+                BspVertex bv = vs[k];
+                int cid = MeshBoolean.WeldCanonicalPoint(
+                    bv.X, bv.Y, bv.Z, minB, invCell, weldTolSq, cx, cy, cz, grid);
+                bv.X = cx[cid];
+                bv.Y = cy[cid];
+                bv.Z = cz[cid];
+                if (ringId.Count > 0 && ringId[ringId.Count - 1] == cid) {
+                    continue;
+                }
+                ringV.Add(bv);
+                ringId.Add(cid);
+            }
+            while (ringId.Count >= 2 && ringId[ringId.Count - 1] == ringId[0]) {
+                ringId.RemoveAt(ringId.Count - 1);
+                ringV.RemoveAt(ringV.Count - 1);
+            }
+            if (ringId.Count >= 3) {
+                cleanPolys.Add(new BspPoly(ringV.ToArray(), p.Nx, p.Ny, p.Nz, p.W, p.TagPayload));
+                polyIds.Add(ringId.ToArray());
+            }
+        }
+
+        MeshBoolean.StitchCollinearTJunctions(cleanPolys, polyIds, cx, cy, cz, Math.Max(2.0e-6, diag * 5.0e-5));
+
+        List<float> rawVerts = new List<float>(cleanPolys.Count * 36);
+        List<int> idx32 = new List<int>(cleanPolys.Count * 6);
+        List<int> rawTriPayloads = new List<int>(cleanPolys.Count * 2);
+        int vertCount = 0;
+
+        for (int i = 0; i < cleanPolys.Count; i = i + 1) {
+            BspPoly p = cleanPolys[i];
+            int[] ids = polyIds[i];
+            int m = p.Verts.Length;
+            if (m < 3) { continue; }
+            Vector3 unitN = MeshRefiner.SafeUnit(new Vector3((float)p.Nx, (float)p.Ny, (float)p.Nz));
+
+            int baseIdx = vertCount;
+            for (int k = 0; k < m; k = k + 1) {
+                BspVertex bv = p.Verts[k];
+                rawVerts.Add((float)bv.X);
+                rawVerts.Add((float)bv.Y);
+                rawVerts.Add((float)bv.Z);
+                rawVerts.Add(unitN.X);
+                rawVerts.Add(unitN.Y);
+                rawVerts.Add(unitN.Z);
+                rawVerts.Add(bv.U);
+                rawVerts.Add(bv.V);
+                if (colored) {
+                    rawVerts.Add(Math.Clamp(bv.R, 0.0f, 1.0f));
+                    rawVerts.Add(Math.Clamp(bv.G, 0.0f, 1.0f));
+                    rawVerts.Add(Math.Clamp(bv.B, 0.0f, 1.0f));
+                    rawVerts.Add(Math.Clamp(bv.A, 0.0f, 1.0f));
+                }
+                vertCount = vertCount + 1;
+            }
+
+            MeshBoolean.TriangulateConvexWithCollinear(
+                p.Verts, ids, baseIdx, unitN, p.TagPayload, weldTol, idx32, rawTriPayloads);
+        }
+
+        if (idx32.Count < 3) { return new List<Mesh3D>(); }
+        int limit = Math.Clamp(maxVerts, 1024, 65535);
+        List<StaticMeshChunk3D> chunks = LargeMeshPartitioner3D.PartitionStaticMesh32(
+            rawVerts.ToArray(), vertCount, colored, idx32.ToArray(), limit);
+        List<Mesh3D> result = new List<Mesh3D>(chunks.Count);
+        int tagCursor = 0;
+        for (int i = 0; i < chunks.Count; i = i + 1) {
+            int chunkTris = chunks[i].Mesh.IndexCount() / 3;
+            int[] slice = new int[chunkTris];
+            for (int k = 0; k < chunkTris && (tagCursor + k) < rawTriPayloads.Count; k = k + 1) {
+                slice[k] = rawTriPayloads[tagCursor + k];
+            }
+            tagCursor = tagCursor + chunkTris;
+            int[] rebuiltTags;
+            Mesh3D rebuilt = MeshRefiner.RecomputeNormalsTagged(chunks[i].Mesh, slice, out rebuiltTags, creaseAngleDeg);
+            result.Add(rebuilt);
+            outChunkPayloads.Add(rebuiltTags != null ? rebuiltTags : new int[rebuilt.IndexCount() / 3]);
+        }
+        return result;
+    }
+
+    private static int WeldCanonicalPoint(double x, double y, double z, double[] minB, double invCell,
+                                          double tolSq, List<double> cx, List<double> cy, List<double> cz,
+                                          Dictionary<long, List<int>> grid) {
+        int gx = (int)Math.Floor((x - minB[0]) * invCell);
+        int gy = (int)Math.Floor((y - minB[1]) * invCell);
+        int gz = (int)Math.Floor((z - minB[2]) * invCell);
+
+        for (int dx = -1; dx <= 1; dx = dx + 1) {
+            for (int dy = -1; dy <= 1; dy = dy + 1) {
+                for (int dz = -1; dz <= 1; dz = dz + 1) {
+                    long hk = MeshBoolean.GridKey(gx + dx, gy + dy, gz + dz);
+                    List<int> bucket = null;
+                    if (grid.TryGetValue(hk, out bucket)) {
+                        for (int b = 0; b < bucket.Count; b = b + 1) {
+                            int id = bucket[b];
+                            double ex = cx[id] - x;
+                            double ey = cy[id] - y;
+                            double ez = cz[id] - z;
+                            if (ex * ex + ey * ey + ez * ez <= tolSq) {
+                                return id;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        int newId = cx.Count;
+        cx.Add(x);
+        cy.Add(y);
+        cz.Add(z);
+        long ownKey = MeshBoolean.GridKey(gx, gy, gz);
+        List<int> ownBucket = null;
+        if (!grid.TryGetValue(ownKey, out ownBucket)) {
+            ownBucket = new List<int>(4);
+            grid[ownKey] = ownBucket;
+        }
+        ownBucket.Add(newId);
+        return newId;
+    }
+
+    private static long GridKey(int gx, int gy, int gz) {
+        long ux = (long)(gx + 1048576) & 0x1FFFFFL;
+        long uy = (long)(gy + 1048576) & 0x1FFFFFL;
+        long uz = (long)(gz + 1048576) & 0x1FFFFFL;
+        return (ux << 42) | (uy << 21) | uz;
+    }
+
+    private static void StitchCollinearTJunctions(List<BspPoly> polys, List<int[]> polyIds,
+                                                  List<double> cx, List<double> cy, List<double> cz,
+                                                  double eps) {
+        Dictionary<long, int> dirCounts = new Dictionary<long, int>();
+        for (int p = 0; p < polyIds.Count; p = p + 1) {
+            int[] ids = polyIds[p];
+            int m = ids.Length;
+            for (int i = 0; i < m; i = i + 1) {
+                int u = ids[i];
+                int v = ids[(i + 1) % m];
+                if (u == v) { continue; }
+                long key = ((long)u << 32) | (long)(uint)v;
+                int cnt = 0;
+                if (dirCounts.TryGetValue(key, out cnt)) { dirCounts[key] = cnt + 1; }
+                else { dirCounts[key] = 1; }
+            }
+        }
+
+        HashSet<int> unmatchedVertSet = new HashSet<int>();
+        foreach (long key in dirCounts) {
+            int fCnt = 0;
+            dirCounts.TryGetValue(key, out fCnt);
+            int u = (int)(key >> 32);
+            int v = (int)(key & 0xFFFFFFFFL);
+            long revKey = ((long)v << 32) | (long)(uint)u;
+            int rCnt = 0;
+            dirCounts.TryGetValue(revKey, out rCnt);
+            if (fCnt != rCnt) {
+                unmatchedVertSet.Add(u);
+                unmatchedVertSet.Add(v);
+            }
+        }
+        if (unmatchedVertSet.Count() == 0) { return; }
+
+        List<int> candVerts = new List<int>(unmatchedVertSet.Count());
+        foreach (int vid in unmatchedVertSet) { candVerts.Add(vid); }
+
+        double epsSq = eps * eps;
+        for (int p = 0; p < polys.Count; p = p + 1) {
+            BspPoly poly = polys[p];
+            int[] ids = polyIds[p];
+            int m = ids.Length;
+            bool modified = false;
+            List<BspVertex> newV = null;
+            List<int> newIds = null;
+
+            for (int i = 0; i < m; i = i + 1) {
+                int j = (i + 1) % m;
+                int u = ids[i];
+                int v = ids[j];
+                long fwdKey = ((long)u << 32) | (long)(uint)v;
+                long revKey = ((long)v << 32) | (long)(uint)u;
+                int fCnt = 0; int rCnt = 0;
+                dirCounts.TryGetValue(fwdKey, out fCnt);
+                dirCounts.TryGetValue(revKey, out rCnt);
+
+                if (fCnt <= rCnt) {
+                    if (modified) {
+                        newV.Add(poly.Verts[i]);
+                        newIds.Add(u);
+                    }
+                    continue;
+                }
+
+                double ux = cx[u]; double uy = cy[u]; double uz = cz[u];
+                double vx = cx[v]; double vy = cy[v]; double vz = cz[v];
+                double dx = vx - ux; double dy = vy - uy; double dz = vz - uz;
+                double lenSq = dx * dx + dy * dy + dz * dz;
+                if (lenSq <= epsSq * 4.0) {
+                    if (modified) {
+                        newV.Add(poly.Verts[i]);
+                        newIds.Add(u);
+                    }
+                    continue;
+                }
+
+                double loX = Math.Min(ux, vx) - eps; double hiX = Math.Max(ux, vx) + eps;
+                double loY = Math.Min(uy, vy) - eps; double hiY = Math.Max(uy, vy) + eps;
+                double loZ = Math.Min(uz, vz) - eps; double hiZ = Math.Max(uz, vz) + eps;
+
+                List<double> splitT = null;
+                List<int> splitW = null;
+                for (int c = 0; c < candVerts.Count; c = c + 1) {
+                    int w = candVerts[c];
+                    if (w == u || w == v) { continue; }
+                    double wx = cx[w];
+                    if (wx < loX || wx > hiX) { continue; }
+                    double wy = cy[w];
+                    if (wy < loY || wy > hiY) { continue; }
+                    double wz = cz[w];
+                    if (wz < loZ || wz > hiZ) { continue; }
+
+                    double t = ((wx - ux) * dx + (wy - uy) * dy + (wz - uz) * dz) / lenSq;
+                    if (t <= 1.0e-5 || t >= 1.0 - 1.0e-5) { continue; }
+                    double px = ux + t * dx - wx;
+                    double py = uy + t * dy - wy;
+                    double pz = uz + t * dz - wz;
+                    if (px * px + py * py + pz * pz <= epsSq) {
+                        if (splitT == null) {
+                            splitT = new List<double>(4);
+                            splitW = new List<int>(4);
+                        }
+                        splitT.Add(t);
+                        splitW.Add(w);
+                    }
+                }
+
+                if (splitT == null) {
+                    if (modified) {
+                        newV.Add(poly.Verts[i]);
+                        newIds.Add(u);
+                    }
+                    continue;
+                }
+
+                if (!modified) {
+                    modified = true;
+                    newV = new List<BspVertex>(m + splitT.Count + 2);
+                    newIds = new List<int>(m + splitT.Count + 2);
+                    for (int prev = 0; prev < i; prev = prev + 1) {
+                        newV.Add(poly.Verts[prev]);
+                        newIds.Add(ids[prev]);
+                    }
+                }
+
+                newV.Add(poly.Verts[i]);
+                newIds.Add(u);
+
+                // Insertion sort intermediate vertices by ascending parameter t along edge u -> v.
+                for (int a = 1; a < splitT.Count; a = a + 1) {
+                    double kt = splitT[a];
+                    int kw = splitW[a];
+                    int b = a - 1;
+                    while (b >= 0 && splitT[b] > kt) {
+                        splitT[b + 1] = splitT[b];
+                        splitW[b + 1] = splitW[b];
+                        b = b - 1;
+                    }
+                    splitT[b + 1] = kt;
+                    splitW[b + 1] = kw;
+                }
+
+                BspVertex vi = poly.Verts[i];
+                BspVertex vj = poly.Verts[j];
+                int lastId = u;
+                for (int s = 0; s < splitT.Count; s = s + 1) {
+                    int w = splitW[s];
+                    if (w == lastId || w == v) { continue; }
+                    BspVertex mid = BspVertex.Lerp(vi, vj, splitT[s]);
+                    mid.X = cx[w];
+                    mid.Y = cy[w];
+                    mid.Z = cz[w];
+                    newV.Add(mid);
+                    newIds.Add(w);
+                    lastId = w;
+                }
+            }
+
+            if (modified) {
+                polys[p] = new BspPoly(newV.ToArray(), poly.Nx, poly.Ny, poly.Nz, poly.W, poly.TagPayload);
+                polyIds[p] = newIds.ToArray();
+            }
+        }
+    }
+
+    private static void TriangulateConvexWithCollinear(BspVertex[] vs, int[] ids, int baseIdx,
+                                                       Vector3 unitN, int payload, double tol,
+                                                       List<int> idx32, List<int> payloads) {
+        int m = vs.Length;
+        if (m == 3) {
+            MeshBoolean.EmitCheckedSingleTri(vs, ids, baseIdx, 0, 1, 2, unitN, payload, idx32, payloads);
+            return;
+        }
+
+        int[] active = new int[m];
+        for (int i = 0; i < m; i = i + 1) { active[i] = i; }
+        int rem = m;
+        double chordEpsSq = tol * tol * 4.0;
+
+        while (rem > 3) {
+            int bestSlot = -1;
+            double bestArea = 0.0;
+
+            for (int k = 0; k < rem; k = k + 1) {
+                int iPrev = active[(k - 1 + rem) % rem];
+                int iCurr = active[k];
+                int iNext = active[(k + 1) % rem];
+                if (ids[iPrev] == ids[iCurr] || ids[iCurr] == ids[iNext] || ids[iNext] == ids[iPrev]) {
+                    continue;
+                }
+
+                BspVertex a = vs[iPrev];
+                BspVertex b = vs[iCurr];
+                BspVertex c = vs[iNext];
+                double ux = b.X - a.X; double uy = b.Y - a.Y; double uz = b.Z - a.Z;
+                double vx = c.X - a.X; double vy = c.Y - a.Y; double vz = c.Z - a.Z;
+                double cxp = uy * vz - uz * vy;
+                double cyp = uz * vx - ux * vz;
+                double czp = ux * vy - uy * vx;
+                double signedArea = cxp * unitN.X + cyp * unitN.Y + czp * unitN.Z;
+                double scale = (ux * ux + uy * uy + uz * uz) * (vx * vx + vy * vy + vz * vz);
+                if (scale <= 0.0 || signedArea <= 0.0 || (cxp * cxp + cyp * cyp + czp * czp) <= scale * 1.0e-12) {
+                    continue;
+                }
+
+                // Ensure chord (iPrev -> iNext) does not pass through any remaining collinear vertex on the polygon boundary.
+                double cdx = c.X - a.X; double cdy = c.Y - a.Y; double cdz = c.Z - a.Z;
+                double cLenSq = cdx * cdx + cdy * cdy + cdz * cdz;
+                bool chordBlocked = false;
+                if (cLenSq > chordEpsSq) {
+                    for (int o = 0; o < rem; o = o + 1) {
+                        int iOther = active[o];
+                        if (ids[iOther] == ids[iPrev] || ids[iOther] == ids[iCurr] || ids[iOther] == ids[iNext]) {
+                            continue;
+                        }
+                        BspVertex p = vs[iOther];
+                        double wx = p.X - a.X; double wy = p.Y - a.Y; double wz = p.Z - a.Z;
+                        double t = (wx * cdx + wy * cdy + wz * cdz) / cLenSq;
+                        if (t > -1.0e-4 && t < 1.0001) {
+                            double qx = a.X + t * cdx - p.X;
+                            double qy = a.Y + t * cdy - p.Y;
+                            double qz = a.Z + t * cdz - p.Z;
+                            if (qx * qx + qy * qy + qz * qz <= chordEpsSq) {
+                                chordBlocked = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!chordBlocked && signedArea > bestArea) {
+                    bestArea = signedArea;
+                    bestSlot = k;
+                }
+            }
+
+            if (bestSlot < 0) {
+                // Fallback if polygon has near-collinear residual: pick largest unsigned triangle to drain cleanly.
+                for (int k = 0; k < rem; k = k + 1) {
+                    int iPrev = active[(k - 1 + rem) % rem];
+                    int iCurr = active[k];
+                    int iNext = active[(k + 1) % rem];
+                    MeshBoolean.EmitCheckedSingleTri(vs, ids, baseIdx, iPrev, iCurr, iNext, unitN, payload, idx32, payloads);
+                    bestSlot = k;
+                    break;
+                }
+                if (bestSlot < 0) { break; }
+            } else {
+                int iPrev = active[(bestSlot - 1 + rem) % rem];
+                int iCurr = active[bestSlot];
+                int iNext = active[(bestSlot + 1) % rem];
+                MeshBoolean.EmitCheckedSingleTri(vs, ids, baseIdx, iPrev, iCurr, iNext, unitN, payload, idx32, payloads);
+            }
+
+            for (int s = bestSlot; s + 1 < rem; s = s + 1) {
+                active[s] = active[s + 1];
+            }
+            rem = rem - 1;
+        }
+
+        if (rem == 3) {
+            MeshBoolean.EmitCheckedSingleTri(vs, ids, baseIdx, active[0], active[1], active[2], unitN, payload, idx32, payloads);
+        }
+    }
+
+    private static void EmitCheckedSingleTri(BspVertex[] vs, int[] ids, int baseIdx,
+                                             int ia, int ib, int ic, Vector3 unitN, int payload,
+                                             List<int> idx32, List<int> payloads) {
+        if (ids[ia] == ids[ib] || ids[ib] == ids[ic] || ids[ic] == ids[ia]) { return; }
+        BspVertex a = vs[ia];
+        BspVertex b = vs[ib];
+        BspVertex c = vs[ic];
+        double ux = (double)((float)b.X) - (double)((float)a.X);
+        double uy = (double)((float)b.Y) - (double)((float)a.Y);
+        double uz = (double)((float)b.Z) - (double)((float)a.Z);
+        double vx = (double)((float)c.X) - (double)((float)a.X);
+        double vy = (double)((float)c.Y) - (double)((float)a.Y);
+        double vz = (double)((float)c.Z) - (double)((float)a.Z);
+        double cx = uy * vz - uz * vy;
+        double cy = uz * vx - ux * vz;
+        double cz = ux * vy - uy * vx;
+        double scale = (ux * ux + uy * uy + uz * uz) * (vx * vx + vy * vy + vz * vz);
+        if (scale <= 0.0 || (cx * cx + cy * cy + cz * cz) <= scale * 1.0e-13) { return; }
+        double dot = cx * unitN.X + cy * unitN.Y + cz * unitN.Z;
+        if (dot < 0.0) {
+            idx32.Add(baseIdx + ia);
+            idx32.Add(baseIdx + ic);
+            idx32.Add(baseIdx + ib);
+        } else {
+            idx32.Add(baseIdx + ia);
+            idx32.Add(baseIdx + ib);
+            idx32.Add(baseIdx + ic);
+        }
+        payloads.Add(payload);
+    }
+}

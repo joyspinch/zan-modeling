@@ -1,0 +1,17 @@
+namespace Zan.Modeling.Sdf;
+
+public enum SdfOp {
+    Sphere = 0,
+    Ellipsoid = 1,
+    Capsule = 2,
+    RoundedBox = 3,
+    Cylinder = 4,
+    Torus = 5,
+    Cone = 6,
+    SubtractSphere = 7,
+    SubtractCapsule = 8,
+    SubtractRoundedBox = 9,
+    SubtractCylinder = 10,
+    IntersectSphere = 11,
+    IntersectRoundedBox = 12
+}
