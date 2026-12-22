@@ -9,7 +9,7 @@ namespace Zan.Modeling.Characters;
 // Continuous parallel-transported elliptical limb lofter (shoulder->elbow->wrist, hip->knee->ankle)
 // and high-detail articulated 5-finger anatomical hand builder with dorsal metacarpal tendon ridges,
 // MCP/PIP/DIP bony knuckle swells, palmar pulp pads, and oriented dorsal fingernail plates.
-public static class HumanoidHandBuilder {
+internal static class HumanoidHandBuilder {
     private const double Pi = 3.141592653589793;
 
     // Evaluates a smooth C1 joint-filleted 3-point limb centerline and its unit tangent.

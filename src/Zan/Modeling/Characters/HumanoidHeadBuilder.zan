@@ -12,7 +12,7 @@ namespace Zan.Modeling.Characters;
 // C1 border-fused eyelids & lips (zero normal or dermal chromophore seam against HeadSkin),
 // dual-layer optical parallax eyes (concave anterior iris chamber + protruding transparent refractive cornea dome),
 // alpha-feathered keratin eyebrow/eyelash cards, overlapping ribbon hair primitives, sculpted ears, neck, and eyeglasses.
-public static class HumanoidHeadBuilder {
+internal static class HumanoidHeadBuilder {
     public const double CanonicalGround = 630.0;
     public const double CanonicalPivotYImg = 157.0;
     public const float CanonicalHeadSpan = 69.2f;

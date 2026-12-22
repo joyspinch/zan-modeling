@@ -10,7 +10,7 @@ namespace Zan.Modeling.Characters;
 // High-density guide-surface overlapping shingle-ribbon hairstyle generator (60-150 multi-tone
 // flat elliptical StrandKnot3D locks with Kajiya-Kay-style dual anisotropic hair sheen)
 // and shared surface-conforming garment primitives.
-public static class HumanoidDetailBuilder {
+internal static class HumanoidDetailBuilder {
     private const double Pi = 3.141592653589793;
 
     public static int ShiftSrgb(int rgb, float factor) {

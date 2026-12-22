@@ -8,7 +8,7 @@ namespace Zan.Modeling.MeshOps;
 // Open- and closed-manifold Catmull-Clark quad subdivision control cage with DeRose semi-sharp per-edge
 // crease weights (0 = G2 smooth, >= levels = razor-sharp crease, fractional = smooth beveled fillet),
 // face-varying / vertex UV interpolation, and crease-aware smooth normal emission.
-public sealed class CatmullClarkCage {
+internal sealed class CatmullClarkCage {
     private const int MaxUshortVertices = 65535;
     private List<Vector3> points = new List<Vector3>();
     private List<Vector2> pointUvs = new List<Vector2>();

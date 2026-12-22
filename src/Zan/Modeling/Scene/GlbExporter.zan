@@ -710,7 +710,7 @@ public static class GlbExporter {
         for (int i = 0; i < bCount; i = i + 1) { childLists[i] = new List<int>(); }
         for (int i = 0; i < bCount; i = i + 1) {
             Bone b = rig.At(i);
-            if (b.ParentIndex >= 0 && b.ParentIndex < bCount) {
+            if (b != null && b.ParentIndex >= 0 && b.ParentIndex < bCount) {
                 childLists[b.ParentIndex].Add(jointBaseNode + i);
             }
         }
@@ -718,6 +718,7 @@ public static class GlbExporter {
         JsonValue jointsArr = JsonValue.NewArray();
         for (int i = 0; i < bCount; i = i + 1) {
             Bone b = rig.At(i);
+            if (b == null) { continue; }
             int nodeIdx = jointBaseNode + i;
             jointsArr.AppendInt(nodeIdx);
 
@@ -796,8 +797,10 @@ public static class GlbExporter {
         maxArr.AppendDouble((double)maxP.X);
         maxArr.AppendDouble((double)maxP.Y);
         maxArr.AppendDouble((double)maxP.Z);
-        acc.Put("min", minArr);
-        acc.Put("max", maxArr);
+        if (acc != null) {
+            acc.Put("min", minArr);
+            acc.Put("max", maxArr);
+        }
         return accIdx;
     }
 
