@@ -98,25 +98,31 @@ public static partial class GpuPbrSceneRenderer {
     private static nint RegSel(string name) {
         nint p = Marshal.StringToHGlobalUtf8(name);
         if (p == (nint)0) { return (nint)0; }
-        nint s = NativeMemory.Invoke<nint>(fnSelReg, p);
-        Marshal.FreeHGlobal(p);
-        return s;
+        try {
+            return NativeMemory.Invoke<nint>(fnSelReg, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
     }
 
     private static nint GetCls(string name) {
         nint p = Marshal.StringToHGlobalUtf8(name);
         if (p == (nint)0) { return (nint)0; }
-        nint c = NativeMemory.Invoke<nint>(fnGetClass, p);
-        Marshal.FreeHGlobal(p);
-        return c;
+        try {
+            return NativeMemory.Invoke<nint>(fnGetClass, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
     }
 
     private static nint MakeNsString(string text) {
         nint p = Marshal.StringToHGlobalUtf8(text);
         if (p == (nint)0) { return (nint)0; }
-        nint ns = NativeMemory.Invoke<nint>(fnSend, clsNsString, selStringUtf8, p);
-        Marshal.FreeHGlobal(p);
-        return ns;
+        try {
+            return NativeMemory.Invoke<nint>(fnSend, clsNsString, selStringUtf8, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
     }
 
     private static bool EnsureMetalSelectors() {
@@ -957,58 +963,62 @@ public static partial class GpuPbrSceneRenderer {
             defOrmTex = GpuPbrSceneRenderer.UploadTex2D(dev, 1, 1, new byte[] { 255, 178, 0, 255 });
 
             nint fcbRaw = NativeMemory.Alloc(320);
-            NativeMemory.Fill(fcbRaw, 0, 320);
-            for (int k = 0; k < 16; k = k + 1) {
-                NativeMemory.At<float>(fcbRaw, (long)k) = viewProjCol[k];
-                NativeMemory.At<float>(fcbRaw, 16L + (long)k) = lightVpCol[k];
+            if (fcbRaw == (nint)0) { return null; }
+            try {
+                NativeMemory.Fill(fcbRaw, 0, 320);
+                for (int k = 0; k < 16; k = k + 1) {
+                    NativeMemory.At<float>(fcbRaw, (long)k) = viewProjCol[k];
+                    NativeMemory.At<float>(fcbRaw, 16L + (long)k) = lightVpCol[k];
+                }
+                NativeMemory.At<float>(fcbRaw, 32L) = camEye.X;
+                NativeMemory.At<float>(fcbRaw, 33L) = camEye.Y;
+                NativeMemory.At<float>(fcbRaw, 34L) = camEye.Z;
+                NativeMemory.At<float>(fcbRaw, 35L) = opt.Perspective ? 1.0f : 0.0f;
+
+                NativeMemory.At<float>(fcbRaw, 36L) = right.X;
+                NativeMemory.At<float>(fcbRaw, 37L) = right.Y;
+                NativeMemory.At<float>(fcbRaw, 38L) = right.Z;
+                NativeMemory.At<float>(fcbRaw, 39L) = fx;
+
+                NativeMemory.At<float>(fcbRaw, 40L) = up.X;
+                NativeMemory.At<float>(fcbRaw, 41L) = up.Y;
+                NativeMemory.At<float>(fcbRaw, 42L) = up.Z;
+                NativeMemory.At<float>(fcbRaw, 43L) = fy;
+
+                NativeMemory.At<float>(fcbRaw, 44L) = forward.X;
+                NativeMemory.At<float>(fcbRaw, 45L) = forward.Y;
+                NativeMemory.At<float>(fcbRaw, 46L) = forward.Z;
+                NativeMemory.At<float>(fcbRaw, 47L) = 1.0f / (float)shMapDim;
+
+                NativeMemory.At<float>(fcbRaw, 48L) = sunDir.X;
+                NativeMemory.At<float>(fcbRaw, 49L) = sunDir.Y;
+                NativeMemory.At<float>(fcbRaw, 50L) = sunDir.Z;
+                NativeMemory.At<float>(fcbRaw, 51L) = 0.0018f;
+
+                NativeMemory.At<float>(fcbRaw, 52L) = 1.66f;
+                NativeMemory.At<float>(fcbRaw, 53L) = 1.60f;
+                NativeMemory.At<float>(fcbRaw, 54L) = 1.53f;
+                NativeMemory.At<float>(fcbRaw, 55L) = (float)ss;
+
+                NativeMemory.At<float>(fcbRaw, 56L) = opt.ClayMode ? 1.0f : 0.0f;
+                NativeMemory.At<float>(fcbRaw, 57L) = opt.CastShadows ? 1.0f : 0.0f;
+                NativeMemory.At<float>(fcbRaw, 58L) = opt.DarkStudioBackdrop ? 2.0f : (opt.SkyGradient ? 1.0f : 0.0f);
+                NativeMemory.At<float>(fcbRaw, 59L) = opt.ClayMode ? 0.52f : 0.86f;
+
+                NativeMemory.At<float>(fcbRaw, 60L) = rimDir.X;
+                NativeMemory.At<float>(fcbRaw, 61L) = rimDir.Y;
+                NativeMemory.At<float>(fcbRaw, 62L) = rimDir.Z;
+                NativeMemory.At<float>(fcbRaw, 63L) = (!opt.InteractiveFast && opt.ContactShadow) ? 1.0f : 0.0f;
+
+                NativeMemory.At<float>(fcbRaw, 64L) = nearZ;
+                NativeMemory.At<float>(fcbRaw, 65L) = farZ;
+                NativeMemory.At<float>(fcbRaw, 66L) = (float)rw;
+                NativeMemory.At<float>(fcbRaw, 67L) = (float)rh;
+
+                frameCbBuf = NativeMemory.Invoke<nint>(fnSend, dev, selNewBufBytes, fcbRaw, 320UL, 0UL);
+            } finally {
+                NativeMemory.Free(fcbRaw);
             }
-            NativeMemory.At<float>(fcbRaw, 32L) = camEye.X;
-            NativeMemory.At<float>(fcbRaw, 33L) = camEye.Y;
-            NativeMemory.At<float>(fcbRaw, 34L) = camEye.Z;
-            NativeMemory.At<float>(fcbRaw, 35L) = opt.Perspective ? 1.0f : 0.0f;
-
-            NativeMemory.At<float>(fcbRaw, 36L) = right.X;
-            NativeMemory.At<float>(fcbRaw, 37L) = right.Y;
-            NativeMemory.At<float>(fcbRaw, 38L) = right.Z;
-            NativeMemory.At<float>(fcbRaw, 39L) = fx;
-
-            NativeMemory.At<float>(fcbRaw, 40L) = up.X;
-            NativeMemory.At<float>(fcbRaw, 41L) = up.Y;
-            NativeMemory.At<float>(fcbRaw, 42L) = up.Z;
-            NativeMemory.At<float>(fcbRaw, 43L) = fy;
-
-            NativeMemory.At<float>(fcbRaw, 44L) = forward.X;
-            NativeMemory.At<float>(fcbRaw, 45L) = forward.Y;
-            NativeMemory.At<float>(fcbRaw, 46L) = forward.Z;
-            NativeMemory.At<float>(fcbRaw, 47L) = 1.0f / (float)shMapDim;
-
-            NativeMemory.At<float>(fcbRaw, 48L) = sunDir.X;
-            NativeMemory.At<float>(fcbRaw, 49L) = sunDir.Y;
-            NativeMemory.At<float>(fcbRaw, 50L) = sunDir.Z;
-            NativeMemory.At<float>(fcbRaw, 51L) = 0.0018f;
-
-            NativeMemory.At<float>(fcbRaw, 52L) = 1.66f;
-            NativeMemory.At<float>(fcbRaw, 53L) = 1.60f;
-            NativeMemory.At<float>(fcbRaw, 54L) = 1.53f;
-            NativeMemory.At<float>(fcbRaw, 55L) = (float)ss;
-
-            NativeMemory.At<float>(fcbRaw, 56L) = opt.ClayMode ? 1.0f : 0.0f;
-            NativeMemory.At<float>(fcbRaw, 57L) = opt.CastShadows ? 1.0f : 0.0f;
-            NativeMemory.At<float>(fcbRaw, 58L) = opt.DarkStudioBackdrop ? 2.0f : (opt.SkyGradient ? 1.0f : 0.0f);
-            NativeMemory.At<float>(fcbRaw, 59L) = opt.ClayMode ? 0.52f : 0.86f;
-
-            NativeMemory.At<float>(fcbRaw, 60L) = rimDir.X;
-            NativeMemory.At<float>(fcbRaw, 61L) = rimDir.Y;
-            NativeMemory.At<float>(fcbRaw, 62L) = rimDir.Z;
-            NativeMemory.At<float>(fcbRaw, 63L) = (!opt.InteractiveFast && opt.ContactShadow) ? 1.0f : 0.0f;
-
-            NativeMemory.At<float>(fcbRaw, 64L) = nearZ;
-            NativeMemory.At<float>(fcbRaw, 65L) = farZ;
-            NativeMemory.At<float>(fcbRaw, 66L) = (float)rw;
-            NativeMemory.At<float>(fcbRaw, 67L) = (float)rh;
-
-            frameCbBuf = NativeMemory.Invoke<nint>(fnSend, dev, selNewBufBytes, fcbRaw, 320UL, 0UL);
-            NativeMemory.Free(fcbRaw);
 
             List<PbrTextureSet> uploadedSets = new List<PbrTextureSet>();
             List<nint> setAlbTex = new List<nint>();
@@ -1035,6 +1045,8 @@ public static partial class GpuPbrSceneRenderer {
             List<int> glassList = new List<int>();
 
             nint mcbScratch = NativeMemory.Alloc(64);
+            if (mcbScratch == (nint)0) { return null; }
+            try {
             for (int i = 0; i < dCount; i = i + 1) {
                 PreparedDraw pd = draws[i];
                 ScenePbrMaterial m = pd.Material;
@@ -1132,7 +1144,9 @@ public static partial class GpuPbrSceneRenderer {
                 drawOrm[i] = sharedOrmList[matSlot];
                 mcbObjs[i] = sharedMcbList[matSlot];
             }
-            NativeMemory.Free(mcbScratch);
+            } finally {
+                NativeMemory.Free(mcbScratch);
+            }
 
             for (int a = 0; a < glassList.Count; a = a + 1) {
                 for (int b = a + 1; b < glassList.Count; b = b + 1) {
@@ -1257,38 +1271,48 @@ public static partial class GpuPbrSceneRenderer {
             int totalBytes = totalPixels * 4;
             nint rawOut = NativeMemory.Alloc((long)totalBytes);
             nint region = NativeMemory.Alloc(48);
-            NativeMemory.Write<ulong>(region + (nint)0, 0UL);
-            NativeMemory.Write<ulong>(region + (nint)8, 0UL);
-            NativeMemory.Write<ulong>(region + (nint)16, 0UL);
-            NativeMemory.Write<ulong>(region + (nint)24, (ulong)opt.Width);
-            NativeMemory.Write<ulong>(region + (nint)32, (ulong)opt.Height);
-            NativeMemory.Write<ulong>(region + (nint)40, 1UL);
-            NativeMemory.InvokeVoid(fnSend, resolvedTex, selGetBytes, rawOut, (ulong)(opt.Width * 4), region, 0UL);
-            NativeMemory.Free(region);
-
-            metalDone = true;
-            if (encodePng) {
-                byte[] outRgba = new byte[totalBytes];
-                for (int p = 0; p < totalBytes; p = p + 4) {
-                    outRgba[p] = NativeMemory.Read<byte>(rawOut + (nint)p);
-                    outRgba[p + 1] = NativeMemory.Read<byte>(rawOut + (nint)(p + 1));
-                    outRgba[p + 2] = NativeMemory.Read<byte>(rawOut + (nint)(p + 2));
-                    outRgba[p + 3] = 255;
+            if (rawOut == (nint)0 || region == (nint)0) {
+                if (region != (nint)0) { NativeMemory.Free(region); }
+                if (rawOut != (nint)0) { NativeMemory.Free(rawOut); }
+                return null;
+            }
+            try {
+                try {
+                    NativeMemory.Write<ulong>(region + (nint)0, 0UL);
+                    NativeMemory.Write<ulong>(region + (nint)8, 0UL);
+                    NativeMemory.Write<ulong>(region + (nint)16, 0UL);
+                    NativeMemory.Write<ulong>(region + (nint)24, (ulong)opt.Width);
+                    NativeMemory.Write<ulong>(region + (nint)32, (ulong)opt.Height);
+                    NativeMemory.Write<ulong>(region + (nint)40, 1UL);
+                    NativeMemory.InvokeVoid(fnSend, resolvedTex, selGetBytes, rawOut, (ulong)(opt.Width * 4), region, 0UL);
+                } finally {
+                    NativeMemory.Free(region);
                 }
+
+                metalDone = true;
+                if (encodePng) {
+                    byte[] outRgba = new byte[totalBytes];
+                    for (int p = 0; p < totalBytes; p = p + 4) {
+                        outRgba[p] = NativeMemory.Read<byte>(rawOut + (nint)p);
+                        outRgba[p + 1] = NativeMemory.Read<byte>(rawOut + (nint)(p + 1));
+                        outRgba[p + 2] = NativeMemory.Read<byte>(rawOut + (nint)(p + 2));
+                        outRgba[p + 3] = 255;
+                    }
+                    return Png.Encode(opt.Width, opt.Height, outRgba);
+                }
+                int[] targetArgb = (reuseArgb != null && reuseArgb.Length >= totalPixels) ? reuseArgb : new int[totalPixels];
+                for (int px = 0; px < totalPixels; px = px + 1) {
+                    int p = px * 4;
+                    int r8 = (int)NativeMemory.Read<byte>(rawOut + (nint)p);
+                    int g8 = (int)NativeMemory.Read<byte>(rawOut + (nint)(p + 1));
+                    int b8 = (int)NativeMemory.Read<byte>(rawOut + (nint)(p + 2));
+                    targetArgb[px] = unchecked((int)0xFF000000) | (r8 << 16) | (g8 << 8) | b8;
+                }
+                outArgb = targetArgb;
+                return null;
+            } finally {
                 NativeMemory.Free(rawOut);
-                return Png.Encode(opt.Width, opt.Height, outRgba);
             }
-            int[] targetArgb = (reuseArgb != null && reuseArgb.Length >= totalPixels) ? reuseArgb : new int[totalPixels];
-            for (int px = 0; px < totalPixels; px = px + 1) {
-                int p = px * 4;
-                int r8 = (int)NativeMemory.Read<byte>(rawOut + (nint)p);
-                int g8 = (int)NativeMemory.Read<byte>(rawOut + (nint)(p + 1));
-                int b8 = (int)NativeMemory.Read<byte>(rawOut + (nint)(p + 2));
-                targetArgb[px] = unchecked((int)0xFF000000) | (r8 << 16) | (g8 << 8) | b8;
-            }
-            NativeMemory.Free(rawOut);
-            outArgb = targetArgb;
-            return null;
         } finally {
             for (int i = 0; i < allocatedObjs.Count; i = i + 1) {
                 if (allocatedObjs[i] != (nint)0) { NativeMemory.InvokeVoid(fnSend, allocatedObjs[i], selRelease); }
@@ -1339,46 +1363,56 @@ public static partial class GpuPbrSceneRenderer {
         if (tex == (nint)0) { return (nint)0; }
 
         nint region = NativeMemory.Alloc(48);
-        int curW = w;
-        int curH = h;
-        byte[] curData = rgba;
-        for (int lv = 0; lv < mipCount; lv = lv + 1) {
-            NativeMemory.Write<ulong>(region + (nint)0, 0UL);
-            NativeMemory.Write<ulong>(region + (nint)8, 0UL);
-            NativeMemory.Write<ulong>(region + (nint)16, 0UL);
-            NativeMemory.Write<ulong>(region + (nint)24, (ulong)curW);
-            NativeMemory.Write<ulong>(region + (nint)32, (ulong)curH);
-            NativeMemory.Write<ulong>(region + (nint)40, 1UL);
-            NativeMemory.InvokeVoid(fnSend, tex, selReplaceRegion, region, (ulong)lv, (nint)curData, (ulong)(curW * 4));
-
-            if (lv + 1 < mipCount) {
-                int nextW = Math.Max(1, curW >> 1);
-                int nextH = Math.Max(1, curH >> 1);
-                byte[] nextData = new byte[nextW * nextH * 4];
-                for (int y = 0; y < nextH; y = y + 1) {
-                    int sy0 = Math.Min(curH - 1, y * 2);
-                    int sy1 = Math.Min(curH - 1, y * 2 + 1);
-                    for (int x = 0; x < nextW; x = x + 1) {
-                        int sx0 = Math.Min(curW - 1, x * 2);
-                        int sx1 = Math.Min(curW - 1, x * 2 + 1);
-                        int p00 = (sy0 * curW + sx0) * 4;
-                        int p10 = (sy0 * curW + sx1) * 4;
-                        int p01 = (sy1 * curW + sx0) * 4;
-                        int p11 = (sy1 * curW + sx1) * 4;
-                        int dp = (y * nextW + x) * 4;
-                        nextData[dp + 0] = (byte)(((int)curData[p00] + (int)curData[p10] + (int)curData[p01] + (int)curData[p11] + 2) >> 2);
-                        nextData[dp + 1] = (byte)(((int)curData[p00 + 1] + (int)curData[p10 + 1] + (int)curData[p01 + 1] + (int)curData[p11 + 1] + 2) >> 2);
-                        nextData[dp + 2] = (byte)(((int)curData[p00 + 2] + (int)curData[p10 + 2] + (int)curData[p01 + 2] + (int)curData[p11 + 2] + 2) >> 2);
-                        nextData[dp + 3] = (byte)(((int)curData[p00 + 3] + (int)curData[p10 + 3] + (int)curData[p01 + 3] + (int)curData[p11 + 3] + 2) >> 2);
-                    }
-                }
-                curData = nextData;
-                curW = nextW;
-                curH = nextH;
-            }
+        if (region == (nint)0) {
+            NativeMemory.InvokeVoid(fnSend, tex, selRelease);
+            return (nint)0;
         }
-        NativeMemory.Free(region);
-        return tex;
+        bool ok = false;
+        try {
+            int curW = w;
+            int curH = h;
+            byte[] curData = rgba;
+            for (int lv = 0; lv < mipCount; lv = lv + 1) {
+                NativeMemory.Write<ulong>(region + (nint)0, 0UL);
+                NativeMemory.Write<ulong>(region + (nint)8, 0UL);
+                NativeMemory.Write<ulong>(region + (nint)16, 0UL);
+                NativeMemory.Write<ulong>(region + (nint)24, (ulong)curW);
+                NativeMemory.Write<ulong>(region + (nint)32, (ulong)curH);
+                NativeMemory.Write<ulong>(region + (nint)40, 1UL);
+                NativeMemory.InvokeVoid(fnSend, tex, selReplaceRegion, region, (ulong)lv, (nint)curData, (ulong)(curW * 4));
+
+                if (lv + 1 < mipCount) {
+                    int nextW = Math.Max(1, curW >> 1);
+                    int nextH = Math.Max(1, curH >> 1);
+                    byte[] nextData = new byte[nextW * nextH * 4];
+                    for (int y = 0; y < nextH; y = y + 1) {
+                        int sy0 = Math.Min(curH - 1, y * 2);
+                        int sy1 = Math.Min(curH - 1, y * 2 + 1);
+                        for (int x = 0; x < nextW; x = x + 1) {
+                            int sx0 = Math.Min(curW - 1, x * 2);
+                            int sx1 = Math.Min(curW - 1, x * 2 + 1);
+                            int p00 = (sy0 * curW + sx0) * 4;
+                            int p10 = (sy0 * curW + sx1) * 4;
+                            int p01 = (sy1 * curW + sx0) * 4;
+                            int p11 = (sy1 * curW + sx1) * 4;
+                            int dp = (y * nextW + x) * 4;
+                            nextData[dp + 0] = (byte)(((int)curData[p00] + (int)curData[p10] + (int)curData[p01] + (int)curData[p11] + 2) >> 2);
+                            nextData[dp + 1] = (byte)(((int)curData[p00 + 1] + (int)curData[p10 + 1] + (int)curData[p01 + 1] + (int)curData[p11 + 1] + 2) >> 2);
+                            nextData[dp + 2] = (byte)(((int)curData[p00 + 2] + (int)curData[p10 + 2] + (int)curData[p01 + 2] + (int)curData[p11 + 2] + 2) >> 2);
+                            nextData[dp + 3] = (byte)(((int)curData[p00 + 3] + (int)curData[p10 + 3] + (int)curData[p01 + 3] + (int)curData[p11 + 3] + 2) >> 2);
+                        }
+                    }
+                    curData = nextData;
+                    curW = nextW;
+                    curH = nextH;
+                }
+            }
+            ok = true;
+            return tex;
+        } finally {
+            NativeMemory.Free(region);
+            if (!ok) { NativeMemory.InvokeVoid(fnSend, tex, selRelease); }
+        }
     }
 
     private static nint UploadMipmappedEnvTex(nint dev, ModelViewOptions opt, Vector3 sunDir, Vector3 rimDir, Vector3 camForward) {
@@ -1391,22 +1425,32 @@ public static partial class GpuPbrSceneRenderer {
         if (tex == (nint)0) { return (nint)0; }
 
         nint region = NativeMemory.Alloc(48);
-        int mw = EnvBaseWidth;
-        int mh = EnvBaseHeight;
-        for (int lv = 0; lv < mips.Count; lv = lv + 1) {
-            byte[] data = mips[lv];
-            NativeMemory.Write<ulong>(region + (nint)0, 0UL);
-            NativeMemory.Write<ulong>(region + (nint)8, 0UL);
-            NativeMemory.Write<ulong>(region + (nint)16, 0UL);
-            NativeMemory.Write<ulong>(region + (nint)24, (ulong)mw);
-            NativeMemory.Write<ulong>(region + (nint)32, (ulong)mh);
-            NativeMemory.Write<ulong>(region + (nint)40, 1UL);
-            NativeMemory.InvokeVoid(fnSend, tex, selReplaceRegion, region, (ulong)lv, (nint)data, (ulong)(mw * 4));
-            mw = Math.Max(1, mw / 2);
-            mh = Math.Max(1, mh / 2);
+        if (region == (nint)0) {
+            NativeMemory.InvokeVoid(fnSend, tex, selRelease);
+            return (nint)0;
         }
-        NativeMemory.Free(region);
-        return tex;
+        bool ok = false;
+        try {
+            int mw = EnvBaseWidth;
+            int mh = EnvBaseHeight;
+            for (int lv = 0; lv < mips.Count; lv = lv + 1) {
+                byte[] data = mips[lv];
+                NativeMemory.Write<ulong>(region + (nint)0, 0UL);
+                NativeMemory.Write<ulong>(region + (nint)8, 0UL);
+                NativeMemory.Write<ulong>(region + (nint)16, 0UL);
+                NativeMemory.Write<ulong>(region + (nint)24, (ulong)mw);
+                NativeMemory.Write<ulong>(region + (nint)32, (ulong)mh);
+                NativeMemory.Write<ulong>(region + (nint)40, 1UL);
+                NativeMemory.InvokeVoid(fnSend, tex, selReplaceRegion, region, (ulong)lv, (nint)data, (ulong)(mw * 4));
+                mw = Math.Max(1, mw / 2);
+                mh = Math.Max(1, mh / 2);
+            }
+            ok = true;
+            return tex;
+        } finally {
+            NativeMemory.Free(region);
+            if (!ok) { NativeMemory.InvokeVoid(fnSend, tex, selRelease); }
+        }
     }
 #endif
 }
