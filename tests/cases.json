@@ -9,6 +9,21 @@
     "out": "tests/conformance/modeling_inspection.out",
     "src": "tests/conformance/modeling_inspection.zan"
   },
+  "modeling_manifold_contacts": {
+    "arc": true,
+    "out": "tests/conformance/modeling_manifold_contacts.out",
+    "src": "tests/conformance/modeling_manifold_contacts.zan"
+  },
+  "modeling_phase2_selectors_placement": {
+    "arc": true,
+    "out": "tests/conformance/modeling_phase2_selectors_placement.out",
+    "src": "tests/conformance/modeling_phase2_selectors_placement.zan"
+  },
+  "modeling_phase3_exporters_roundtrip": {
+    "arc": true,
+    "out": "tests/conformance/modeling_phase3_exporters_roundtrip.out",
+    "src": "tests/conformance/modeling_phase3_exporters_roundtrip.zan"
+  },
   "modeling_shapes": {
     "arc": true,
     "out": "tests/conformance/modeling_shapes.out",

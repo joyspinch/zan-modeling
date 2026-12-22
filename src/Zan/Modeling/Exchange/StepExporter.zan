@@ -1,0 +1,1211 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Numerics;
+using System.Text;
+using Zan.Game.Render3D;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.Pipe;
+
+namespace Zan.Modeling.Exchange;
+
+// ISO 10303-21 STEP AP214 (`AUTOMOTIVE_DESIGN`) analytic & manifold B-Rep exporter and round-trip verifier.
+// Upgrades `PartRecord` + `CadSurfaceTag[]` meshes into true topologically shared `CLOSED_SHELL` B-Reps
+// (`PLANE`, `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`, `SPHERICAL_SURFACE`, `TOROIDAL_SURFACE` bounded by
+// shared `CIRCLE` and `LINE` `EDGE_CURVE`s), falling back cleanly to planar faces on untagged meshes.
+public static class StepExporter {
+    private sealed class StepEntityWriter {
+        private StringBuilder sb = new StringBuilder(32768);
+        public int NextId = 1;
+
+        public int Add(string entityBody) {
+            int id = this.NextId;
+            this.NextId = this.NextId + 1;
+            this.sb.Append("#");
+            this.sb.Append(id.ToString());
+            this.sb.Append(" = ");
+            this.sb.Append(entityBody);
+            this.sb.Append(";\n");
+            return id;
+        }
+
+        public string BodyText() {
+            return this.sb.ToString();
+        }
+    }
+
+    private sealed class PartTopo {
+        public Vector3[] PosMm;
+        public int TriCount;
+        public int[] TriV;
+        public Vector3[] TriNormal;
+        public Vector3[] TriCentroid;
+        public CadSurfaceTag[] TagsMm;
+
+        public int[] HeFrom;
+        public int[] HeTo;
+        public int[] HeTri;
+        public int[] HeTwin;
+
+        public int FaceRegionCount;
+        public int[] TriRegion;
+        public CadSurfaceTag[] RegionTag;
+        public bool[] RegionSameSense;
+    }
+
+    private sealed class BoundaryChain {
+        public int StartVert;
+        public int EndVert;
+        public int LeftRegion;
+        public int RightRegion;
+        public List<int> HalfEdges = new List<int>();
+        public int EdgeCurveStepId;
+        public bool IsForwardCanonical;
+    }
+
+    public static void SaveFile(List<PartRecord> parts, string path, string assemblyName = "ZanAssembly") {
+        if (path == null || path == "") {
+            throw new ArgumentException("STEP output path is required");
+        }
+        string step = StepExporter.Export(parts, assemblyName);
+        File.WriteAllText(path, step);
+    }
+
+    public static string ExportMeshes(List<Mesh3D> meshes, string assemblyName = "ZanAssembly") {
+        if (meshes == null || meshes.Count == 0) {
+            throw new ArgumentException("at least one Mesh3D is required for STEP export");
+        }
+        List<PartRecord> recs = new List<PartRecord>(meshes.Count);
+        int nextGid = 1;
+        for (int i = 0; i < meshes.Count; i = i + 1) {
+            CadSurfaceTag[] planarTags = CadSurfaceTag.TagPlanarClusters(meshes[i], ref nextGid, 0.9995);
+            recs.Add(new PartRecord("part_" + i.ToString(), meshes[i], 0, -1, planarTags, "m", 1.0));
+        }
+        return StepExporter.Export(recs, assemblyName);
+    }
+
+    public static string Export(List<PartRecord> parts, string assemblyName = "ZanAssembly") {
+        if (parts == null || parts.Count == 0) {
+            throw new ArgumentException("at least one PartRecord is required for STEP export");
+        }
+        string cleanAsmName = StepExporter.EscapeStepString(
+            assemblyName == null || assemblyName == "" ? "ZanAssembly" : assemblyName);
+
+        StepEntityWriter w = new StepEntityWriter();
+
+        // Shared AP214 application, unit (MILLI.METRE + RADIAN + STERADIAN), and geometric representation context
+        int appCtx = w.Add("APPLICATION_CONTEXT('automotive design')");
+        w.Add("APPLICATION_PROTOCOL_DEFINITION('international standard', 'automotive_design', 2000, #" + appCtx.ToString() + ")");
+        int prodCtx = w.Add("PRODUCT_CONTEXT('', #" + appCtx.ToString() + ", 'mechanical')");
+        int defCtx = w.Add("PRODUCT_DEFINITION_CONTEXT('part definition', #" + appCtx.ToString() + ", 'design')");
+
+        int lenUnit = w.Add("( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI., .METRE.) )");
+        int angUnit = w.Add("( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($, .RADIAN.) )");
+        int solidAngUnit = w.Add("( NAMED_UNIT(*) SOLID_ANGLE_UNIT() SI_UNIT($, .STERADIAN.) )");
+        int uncert = w.Add("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.0E-05), #" + lenUnit.ToString()
+            + ", 'distance_accuracy_value', 'confusion accuracy')");
+        int geomCtx = w.Add("( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#"
+            + uncert.ToString() + ")) GLOBAL_UNIT_ASSIGNED_CONTEXT((#" + lenUnit.ToString() + ", #"
+            + angUnit.ToString() + ", #" + solidAngUnit.ToString() + ")) REPRESENTATION_CONTEXT('Context3D', '3D Context') )");
+
+        int worldOrigin = StepExporter.EmitPoint(w, 0.0, 0.0, 0.0);
+        int worldDirZ = StepExporter.EmitDir(w, 0.0, 0.0, 1.0);
+        int worldDirX = StepExporter.EmitDir(w, 1.0, 0.0, 0.0);
+        int worldAxis = w.Add("AXIS2_PLACEMENT_3D('', #" + worldOrigin.ToString() + ", #"
+            + worldDirZ.ToString() + ", #" + worldDirX.ToString() + ")");
+
+        for (int p = 0; p < parts.Count; p = p + 1) {
+            PartRecord rec = parts[p];
+            if (rec == null || rec.Mesh == null || rec.Mesh.VertexCount() < 4 || rec.Mesh.IndexCount() < 12) {
+                throw new ArgumentException("cannot export empty or degenerate part '" + (rec != null ? rec.Name : "") + "' to STEP");
+            }
+            string pName = StepExporter.EscapeStepString(rec.Name == "" ? ("part_" + p.ToString()) : rec.Name);
+            double scaleToMm = rec.Unit == "mm" ? 1.0 : (rec.UnitScaleToMeters * 1000.0);
+            if (scaleToMm <= 0.0 || !double.IsFinite(scaleToMm)) { scaleToMm = 1.0; }
+
+            List<int> solidIds = StepExporter.EmitPartManifoldSolids(w, rec, pName, scaleToMm);
+
+            StringBuilder itemsList = new StringBuilder();
+            itemsList.Append("#").Append(worldAxis.ToString());
+            for (int s = 0; s < solidIds.Count; s = s + 1) {
+                itemsList.Append(", #").Append(solidIds[s].ToString());
+            }
+
+            int shapeRep = w.Add("ADVANCED_BREP_SHAPE_REPRESENTATION('" + pName + "', ("
+                + itemsList.ToString() + "), #" + geomCtx.ToString() + ")");
+            int prod = w.Add("PRODUCT('" + pName + "', '" + pName + "', '', (#" + prodCtx.ToString() + "))");
+            int pdf = w.Add("PRODUCT_DEFINITION_FORMATION('', '', #" + prod.ToString() + ")");
+            int pd = w.Add("PRODUCT_DEFINITION('design', '', #" + pdf.ToString() + ", #" + defCtx.ToString() + ")");
+            int pds = w.Add("PRODUCT_DEFINITION_SHAPE('', '', #" + pd.ToString() + ")");
+            w.Add("SHAPE_DEFINITION_REPRESENTATION(#" + pds.ToString() + ", #" + shapeRep.ToString() + ")");
+
+            if (rec.Color != 0) {
+                double cr = (double)((rec.Color >> 16) & 255) / 255.0;
+                double cg = (double)((rec.Color >> 8) & 255) / 255.0;
+                double cb = (double)(rec.Color & 255) / 255.0;
+                int colId = w.Add("COLOUR_RGB('', " + StepExporter.FmtReal(cr) + ", "
+                    + StepExporter.FmtReal(cg) + ", " + StepExporter.FmtReal(cb) + ")");
+                int fillStyle = w.Add("FILL_AREA_STYLE_COLOUR('', #" + colId.ToString() + ")");
+                int fillArea = w.Add("FILL_AREA_STYLE('', (#" + fillStyle.ToString() + "))");
+                int surfFill = w.Add("SURFACE_STYLE_FILL_AREA(#" + fillArea.ToString() + ")");
+                int sideStyle = w.Add("SURFACE_SIDE_STYLE('', (#" + surfFill.ToString() + "))");
+                int styleUse = w.Add("SURFACE_STYLE_USAGE(.BOTH., #" + sideStyle.ToString() + ")");
+                int presAssign = w.Add("PRESENTATION_STYLE_ASSIGNMENT((#" + styleUse.ToString() + "))");
+                for (int s = 0; s < solidIds.Count; s = s + 1) {
+                    w.Add("STYLED_ITEM('', (#" + presAssign.ToString() + "), #" + solidIds[s].ToString() + ")");
+                }
+            }
+        }
+
+        StringBuilder doc = new StringBuilder(w.NextId * 72 + 512);
+        doc.Append("ISO-10303-21;\n");
+        doc.Append("HEADER;\n");
+        doc.Append("FILE_DESCRIPTION(('Zan.Modeling Analytic & Manifold B-Rep Export'), '2;1');\n");
+        doc.Append("FILE_NAME('").Append(cleanAsmName).Append(".step', '2026-12-21T00:00:00', ('Zan.Modeling'), ('Zan SDK'), 'Zan.Modeling.Exchange.StepExporter', 'Zan.Modeling 1.0', '');\n");
+        doc.Append("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\n");
+        doc.Append("ENDSEC;\n");
+        doc.Append("DATA;\n");
+        doc.Append(w.BodyText());
+        doc.Append("ENDSEC;\n");
+        doc.Append("END-ISO-10303-21;\n");
+        return doc.ToString();
+    }
+
+    private static List<int> EmitPartManifoldSolids(StepEntityWriter w, PartRecord rec, string partName, double scaleToMm) {
+        PartTopo topo = StepExporter.BuildPartTopology(rec, scaleToMm);
+        StepExporter.PartitionBrepFaceRegions(topo);
+
+        // Connected shell components via Union-Find across triangle adjacency
+        int[] parent = new int[topo.TriCount];
+        for (int t = 0; t < topo.TriCount; t = t + 1) { parent[t] = t; }
+        for (int h = 0; h < topo.HeTwin.Length; h = h + 1) {
+            int twin = topo.HeTwin[h];
+            if (twin >= 0) {
+                StepExporter.UfUnion(parent, topo.HeTri[h], topo.HeTri[twin]);
+            }
+        }
+        Dictionary<int, List<int>> shellTris = new Dictionary<int, List<int>>();
+        for (int t = 0; t < topo.TriCount; t = t + 1) {
+            int root = StepExporter.UfFind(parent, t);
+            List<int> list = null;
+            if (!shellTris.TryGetValue(root, out list)) {
+                list = new List<int>();
+                shellTris[root] = list;
+            }
+            list.Add(t);
+        }
+
+        // Pre-emit shared VERTEX_POINTs lazily only for vertices actually used as B-Rep EDGE_CURVE endpoints!
+        int[] vertexPointStepId = new int[topo.PosMm.Length];
+
+        List<int> solidIds = new List<int>();
+        int shellIndex = 0;
+        foreach (int rootKey in shellTris) {
+            List<int> trisInShell = null;
+            if (!shellTris.TryGetValue(rootKey, out trisInShell) || trisInShell == null) { continue; }
+            int solidId = StepExporter.EmitSingleShellSolid(
+                w, topo, trisInShell, vertexPointStepId,
+                shellTris.Count == 1 ? partName : (partName + "_shell_" + shellIndex.ToString()));
+            solidIds.Add(solidId);
+            shellIndex = shellIndex + 1;
+        }
+        return solidIds;
+    }
+
+    private static PartTopo BuildPartTopology(PartRecord rec, double scaleToMm) {
+        Mesh3D mesh = rec.Mesh;
+        float[] v = mesh.VertexArray();
+        ushort[] ix = mesh.IndexArray();
+        int step = mesh.StrideFloats();
+        int vCount = mesh.VertexCount();
+        int rawTriCount = ix.Length / 3;
+
+        float minX = float.MaxValue; float minY = float.MaxValue; float minZ = float.MaxValue;
+        float maxX = -float.MaxValue; float maxY = -float.MaxValue; float maxZ = -float.MaxValue;
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            float px = (float)((double)v[o] * scaleToMm);
+            float py = (float)((double)v[o + 1] * scaleToMm);
+            float pz = (float)((double)v[o + 2] * scaleToMm);
+            if (px < minX) { minX = px; } if (px > maxX) { maxX = px; }
+            if (py < minY) { minY = py; } if (py > maxY) { maxY = py; }
+            if (pz < minZ) { minZ = pz; } if (pz > maxZ) { maxZ = pz; }
+        }
+        double dx = (double)maxX - (double)minX;
+        double dy = (double)maxY - (double)minY;
+        double dz = (double)maxZ - (double)minZ;
+        double diag = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+        double weldTol = Math.Max(1.0e-5, diag * 2.0e-6);
+        double invCell = 1.0 / weldTol;
+        double tolSq = weldTol * weldTol;
+
+        Dictionary<long, List<int>> grid = new Dictionary<long, List<int>>();
+        List<Vector3> wPos = new List<Vector3>(vCount);
+        int[] vToW = new int[vCount];
+
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            float px = (float)((double)v[o] * scaleToMm);
+            float py = (float)((double)v[o + 1] * scaleToMm);
+            float pz = (float)((double)v[o + 2] * scaleToMm);
+            int cx = (int)Math.Floor(((double)px - (double)minX) * invCell);
+            int cy = (int)Math.Floor(((double)py - (double)minY) * invCell);
+            int cz = (int)Math.Floor(((double)pz - (double)minZ) * invCell);
+
+            int found = -1;
+            for (int ox = -1; ox <= 1 && found < 0; ox = ox + 1) {
+                for (int oy = -1; oy <= 1 && found < 0; oy = oy + 1) {
+                    for (int oz = -1; oz <= 1 && found < 0; oz = oz + 1) {
+                        long hKey = StepExporter.PackCellKey(cx + ox, cy + oy, cz + oz);
+                        List<int> bucket = null;
+                        if (grid.TryGetValue(hKey, out bucket)) {
+                            for (int b = 0; b < bucket.Count; b = b + 1) {
+                                int cand = bucket[b];
+                                Vector3 cp = wPos[cand];
+                                double ex = (double)px - (double)cp.X;
+                                double ey = (double)py - (double)cp.Y;
+                                double ez = (double)pz - (double)cp.Z;
+                                if (ex * ex + ey * ey + ez * ez <= tolSq) {
+                                    found = cand;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (found < 0) {
+                found = wPos.Count;
+                wPos.Add(new Vector3(px, py, pz));
+                long ownKey = StepExporter.PackCellKey(cx, cy, cz);
+                List<int> ownBucket = null;
+                if (!grid.TryGetValue(ownKey, out ownBucket)) {
+                    ownBucket = new List<int>(4);
+                    grid[ownKey] = ownBucket;
+                }
+                ownBucket.Add(found);
+            }
+            vToW[i] = found;
+        }
+
+        bool hasTags = rec.HasAnalyticTags();
+        List<int> triV = new List<int>(rawTriCount * 3);
+        List<Vector3> triN = new List<Vector3>(rawTriCount);
+        List<Vector3> triC = new List<Vector3>(rawTriCount);
+        List<CadSurfaceTag> tagsMm = new List<CadSurfaceTag>(rawTriCount);
+
+        for (int t = 0; t < rawTriCount; t = t + 1) {
+            int w0 = vToW[(int)ix[t * 3 + 0]];
+            int w1 = vToW[(int)ix[t * 3 + 1]];
+            int w2 = vToW[(int)ix[t * 3 + 2]];
+            if (w0 == w1 || w1 == w2 || w2 == w0) { continue; }
+            Vector3 p0 = wPos[w0];
+            Vector3 p1 = wPos[w1];
+            Vector3 p2 = wPos[w2];
+            Vector3 cr = Vector3.Cross(Vector3.Subtract(p1, p0), Vector3.Subtract(p2, p0));
+            float len = cr.Length();
+            if (len <= 1.0e-11f) { continue; }
+            triV.Add(w0); triV.Add(w1); triV.Add(w2);
+            triN.Add(Vector3.Multiply(cr, 1.0f / len));
+            triC.Add(Vector3.Multiply(Vector3.Add(p0, Vector3.Add(p1, p2)), 1.0f / 3.0f));
+
+            CadSurfaceTag tag = hasTags ? rec.FaceTags[t] : CadSurfaceTag.Unclassified();
+            if (tag.Kind != (int)CadSurfaceKind.Unclassified && Math.Abs(scaleToMm - 1.0) > 1.0e-9) {
+                tag = tag.Scale(scaleToMm, scaleToMm, scaleToMm);
+            }
+            tagsMm.Add(tag);
+        }
+
+        int triCount = triN.Count;
+        if (triCount < 4) {
+            throw new InvalidOperationException("cannot export degenerate part '" + rec.Name + "' to STEP");
+        }
+
+        int heCount = triCount * 3;
+        int[] heFrom = new int[heCount];
+        int[] heTo = new int[heCount];
+        int[] heTri = new int[heCount];
+        int[] heTwin = new int[heCount];
+        for (int h = 0; h < heCount; h = h + 1) { heTwin[h] = -1; }
+
+        Dictionary<long, int> openOpposite = new Dictionary<long, int>();
+        for (int t = 0; t < triCount; t = t + 1) {
+            for (int k = 0; k < 3; k = k + 1) {
+                int h = t * 3 + k;
+                int u = triV[t * 3 + k];
+                int w = triV[t * 3 + ((k + 1) % 3)];
+                heFrom[h] = u;
+                heTo[h] = w;
+                heTri[h] = t;
+
+                long revKey = ((long)w << 32) | (long)(uint)u;
+                int twin = -1;
+                if (openOpposite.TryGetValue(revKey, out twin) && twin >= 0) {
+                    heTwin[h] = twin;
+                    heTwin[twin] = h;
+                    openOpposite[revKey] = -1;
+                } else {
+                    long fwdKey = ((long)u << 32) | (long)(uint)w;
+                    openOpposite[fwdKey] = h;
+                }
+            }
+        }
+        for (int h = 0; h < heCount; h = h + 1) {
+            if (heTwin[h] < 0) {
+                throw new InvalidOperationException("STEP AP214 MANIFOLD_SOLID_BREP requires watertight manifold part ('" + rec.Name + "' has open or non-manifold edges)");
+            }
+        }
+
+        PartTopo pt = new PartTopo();
+        pt.PosMm = wPos.ToArray();
+        pt.TriCount = triCount;
+        pt.TriV = triV.ToArray();
+        pt.TriNormal = triN.ToArray();
+        pt.TriCentroid = triC.ToArray();
+        pt.TagsMm = tagsMm.ToArray();
+        pt.HeFrom = heFrom;
+        pt.HeTo = heTo;
+        pt.HeTri = heTri;
+        pt.HeTwin = heTwin;
+        return pt;
+    }
+
+    // Merges coplanar/co-surface triangles into B-Rep ADVANCED_FACE regions while splitting 360-degree
+    // periodic curved surfaces (full cylinders, cones, tori, spheres) into clean <=180-degree patches.
+    private static void PartitionBrepFaceRegions(PartTopo topo) {
+        int triCount = topo.TriCount;
+        int[] triHalfSub = new int[triCount];
+
+        // Pre-compute half/quadrant sub-key for periodic curved surfaces so 360-deg wraps split cleanly into 2 (or 4) patches
+        for (int t = 0; t < triCount; t = t + 1) {
+            CadSurfaceTag tag = topo.TagsMm[t];
+            int kind = tag.Kind;
+            if (kind == (int)CadSurfaceKind.Cylinder || kind == (int)CadSurfaceKind.Cone) {
+                Vector3 ax = MeshRefiner.SafeUnit(new Vector3((float)tag.Ax, (float)tag.Ay, (float)tag.Az));
+                Vector3 refAx = Math.Abs(ax.X) < 0.9f ? Vector3.UnitX : Vector3.UnitZ;
+                Vector3 perpU = MeshRefiner.SafeUnit(Vector3.Cross(refAx, ax));
+                Vector3 orig = new Vector3((float)tag.Ox, (float)tag.Oy, (float)tag.Oz);
+                float side = Vector3.Dot(Vector3.Subtract(topo.TriCentroid[t], orig), perpU);
+                triHalfSub[t] = side >= 0.0f ? 0 : 1;
+            } else if (kind == (int)CadSurfaceKind.Torus || kind == (int)CadSurfaceKind.Sphere) {
+                Vector3 ax = kind == (int)CadSurfaceKind.Torus
+                    ? MeshRefiner.SafeUnit(new Vector3((float)tag.Ax, (float)tag.Ay, (float)tag.Az))
+                    : Vector3.UnitY;
+                Vector3 refAx = Math.Abs(ax.X) < 0.9f ? Vector3.UnitX : Vector3.UnitZ;
+                Vector3 perpU = MeshRefiner.SafeUnit(Vector3.Cross(refAx, ax));
+                Vector3 orig = new Vector3((float)tag.Ox, (float)tag.Oy, (float)tag.Oz);
+                Vector3 d = Vector3.Subtract(topo.TriCentroid[t], orig);
+                int b0 = Vector3.Dot(d, perpU) >= 0.0f ? 0 : 1;
+                int b1 = Vector3.Dot(d, ax) >= 0.0f ? 0 : 2;
+                triHalfSub[t] = b0 | b1;
+            } else {
+                triHalfSub[t] = 0;
+            }
+        }
+
+        // First check which curved GroupIds actually wrap > 240 degrees around their axis (only those need half-splitting!)
+        Dictionary<int, int> groupSubMask = new Dictionary<int, int>();
+        for (int t = 0; t < triCount; t = t + 1) {
+            CadSurfaceTag tag = topo.TagsMm[t];
+            if (tag.GroupId > 0 && tag.Kind != (int)CadSurfaceKind.Plane && tag.Kind != (int)CadSurfaceKind.Unclassified) {
+                int mask = 0;
+                groupSubMask.TryGetValue(tag.GroupId, out mask);
+                groupSubMask[tag.GroupId] = mask | (1 << triHalfSub[t]);
+            }
+        }
+
+        // Also verify whether unsplit curved group has > 1 boundary loop (full 360 tube has 2 circular loops; 90-deg corner fillet has 1 loop!)
+        Dictionary<int, int> groupTriCounts = new Dictionary<int, int>();
+        Dictionary<int, int> groupInternalSharedEdges = new Dictionary<int, int>();
+        for (int t = 0; t < triCount; t = t + 1) {
+            int gid = topo.TagsMm[t].GroupId;
+            if (gid <= 0) { continue; }
+            int cnt = 0;
+            groupTriCounts.TryGetValue(gid, out cnt);
+            groupTriCounts[gid] = cnt + 1;
+            for (int k = 0; k < 3; k = k + 1) {
+                int h = t * 3 + k;
+                int twin = topo.HeTwin[h];
+                if (h < twin && topo.TagsMm[topo.HeTri[twin]].GroupId == gid) {
+                    int ic = 0;
+                    groupInternalSharedEdges.TryGetValue(gid, out ic);
+                    groupInternalSharedEdges[gid] = ic + 1;
+                }
+            }
+        }
+
+        HashSet<int> groupNeedsPeriodicSplit = new HashSet<int>();
+        foreach (int gid in groupSubMask) {
+            // Count unique welded vertices in this curved group to check Euler characteristic chi = V - E + F!
+            // Disk patch has chi == 1 (1 boundary loop); closed cylinder tube has chi == 0 (2 loops); sphere has chi == 2 (0 loops); torus has chi == 0 (0 loops).
+            HashSet<int> gVerts = new HashSet<int>();
+            int fCnt = 0;
+            for (int t = 0; t < triCount; t = t + 1) {
+                if (topo.TagsMm[t].GroupId != gid) { continue; }
+                fCnt = fCnt + 1;
+                gVerts.Add(topo.TriV[t * 3 + 0]);
+                gVerts.Add(topo.TriV[t * 3 + 1]);
+                gVerts.Add(topo.TriV[t * 3 + 2]);
+            }
+            int iEdges = 0;
+            groupInternalSharedEdges.TryGetValue(gid, out iEdges);
+            int bEdges = 3 * fCnt - 2 * iEdges;
+            int totalGroupEdges = iEdges + bEdges;
+            int chi = gVerts.Count() - totalGroupEdges + fCnt;
+            if (chi != 1 || bEdges == 0) {
+                groupNeedsPeriodicSplit.Add(gid);
+            }
+        }
+
+        int[] triRegion = new int[triCount];
+        for (int t = 0; t < triCount; t = t + 1) { triRegion[t] = -1; }
+        List<CadSurfaceTag> regTags = new List<CadSurfaceTag>();
+        List<bool> regSense = new List<bool>();
+        Queue<int> queue = new Queue<int>();
+
+        for (int seed = 0; seed < triCount; seed = seed + 1) {
+            if (triRegion[seed] >= 0) { continue; }
+            int rid = regTags.Count;
+            CadSurfaceTag seedTag = topo.TagsMm[seed];
+
+            if (seedTag.Kind == (int)CadSurfaceKind.Unclassified || seedTag.GroupId <= 0) {
+                // Untagged or flat fallback: flood-fill coplanar neighbors into a PLANE face
+                Vector3 seedN = topo.TriNormal[seed];
+                Vector3 seedC = topo.TriCentroid[seed];
+                triRegion[seed] = rid;
+                queue.Enqueue(seed);
+                while (queue.Count() > 0) {
+                    int cur = queue.Dequeue();
+                    for (int k = 0; k < 3; k = k + 1) {
+                        int nb = topo.HeTri[topo.HeTwin[cur * 3 + k]];
+                        if (triRegion[nb] >= 0) { continue; }
+                        CadSurfaceTag nbTag = topo.TagsMm[nb];
+                        if (nbTag.Kind != (int)CadSurfaceKind.Unclassified && nbTag.GroupId > 0) { continue; }
+                        if (Vector3.Dot(seedN, topo.TriNormal[nb]) < 0.9995f) { continue; }
+                        triRegion[nb] = rid;
+                        queue.Enqueue(nb);
+                    }
+                }
+                CadSurfaceTag pTag = CadSurfaceTag.MakePlane(
+                    rid + 1, (double)seedC.X, (double)seedC.Y, (double)seedC.Z,
+                    (double)seedN.X, (double)seedN.Y, (double)seedN.Z);
+                regTags.Add(pTag);
+                regSense.Add(true);
+                continue;
+            }
+
+            bool splitPeriodic = groupNeedsPeriodicSplit.Contains(seedTag.GroupId);
+            int targetSub = triHalfSub[seed];
+            triRegion[seed] = rid;
+            queue.Enqueue(seed);
+
+            Vector3 repN = topo.TriNormal[seed];
+            Vector3 repC = topo.TriCentroid[seed];
+
+            while (queue.Count() > 0) {
+                int cur = queue.Dequeue();
+                for (int k = 0; k < 3; k = k + 1) {
+                    int nb = topo.HeTri[topo.HeTwin[cur * 3 + k]];
+                    if (triRegion[nb] >= 0) { continue; }
+                    CadSurfaceTag nbTag = topo.TagsMm[nb];
+                    if (nbTag.GroupId != seedTag.GroupId || nbTag.Kind != seedTag.Kind) { continue; }
+                    if (splitPeriodic && triHalfSub[nb] != targetSub) { continue; }
+                    if (seedTag.Kind == (int)CadSurfaceKind.Plane && Vector3.Dot(repN, topo.TriNormal[nb]) < 0.999f) {
+                        continue;
+                    }
+                    triRegion[nb] = rid;
+                    queue.Enqueue(nb);
+                }
+            }
+
+            bool sameSense = StepExporter.ComputeSurfaceSameSense(seedTag, repC, repN);
+            regTags.Add(seedTag);
+            regSense.Add(sameSense);
+        }
+
+        topo.FaceRegionCount = regTags.Count;
+        topo.TriRegion = triRegion;
+        topo.RegionTag = regTags.ToArray();
+        topo.RegionSameSense = regSense.ToArray();
+    }
+
+    private static bool ComputeSurfaceSameSense(CadSurfaceTag tag, Vector3 triCentroid, Vector3 triOutwardNormal) {
+        int kind = tag.Kind;
+        Vector3 orig = new Vector3((float)tag.Ox, (float)tag.Oy, (float)tag.Oz);
+        Vector3 axis = MeshRefiner.SafeUnit(new Vector3((float)tag.Ax, (float)tag.Ay, (float)tag.Az));
+
+        if (kind == (int)CadSurfaceKind.Plane) {
+            return Vector3.Dot(axis, triOutwardNormal) >= 0.0f;
+        }
+        if (kind == (int)CadSurfaceKind.Cylinder || kind == (int)CadSurfaceKind.Cone) {
+            Vector3 d = Vector3.Subtract(triCentroid, orig);
+            Vector3 radial = Vector3.Subtract(d, Vector3.Multiply(axis, Vector3.Dot(d, axis)));
+            return Vector3.Dot(radial, triOutwardNormal) >= 0.0f;
+        }
+        if (kind == (int)CadSurfaceKind.Sphere) {
+            return Vector3.Dot(Vector3.Subtract(triCentroid, orig), triOutwardNormal) >= 0.0f;
+        }
+        if (kind == (int)CadSurfaceKind.Torus) {
+            Vector3 d = Vector3.Subtract(triCentroid, orig);
+            Vector3 planar = Vector3.Subtract(d, Vector3.Multiply(axis, Vector3.Dot(d, axis)));
+            float pLen = planar.Length();
+            if (pLen <= 1.0e-6f) { return true; }
+            Vector3 ringCenter = Vector3.Add(orig, Vector3.Multiply(planar, (float)tag.Radius1 / pLen));
+            return Vector3.Dot(Vector3.Subtract(triCentroid, ringCenter), triOutwardNormal) >= 0.0f;
+        }
+        return true;
+    }
+
+    private static int EmitSingleShellSolid(StepEntityWriter w, PartTopo topo, List<int> shellTris,
+                                            int[] vertexPointStepId, string solidName) {
+        HashSet<int> shellTriSet = new HashSet<int>();
+        HashSet<int> shellRegions = new HashSet<int>();
+        for (int i = 0; i < shellTris.Count; i = i + 1) {
+            int t = shellTris[i];
+            shellTriSet.Add(t);
+            shellRegions.Add(topo.TriRegion[t]);
+        }
+
+        // 1. Identify all region-boundary half-edges and B-Rep junction vertices (where !=2 boundary edges or >=3 regions meet)
+        int vCount = topo.PosMm.Length;
+        int[] bndDeg = new int[vCount];
+        List<int> bndHes = new List<int>();
+        for (int i = 0; i < shellTris.Count; i = i + 1) {
+            int t = shellTris[i];
+            int rOwn = topo.TriRegion[t];
+            for (int k = 0; k < 3; k = k + 1) {
+                int h = t * 3 + k;
+                int rTwin = topo.TriRegion[topo.HeTri[topo.HeTwin[h]]];
+                if (rOwn != rTwin) {
+                    bndHes.Add(h);
+                    bndDeg[topo.HeFrom[h]] = bndDeg[topo.HeFrom[h]] + 1;
+                }
+            }
+        }
+
+        // Decide which vertices along 2-region boundaries can be merged into single LINE or CIRCLE EDGE_CURVEs!
+        bool[] isJunction = new bool[vCount];
+        for (int v = 0; v < vCount; v = v + 1) {
+            if (bndDeg[v] != 2) { isJunction[v] = bndDeg[v] > 0; }
+        }
+
+        // Map outgoing boundary half-edges per region: `(region, fromVert) -> List<he>`
+        Dictionary<long, List<int>> regOutMap = new Dictionary<long, List<int>>();
+        for (int i = 0; i < bndHes.Count; i = i + 1) {
+            int h = bndHes[i];
+            int rOwn = topo.TriRegion[topo.HeTri[h]];
+            long key = ((long)rOwn << 32) | (long)(uint)topo.HeFrom[h];
+            List<int> list = null;
+            if (!regOutMap.TryGetValue(key, out list)) {
+                list = new List<int>(2);
+                regOutMap[key] = list;
+            }
+            list.Add(h);
+        }
+
+        // Mark non-mergeable intermediate vertices as junctions so only true analytic LINE or coaxial CIRCLE boundaries merge!
+        for (int i = 0; i < bndHes.Count; i = i + 1) {
+            int hOut = bndHes[i];
+            int u = topo.HeFrom[hOut];
+            if (bndDeg[u] != 2 || isJunction[u]) { continue; }
+            int rA = topo.TriRegion[topo.HeTri[hOut]];
+            int rB = topo.TriRegion[topo.HeTri[topo.HeTwin[hOut]]];
+            if (!StepExporter.CanMergeAnalyticBoundary(topo.RegionTag[rA], topo.RegionTag[rB])) {
+                isJunction[u] = true;
+            }
+        }
+
+        // Also ensure every closed boundary loop has at least 2 junction vertices so no EDGE_CURVE is a self-loop on 1 vertex
+        HashSet<int> visitedLoopHe = new HashSet<int>();
+        for (int i = 0; i < bndHes.Count; i = i + 1) {
+            int startH = bndHes[i];
+            if (visitedLoopHe.Contains(startH)) { continue; }
+            int rOwn = topo.TriRegion[topo.HeTri[startH]];
+            List<int> loopHes = StepExporter.TraceRegionLoopFrom(topo, startH, rOwn, regOutMap, visitedLoopHe);
+            int jCount = 0;
+            for (int k = 0; k < loopHes.Count; k = k + 1) {
+                if (isJunction[topo.HeFrom[loopHes[k]]]) { jCount = jCount + 1; }
+            }
+            if (jCount == 0 && loopHes.Count >= 2) {
+                isJunction[topo.HeFrom[loopHes[0]]] = true;
+                isJunction[topo.HeFrom[loopHes[loopHes.Count / 2]]] = true;
+            } else if (jCount == 1 && loopHes.Count >= 2) {
+                for (int k = 0; k < loopHes.Count; k = k + 1) {
+                    if (isJunction[topo.HeFrom[loopHes[k]]]) {
+                        int opp = (k + loopHes.Count / 2) % loopHes.Count;
+                        isJunction[topo.HeFrom[loopHes[opp]]] = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // For Plane+Plane boundaries, also mark bends (`dot < 0.9998`) as junctions (e.g. polygon corners between two planes!)
+        for (int i = 0; i < bndHes.Count; i = i + 1) {
+            int hOut = bndHes[i];
+            int vMid = topo.HeFrom[hOut];
+            if (isJunction[vMid]) { continue; }
+            int rOwn = topo.TriRegion[topo.HeTri[hOut]];
+            int rOther = topo.TriRegion[topo.HeTri[topo.HeTwin[hOut]]];
+            if (topo.RegionTag[rOwn].Kind == (int)CadSurfaceKind.Plane
+                && topo.RegionTag[rOther].Kind == (int)CadSurfaceKind.Plane) {
+                // Find incoming half-edge in `rOwn` arriving at `vMid`
+                int twinOut = topo.HeTwin[hOut]; // arrives at vMid in rOther!
+                long otherOutKey = ((long)rOther << 32) | (long)(uint)vMid;
+                List<int> otherOuts = null;
+                if (regOutMap.TryGetValue(otherOutKey, out otherOuts) && otherOuts.Count == 1) {
+                    int hPrevInOwn = topo.HeTwin[otherOuts[0]];
+                    Vector3 d1 = MeshRefiner.SafeUnit(Vector3.Subtract(topo.PosMm[vMid], topo.PosMm[topo.HeFrom[hPrevInOwn]]));
+                    Vector3 d2 = MeshRefiner.SafeUnit(Vector3.Subtract(topo.PosMm[topo.HeTo[hOut]], topo.PosMm[vMid]));
+                    if (Vector3.Dot(d1, d2) < 0.9998f) {
+                        isJunction[vMid] = true;
+                    }
+                } else {
+                    isJunction[vMid] = true;
+                }
+            }
+        }
+
+        // 2. Build canonical shared EDGE_CURVE for each directed chain between junctions, pairing twin chains 1-to-1!
+        Dictionary<int, BoundaryChain> chainByFirstHe = new Dictionary<int, BoundaryChain>();
+        HashSet<int> chainedHe = new HashSet<int>();
+
+        for (int i = 0; i < bndHes.Count; i = i + 1) {
+            int h0 = bndHes[i];
+            if (chainedHe.Contains(h0) || !isJunction[topo.HeFrom[h0]]) { continue; }
+            int rOwn = topo.TriRegion[topo.HeTri[h0]];
+            BoundaryChain ch = new BoundaryChain();
+            ch.StartVert = topo.HeFrom[h0];
+            ch.LeftRegion = rOwn;
+            ch.RightRegion = topo.TriRegion[topo.HeTri[topo.HeTwin[h0]]];
+
+            int cur = h0;
+            while (true) {
+                ch.HalfEdges.Add(cur);
+                chainedHe.Add(cur);
+                int nxtV = topo.HeTo[cur];
+                if (isJunction[nxtV]) {
+                    ch.EndVert = nxtV;
+                    break;
+                }
+                long key = ((long)rOwn << 32) | (long)(uint)nxtV;
+                List<int> outs = null;
+                if (!regOutMap.TryGetValue(key, out outs) || outs.Count != 1) {
+                    ch.EndVert = nxtV;
+                    isJunction[nxtV] = true;
+                    break;
+                }
+                cur = outs[0];
+            }
+            chainByFirstHe[h0] = ch;
+        }
+
+        // Pair every chain with its exact reverse twin chain (starting at `heTwin[lastHe]`) and emit ONE shared EDGE_CURVE!
+        foreach (int firstHe in chainByFirstHe) {
+            BoundaryChain ch = null;
+            if (!chainByFirstHe.TryGetValue(firstHe, out ch) || ch == null || ch.EdgeCurveStepId > 0) {
+                continue;
+            }
+            int lastHe = ch.HalfEdges[ch.HalfEdges.Count - 1];
+            int twinStartHe = topo.HeTwin[lastHe];
+            BoundaryChain twinCh = null;
+            chainByFirstHe.TryGetValue(twinStartHe, out twinCh);
+
+            int ecId = StepExporter.EmitChainEdgeCurve(w, topo, ch, vertexPointStepId);
+            ch.EdgeCurveStepId = ecId;
+            ch.IsForwardCanonical = true;
+            if (twinCh != null && twinCh != ch) {
+                twinCh.EdgeCurveStepId = ecId;
+                twinCh.IsForwardCanonical = false;
+            }
+        }
+
+        // 3. Emit each region's analytic SURFACE + FACE_OUTER_BOUND / FACE_BOUND loops + ADVANCED_FACE
+        List<int> advancedFaceIds = new List<int>(shellRegions.Count());
+        Dictionary<int, List<int>> bndHesByRegion = new Dictionary<int, List<int>>();
+        for (int i = 0; i < bndHes.Count; i = i + 1) {
+            int h = bndHes[i];
+            int rOwn = topo.TriRegion[topo.HeTri[h]];
+            List<int> list = null;
+            if (!bndHesByRegion.TryGetValue(rOwn, out list)) {
+                list = new List<int>();
+                bndHesByRegion[rOwn] = list;
+            }
+            list.Add(h);
+        }
+
+        foreach (int rId in shellRegions) {
+            List<int> rHes = null;
+            if (!bndHesByRegion.TryGetValue(rId, out rHes) || rHes == null || rHes.Count == 0) {
+                continue;
+            }
+            bool surfSense = true;
+            int surfStepId = StepExporter.EmitAnalyticSurfaceEntity(w, topo.RegionTag[rId], topo.RegionSameSense[rId], out surfSense);
+
+            HashSet<int> usedRegHe = new HashSet<int>();
+            List<List<int>> rawLoops = new List<List<int>>();
+            for (int i = 0; i < rHes.Count; i = i + 1) {
+                int sh = rHes[i];
+                if (usedRegHe.Contains(sh) || !isJunction[topo.HeFrom[sh]]) { continue; }
+                rawLoops.Add(StepExporter.TraceRegionLoopFrom(topo, sh, rId, regOutMap, usedRegHe));
+            }
+
+            // Pick which loop is FACE_OUTER_BOUND (for multi-loop planar faces: positive 2D signed area / largest perimeter)
+            int outerLoopIdx = StepExporter.ChooseOuterLoopIndex(topo, rId, rawLoops);
+            List<int> boundStepIds = new List<int>(rawLoops.Count);
+
+            for (int l = 0; l < rawLoops.Count; l = l + 1) {
+                List<int> heLoop = rawLoops[l];
+                List<int> orientedEdgeIds = new List<int>();
+                int k = 0;
+                while (k < heLoop.Count) {
+                    int hCur = heLoop[k];
+                    BoundaryChain ch = null;
+                    if (!chainByFirstHe.TryGetValue(hCur, out ch) || ch == null) {
+                        throw new InvalidOperationException("internal STEP boundary chain mismatch");
+                    }
+                    string senseTok = ch.IsForwardCanonical ? ".T." : ".F.";
+                    int oeId = w.Add("ORIENTED_EDGE('', *, *, #" + ch.EdgeCurveStepId.ToString() + ", " + senseTok + ")");
+                    orientedEdgeIds.Add(oeId);
+                    k = k + ch.HalfEdges.Count;
+                }
+
+                StringBuilder oeList = new StringBuilder();
+                for (int j = 0; j < orientedEdgeIds.Count; j = j + 1) {
+                    if (j > 0) { oeList.Append(", "); }
+                    oeList.Append("#").Append(orientedEdgeIds[j].ToString());
+                }
+                int edgeLoopId = w.Add("EDGE_LOOP('', (" + oeList.ToString() + "))");
+                string boundType = (l == outerLoopIdx) ? "FACE_OUTER_BOUND" : "FACE_BOUND";
+                int fbId = w.Add(boundType + "('', #" + edgeLoopId.ToString() + ", .T.)");
+                boundStepIds.Add(fbId);
+            }
+
+            StringBuilder fbList = new StringBuilder();
+            for (int b = 0; b < boundStepIds.Count; b = b + 1) {
+                if (b > 0) { fbList.Append(", "); }
+                fbList.Append("#").Append(boundStepIds[b].ToString());
+            }
+            string faceSenseTok = surfSense ? ".T." : ".F.";
+            int advFaceId = w.Add("ADVANCED_FACE('', (" + fbList.ToString() + "), #" + surfStepId.ToString() + ", " + faceSenseTok + ")");
+            advancedFaceIds.Add(advFaceId);
+        }
+
+        StringBuilder afList = new StringBuilder();
+        for (int i = 0; i < advancedFaceIds.Count; i = i + 1) {
+            if (i > 0) { afList.Append(", "); }
+            afList.Append("#").Append(advancedFaceIds[i].ToString());
+        }
+        int closedShellId = w.Add("CLOSED_SHELL('', (" + afList.ToString() + "))");
+        return w.Add("MANIFOLD_SOLID_BREP('" + solidName + "', #" + closedShellId.ToString() + ")");
+    }
+
+    private static bool CanMergeAnalyticBoundary(CadSurfaceTag a, CadSurfaceTag b) {
+        if (a.Kind == (int)CadSurfaceKind.Plane && b.Kind == (int)CadSurfaceKind.Plane) {
+            return true; // Straight intersection line!
+        }
+        bool aPl = a.Kind == (int)CadSurfaceKind.Plane;
+        bool bPl = b.Kind == (int)CadSurfaceKind.Plane;
+        if (aPl != bPl) {
+            CadSurfaceTag pl = aPl ? a : b;
+            CadSurfaceTag cv = aPl ? b : a;
+            if (cv.Kind == (int)CadSurfaceKind.Cylinder || cv.Kind == (int)CadSurfaceKind.Cone || cv.Kind == (int)CadSurfaceKind.Torus) {
+                double dot = pl.Ax * cv.Ax + pl.Ay * cv.Ay + pl.Az * cv.Az;
+                return Math.Abs(dot) >= 0.998; // Exact circular arc in plane!
+            }
+        }
+        return false;
+    }
+
+    private static int EmitChainEdgeCurve(StepEntityWriter w, PartTopo topo, BoundaryChain ch, int[] vertexPointStepId) {
+        int vpStart = StepExporter.GetOrEmitVertexPoint(w, topo.PosMm, vertexPointStepId, ch.StartVert);
+        int vpEnd = StepExporter.GetOrEmitVertexPoint(w, topo.PosMm, vertexPointStepId, ch.EndVert);
+        Vector3 pStart = topo.PosMm[ch.StartVert];
+        Vector3 pEnd = topo.PosMm[ch.EndVert];
+
+        CadSurfaceTag tagL = topo.RegionTag[ch.LeftRegion];
+        CadSurfaceTag tagR = topo.RegionTag[ch.RightRegion];
+        bool lPl = tagL.Kind == (int)CadSurfaceKind.Plane;
+        bool rPl = tagR.Kind == (int)CadSurfaceKind.Plane;
+
+        // Check coaxial Plane + Cylinder/Cone/Torus circular arc!
+        if (lPl != rPl && ch.HalfEdges.Count >= 2) {
+            CadSurfaceTag pl = lPl ? tagL : tagR;
+            CadSurfaceTag cv = lPl ? tagR : tagL;
+            if (cv.Kind == (int)CadSurfaceKind.Cylinder || cv.Kind == (int)CadSurfaceKind.Cone || cv.Kind == (int)CadSurfaceKind.Torus) {
+                double dot = pl.Ax * cv.Ax + pl.Ay * cv.Ay + pl.Az * cv.Az;
+                if (Math.Abs(dot) >= 0.998) {
+                    Vector3 cylAx = MeshRefiner.SafeUnit(new Vector3((float)cv.Ax, (float)cv.Ay, (float)cv.Az));
+                    Vector3 cylOrig = new Vector3((float)cv.Ox, (float)cv.Oy, (float)cv.Oz);
+                    Vector3 dStart = Vector3.Subtract(pStart, cylOrig);
+                    Vector3 center = Vector3.Add(cylOrig, Vector3.Multiply(cylAx, Vector3.Dot(dStart, cylAx)));
+                    Vector3 radVec = Vector3.Subtract(pStart, center);
+                    float radius = radVec.Length();
+                    if (radius > 1.0e-5f) {
+                        Vector3 refX = Vector3.Multiply(radVec, 1.0f / radius);
+                        int midV = topo.HeTo[ch.HalfEdges[0]];
+                        Vector3 pMid = topo.PosMm[midV];
+                        Vector3 stepTangent = Vector3.Subtract(pMid, pStart);
+                        // Choose +cylAx or -cylAx so (axisZ x refX) aligns with `pStart -> pMid`!
+                        Vector3 axisZ = Vector3.Dot(Vector3.Cross(cylAx, refX), stepTangent) >= 0.0f
+                            ? cylAx
+                            : Vector3.Negate(cylAx);
+
+                        int cPt = StepExporter.EmitPoint(w, (double)center.X, (double)center.Y, (double)center.Z);
+                        int zDir = StepExporter.EmitDir(w, (double)axisZ.X, (double)axisZ.Y, (double)axisZ.Z);
+                        int xDir = StepExporter.EmitDir(w, (double)refX.X, (double)refX.Y, (double)refX.Z);
+                        int ax2 = w.Add("AXIS2_PLACEMENT_3D('', #" + cPt.ToString() + ", #" + zDir.ToString() + ", #" + xDir.ToString() + ")");
+                        int circId = w.Add("CIRCLE('', #" + ax2.ToString() + ", " + StepExporter.FmtReal((double)radius) + ")");
+                        return w.Add("EDGE_CURVE('', #" + vpStart.ToString() + ", #" + vpEnd.ToString() + ", #" + circId.ToString() + ", .T.)");
+                    }
+                }
+            }
+        }
+
+        // Default: straight LINE from pStart toward pEnd
+        Vector3 dir = MeshRefiner.SafeUnit(Vector3.Subtract(pEnd, pStart));
+        int lPt = StepExporter.EmitPoint(w, (double)pStart.X, (double)pStart.Y, (double)pStart.Z);
+        int lDir = StepExporter.EmitDir(w, (double)dir.X, (double)dir.Y, (double)dir.Z);
+        int vecId = w.Add("VECTOR('', #" + lDir.ToString() + ", 1.0)");
+        int lineId = w.Add("LINE('', #" + lPt.ToString() + ", #" + vecId.ToString() + ")");
+        return w.Add("EDGE_CURVE('', #" + vpStart.ToString() + ", #" + vpEnd.ToString() + ", #" + lineId.ToString() + ", .T.)");
+    }
+
+    private static int EmitAnalyticSurfaceEntity(StepEntityWriter w, CadSurfaceTag tag, bool baseSameSense, out bool finalSameSense) {
+        finalSameSense = baseSameSense;
+        int kind = tag.Kind;
+        Vector3 axisZ = MeshRefiner.SafeUnit(new Vector3((float)tag.Ax, (float)tag.Ay, (float)tag.Az));
+        Vector3 orig = new Vector3((float)tag.Ox, (float)tag.Oy, (float)tag.Oz);
+
+        if (kind == (int)CadSurfaceKind.Cone) {
+            double slope = tag.Radius2;
+            if (Math.Abs(slope) <= 1.0e-7) {
+                kind = (int)CadSurfaceKind.Cylinder;
+            } else {
+                // ISO 10303-42 CONICAL_SURFACE requires 0 < semi_angle < pi/2 (radius increasing along +axisZ)
+                if (slope < 0.0) {
+                    axisZ = Vector3.Negate(axisZ);
+                    slope = -slope;
+                }
+                double semiAngleRad = Math.Atan(slope);
+                int axId = StepExporter.EmitAxis2Placement(w, orig, axisZ);
+                return w.Add("CONICAL_SURFACE('', #" + axId.ToString() + ", "
+                    + StepExporter.FmtReal(Math.Max(0.0, tag.Radius1)) + ", "
+                    + StepExporter.FmtReal(semiAngleRad) + ")");
+            }
+        }
+
+        int placementId = StepExporter.EmitAxis2Placement(w, orig, axisZ);
+        if (kind == (int)CadSurfaceKind.Cylinder) {
+            return w.Add("CYLINDRICAL_SURFACE('', #" + placementId.ToString() + ", "
+                + StepExporter.FmtReal(Math.Max(1.0e-5, tag.Radius1)) + ")");
+        }
+        if (kind == (int)CadSurfaceKind.Sphere) {
+            return w.Add("SPHERICAL_SURFACE('', #" + placementId.ToString() + ", "
+                + StepExporter.FmtReal(Math.Max(1.0e-5, tag.Radius1)) + ")");
+        }
+        if (kind == (int)CadSurfaceKind.Torus) {
+            return w.Add("TOROIDAL_SURFACE('', #" + placementId.ToString() + ", "
+                + StepExporter.FmtReal(Math.Max(1.0e-5, tag.Radius1)) + ", "
+                + StepExporter.FmtReal(Math.Max(1.0e-5, tag.Radius2)) + ")");
+        }
+        return w.Add("PLANE('', #" + placementId.ToString() + ")");
+    }
+
+    private static List<int> TraceRegionLoopFrom(PartTopo topo, int startHe, int regionId,
+                                                 Dictionary<long, List<int>> regOutMap,
+                                                 HashSet<int> visited) {
+        List<int> loop = new List<int>();
+        int cur = startHe;
+        int startVert = topo.HeFrom[startHe];
+        int guard = 0;
+
+        while (true) {
+            visited.Add(cur);
+            loop.Add(cur);
+            int nxtVert = topo.HeTo[cur];
+            if (nxtVert == startVert) { break; }
+
+            long key = ((long)regionId << 32) | (long)(uint)nxtVert;
+            List<int> outs = null;
+            if (!regOutMap.TryGetValue(key, out outs) || outs.Count == 0) { break; }
+            int chosen = -1;
+            for (int i = 0; i < outs.Count; i = i + 1) {
+                if (!visited.Contains(outs[i])) { chosen = outs[i]; break; }
+            }
+            if (chosen < 0) { break; }
+            cur = chosen;
+            guard = guard + 1;
+            if (guard > topo.HeFrom.Length) { break; }
+        }
+        return loop;
+    }
+
+    private static int ChooseOuterLoopIndex(PartTopo topo, int regionId, List<List<int>> loops) {
+        if (loops.Count <= 1) { return 0; }
+        CadSurfaceTag tag = topo.RegionTag[regionId];
+        if (tag.Kind == (int)CadSurfaceKind.Plane) {
+            Vector3 n = MeshRefiner.SafeUnit(new Vector3((float)tag.Ax, (float)tag.Ay, (float)tag.Az));
+            if (!topo.RegionSameSense[regionId]) { n = Vector3.Negate(n); }
+            Vector3 refAx = Math.Abs(n.X) < 0.9f ? Vector3.UnitX : Vector3.UnitZ;
+            Vector3 axisU = MeshRefiner.SafeUnit(Vector3.Cross(refAx, n));
+            Vector3 axisV = MeshRefiner.SafeUnit(Vector3.Cross(n, axisU));
+            Vector3 orig = new Vector3((float)tag.Ox, (float)tag.Oy, (float)tag.Oz);
+
+            int bestIdx = 0;
+            double bestArea = -1.0e30;
+            for (int l = 0; l < loops.Count; l = l + 1) {
+                List<int> hl = loops[l];
+                double area2 = 0.0;
+                for (int i = 0; i < hl.Count; i = i + 1) {
+                    Vector3 pa = Vector3.Subtract(topo.PosMm[topo.HeFrom[hl[i]]], orig);
+                    Vector3 pb = Vector3.Subtract(topo.PosMm[topo.HeTo[hl[i]]], orig);
+                    area2 = area2 + ((double)Vector3.Dot(pa, axisU) * Vector3.Dot(pb, axisV)
+                                   - (double)Vector3.Dot(pb, axisU) * Vector3.Dot(pa, axisV));
+                }
+                if (area2 > bestArea) {
+                    bestArea = area2;
+                    bestIdx = l;
+                }
+            }
+            return bestIdx;
+        }
+
+        int bestPerimIdx = 0;
+        double maxPerim = -1.0;
+        for (int l = 0; l < loops.Count; l = l + 1) {
+            List<int> hl = loops[l];
+            double perim = 0.0;
+            for (int i = 0; i < hl.Count; i = i + 1) {
+                perim = perim + (double)Vector3.Distance(topo.PosMm[topo.HeFrom[hl[i]]], topo.PosMm[topo.HeTo[hl[i]]]);
+            }
+            if (perim > maxPerim) {
+                maxPerim = perim;
+                bestPerimIdx = l;
+            }
+        }
+        return bestPerimIdx;
+    }
+
+    private static int GetOrEmitVertexPoint(StepEntityWriter w, Vector3[] posMm, int[] cache, int vertIdx) {
+        if (cache[vertIdx] > 0) { return cache[vertIdx]; }
+        Vector3 p = posMm[vertIdx];
+        int ptId = StepExporter.EmitPoint(w, (double)p.X, (double)p.Y, (double)p.Z);
+        int vpId = w.Add("VERTEX_POINT('', #" + ptId.ToString() + ")");
+        cache[vertIdx] = vpId;
+        return vpId;
+    }
+
+    private static int EmitAxis2Placement(StepEntityWriter w, Vector3 origin, Vector3 axisZ) {
+        Vector3 unitZ = MeshRefiner.SafeUnit(axisZ);
+        Vector3 refCand = Math.Abs(unitZ.X) < 0.9f ? Vector3.UnitX : Vector3.UnitZ;
+        Vector3 unitX = MeshRefiner.SafeUnit(Vector3.Cross(refCand, unitZ));
+        int pId = StepExporter.EmitPoint(w, (double)origin.X, (double)origin.Y, (double)origin.Z);
+        int zId = StepExporter.EmitDir(w, (double)unitZ.X, (double)unitZ.Y, (double)unitZ.Z);
+        int xId = StepExporter.EmitDir(w, (double)unitX.X, (double)unitX.Y, (double)unitX.Z);
+        return w.Add("AXIS2_PLACEMENT_3D('', #" + pId.ToString() + ", #" + zId.ToString() + ", #" + xId.ToString() + ")");
+    }
+
+    private static int EmitPoint(StepEntityWriter w, double x, double y, double z) {
+        return w.Add("CARTESIAN_POINT('', (" + StepExporter.FmtReal(x) + ", "
+            + StepExporter.FmtReal(y) + ", " + StepExporter.FmtReal(z) + "))");
+    }
+
+    private static int EmitDir(StepEntityWriter w, double dx, double dy, double dz) {
+        return w.Add("DIRECTION('', (" + StepExporter.FmtReal(dx) + ", "
+            + StepExporter.FmtReal(dy) + ", " + StepExporter.FmtReal(dz) + "))");
+    }
+
+    private static string FmtReal(double v) {
+        if (!double.IsFinite(v) || Math.Abs(v) < 1.0e-11) {
+            return "0.0";
+        }
+        double rounded = Math.Round(v * 1000000.0) / 1000000.0;
+        if (Math.Abs(rounded) < 1.0e-11) {
+            return "0.0";
+        }
+        string s = rounded.ToString();
+        int eIdx = s.IndexOf("e");
+        if (eIdx >= 0) { s = s.Substring(0, eIdx) + "E" + s.Substring(eIdx + 1); }
+        eIdx = s.IndexOf("E");
+        if (eIdx >= 0) {
+            string mant = s.Substring(0, eIdx);
+            if (mant.IndexOf(".") < 0) { mant = mant + ".0"; }
+            return mant + s.Substring(eIdx);
+        }
+        if (s.IndexOf(".") < 0) {
+            return s + ".0";
+        }
+        return s;
+    }
+
+    private static string EscapeStepString(string s) {
+        if (s == null || s == "") { return ""; }
+        StringBuilder sb = new StringBuilder(s.Length);
+        int chunkStart = 0;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c == 39 || c < 32 || c > 126) {
+                if (i > chunkStart) { sb.Append(s.Substring(chunkStart, i - chunkStart)); }
+                sb.Append(c == 39 ? "''" : "_");
+                chunkStart = i + 1;
+            }
+        }
+        if (chunkStart == 0) { return s; }
+        if (chunkStart < s.Length) { sb.Append(s.Substring(chunkStart, s.Length - chunkStart)); }
+        return sb.ToString();
+    }
+
+    // Round-trip STEP ISO 10303-21 verifier: parses `#id = ENTITY(...);` records, checks reference integrity,
+    // counts analytic surface/curve types, and verifies every EDGE_CURVE in CLOSED_SHELLs is paired (.T. + .F.)!
+    public static StepSummary ReadSummary(string stepText) {
+        StepSummary sum = new StepSummary();
+        if (stepText == null || stepText.Length == 0) { return sum; }
+
+        sum.HeaderValid = stepText.StartsWith("ISO-10303-21;")
+                       && stepText.IndexOf("AUTOMOTIVE_DESIGN") >= 0
+                       && stepText.IndexOf("END-ISO-10303-21;") >= 0;
+        if (stepText.IndexOf(".MILLI., .METRE.") >= 0 || stepText.IndexOf(".MILLI.,.METRE.") >= 0) {
+            sum.UnitName = "mm";
+        } else if (stepText.IndexOf(".METRE.") >= 0) {
+            sum.UnitName = "m";
+        }
+
+        int dataStart = stepText.IndexOf("DATA;");
+        int dataEnd = dataStart >= 0 ? stepText.IndexOf("ENDSEC;", dataStart) : -1;
+        if (dataStart < 0 || dataEnd <= dataStart) {
+            sum.HeaderValid = false;
+            return sum;
+        }
+
+        string dataSec = stepText.Substring(dataStart + 5, dataEnd - (dataStart + 5));
+        List<string> lines = dataSec.Split(';');
+        HashSet<int> definedIds = new HashSet<int>();
+        List<int> allReferencedIds = new List<int>();
+        Dictionary<int, int> edgeCurveSenseMask = new Dictionary<int, int>();
+
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string stmt = lines[i].Trim();
+            if (stmt == "" || (stmt[0] & 255) != 35) { continue; }
+            int eq = stmt.IndexOf("=");
+            if (eq <= 1) { continue; }
+            int idVal = 0;
+            if (!int.TryParse(stmt.Substring(1, eq - 1).Trim(), out idVal) || idVal <= 0) { continue; }
+            definedIds.Add(idVal);
+            sum.TotalEntities = sum.TotalEntities + 1;
+
+            string rhs = stmt.Substring(eq + 1).Trim();
+            StepExporter.CollectEntityRefs(rhs, allReferencedIds);
+
+            if (rhs.StartsWith("PRODUCT(")) { sum.ProductCount = sum.ProductCount + 1; }
+            else if (rhs.StartsWith("MANIFOLD_SOLID_BREP(")) { sum.SolidCount = sum.SolidCount + 1; }
+            else if (rhs.StartsWith("CLOSED_SHELL(")) { sum.ClosedShellCount = sum.ClosedShellCount + 1; }
+            else if (rhs.StartsWith("ADVANCED_FACE(")) { sum.AdvancedFaceCount = sum.AdvancedFaceCount + 1; }
+            else if (rhs.StartsWith("PLANE(")) { sum.PlaneCount = sum.PlaneCount + 1; }
+            else if (rhs.StartsWith("CYLINDRICAL_SURFACE(")) { sum.CylinderCount = sum.CylinderCount + 1; }
+            else if (rhs.StartsWith("CONICAL_SURFACE(")) { sum.ConeCount = sum.ConeCount + 1; }
+            else if (rhs.StartsWith("SPHERICAL_SURFACE(")) { sum.SphereCount = sum.SphereCount + 1; }
+            else if (rhs.StartsWith("TOROIDAL_SURFACE(")) { sum.TorusCount = sum.TorusCount + 1; }
+            else if (rhs.StartsWith("CIRCLE(")) { sum.CircleEdgeCount = sum.CircleEdgeCount + 1; }
+            else if (rhs.StartsWith("LINE(")) { sum.LineEdgeCount = sum.LineEdgeCount + 1; }
+            else if (rhs.StartsWith("ORIENTED_EDGE(")) {
+                sum.OrientedEdgeCount = sum.OrientedEdgeCount + 1;
+                int ecRef = StepExporter.ParseFirstRefInRecord(rhs);
+                if (ecRef > 0) {
+                    int bit = rhs.IndexOf(".T.)") >= 0 ? 1 : (rhs.IndexOf(".F.)") >= 0 ? 2 : 4);
+                    int prevMask = 0;
+                    edgeCurveSenseMask.TryGetValue(ecRef, out prevMask);
+                    if ((prevMask & bit) != 0) {
+                        // Duplicate use of the same sense on an edge -> non-manifold (>2 incident faces or flipped face)!
+                        edgeCurveSenseMask[ecRef] = prevMask | 8;
+                    } else {
+                        edgeCurveSenseMask[ecRef] = prevMask | bit;
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < allReferencedIds.Count; i = i + 1) {
+            if (!definedIds.Contains(allReferencedIds[i])) {
+                sum.UnresolvedRefs = sum.UnresolvedRefs + 1;
+            }
+        }
+
+        foreach (int ecKey in edgeCurveSenseMask) {
+            int mask = 0;
+            if (edgeCurveSenseMask.TryGetValue(ecKey, out mask) && mask != 3) {
+                sum.UnpairedEdgeCurves = sum.UnpairedEdgeCurves + 1;
+            }
+        }
+        return sum;
+    }
+
+    private static void CollectEntityRefs(string rhs, List<int> refs) {
+        bool inStr = false;
+        int i = 0;
+        while (i < rhs.Length) {
+            int c = rhs[i] & 255;
+            if (c == 39) {
+                inStr = !inStr;
+                i = i + 1;
+                continue;
+            }
+            if (!inStr && c == 35) {
+                int start = i + 1;
+                int cur = start;
+                while (cur < rhs.Length) {
+                    int d = rhs[cur] & 255;
+                    if (d >= 48 && d <= 57) { cur = cur + 1; } else { break; }
+                }
+                if (cur > start) {
+                    int rVal = 0;
+                    if (int.TryParse(rhs.Substring(start, cur - start), out rVal)) {
+                        refs.Add(rVal);
+                    }
+                }
+                i = cur;
+                continue;
+            }
+            i = i + 1;
+        }
+    }
+
+    private static int ParseFirstRefInRecord(string rhs) {
+        int hash = rhs.IndexOf("#");
+        if (hash < 0) { return -1; }
+        int start = hash + 1;
+        int cur = start;
+        while (cur < rhs.Length) {
+            int d = rhs[cur] & 255;
+            if (d >= 48 && d <= 57) { cur = cur + 1; } else { break; }
+        }
+        if (cur == start) { return -1; }
+        int val = -1;
+        return int.TryParse(rhs.Substring(start, cur - start), out val) ? val : -1;
+    }
+
+    private static int UfFind(int[] parent, int x) {
+        int r = x;
+        while (parent[r] != r) { r = parent[r]; }
+        int cur = x;
+        while (cur != r) {
+            int nxt = parent[cur];
+            parent[cur] = r;
+            cur = nxt;
+        }
+        return r;
+    }
+
+    private static void UfUnion(int[] parent, int a, int b) {
+        int ra = StepExporter.UfFind(parent, a);
+        int rb = StepExporter.UfFind(parent, b);
+        if (ra != rb) { parent[rb] = ra; }
+    }
+
+    private static long PackCellKey(int cx, int cy, int cz) {
+        long ux = (long)(cx + 1048576) & 0x1FFFFFL;
+        long uy = (long)(cy + 1048576) & 0x1FFFFFL;
+        long uz = (long)(cz + 1048576) & 0x1FFFFFL;
+        return (ux << 42) | (uy << 21) | uz;
+    }
+}

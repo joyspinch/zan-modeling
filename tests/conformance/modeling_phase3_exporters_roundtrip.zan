@@ -1,0 +1,181 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Game.Render3D;
+using Zan.Modeling.Exchange;
+using Zan.Modeling.Inspection;
+using Zan.Modeling.Pipe;
+
+class ModelingPhase3ExportersRoundtripTest {
+    public static int Main() {
+        try {
+            return ModelingPhase3ExportersRoundtripTest.Run();
+        } catch (Exception ex) {
+            Console.WriteLine("FAIL: " + ex.Message);
+            return 99;
+        }
+    }
+
+    private static int Run() {
+        // Build a 4-part precision CAD assembly exercising all 5 analytic surface kinds:
+        // Plane, Cylinder, Cone (countersinks + boss chamfers), Torus (corner top-rim blends), and Sphere (housing trihedral fillets)
+        string script =
+            "units(\"mm\")\n" +
+            "@bolt = cylinder(5, 30, 24)\n" +
+            "plate = box(120, 10, 80)\n" +
+            "  | fillet(vertical, 12, 6)\n" +
+            "  | cut_at(@bolt, -42, -24, -42, 24, 42, -24, 42, 24)\n" +
+            "  | chamfer(\"top_rim & inner_rim\", 1.2)\n" +
+            "  | fillet(\"top_rim & outer_rim\", 1.5, 3)\n" +
+            "  | align(y, min, 0)\n" +
+            "  | rgb(196, 206, 220)\n" +
+            "  | material(1)\n" +
+            "housing = box(44, 24, 34)\n" +
+            "  | fillet(all, 3.0, 4)\n" +
+            "  | on(@plate)\n" +
+            "  | rgb(70, 130, 195)\n" +
+            "  | material(2)\n" +
+            "bosses = for(ix, -1, 2, 2, cylinder(8, 16, 24) | chamfer(top_rim, 1.5) | on(@plate) | align(x, center, @plate, ix * 38) | rgb(225, 168, 64) | material(3))\n";
+
+        List<PartRecord> asmParts = ModelingScript.EvaluateParts(script);
+        if (asmParts.Count != 4) {
+            Console.WriteLine("PART_COUNT_MISMATCH: " + asmParts.Count.ToString());
+            return 1;
+        }
+        AssemblyReport origAsmRep = AssemblyInspector.InspectParts(asmParts, 0.05f, 2.0f, true);
+        if (!origAsmRep.Mesh.IsWatertightManifold() || !origAsmRep.CleanCraftsmanship() || origAsmRep.ContactCount != 3) {
+            Console.WriteLine("ORIG_ASM_MISMATCH: " + origAsmRep.ToJson());
+            return 2;
+        }
+
+        // 1. STEP AP214 Analytic & Manifold B-Rep Export + Topological Round-Trip Verification
+        string stepDoc = StepExporter.Export(asmParts, "ZanPrecisionMount");
+        StepSummary stepSum = StepExporter.ReadSummary(stepDoc);
+        if (!stepSum.IsValidClosedBrep()
+            || stepSum.UnitName != "mm"
+            || stepSum.ProductCount != 4
+            || stepSum.SolidCount != 4
+            || stepSum.ClosedShellCount != 4
+            || stepSum.UnresolvedRefs != 0
+            || stepSum.UnpairedEdgeCurves != 0
+            || stepSum.PlaneCount < 12
+            || stepSum.CylinderCount < 24
+            || stepSum.ConeCount < 10
+            || stepSum.SphereCount != 8
+            || stepSum.TorusCount != 4
+            || stepSum.CircleEdgeCount < 16
+            || stepSum.LineEdgeCount < 16) {
+            Console.WriteLine("STEP_SUMMARY_MISMATCH: valid=" + stepSum.IsValidClosedBrep().ToString()
+                + " unres=" + stepSum.UnresolvedRefs.ToString()
+                + " unpaired=" + stepSum.UnpairedEdgeCurves.ToString()
+                + " P=" + stepSum.PlaneCount.ToString()
+                + " C=" + stepSum.CylinderCount.ToString()
+                + " K=" + stepSum.ConeCount.ToString()
+                + " S=" + stepSum.SphereCount.ToString()
+                + " T=" + stepSum.TorusCount.ToString()
+                + " circ=" + stepSum.CircleEdgeCount.ToString()
+                + " line=" + stepSum.LineEdgeCount.ToString());
+            return 3;
+        }
+
+        // Fail-Loud gate: non-watertight open mesh must be rejected by StepExporter
+        Mesh3D cube = Primitives3D.CreateCube(10.0f, 10.0f, 10.0f);
+        float[] cv = cube.VertexArray();
+        ushort[] cix = cube.IndexArray();
+        int cStep = cube.StrideFloats();
+        Mesh3D openCube = new Mesh3D();
+        for (int i = 0; i < cv.Length; i = i + cStep) {
+            openCube.Vertex(cv[i], cv[i + 1], cv[i + 2], cv[i + 3], cv[i + 4], cv[i + 5], cv[i + 6], cv[i + 7]);
+        }
+        for (int i = 0; i + 5 < cix.Length; i = i + 3) {
+            openCube.Triangle((int)cix[i], (int)cix[i + 1], (int)cix[i + 2]);
+        }
+        bool rejectedOpenStep = false;
+        try {
+            StepExporter.ExportMeshes(new List<Mesh3D>() { openCube }, "OpenFail");
+        } catch (InvalidOperationException) {
+            rejectedOpenStep = true;
+        }
+        if (!rejectedOpenStep) { return 4; }
+
+        // 2. 3MF Multi-Part Manufacturing Package (.3mf OPC ZIP) Export + CRC-32 Checked Manifold Round-Trip
+        byte[] pkg3mf = ThreeMfExporter.Export(asmParts, true);
+        if (pkg3mf == null || pkg3mf.Length < 512
+            || pkg3mf[0] != 0x50 || pkg3mf[1] != 0x4B || pkg3mf[2] != 0x03 || pkg3mf[3] != 0x04) {
+            Console.WriteLine("THREEMF_HEADER_MISMATCH");
+            return 5;
+        }
+
+        List<PartRecord> roundParts = ThreeMfExporter.ImportParts(pkg3mf);
+        if (roundParts.Count != 4
+            || roundParts[0].Unit != "mm"
+            || roundParts[0].Name != "plate"
+            || roundParts[1].Name != "housing"
+            || roundParts[0].MaterialSlot != 1
+            || roundParts[1].MaterialSlot != 2
+            || roundParts[2].MaterialSlot != 3
+            || (roundParts[1].Color & 0xFFFFFF) != ((70 << 16) | (130 << 8) | 195)) {
+            Console.WriteLine("THREEMF_META_MISMATCH");
+            return 6;
+        }
+
+        MeshReport roundPlateRep = MeshInspector.CheckStrict(new List<Mesh3D>() { roundParts[0].Mesh });
+        if (!roundPlateRep.IsWatertightManifold() || roundPlateRep.EulerGenus != 4) {
+            Console.WriteLine("THREEMF_PLATE_GENUS_MISMATCH: " + roundPlateRep.ToJson());
+            return 7;
+        }
+
+        AssemblyReport roundAsmRep = AssemblyInspector.InspectParts(roundParts, 0.05f, 2.0f, true);
+        if (!roundAsmRep.Mesh.IsWatertightManifold()
+            || !roundAsmRep.CleanCraftsmanship()
+            || roundAsmRep.ContactCount != 3
+            || roundAsmRep.NearGapCount != 0
+            || roundAsmRep.IntersectingCount != 0
+            || roundAsmRep.FloatingParts.Count != 0
+            || Math.Abs(roundAsmRep.Mesh.Volume - origAsmRep.Mesh.Volume) > 0.5) {
+            Console.WriteLine("THREEMF_ROUNDTRIP_ASM_MISMATCH: " + roundAsmRep.ToJson());
+            return 8;
+        }
+
+        // Corrupt 1 byte inside 3MF XML payload -> verify CRC-32 checksum failure is caught loudly!
+        byte[] corrupted = new byte[pkg3mf.Length];
+        for (int i = 0; i < pkg3mf.Length; i = i + 1) { corrupted[i] = pkg3mf[i]; }
+        corrupted[pkg3mf.Length / 2] = (byte)(corrupted[pkg3mf.Length / 2] ^ 0xFF);
+        bool caughtBadCrc = false;
+        try {
+            ThreeMfExporter.ImportParts(corrupted);
+        } catch (IOException) {
+            caughtBadCrc = true;
+        }
+        if (!caughtBadCrc) { return 9; }
+
+        // 3. SVG Four-Panel Orthographic + Isometric Technical Blueprint Export (HLR + Crosshairs + Auto-Dimensions)
+        SvgBlueprintOptions svgOpt = new SvgBlueprintOptions();
+        svgOpt.Title = "PRECISION 4-HOLE MOUNTING ASSEMBLY";
+        svgOpt.DrawingNumber = "ZAN-M3-2026";
+        string svg = SvgBlueprintExporter.Export(asmParts, svgOpt);
+
+        if (!svg.StartsWith("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+            || svg.IndexOf("<svg xmlns=\"http://www.w3.org/2000/svg\"") < 0
+            || svg.IndexOf("id=\"vp-front-view\"") < 0
+            || svg.IndexOf("id=\"vp-top-view\"") < 0
+            || svg.IndexOf("id=\"vp-right-view\"") < 0
+            || svg.IndexOf("id=\"vp-isometric-view\"") < 0
+            || svg.IndexOf("class=\"vis-edge\"") < 0
+            || svg.IndexOf("class=\"hid-edge\"") < 0
+            || svg.IndexOf("class=\"ctr-line\"") < 0
+            || svg.IndexOf("4x Ø10.0") < 0
+            || svg.IndexOf("120.0 mm") < 0
+            || svg.IndexOf("34.0 mm") < 0
+            || svg.IndexOf("80.0 mm") < 0
+            || svg.IndexOf("WT: PASS") < 0
+            || svg.IndexOf("4 PCS / MM") < 0
+            || !svg.Trim().EndsWith("</svg>")) {
+            Console.WriteLine("SVG_BLUEPRINT_CONTENT_MISMATCH");
+            return 10;
+        }
+
+        Console.WriteLine("PASS Phase 3 STEP AP214 analytic B-Rep, 3MF CRC-32 manifold package round-trip, and 4-view HLR SVG engineering blueprint");
+        return 0;
+    }
+}

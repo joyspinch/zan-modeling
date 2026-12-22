@@ -1,0 +1,16 @@
+using System;
+
+namespace Zan.Modeling.Exchange;
+
+// Configuration options for orthographic 3-view + isometric SVG engineering blueprints.
+public sealed class SvgBlueprintOptions {
+    public int Width = 1400;
+    public int Height = 980;
+    public string Title = "ZAN PARAMETRIC CAD ASSEMBLY";
+    public string DrawingNumber = "ZAN-CAD-001";
+    public bool DarkBlueprintTheme = false;
+    public bool ShowHiddenLines = true;
+    public bool ShowHiddenInIsometric = false;
+    public bool ShowDimensions = true;
+    public bool ShowCenterlines = true;
+}

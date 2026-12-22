@@ -1,0 +1,1005 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Numerics;
+using System.Text;
+using Zan.Game.Render3D;
+using Zan.Modeling.Inspection;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.Pipe;
+
+namespace Zan.Modeling.Exchange;
+
+// Four-panel ISO/GB technical engineering blueprint SVG generator (Front, Top, Right orthographic views + Isometric 3D view).
+// Extracts sharp feature edges + curved silhouette horizons per view, performs exact 2D binned orthographic triangle
+// hidden-line classification (crisp solid visible contours + dashed hidden lines), and renders analytic bore crosshairs,
+// `⌀` hole-diameter callouts, overall X/Y/Z linear dimensions, and a formal engineering title block.
+public static class SvgBlueprintExporter {
+    private const int BinRes = 32;
+
+    private sealed class ViewTri2D {
+        public float U0; public float V0; public float W0;
+        public float U1; public float V1; public float W1;
+        public float U2; public float V2; public float W2;
+        public float MinU; public float MaxU;
+        public float MinV; public float MaxV;
+        public float MaxW;
+        public float InvDenom;
+    }
+
+    private sealed class PartFeatureMesh {
+        public Vector3[] WeldedPos;
+        public int TriCount;
+        public int[] TriW;
+        public Vector3[] TriNormal;
+        public CadSurfaceTag[] Tags;
+
+        public int EdgeCount;
+        public int[] EdgeU;
+        public int[] EdgeV;
+        public int[] EdgeTri0;
+        public int[] EdgeTri1;
+        public bool[] EdgeAlwaysFeature;
+    }
+
+    private sealed class AnalyticBore {
+        public Vector3 Origin;
+        public Vector3 Axis;
+        public float Radius;
+    }
+
+    private sealed class ViewportSpec {
+        public string Label = "";
+        public string SubLabel = "";
+        public Vector3 AxisU;
+        public Vector3 AxisV;
+        public Vector3 AxisW;
+        public float BoxX;
+        public float BoxY;
+        public float BoxW;
+        public float BoxH;
+        public bool IsIsometric;
+
+        public float ProjMinU;
+        public float ProjMaxU;
+        public float ProjMinV;
+        public float ProjMaxV;
+        public float ProjMinW;
+        public float ProjMaxW;
+        public float Scale;
+    }
+
+    public static void SaveFile(List<PartRecord> parts, string path, SvgBlueprintOptions options = null) {
+        if (path == null || path == "") {
+            throw new ArgumentException("SVG blueprint output path is required");
+        }
+        string svg = SvgBlueprintExporter.Export(parts, options);
+        File.WriteAllText(path, svg);
+    }
+
+    public static string ExportMeshes(List<Mesh3D> meshes, SvgBlueprintOptions options = null) {
+        if (meshes == null || meshes.Count == 0) {
+            throw new ArgumentException("at least one Mesh3D is required for SVG blueprint export");
+        }
+        List<PartRecord> recs = new List<PartRecord>(meshes.Count);
+        int nextGid = 1;
+        for (int i = 0; i < meshes.Count; i = i + 1) {
+            CadSurfaceTag[] tags = CadSurfaceTag.TagPlanarClusters(meshes[i], ref nextGid, 0.9995);
+            recs.Add(new PartRecord("part_" + i.ToString(), meshes[i], 0, -1, tags, "m", 1.0));
+        }
+        return SvgBlueprintExporter.Export(recs, options);
+    }
+
+    public static string Export(List<PartRecord> parts, SvgBlueprintOptions options = null) {
+        if (parts == null || parts.Count == 0) {
+            throw new ArgumentException("at least one PartRecord is required for SVG blueprint export");
+        }
+        SvgBlueprintOptions opt = options != null ? options : new SvgBlueprintOptions();
+        int sheetW = Math.Clamp(opt.Width, 640, 4096);
+        int sheetH = Math.Clamp(opt.Height, 480, 4096);
+
+        List<PartFeatureMesh> partMeshes = new List<PartFeatureMesh>(parts.Count);
+        List<Mesh3D> rawMeshes = new List<Mesh3D>(parts.Count);
+        List<AnalyticBore> bores = new List<AnalyticBore>();
+
+        Vector3 minAll = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 maxAll = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+
+        for (int p = 0; p < parts.Count; p = p + 1) {
+            PartRecord rec = parts[p];
+            if (rec == null || rec.Mesh == null || rec.Mesh.VertexCount() < 3 || rec.Mesh.IndexCount() < 3) {
+                throw new ArgumentException("cannot render empty part in SVG blueprint");
+            }
+            rec.RecomputeBounds();
+            minAll = Vector3.Min(minAll, new Vector3(rec.Min[0], rec.Min[1], rec.Min[2]));
+            maxAll = Vector3.Max(maxAll, new Vector3(rec.Max[0], rec.Max[1], rec.Max[2]));
+            rawMeshes.Add(rec.Mesh);
+            partMeshes.Add(SvgBlueprintExporter.ExtractPartFeatures(rec));
+            SvgBlueprintExporter.CollectPartBores(rec, bores);
+        }
+
+        Vector3 spanAll = Vector3.Subtract(maxAll, minAll);
+        float diagAll = spanAll.Length();
+        if (diagAll <= 1.0e-6f) {
+            throw new ArgumentException("cannot render zero-extent assembly in SVG blueprint");
+        }
+
+        MeshReport qaRep = MeshInspector.Check(rawMeshes);
+        string unitStr = parts[0].Unit != "" ? parts[0].Unit : "m";
+
+        // Define 4 engineering viewports inside the drawing frame (`margin = 34`, title block at bottom-right)
+        float frameX = 34.0f;
+        float frameY = 34.0f;
+        float frameW = (float)sheetW - 68.0f;
+        float frameH = (float)sheetH - 68.0f;
+        float titleBlockH = 112.0f;
+
+        float colW = frameW * 0.50f;
+        float leftTopH = frameH * 0.50f;
+        float leftBotH = frameH - leftTopH;
+        float rightTopH = frameH * 0.48f;
+        float rightIsoH = frameH - rightTopH - titleBlockH;
+
+        ViewportSpec vpFront = new ViewportSpec();
+        vpFront.Label = "FRONT VIEW";
+        vpFront.SubLabel = "ORTHOGRAPHIC X-Y";
+        vpFront.AxisU = Vector3.UnitX;
+        vpFront.AxisV = Vector3.UnitY;
+        vpFront.AxisW = Vector3.UnitZ;
+        vpFront.BoxX = frameX; vpFront.BoxY = frameY; vpFront.BoxW = colW; vpFront.BoxH = leftTopH;
+
+        ViewportSpec vpTop = new ViewportSpec();
+        vpTop.Label = "TOP VIEW";
+        vpTop.SubLabel = "ORTHOGRAPHIC X-Z";
+        vpTop.AxisU = Vector3.UnitX;
+        vpTop.AxisV = new Vector3(0.0f, 0.0f, -1.0f);
+        vpTop.AxisW = Vector3.UnitY;
+        vpTop.BoxX = frameX; vpTop.BoxY = frameY + leftTopH; vpTop.BoxW = colW; vpTop.BoxH = leftBotH;
+
+        ViewportSpec vpRight = new ViewportSpec();
+        vpRight.Label = "RIGHT VIEW";
+        vpRight.SubLabel = "ORTHOGRAPHIC Z-Y";
+        vpRight.AxisU = new Vector3(0.0f, 0.0f, -1.0f);
+        vpRight.AxisV = Vector3.UnitY;
+        vpRight.AxisW = Vector3.UnitX;
+        vpRight.BoxX = frameX + colW; vpRight.BoxY = frameY; vpRight.BoxW = colW; vpRight.BoxH = rightTopH;
+
+        ViewportSpec vpIso = new ViewportSpec();
+        vpIso.Label = "ISOMETRIC VIEW";
+        vpIso.SubLabel = "AXONOMETRIC 35.26 DEG";
+        vpIso.AxisU = new Vector3(0.70710678f, 0.0f, -0.70710678f);
+        vpIso.AxisV = new Vector3(-0.40824829f, 0.81649658f, -0.40824829f);
+        vpIso.AxisW = new Vector3(0.57735027f, 0.57735027f, 0.57735027f);
+        vpIso.BoxX = frameX + colW; vpIso.BoxY = frameY + rightTopH; vpIso.BoxW = colW; vpIso.BoxH = rightIsoH;
+        vpIso.IsIsometric = true;
+
+        ViewportSpec[] views = new ViewportSpec[] { vpFront, vpTop, vpRight, vpIso };
+        for (int i = 0; i < views.Length; i = i + 1) {
+            SvgBlueprintExporter.ComputeProjectedBounds(partMeshes, views[i]);
+        }
+
+        // Unify scale across all 3 orthographic views so X and Y projection lines correspond 1:1!
+        float padOrtho = 66.0f;
+        float scFront = SvgBlueprintExporter.FitScale(vpFront, padOrtho);
+        float scTop = SvgBlueprintExporter.FitScale(vpTop, padOrtho);
+        float scRight = SvgBlueprintExporter.FitScale(vpRight, padOrtho);
+        float unifiedOrthoScale = Math.Min(scFront, Math.Min(scTop, scRight));
+        vpFront.Scale = unifiedOrthoScale;
+        vpTop.Scale = unifiedOrthoScale;
+        vpRight.Scale = unifiedOrthoScale;
+        vpIso.Scale = SvgBlueprintExporter.FitScale(vpIso, 44.0f);
+
+        // Theme palette (clean print engineering drawing vs dark CAD blueprint)
+        string bgFill = opt.DarkBlueprintTheme ? "#0B192C" : "#F8FAFC";
+        string sheetFill = opt.DarkBlueprintTheme ? "#0F223D" : "#FFFFFF";
+        string borderStroke = opt.DarkBlueprintTheme ? "#60A5FA" : "#1E293B";
+        string subGridStroke = opt.DarkBlueprintTheme ? "#1E3A5F" : "#CBD5E1";
+        string visStroke = opt.DarkBlueprintTheme ? "#F1F5F9" : "#0F172A";
+        string hidStroke = opt.DarkBlueprintTheme ? "#64748B" : "#64748B";
+        string ctrStroke = opt.DarkBlueprintTheme ? "#38BDF8" : "#0284C7";
+        string dimStroke = opt.DarkBlueprintTheme ? "#F59E0B" : "#B45309";
+        string txtMain = opt.DarkBlueprintTheme ? "#E2E8F0" : "#0F172A";
+        string txtMuted = opt.DarkBlueprintTheme ? "#94A3B8" : "#475569";
+
+        StringBuilder sb = new StringBuilder(131072);
+        sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        sb.Append("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"").Append(sheetW.ToString())
+          .Append("\" height=\"").Append(sheetH.ToString())
+          .Append("\" viewBox=\"0 0 ").Append(sheetW.ToString()).Append(" ").Append(sheetH.ToString()).Append("\">\n");
+
+        sb.Append("  <defs>\n");
+        sb.Append("    <style>\n");
+        sb.Append("      .vis-edge { stroke: ").Append(visStroke).Append("; stroke-width: 1.55; stroke-linecap: round; fill: none; }\n");
+        sb.Append("      .hid-edge { stroke: ").Append(hidStroke).Append("; stroke-width: 0.85; stroke-dasharray: 5,3.5; stroke-linecap: round; opacity: 0.65; fill: none; }\n");
+        sb.Append("      .ctr-line { stroke: ").Append(ctrStroke).Append("; stroke-width: 0.80; stroke-dasharray: 10,2.5,2,2.5; opacity: 0.85; fill: none; }\n");
+        sb.Append("      .dim-line { stroke: ").Append(dimStroke).Append("; stroke-width: 0.95; fill: none; }\n");
+        sb.Append("      .dim-text { fill: ").Append(dimStroke).Append("; font-family: 'SF Mono', Consolas, Menlo, monospace; font-size: 11px; font-weight: 600; }\n");
+        sb.Append("      .vp-title { fill: ").Append(txtMain).Append("; font-family: Inter, -apple-system, Arial, sans-serif; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }\n");
+        sb.Append("      .vp-sub { fill: ").Append(txtMuted).Append("; font-family: 'SF Mono', Consolas, monospace; font-size: 9.5px; }\n");
+        sb.Append("      .tb-label { fill: ").Append(txtMuted).Append("; font-family: Inter, Arial, sans-serif; font-size: 9px; font-weight: 600; letter-spacing: 0.5px; }\n");
+        sb.Append("      .tb-val { fill: ").Append(txtMain).Append("; font-family: 'SF Mono', Consolas, monospace; font-size: 11.5px; font-weight: 700; }\n");
+        sb.Append("    </style>\n");
+        sb.Append("    <marker id=\"dim-arrow-end\" markerWidth=\"7\" markerHeight=\"5\" refX=\"6.5\" refY=\"2.5\" orient=\"auto\">\n");
+        sb.Append("      <polygon points=\"0,0 7,2.5 0,5\" fill=\"").Append(dimStroke).Append("\" />\n");
+        sb.Append("    </marker>\n");
+        sb.Append("    <marker id=\"dim-arrow-start\" markerWidth=\"7\" markerHeight=\"5\" refX=\"0.5\" refY=\"2.5\" orient=\"auto\">\n");
+        sb.Append("      <polygon points=\"7,0 0,2.5 7,5\" fill=\"").Append(dimStroke).Append("\" />\n");
+        sb.Append("    </marker>\n");
+        sb.Append("  </defs>\n");
+
+        // Outer sheet background, drawing border, and zone ticks
+        sb.Append("  <rect x=\"0\" y=\"0\" width=\"").Append(sheetW.ToString()).Append("\" height=\"").Append(sheetH.ToString())
+          .Append("\" fill=\"").Append(bgFill).Append("\" />\n");
+        sb.Append("  <rect x=\"").Append(SvgBlueprintExporter.Fmt(frameX)).Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(frameY))
+          .Append("\" width=\"").Append(SvgBlueprintExporter.Fmt(frameW)).Append("\" height=\"").Append(SvgBlueprintExporter.Fmt(frameH))
+          .Append("\" fill=\"").Append(sheetFill).Append("\" stroke=\"").Append(borderStroke).Append("\" stroke-width=\"1.8\" />\n");
+
+        SvgBlueprintExporter.EmitZoneBorderTicks(sb, sheetW, sheetH, frameX, frameY, frameW, frameH, borderStroke, txtMuted);
+
+        // Viewport divider lines
+        sb.Append("  <line x1=\"").Append(SvgBlueprintExporter.Fmt(frameX + colW)).Append("\" y1=\"").Append(SvgBlueprintExporter.Fmt(frameY))
+          .Append("\" x2=\"").Append(SvgBlueprintExporter.Fmt(frameX + colW)).Append("\" y2=\"").Append(SvgBlueprintExporter.Fmt(frameY + frameH))
+          .Append("\" stroke=\"").Append(subGridStroke).Append("\" stroke-width=\"1.0\" />\n");
+        sb.Append("  <line x1=\"").Append(SvgBlueprintExporter.Fmt(frameX)).Append("\" y1=\"").Append(SvgBlueprintExporter.Fmt(frameY + leftTopH))
+          .Append("\" x2=\"").Append(SvgBlueprintExporter.Fmt(frameX + colW)).Append("\" y2=\"").Append(SvgBlueprintExporter.Fmt(frameY + leftTopH))
+          .Append("\" stroke=\"").Append(subGridStroke).Append("\" stroke-width=\"1.0\" />\n");
+        sb.Append("  <line x1=\"").Append(SvgBlueprintExporter.Fmt(frameX + colW)).Append("\" y1=\"").Append(SvgBlueprintExporter.Fmt(frameY + rightTopH))
+          .Append("\" x2=\"").Append(SvgBlueprintExporter.Fmt(frameX + frameW)).Append("\" y2=\"").Append(SvgBlueprintExporter.Fmt(frameY + rightTopH))
+          .Append("\" stroke=\"").Append(subGridStroke).Append("\" stroke-width=\"1.0\" />\n");
+
+        // Align Front & Top screen center-X and Front & Right screen center-Y so projection views register cleanly!
+        float leftCenterX = frameX + colW * 0.50f;
+        float frontCenterY = frameY + leftTopH * 0.52f;
+        float topCenterY = frameY + leftTopH + leftBotH * 0.50f;
+        float rightCenterX = frameX + colW + colW * 0.50f;
+        float isoCenterX = frameX + colW + colW * 0.50f;
+        float isoCenterY = frameY + rightTopH + rightIsoH * 0.54f;
+
+        float[] vpCx = new float[] { leftCenterX, leftCenterX, rightCenterX, isoCenterX };
+        float[] vpCy = new float[] { frontCenterY, topCenterY, frontCenterY, isoCenterY };
+
+        for (int vi = 0; vi < views.Length; vi = vi + 1) {
+            bool drawHidden = views[vi].IsIsometric ? opt.ShowHiddenInIsometric : opt.ShowHiddenLines;
+            SvgBlueprintExporter.RenderViewport(
+                sb, partMeshes, bores, views[vi], vpCx[vi], vpCy[vi],
+                drawHidden, opt.ShowCenterlines, opt.ShowDimensions, unitStr, diagAll);
+        }
+
+        // Overall linear envelope dimensions on orthographic views
+        if (opt.ShowDimensions) {
+            SvgBlueprintExporter.EmitEnvelopeDimensions(
+                sb, vpFront, vpCx[0], vpCy[0], vpTop, vpCx[1], vpCy[1], spanAll, unitStr);
+        }
+
+        // Engineering Title Block at bottom-right
+        SvgBlueprintExporter.EmitTitleBlock(
+            sb, frameX + colW, frameY + rightTopH + rightIsoH, colW, titleBlockH,
+            opt, parts.Count, spanAll, unitStr, qaRep, unifiedOrthoScale, borderStroke, subGridStroke);
+
+        sb.Append("</svg>\n");
+        return sb.ToString();
+    }
+
+    private static PartFeatureMesh ExtractPartFeatures(PartRecord rec) {
+        Mesh3D mesh = rec.Mesh;
+        float[] v = mesh.VertexArray();
+        ushort[] ix = mesh.IndexArray();
+        int step = mesh.StrideFloats();
+        int vCount = mesh.VertexCount();
+        int rawTriCount = ix.Length / 3;
+
+        double dx = (double)rec.Max[0] - (double)rec.Min[0];
+        double dy = (double)rec.Max[1] - (double)rec.Min[1];
+        double dz = (double)rec.Max[2] - (double)rec.Min[2];
+        double diag = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+        double weldTol = Math.Max(1.0e-5, diag * 2.0e-6);
+        double invCell = 1.0 / weldTol;
+        double tolSq = weldTol * weldTol;
+
+        Dictionary<long, List<int>> grid = new Dictionary<long, List<int>>();
+        List<Vector3> wPos = new List<Vector3>(vCount);
+        int[] vToW = new int[vCount];
+
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            float px = v[o]; float py = v[o + 1]; float pz = v[o + 2];
+            int cx = (int)Math.Floor(((double)px - (double)rec.Min[0]) * invCell);
+            int cy = (int)Math.Floor(((double)py - (double)rec.Min[1]) * invCell);
+            int cz = (int)Math.Floor(((double)pz - (double)rec.Min[2]) * invCell);
+
+            int found = -1;
+            for (int ox = -1; ox <= 1 && found < 0; ox = ox + 1) {
+                for (int oy = -1; oy <= 1 && found < 0; oy = oy + 1) {
+                    for (int oz = -1; oz <= 1 && found < 0; oz = oz + 1) {
+                        long hKey = SvgBlueprintExporter.PackCellKey(cx + ox, cy + oy, cz + oz);
+                        List<int> bucket = null;
+                        if (grid.TryGetValue(hKey, out bucket)) {
+                            for (int b = 0; b < bucket.Count; b = b + 1) {
+                                int cand = bucket[b];
+                                Vector3 cp = wPos[cand];
+                                double ex = (double)px - (double)cp.X;
+                                double ey = (double)py - (double)cp.Y;
+                                double ez = (double)pz - (double)cp.Z;
+                                if (ex * ex + ey * ey + ez * ez <= tolSq) {
+                                    found = cand;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (found < 0) {
+                found = wPos.Count;
+                wPos.Add(new Vector3(px, py, pz));
+                long ownKey = SvgBlueprintExporter.PackCellKey(cx, cy, cz);
+                List<int> ownBucket = null;
+                if (!grid.TryGetValue(ownKey, out ownBucket)) {
+                    ownBucket = new List<int>(4);
+                    grid[ownKey] = ownBucket;
+                }
+                ownBucket.Add(found);
+            }
+            vToW[i] = found;
+        }
+
+        bool hasTags = rec.HasAnalyticTags();
+        List<int> triW = new List<int>(rawTriCount * 3);
+        List<Vector3> triN = new List<Vector3>(rawTriCount);
+        List<CadSurfaceTag> tags = hasTags ? new List<CadSurfaceTag>(rawTriCount) : null;
+
+        for (int t = 0; t < rawTriCount; t = t + 1) {
+            int w0 = vToW[(int)ix[t * 3 + 0]];
+            int w1 = vToW[(int)ix[t * 3 + 1]];
+            int w2 = vToW[(int)ix[t * 3 + 2]];
+            if (w0 == w1 || w1 == w2 || w2 == w0) { continue; }
+            Vector3 cr = Vector3.Cross(Vector3.Subtract(wPos[w1], wPos[w0]), Vector3.Subtract(wPos[w2], wPos[w0]));
+            float len = cr.Length();
+            if (len <= 1.0e-11f) { continue; }
+            triW.Add(w0); triW.Add(w1); triW.Add(w2);
+            triN.Add(Vector3.Multiply(cr, 1.0f / len));
+            if (hasTags) { tags.Add(rec.FaceTags[t]); }
+        }
+
+        int triCount = triN.Count;
+        Dictionary<long, int> edgeByPair = new Dictionary<long, int>();
+        List<int> eU = new List<int>();
+        List<int> eV = new List<int>();
+        List<int> eT0 = new List<int>();
+        List<int> eT1 = new List<int>();
+
+        for (int t = 0; t < triCount; t = t + 1) {
+            for (int k = 0; k < 3; k = k + 1) {
+                int u = triW[t * 3 + k];
+                int w = triW[t * 3 + ((k + 1) % 3)];
+                int lo = u < w ? u : w;
+                int hi = u < w ? w : u;
+                long key = ((long)lo << 32) | (long)(uint)hi;
+                int eIdx = -1;
+                if (!edgeByPair.TryGetValue(key, out eIdx)) {
+                    eIdx = eU.Count;
+                    edgeByPair[key] = eIdx;
+                    eU.Add(lo);
+                    eV.Add(hi);
+                    eT0.Add(t);
+                    eT1.Add(-1);
+                } else if (eT1[eIdx] < 0) {
+                    eT1[eIdx] = t;
+                }
+            }
+        }
+
+        int eCount = eU.Count;
+        bool[] alwaysFeat = new bool[eCount];
+        for (int e = 0; e < eCount; e = e + 1) {
+            int t0 = eT0[e];
+            int t1 = eT1[e];
+            if (t1 < 0) {
+                alwaysFeat[e] = true; // Open boundary edge
+                continue;
+            }
+            if (tags != null) {
+                CadSurfaceTag g0 = tags[t0];
+                CadSurfaceTag g1 = tags[t1];
+                if (g0.GroupId > 0 && g1.GroupId > 0) {
+                    if (g0.GroupId == g1.GroupId && g0.Kind != (int)CadSurfaceKind.Unclassified) {
+                        alwaysFeat[e] = false; // Internal tessellation edge inside one analytic surface!
+                        continue;
+                    }
+                    if (g0.GroupId != g1.GroupId) {
+                        // Draw true sharp boundary edges (`dot < 0.96`), plus analytic Plane-to-Curved tangency lines!
+                        bool p0 = g0.Kind == (int)CadSurfaceKind.Plane;
+                        bool p1 = g1.Kind == (int)CadSurfaceKind.Plane;
+                        if (p0 != p1 || Vector3.Dot(triN[t0], triN[t1]) < 0.94f) {
+                            alwaysFeat[e] = true;
+                        }
+                        continue;
+                    }
+                }
+            }
+            alwaysFeat[e] = Vector3.Dot(triN[t0], triN[t1]) < 0.8829f;
+        }
+
+        PartFeatureMesh pfm = new PartFeatureMesh();
+        pfm.WeldedPos = wPos.ToArray();
+        pfm.TriCount = triCount;
+        pfm.TriW = triW.ToArray();
+        pfm.TriNormal = triN.ToArray();
+        pfm.Tags = tags != null ? tags.ToArray() : null;
+        pfm.EdgeCount = eCount;
+        pfm.EdgeU = eU.ToArray();
+        pfm.EdgeV = eV.ToArray();
+        pfm.EdgeTri0 = eT0.ToArray();
+        pfm.EdgeTri1 = eT1.ToArray();
+        pfm.EdgeAlwaysFeature = alwaysFeat;
+        return pfm;
+    }
+
+    private static void CollectPartBores(PartRecord rec, List<AnalyticBore> bores) {
+        if (!rec.HasAnalyticTags()) { return; }
+        HashSet<int> seenGroup = new HashSet<int>();
+        float[] v = rec.Mesh.VertexArray();
+        ushort[] ix = rec.Mesh.IndexArray();
+        int step = rec.Mesh.StrideFloats();
+
+        for (int t = 0; t < rec.FaceTags.Length; t = t + 1) {
+            CadSurfaceTag tag = rec.FaceTags[t];
+            if (tag.Kind != (int)CadSurfaceKind.Cylinder || tag.GroupId <= 0 || tag.Radius1 <= 1.0e-4) {
+                continue;
+            }
+            if (!seenGroup.Add(tag.GroupId)) { continue; }
+
+            // Check if this cylinder group is a full >=270-degree bore or cylindrical boss (rather than a 90-degree corner fillet!)
+            Vector3 axis = MeshRefiner.SafeUnit(new Vector3((float)tag.Ax, (float)tag.Ay, (float)tag.Az));
+            Vector3 orig = new Vector3((float)tag.Ox, (float)tag.Oy, (float)tag.Oz);
+            Vector3 refAx = Math.Abs(axis.X) < 0.9f ? Vector3.UnitX : Vector3.UnitZ;
+            Vector3 perpU = MeshRefiner.SafeUnit(Vector3.Cross(refAx, axis));
+            Vector3 perpV = MeshRefiner.SafeUnit(Vector3.Cross(axis, perpU));
+
+            int quadMask = 0;
+            float minH = float.MaxValue;
+            float maxH = -float.MaxValue;
+            for (int f = 0; f < rec.FaceTags.Length; f = f + 1) {
+                if (rec.FaceTags[f].GroupId != tag.GroupId) { continue; }
+                for (int k = 0; k < 3; k = k + 1) {
+                    int o = (int)ix[f * 3 + k] * step;
+                    Vector3 d = Vector3.Subtract(new Vector3(v[o], v[o + 1], v[o + 2]), orig);
+                    float h = Vector3.Dot(d, axis);
+                    if (h < minH) { minH = h; }
+                    if (h > maxH) { maxH = h; }
+                    float qu = Vector3.Dot(d, perpU);
+                    float qv = Vector3.Dot(d, perpV);
+                    int qIdx = (qu >= 0.0f ? 0 : 1) | (qv >= 0.0f ? 0 : 2);
+                    quadMask = quadMask | (1 << qIdx);
+                }
+            }
+            if (quadMask != 15) { continue; } // Only full 4-quadrant circular holes/bosses get crosshairs & diameter callouts!
+
+            Vector3 midOrigin = Vector3.Add(orig, Vector3.Multiply(axis, 0.5f * (minH + maxH)));
+
+            // Deduplicate coaxial concentric cylinders of identical radius
+            bool dup = false;
+            for (int b = 0; b < bores.Count; b = b + 1) {
+                AnalyticBore eb = bores[b];
+                if (Math.Abs(Vector3.Dot(eb.Axis, axis)) > 0.998f && Math.Abs(eb.Radius - (float)tag.Radius1) <= 1.0e-3f) {
+                    Vector3 diff = Vector3.Subtract(midOrigin, eb.Origin);
+                    Vector3 lat = Vector3.Subtract(diff, Vector3.Multiply(axis, Vector3.Dot(diff, axis)));
+                    if (lat.Length() <= 1.0e-3f) {
+                        dup = true;
+                        break;
+                    }
+                }
+            }
+            if (!dup) {
+                AnalyticBore nb = new AnalyticBore();
+                nb.Origin = midOrigin;
+                nb.Axis = axis;
+                nb.Radius = (float)tag.Radius1;
+                bores.Add(nb);
+            }
+        }
+    }
+
+    private static void ComputeProjectedBounds(List<PartFeatureMesh> parts, ViewportSpec vp) {
+        float minU = float.MaxValue; float maxU = -float.MaxValue;
+        float minV = float.MaxValue; float maxV = -float.MaxValue;
+        float minW = float.MaxValue; float maxW = -float.MaxValue;
+
+        for (int p = 0; p < parts.Count; p = p + 1) {
+            Vector3[] pts = parts[p].WeldedPos;
+            for (int i = 0; i < pts.Length; i = i + 1) {
+                float u = Vector3.Dot(pts[i], vp.AxisU);
+                float v = Vector3.Dot(pts[i], vp.AxisV);
+                float w = Vector3.Dot(pts[i], vp.AxisW);
+                if (u < minU) { minU = u; } if (u > maxU) { maxU = u; }
+                if (v < minV) { minV = v; } if (v > maxV) { maxV = v; }
+                if (w < minW) { minW = w; } if (w > maxW) { maxW = w; }
+            }
+        }
+        vp.ProjMinU = minU; vp.ProjMaxU = maxU;
+        vp.ProjMinV = minV; vp.ProjMaxV = maxV;
+        vp.ProjMinW = minW; vp.ProjMaxW = maxW;
+    }
+
+    private static float FitScale(ViewportSpec vp, float marginPx) {
+        float spanU = Math.Max(1.0e-4f, vp.ProjMaxU - vp.ProjMinU);
+        float spanV = Math.Max(1.0e-4f, vp.ProjMaxV - vp.ProjMinV);
+        float availW = Math.Max(40.0f, vp.BoxW - marginPx * 2.0f);
+        float availH = Math.Max(40.0f, vp.BoxH - marginPx * 2.0f);
+        return Math.Min(availW / spanU, availH / spanV);
+    }
+
+    private static Vector2 ProjectToScreen(ViewportSpec vp, float cx, float cy, float u, float v) {
+        float midU = 0.5f * (vp.ProjMinU + vp.ProjMaxU);
+        float midV = 0.5f * (vp.ProjMinV + vp.ProjMaxV);
+        return new Vector2(cx + (u - midU) * vp.Scale, cy - (v - midV) * vp.Scale);
+    }
+
+    private static void RenderViewport(StringBuilder sb, List<PartFeatureMesh> parts, List<AnalyticBore> bores,
+                                       ViewportSpec vp, float cx, float cy, bool drawHidden,
+                                       bool drawCenters, bool drawDims, string unitStr, float diagAll) {
+        sb.Append("  <g id=\"vp-").Append(vp.Label.Replace(" ", "-").ToLower()).Append("\">\n");
+        sb.Append("    <text x=\"").Append(SvgBlueprintExporter.Fmt(vp.BoxX + 14.0f))
+          .Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(vp.BoxY + 20.0f))
+          .Append("\" class=\"vp-title\">").Append(vp.Label).Append("</text>\n");
+        sb.Append("    <text x=\"").Append(SvgBlueprintExporter.Fmt(vp.BoxX + 14.0f))
+          .Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(vp.BoxY + 33.0f))
+          .Append("\" class=\"vp-sub\">").Append(vp.SubLabel).Append("</text>\n");
+
+        // Build 2D binned orthographic occluder grid in view coordinates (u, v, w)
+        List<ViewTri2D> occTris = new List<ViewTri2D>();
+        List<int>[] bins = new List<int>[BinRes * BinRes];
+        float spanU = Math.Max(1.0e-4f, vp.ProjMaxU - vp.ProjMinU);
+        float spanV = Math.Max(1.0e-4f, vp.ProjMaxV - vp.ProjMinV);
+
+        for (int p = 0; p < parts.Count; p = p + 1) {
+            PartFeatureMesh pm = parts[p];
+            for (int t = 0; t < pm.TriCount; t = t + 1) {
+                Vector3 a = pm.WeldedPos[pm.TriW[t * 3 + 0]];
+                Vector3 b = pm.WeldedPos[pm.TriW[t * 3 + 1]];
+                Vector3 c = pm.WeldedPos[pm.TriW[t * 3 + 2]];
+
+                float u0 = Vector3.Dot(a, vp.AxisU); float v0 = Vector3.Dot(a, vp.AxisV); float w0 = Vector3.Dot(a, vp.AxisW);
+                float u1 = Vector3.Dot(b, vp.AxisU); float v1 = Vector3.Dot(b, vp.AxisV); float w1 = Vector3.Dot(b, vp.AxisW);
+                float u2 = Vector3.Dot(c, vp.AxisU); float v2 = Vector3.Dot(c, vp.AxisV); float w2 = Vector3.Dot(c, vp.AxisW);
+
+                float denom = (v1 - v2) * (u0 - u2) + (u2 - u1) * (v0 - v2);
+                if (Math.Abs(denom) <= 1.0e-9f) { continue; }
+
+                ViewTri2D vt = new ViewTri2D();
+                vt.U0 = u0; vt.V0 = v0; vt.W0 = w0;
+                vt.U1 = u1; vt.V1 = v1; vt.W1 = w1;
+                vt.U2 = u2; vt.V2 = v2; vt.W2 = w2;
+                vt.MinU = Math.Min(u0, Math.Min(u1, u2));
+                vt.MaxU = Math.Max(u0, Math.Max(u1, u2));
+                vt.MinV = Math.Min(v0, Math.Min(v1, v2));
+                vt.MaxV = Math.Max(v0, Math.Max(v1, v2));
+                vt.MaxW = Math.Max(w0, Math.Max(w1, w2));
+                vt.InvDenom = 1.0f / denom;
+
+                int tid = occTris.Count;
+                occTris.Add(vt);
+
+                int bx0 = Math.Clamp((int)Math.Floor((double)((vt.MinU - vp.ProjMinU) / spanU * (float)BinRes)), 0, BinRes - 1);
+                int bx1 = Math.Clamp((int)Math.Floor((double)((vt.MaxU - vp.ProjMinU) / spanU * (float)BinRes)), 0, BinRes - 1);
+                int by0 = Math.Clamp((int)Math.Floor((double)((vt.MinV - vp.ProjMinV) / spanV * (float)BinRes)), 0, BinRes - 1);
+                int by1 = Math.Clamp((int)Math.Floor((double)((vt.MaxV - vp.ProjMinV) / spanV * (float)BinRes)), 0, BinRes - 1);
+                for (int by = by0; by <= by1; by = by + 1) {
+                    for (int bx = bx0; bx <= bx1; bx = bx + 1) {
+                        int bIdx = by * BinRes + bx;
+                        if (bins[bIdx] == null) { bins[bIdx] = new List<int>(8); }
+                        bins[bIdx].Add(tid);
+                    }
+                }
+            }
+        }
+
+        float depthEps = Math.Max(1.0e-3f, diagAll * 1.5e-3f);
+        List<Vector4> visibleSegs = new List<Vector4>();
+        List<Vector4> hiddenSegs = new List<Vector4>();
+
+        for (int p = 0; p < parts.Count; p = p + 1) {
+            PartFeatureMesh pm = parts[p];
+            for (int e = 0; e < pm.EdgeCount; e = e + 1) {
+                bool isFeat = pm.EdgeAlwaysFeature[e];
+                if (!isFeat && pm.EdgeTri1[e] >= 0) {
+                    float d0 = Vector3.Dot(pm.TriNormal[pm.EdgeTri0[e]], vp.AxisW);
+                    float d1 = Vector3.Dot(pm.TriNormal[pm.EdgeTri1[e]], vp.AxisW);
+                    // Curved surface silhouette horizon where front-facing meets back-facing!
+                    if ((d0 >= 1.0e-5f && d1 <= -1.0e-5f) || (d0 <= -1.0e-5f && d1 >= 1.0e-5f)) {
+                        isFeat = true;
+                    }
+                }
+                if (!isFeat) { continue; }
+
+                Vector3 pA = pm.WeldedPos[pm.EdgeU[e]];
+                Vector3 pB = pm.WeldedPos[pm.EdgeV[e]];
+                float uA = Vector3.Dot(pA, vp.AxisU); float vA = Vector3.Dot(pA, vp.AxisV); float wA = Vector3.Dot(pA, vp.AxisW);
+                float uB = Vector3.Dot(pB, vp.AxisU); float vB = Vector3.Dot(pB, vp.AxisV); float wB = Vector3.Dot(pB, vp.AxisW);
+
+                Vector2 scrA = SvgBlueprintExporter.ProjectToScreen(vp, cx, cy, uA, vA);
+                Vector2 scrB = SvgBlueprintExporter.ProjectToScreen(vp, cx, cy, uB, vB);
+                float pxLen = Vector2.Distance(scrA, scrB);
+                if (pxLen < 0.35f) { continue; }
+
+                int samples = Math.Clamp((int)(pxLen / 14.0f) + 1, 1, 9);
+                float prevT = 0.0f;
+                float firstProbeT = 0.5f / (float)samples;
+                bool prevOcc = SvgBlueprintExporter.IsPointOccluded(
+                    occTris, bins, vp, spanU, spanV,
+                    uA + (uB - uA) * firstProbeT,
+                    vA + (vB - vA) * firstProbeT,
+                    wA + (wB - wA) * firstProbeT,
+                    depthEps);
+
+                for (int s = 1; s < samples; s = s + 1) {
+                    float probeT = ((float)s + 0.5f) / (float)samples;
+                    bool occ = SvgBlueprintExporter.IsPointOccluded(
+                        occTris, bins, vp, spanU, spanV,
+                        uA + (uB - uA) * probeT,
+                        vA + (vB - vA) * probeT,
+                        wA + (wB - wA) * probeT,
+                        depthEps);
+                    if (occ != prevOcc) {
+                        // Refine occlusion transition boundary via 4-step binary search
+                        float loT = ((float)s - 0.5f) / (float)samples;
+                        float hiT = probeT;
+                        for (int b = 0; b < 4; b = b + 1) {
+                            float midT = 0.5f * (loT + hiT);
+                            bool midOcc = SvgBlueprintExporter.IsPointOccluded(
+                                occTris, bins, vp, spanU, spanV,
+                                uA + (uB - uA) * midT,
+                                vA + (vB - vA) * midT,
+                                wA + (wB - wA) * midT,
+                                depthEps);
+                            if (midOcc == prevOcc) { loT = midT; } else { hiT = midT; }
+                        }
+                        float splitT = 0.5f * (loT + hiT);
+                        Vector2 s0 = Vector2.Lerp(scrA, scrB, prevT);
+                        Vector2 s1 = Vector2.Lerp(scrA, scrB, splitT);
+                        if (prevOcc) { hiddenSegs.Add(new Vector4(s0.X, s0.Y, s1.X, s1.Y)); }
+                        else { visibleSegs.Add(new Vector4(s0.X, s0.Y, s1.X, s1.Y)); }
+                        prevT = splitT;
+                        prevOcc = occ;
+                    }
+                }
+                Vector2 end0 = Vector2.Lerp(scrA, scrB, prevT);
+                if (prevOcc) { hiddenSegs.Add(new Vector4(end0.X, end0.Y, scrB.X, scrB.Y)); }
+                else { visibleSegs.Add(new Vector4(end0.X, end0.Y, scrB.X, scrB.Y)); }
+            }
+        }
+
+        // 1. Render hidden dashed lines underneath visible lines
+        if (drawHidden) {
+            for (int i = 0; i < hiddenSegs.Count; i = i + 1) {
+                Vector4 seg = hiddenSegs[i];
+                sb.Append("    <line x1=\"").Append(SvgBlueprintExporter.Fmt(seg.X))
+                  .Append("\" y1=\"").Append(SvgBlueprintExporter.Fmt(seg.Y))
+                  .Append("\" x2=\"").Append(SvgBlueprintExporter.Fmt(seg.Z))
+                  .Append("\" y2=\"").Append(SvgBlueprintExporter.Fmt(seg.W))
+                  .Append("\" class=\"hid-edge\" />\n");
+            }
+        }
+
+        // 2. Render analytic bore crosshairs & `⌀` diameter callouts on orthographic views
+        if (drawCenters && !vp.IsIsometric) {
+            SvgBlueprintExporter.EmitViewportBoreAnnotations(sb, bores, vp, cx, cy, drawDims, unitStr);
+        }
+
+        // 3. Render visible solid lines on top
+        for (int i = 0; i < visibleSegs.Count; i = i + 1) {
+            Vector4 seg = visibleSegs[i];
+            sb.Append("    <line x1=\"").Append(SvgBlueprintExporter.Fmt(seg.X))
+              .Append("\" y1=\"").Append(SvgBlueprintExporter.Fmt(seg.Y))
+              .Append("\" x2=\"").Append(SvgBlueprintExporter.Fmt(seg.Z))
+              .Append("\" y2=\"").Append(SvgBlueprintExporter.Fmt(seg.W))
+              .Append("\" class=\"vis-edge\" />\n");
+        }
+
+        sb.Append("  </g>\n");
+    }
+
+    private static bool IsPointOccluded(List<ViewTri2D> occTris, List<int>[] bins,
+                                        ViewportSpec vp, float spanU, float spanV,
+                                        float u, float v, float w, float depthEps) {
+        int bx = Math.Clamp((int)Math.Floor((double)((u - vp.ProjMinU) / spanU * (float)BinRes)), 0, BinRes - 1);
+        int by = Math.Clamp((int)Math.Floor((double)((v - vp.ProjMinV) / spanV * (float)BinRes)), 0, BinRes - 1);
+        List<int> bucket = bins[by * BinRes + bx];
+        if (bucket == null) { return false; }
+
+        for (int i = 0; i < bucket.Count; i = i + 1) {
+            ViewTri2D t = occTris[bucket[i]];
+            if (t.MaxW <= w + depthEps) { continue; }
+            if (u < t.MinU - 1.0e-5f || u > t.MaxU + 1.0e-5f || v < t.MinV - 1.0e-5f || v > t.MaxV + 1.0e-5f) {
+                continue;
+            }
+            float b0 = ((t.V1 - t.V2) * (u - t.U2) + (t.U2 - t.U1) * (v - t.V2)) * t.InvDenom;
+            if (b0 < -1.0e-4f || b0 > 1.0001f) { continue; }
+            float b1 = ((t.V2 - t.V0) * (u - t.U2) + (t.U0 - t.U2) * (v - t.V2)) * t.InvDenom;
+            if (b1 < -1.0e-4f || b1 > 1.0001f) { continue; }
+            float b2 = 1.0f - b0 - b1;
+            if (b2 < -1.0e-4f) { continue; }
+
+            float triW = b0 * t.W0 + b1 * t.W1 + b2 * t.W2;
+            if (triW > w + depthEps) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void EmitViewportBoreAnnotations(StringBuilder sb, List<AnalyticBore> bores,
+                                                    ViewportSpec vp, float cx, float cy,
+                                                    bool drawDims, string unitStr) {
+        HashSet<int> labeledRadiiKey = new HashSet<int>();
+        int calloutCount = 0;
+
+        for (int i = 0; i < bores.Count; i = i + 1) {
+            AnalyticBore b = bores[i];
+            float cosW = Math.Abs(Vector3.Dot(b.Axis, vp.AxisW));
+            if (cosW < 0.995f) { continue; } // End-on circular view
+
+            float bu = Vector3.Dot(b.Origin, vp.AxisU);
+            float bv = Vector3.Dot(b.Origin, vp.AxisV);
+            Vector2 centerPx = SvgBlueprintExporter.ProjectToScreen(vp, cx, cy, bu, bv);
+            float rPx = b.Radius * vp.Scale;
+            if (rPx < 3.5f) { continue; }
+
+            float ext = Math.Max(6.0f, rPx + 6.0f);
+            sb.Append("    <line x1=\"").Append(SvgBlueprintExporter.Fmt(centerPx.X - ext))
+              .Append("\" y1=\"").Append(SvgBlueprintExporter.Fmt(centerPx.Y))
+              .Append("\" x2=\"").Append(SvgBlueprintExporter.Fmt(centerPx.X + ext))
+              .Append("\" y2=\"").Append(SvgBlueprintExporter.Fmt(centerPx.Y))
+              .Append("\" class=\"ctr-line\" />\n");
+            sb.Append("    <line x1=\"").Append(SvgBlueprintExporter.Fmt(centerPx.X))
+              .Append("\" y1=\"").Append(SvgBlueprintExporter.Fmt(centerPx.Y - ext))
+              .Append("\" x2=\"").Append(SvgBlueprintExporter.Fmt(centerPx.X))
+              .Append("\" y2=\"").Append(SvgBlueprintExporter.Fmt(centerPx.Y + ext))
+              .Append("\" class=\"ctr-line\" />\n");
+
+            if (drawDims && calloutCount < 3) {
+                int rKey = (int)Math.Round((double)b.Radius * 100.0);
+                if (labeledRadiiKey.Add(rKey)) {
+                    // Count how many identical coaxial bores share this radius in this view (e.g. `4x ⌀10.0`)
+                    int sameCnt = 0;
+                    for (int j = 0; j < bores.Count; j = j + 1) {
+                        if (Math.Abs(Vector3.Dot(bores[j].Axis, vp.AxisW)) >= 0.995f
+                            && Math.Abs(bores[j].Radius - b.Radius) <= 0.01f) {
+                            sameCnt = sameCnt + 1;
+                        }
+                    }
+                    float ang = 0.785398f + (float)calloutCount * 0.55f;
+                    float ca = (float)Math.Cos((double)ang);
+                    float sa = (float)Math.Sin((double)ang);
+                    float rimX = centerPx.X + ca * rPx;
+                    float rimY = centerPx.Y - sa * rPx;
+                    float elbowX = centerPx.X + ca * (rPx + 18.0f);
+                    float elbowY = centerPx.Y - sa * (rPx + 18.0f);
+                    float shelfX = elbowX + (ca >= 0.0f ? 22.0f : -22.0f);
+
+                    sb.Append("    <polyline points=\"").Append(SvgBlueprintExporter.Fmt(shelfX)).Append(",").Append(SvgBlueprintExporter.Fmt(elbowY))
+                      .Append(" ").Append(SvgBlueprintExporter.Fmt(elbowX)).Append(",").Append(SvgBlueprintExporter.Fmt(elbowY))
+                      .Append(" ").Append(SvgBlueprintExporter.Fmt(rimX)).Append(",").Append(SvgBlueprintExporter.Fmt(rimY))
+                      .Append("\" class=\"dim-line\" marker-end=\"url(#dim-arrow-end)\" />\n");
+
+                    string diaText = (sameCnt > 1 ? (sameCnt.ToString() + "x ") : "")
+                        + "Ø" + SvgBlueprintExporter.FmtDimValue(b.Radius * 2.0f);
+                    float tx = ca >= 0.0f ? (elbowX + 3.0f) : (shelfX - 4.0f);
+                    string anchor = ca >= 0.0f ? "start" : "end";
+                    sb.Append("    <text x=\"").Append(SvgBlueprintExporter.Fmt(tx))
+                      .Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(elbowY - 3.5f))
+                      .Append("\" text-anchor=\"").Append(anchor)
+                      .Append("\" class=\"dim-text\">").Append(diaText).Append("</text>\n");
+                    calloutCount = calloutCount + 1;
+                }
+            }
+        }
+    }
+
+    private static void EmitEnvelopeDimensions(StringBuilder sb,
+                                               ViewportSpec vpFront, float fCx, float fCy,
+                                               ViewportSpec vpTop, float tCx, float tCy,
+                                               Vector3 spanAll, string unitStr) {
+        // 1. Overall Width (X) below Front View
+        Vector2 fMin = SvgBlueprintExporter.ProjectToScreen(vpFront, fCx, fCy, vpFront.ProjMinU, vpFront.ProjMinV);
+        Vector2 fMax = SvgBlueprintExporter.ProjectToScreen(vpFront, fCx, fCy, vpFront.ProjMaxU, vpFront.ProjMaxV);
+
+        float dimY = Math.Min(vpFront.BoxY + vpFront.BoxH - 16.0f, fMin.Y + 26.0f);
+        SvgBlueprintExporter.EmitHorizontalDim(
+            sb, fMin.X, fMax.X, fMin.Y + 4.0f, dimY,
+            SvgBlueprintExporter.FmtDimValue(spanAll.X) + " " + unitStr);
+
+        // 2. Overall Height (Y) to the right of Front View
+        float dimX = Math.Min(vpFront.BoxX + vpFront.BoxW - 18.0f, fMax.X + 26.0f);
+        SvgBlueprintExporter.EmitVerticalDim(
+            sb, fMax.Y, fMin.Y, fMax.X + 4.0f, dimX,
+            SvgBlueprintExporter.FmtDimValue(spanAll.Y) + " " + unitStr);
+
+        // 3. Overall Depth (Z) to the right of Top View
+        Vector2 tMin = SvgBlueprintExporter.ProjectToScreen(vpTop, tCx, tCy, vpTop.ProjMinU, vpTop.ProjMinV);
+        Vector2 tMax = SvgBlueprintExporter.ProjectToScreen(vpTop, tCx, tCy, vpTop.ProjMaxU, vpTop.ProjMaxV);
+        float depthDimX = Math.Min(vpTop.BoxX + vpTop.BoxW - 18.0f, tMax.X + 26.0f);
+        SvgBlueprintExporter.EmitVerticalDim(
+            sb, tMax.Y, tMin.Y, tMax.X + 4.0f, depthDimX,
+            SvgBlueprintExporter.FmtDimValue(spanAll.Z) + " " + unitStr);
+    }
+
+    private static void EmitHorizontalDim(StringBuilder sb, float x0, float x1, float extStartY, float dimY, string label) {
+        if (Math.Abs(x1 - x0) < 12.0f) { return; }
+        sb.Append("  <line x1=\"").Append(SvgBlueprintExporter.Fmt(x0)).Append("\" y1=\"").Append(SvgBlueprintExporter.Fmt(extStartY))
+          .Append("\" x2=\"").Append(SvgBlueprintExporter.Fmt(x0)).Append("\" y2=\"").Append(SvgBlueprintExporter.Fmt(dimY + 4.0f))
+          .Append("\" class=\"dim-line\" opacity=\"0.6\" />\n");
+        sb.Append("  <line x1=\"").Append(SvgBlueprintExporter.Fmt(x1)).Append("\" y1=\"").Append(SvgBlueprintExporter.Fmt(extStartY))
+          .Append("\" x2=\"").Append(SvgBlueprintExporter.Fmt(x1)).Append("\" y2=\"").Append(SvgBlueprintExporter.Fmt(dimY + 4.0f))
+          .Append("\" class=\"dim-line\" opacity=\"0.6\" />\n");
+        sb.Append("  <line x1=\"").Append(SvgBlueprintExporter.Fmt(x0 + 1.5f)).Append("\" y1=\"").Append(SvgBlueprintExporter.Fmt(dimY))
+          .Append("\" x2=\"").Append(SvgBlueprintExporter.Fmt(x1 - 1.5f)).Append("\" y2=\"").Append(SvgBlueprintExporter.Fmt(dimY))
+          .Append("\" class=\"dim-line\" marker-start=\"url(#dim-arrow-start)\" marker-end=\"url(#dim-arrow-end)\" />\n");
+        sb.Append("  <text x=\"").Append(SvgBlueprintExporter.Fmt(0.5f * (x0 + x1)))
+          .Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(dimY - 4.0f))
+          .Append("\" text-anchor=\"middle\" class=\"dim-text\">").Append(SvgBlueprintExporter.EscapeXml(label)).Append("</text>\n");
+    }
+
+    private static void EmitVerticalDim(StringBuilder sb, float yTop, float yBot, float extStartX, float dimX, string label) {
+        if (Math.Abs(yBot - yTop) < 12.0f) { return; }
+        sb.Append("  <line x1=\"").Append(SvgBlueprintExporter.Fmt(extStartX)).Append("\" y1=\"").Append(SvgBlueprintExporter.Fmt(yTop))
+          .Append("\" x2=\"").Append(SvgBlueprintExporter.Fmt(dimX + 4.0f)).Append("\" y2=\"").Append(SvgBlueprintExporter.Fmt(yTop))
+          .Append("\" class=\"dim-line\" opacity=\"0.6\" />\n");
+        sb.Append("  <line x1=\"").Append(SvgBlueprintExporter.Fmt(extStartX)).Append("\" y1=\"").Append(SvgBlueprintExporter.Fmt(yBot))
+          .Append("\" x2=\"").Append(SvgBlueprintExporter.Fmt(dimX + 4.0f)).Append("\" y2=\"").Append(SvgBlueprintExporter.Fmt(yBot))
+          .Append("\" class=\"dim-line\" opacity=\"0.6\" />\n");
+        sb.Append("  <line x1=\"").Append(SvgBlueprintExporter.Fmt(dimX)).Append("\" y1=\"").Append(SvgBlueprintExporter.Fmt(yTop + 1.5f))
+          .Append("\" x2=\"").Append(SvgBlueprintExporter.Fmt(dimX)).Append("\" y2=\"").Append(SvgBlueprintExporter.Fmt(yBot - 1.5f))
+          .Append("\" class=\"dim-line\" marker-start=\"url(#dim-arrow-start)\" marker-end=\"url(#dim-arrow-end)\" />\n");
+        float midY = 0.5f * (yTop + yBot);
+        sb.Append("  <text x=\"").Append(SvgBlueprintExporter.Fmt(dimX - 5.0f))
+          .Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(midY))
+          .Append("\" text-anchor=\"middle\" transform=\"rotate(-90 ").Append(SvgBlueprintExporter.Fmt(dimX - 5.0f))
+          .Append(" ").Append(SvgBlueprintExporter.Fmt(midY)).Append(")\" class=\"dim-text\">")
+          .Append(SvgBlueprintExporter.EscapeXml(label)).Append("</text>\n");
+    }
+
+    private static void EmitZoneBorderTicks(StringBuilder sb, int sheetW, int sheetH,
+                                            float fx, float fy, float fw, float fh,
+                                            string strokeCol, string txtCol) {
+        string[] cols = new string[] { "1", "2", "3", "4", "5", "6", "7", "8" };
+        for (int i = 0; i < cols.Length; i = i + 1) {
+            float x = fx + fw * ((float)i + 0.5f) / 8.0f;
+            sb.Append("  <text x=\"").Append(SvgBlueprintExporter.Fmt(x)).Append("\" y=\"21\" text-anchor=\"middle\" fill=\"")
+              .Append(txtCol).Append("\" font-family=\"monospace\" font-size=\"10\">").Append(cols[i]).Append("</text>\n");
+            sb.Append("  <text x=\"").Append(SvgBlueprintExporter.Fmt(x)).Append("\" y=\"").Append((sheetH - 12).ToString())
+              .Append("\" text-anchor=\"middle\" fill=\"").Append(txtCol).Append("\" font-family=\"monospace\" font-size=\"10\">")
+              .Append(cols[i]).Append("</text>\n");
+        }
+        string[] rows = new string[] { "A", "B", "C", "D", "E", "F" };
+        for (int i = 0; i < rows.Length; i = i + 1) {
+            float y = fy + fh * ((float)i + 0.5f) / 6.0f + 3.0f;
+            sb.Append("  <text x=\"17\" y=\"").Append(SvgBlueprintExporter.Fmt(y)).Append("\" text-anchor=\"middle\" fill=\"")
+              .Append(txtCol).Append("\" font-family=\"monospace\" font-size=\"10\">").Append(rows[i]).Append("</text>\n");
+            sb.Append("  <text x=\"").Append((sheetW - 17).ToString()).Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(y))
+              .Append("\" text-anchor=\"middle\" fill=\"").Append(txtCol).Append("\" font-family=\"monospace\" font-size=\"10\">")
+              .Append(rows[i]).Append("</text>\n");
+        }
+    }
+
+    private static void EmitTitleBlock(StringBuilder sb, float x, float y, float w, float h,
+                                       SvgBlueprintOptions opt, int partCount, Vector3 span,
+                                       string unitStr, MeshReport qa, float pxScale,
+                                       string borderCol, string subCol) {
+        sb.Append("  <g id=\"title-block\">\n");
+        sb.Append("    <rect x=\"").Append(SvgBlueprintExporter.Fmt(x)).Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(y))
+          .Append("\" width=\"").Append(SvgBlueprintExporter.Fmt(w)).Append("\" height=\"").Append(SvgBlueprintExporter.Fmt(h))
+          .Append("\" fill=\"none\" stroke=\"").Append(borderCol).Append("\" stroke-width=\"1.4\" />\n");
+
+        float row1Y = y + 48.0f;
+        float row2Y = y + 80.0f;
+        float c1X = x + w * 0.42f;
+        float c2X = x + w * 0.72f;
+
+        sb.Append("    <line x1=\"").Append(SvgBlueprintExporter.Fmt(x)).Append("\" y1=\"").Append(SvgBlueprintExporter.Fmt(row1Y))
+          .Append("\" x2=\"").Append(SvgBlueprintExporter.Fmt(x + w)).Append("\" y2=\"").Append(SvgBlueprintExporter.Fmt(row1Y))
+          .Append("\" stroke=\"").Append(subCol).Append("\" stroke-width=\"0.9\" />\n");
+        sb.Append("    <line x1=\"").Append(SvgBlueprintExporter.Fmt(x)).Append("\" y1=\"").Append(SvgBlueprintExporter.Fmt(row2Y))
+          .Append("\" x2=\"").Append(SvgBlueprintExporter.Fmt(x + w)).Append("\" y2=\"").Append(SvgBlueprintExporter.Fmt(row2Y))
+          .Append("\" stroke=\"").Append(subCol).Append("\" stroke-width=\"0.9\" />\n");
+        sb.Append("    <line x1=\"").Append(SvgBlueprintExporter.Fmt(c1X)).Append("\" y1=\"").Append(SvgBlueprintExporter.Fmt(row1Y))
+          .Append("\" x2=\"").Append(SvgBlueprintExporter.Fmt(c1X)).Append("\" y2=\"").Append(SvgBlueprintExporter.Fmt(y + h))
+          .Append("\" stroke=\"").Append(subCol).Append("\" stroke-width=\"0.9\" />\n");
+        sb.Append("    <line x1=\"").Append(SvgBlueprintExporter.Fmt(c2X)).Append("\" y1=\"").Append(SvgBlueprintExporter.Fmt(y))
+          .Append("\" x2=\"").Append(SvgBlueprintExporter.Fmt(c2X)).Append("\" y2=\"").Append(SvgBlueprintExporter.Fmt(y + h))
+          .Append("\" stroke=\"").Append(subCol).Append("\" stroke-width=\"0.9\" />\n");
+
+        // Header title & drawing number
+        sb.Append("    <text x=\"").Append(SvgBlueprintExporter.Fmt(x + 12.0f)).Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(y + 16.0f))
+          .Append("\" class=\"tb-label\">DRAWING TITLE</text>\n");
+        sb.Append("    <text x=\"").Append(SvgBlueprintExporter.Fmt(x + 12.0f)).Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(y + 35.0f))
+          .Append("\" class=\"vp-title\">").Append(SvgBlueprintExporter.EscapeXml(opt.Title)).Append("</text>\n");
+
+        sb.Append("    <text x=\"").Append(SvgBlueprintExporter.Fmt(c2X + 10.0f)).Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(y + 16.0f))
+          .Append("\" class=\"tb-label\">DWG NO.</text>\n");
+        sb.Append("    <text x=\"").Append(SvgBlueprintExporter.Fmt(c2X + 10.0f)).Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(y + 35.0f))
+          .Append("\" class=\"tb-val\">").Append(SvgBlueprintExporter.EscapeXml(opt.DrawingNumber)).Append("</text>\n");
+
+        // Row 2: Envelope, Parts & Units, Manifold QA
+        string envStr = SvgBlueprintExporter.FmtDimValue(span.X) + " x "
+                      + SvgBlueprintExporter.FmtDimValue(span.Y) + " x "
+                      + SvgBlueprintExporter.FmtDimValue(span.Z) + " " + unitStr;
+        sb.Append("    <text x=\"").Append(SvgBlueprintExporter.Fmt(x + 12.0f)).Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(row1Y + 13.0f))
+          .Append("\" class=\"tb-label\">ENVELOPE (W x H x D)</text>\n");
+        sb.Append("    <text x=\"").Append(SvgBlueprintExporter.Fmt(x + 12.0f)).Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(row1Y + 27.0f))
+          .Append("\" class=\"tb-val\">").Append(SvgBlueprintExporter.EscapeXml(envStr)).Append("</text>\n");
+
+        sb.Append("    <text x=\"").Append(SvgBlueprintExporter.Fmt(c1X + 10.0f)).Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(row1Y + 13.0f))
+          .Append("\" class=\"tb-label\">PARTS / UNITS</text>\n");
+        sb.Append("    <text x=\"").Append(SvgBlueprintExporter.Fmt(c1X + 10.0f)).Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(row1Y + 27.0f))
+          .Append("\" class=\"tb-val\">").Append(partCount.ToString()).Append(" PCS / ").Append(SvgBlueprintExporter.EscapeXml(unitStr.ToUpper())).Append("</text>\n");
+
+        string qaText = qa.IsWatertightManifold()
+            ? ("WT: PASS (G=" + qa.EulerGenus.ToString() + ")")
+            : ("OPEN (BND=" + qa.BoundaryEdges.ToString() + ")");
+        sb.Append("    <text x=\"").Append(SvgBlueprintExporter.Fmt(c2X + 10.0f)).Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(row1Y + 13.0f))
+          .Append("\" class=\"tb-label\">TOPOLOGY QA</text>\n");
+        sb.Append("    <text x=\"").Append(SvgBlueprintExporter.Fmt(c2X + 10.0f)).Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(row1Y + 27.0f))
+          .Append("\" class=\"tb-val\">").Append(qaText).Append("</text>\n");
+
+        // Row 3: Volume, Faces/Verts, Scale
+        sb.Append("    <text x=\"").Append(SvgBlueprintExporter.Fmt(x + 12.0f)).Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(row2Y + 13.0f))
+          .Append("\" class=\"tb-label\">VOLUME</text>\n");
+        sb.Append("    <text x=\"").Append(SvgBlueprintExporter.Fmt(x + 12.0f)).Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(row2Y + 27.0f))
+          .Append("\" class=\"tb-val\">").Append(SvgBlueprintExporter.FmtDimValue((float)qa.Volume)).Append(" ").Append(SvgBlueprintExporter.EscapeXml(unitStr)).Append("³</text>\n");
+
+        sb.Append("    <text x=\"").Append(SvgBlueprintExporter.Fmt(c1X + 10.0f)).Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(row2Y + 13.0f))
+          .Append("\" class=\"tb-label\">MESH FACES</text>\n");
+        sb.Append("    <text x=\"").Append(SvgBlueprintExporter.Fmt(c1X + 10.0f)).Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(row2Y + 27.0f))
+          .Append("\" class=\"tb-val\">").Append(qa.Triangles.ToString()).Append(" TRIS</text>\n");
+
+        sb.Append("    <text x=\"").Append(SvgBlueprintExporter.Fmt(c2X + 10.0f)).Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(row2Y + 13.0f))
+          .Append("\" class=\"tb-label\">VIEW SCALE</text>\n");
+        sb.Append("    <text x=\"").Append(SvgBlueprintExporter.Fmt(c2X + 10.0f)).Append("\" y=\"").Append(SvgBlueprintExporter.Fmt(row2Y + 27.0f))
+          .Append("\" class=\"tb-val\">").Append(SvgBlueprintExporter.Fmt(pxScale)).Append(" px/").Append(SvgBlueprintExporter.EscapeXml(unitStr)).Append("</text>\n");
+
+        sb.Append("  </g>\n");
+    }
+
+    private static string Fmt(float v) {
+        double d = Math.Round((double)v * 100.0) / 100.0;
+        if (Math.Abs(d) < 1.0e-6) { return "0"; }
+        return d.ToString();
+    }
+
+    private static string FmtDimValue(float v) {
+        double d = Math.Round((double)v * 100.0) / 100.0;
+        string s = d.ToString();
+        if (s.IndexOf(".") < 0) { return s + ".0"; }
+        return s;
+    }
+
+    private static string EscapeXml(string s) {
+        if (s == null || s == "") { return ""; }
+        StringBuilder sb = new StringBuilder(s.Length + 8);
+        int chunkStart = 0;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            string rep = "";
+            if (c == 38) { rep = "&amp;"; }
+            else if (c == 60) { rep = "&lt;"; }
+            else if (c == 62) { rep = "&gt;"; }
+            else if (c == 34) { rep = "&quot;"; }
+            if (rep != "") {
+                if (i > chunkStart) { sb.Append(s.Substring(chunkStart, i - chunkStart)); }
+                sb.Append(rep);
+                chunkStart = i + 1;
+            }
+        }
+        if (chunkStart == 0) { return s; }
+        if (chunkStart < s.Length) { sb.Append(s.Substring(chunkStart, s.Length - chunkStart)); }
+        return sb.ToString();
+    }
+
+    private static long PackCellKey(int cx, int cy, int cz) {
+        long ux = (long)(cx + 1048576) & 0x1FFFFFL;
+        long uy = (long)(cy + 1048576) & 0x1FFFFFL;
+        long uz = (long)(cz + 1048576) & 0x1FFFFFL;
+        return (ux << 42) | (uy << 21) | uz;
+    }
+}

@@ -1,0 +1,820 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Numerics;
+using System.Text;
+using Zan.Game.Render3D;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.Pipe;
+
+namespace Zan.Modeling.Exchange;
+
+// Pure-Zan 3D Manufacturing Format (3MF Core Specification v1.3.0 + Materials Extension) OPC ZIP (.3mf)
+// multi-part package exporter and lossless round-trip importer (`ImportParts` / `LoadFile`).
+// Welds rendering vertices by 3D position per 3MF Core §4.1 so every exported `<mesh>` is strictly
+// manifold in external slicers (PrusaSlicer, Bambu Studio, OrcaSlicer, Cura) and verifies IEEE 802.3 CRC-32.
+public static class ThreeMfExporter {
+    private const uint ZipSigLocal = 0x04034B50u;
+    private const uint ZipSigCentral = 0x02014B50u;
+    private const uint ZipSigEocd = 0x06054B50u;
+    private static uint[] crcTable;
+
+    private sealed class ArchiveFile {
+        public string Path = "";
+        public byte[] Data;
+        public uint Crc32;
+        public int LocalOffset;
+    }
+
+    private sealed class Parsed3MfObject {
+        public int Id;
+        public string Name = "";
+        public int Pid = -1;
+        public int PIndex = -1;
+        public List<Vector3> Verts = new List<Vector3>();
+        public List<int> Tris = new List<int>();
+    }
+
+    public static void SaveFile(List<PartRecord> parts, string path, bool zUpBuildPlate = true) {
+        if (path == null || path == "") {
+            throw new ArgumentException("3MF output path is required");
+        }
+        byte[] pkg = ThreeMfExporter.Export(parts, zUpBuildPlate);
+        File.WriteAllBytes(path, pkg);
+    }
+
+    public static List<PartRecord> LoadFile(string path) {
+        if (path == null || path == "" || !File.Exists(path)) {
+            throw new ArgumentException("3MF input path does not exist");
+        }
+        return ThreeMfExporter.ImportParts(File.ReadAllBytes(path));
+    }
+
+    public static byte[] Export(List<PartRecord> parts, bool zUpBuildPlate = true) {
+        if (parts == null || parts.Count == 0) {
+            throw new ArgumentException("at least one PartRecord is required for 3MF export");
+        }
+
+        string contentTypesXml =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
+            "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n" +
+            "  <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\" />\n" +
+            "  <Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\" />\n" +
+            "</Types>\n";
+
+        string relsXml =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n" +
+            "  <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\" />\n" +
+            "</Relationships>\n";
+
+        string modelXml = ThreeMfExporter.BuildModelXml(parts, zUpBuildPlate);
+
+        List<ArchiveFile> entries = new List<ArchiveFile>(3);
+        entries.Add(ThreeMfExporter.MakeEntry("[Content_Types].xml", Encoding.UTF8.GetBytes(contentTypesXml)));
+        entries.Add(ThreeMfExporter.MakeEntry("_rels/.rels", Encoding.UTF8.GetBytes(relsXml)));
+        entries.Add(ThreeMfExporter.MakeEntry("3D/3dmodel.model", Encoding.UTF8.GetBytes(modelXml)));
+        return ThreeMfExporter.BuildZipStoreArchive(entries);
+    }
+
+    private static string BuildModelXml(List<PartRecord> parts, bool zUpBuildPlate) {
+        string baseUnit = parts[0].Unit;
+        string mfUnit = ThreeMfExporter.ToThreeMfUnitName(baseUnit);
+        double baseScale = parts[0].UnitScaleToMeters > 0.0 ? parts[0].UnitScaleToMeters : 1.0;
+
+        StringBuilder sb = new StringBuilder(65536);
+        sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        sb.Append("<model unit=\"").Append(mfUnit)
+          .Append("\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\" ")
+          .Append("xmlns:m=\"http://schemas.microsoft.com/3dmanufacturing/material/2015/02\">\n");
+        sb.Append("  <metadata name=\"Application\">Zan.Modeling</metadata>\n");
+        sb.Append("  <metadata name=\"ZanCoordFrame\">")
+          .Append(zUpBuildPlate ? "ZUpFromYUp" : "RawYUp")
+          .Append("</metadata>\n");
+        sb.Append("  <resources>\n");
+
+        // Resource ID 1: BaseMaterials palette holding each part's display color & material slot
+        sb.Append("    <basematerials id=\"1\">\n");
+        for (int p = 0; p < parts.Count; p = p + 1) {
+            PartRecord rec = parts[p];
+            string matName = ThreeMfExporter.EscapeXml(
+                rec.MaterialSlot >= 0 ? ("MatSlot_" + rec.MaterialSlot.ToString()) : ("PartMat_" + p.ToString()));
+            string hexRgba = ThreeMfExporter.FormatColorRgba(rec);
+            sb.Append("      <base name=\"").Append(matName)
+              .Append("\" displaycolor=\"").Append(hexRgba).Append("\" />\n");
+        }
+        sb.Append("    </basematerials>\n");
+
+        // Resource IDs 2 .. N+1: Welded manifold `<object type="model">` meshes
+        for (int p = 0; p < parts.Count; p = p + 1) {
+            PartRecord rec = parts[p];
+            if (rec == null || rec.Mesh == null || rec.Mesh.VertexCount() < 3 || rec.Mesh.IndexCount() < 3) {
+                throw new ArgumentException("cannot export empty mesh part to 3MF");
+            }
+            int objId = p + 2;
+            string pName = ThreeMfExporter.EscapeXml(rec.Name == "" ? ("part_" + p.ToString()) : rec.Name);
+            double relScale = (rec.Unit == baseUnit || rec.UnitScaleToMeters <= 0.0)
+                ? 1.0
+                : (rec.UnitScaleToMeters / baseScale);
+
+            List<Vector3> weldedVerts;
+            List<int> weldedTris;
+            ThreeMfExporter.ExtractWeldedMesh(rec.Mesh, relScale, zUpBuildPlate, out weldedVerts, out weldedTris);
+
+            sb.Append("    <object id=\"").Append(objId.ToString())
+              .Append("\" name=\"").Append(pName)
+              .Append("\" type=\"model\" pid=\"1\" pindex=\"").Append(p.ToString()).Append("\">\n");
+            sb.Append("      <mesh>\n");
+            sb.Append("        <vertices>\n");
+            for (int vi = 0; vi < weldedVerts.Count; vi = vi + 1) {
+                Vector3 pt = weldedVerts[vi];
+                sb.Append("          <vertex x=\"").Append(ThreeMfExporter.FmtCoord(pt.X))
+                  .Append("\" y=\"").Append(ThreeMfExporter.FmtCoord(pt.Y))
+                  .Append("\" z=\"").Append(ThreeMfExporter.FmtCoord(pt.Z)).Append("\" />\n");
+            }
+            sb.Append("        </vertices>\n");
+            sb.Append("        <triangles>\n");
+            for (int ti = 0; ti + 2 < weldedTris.Count; ti = ti + 3) {
+                sb.Append("          <triangle v1=\"").Append(weldedTris[ti].ToString())
+                  .Append("\" v2=\"").Append(weldedTris[ti + 1].ToString())
+                  .Append("\" v3=\"").Append(weldedTris[ti + 2].ToString()).Append("\" />\n");
+            }
+            sb.Append("        </triangles>\n");
+            sb.Append("      </mesh>\n");
+            sb.Append("    </object>\n");
+        }
+
+        sb.Append("  </resources>\n");
+        sb.Append("  <build>\n");
+        for (int p = 0; p < parts.Count; p = p + 1) {
+            int objId = p + 2;
+            sb.Append("    <item objectid=\"").Append(objId.ToString()).Append("\" />\n");
+        }
+        sb.Append("  </build>\n");
+        sb.Append("</model>\n");
+        return sb.ToString();
+    }
+
+    private static void ExtractWeldedMesh(Mesh3D mesh, double scale, bool zUpBuildPlate,
+                                          out List<Vector3> outVerts, out List<int> outTris) {
+        float[] v = mesh.VertexArray();
+        ushort[] ix = mesh.IndexArray();
+        int step = mesh.StrideFloats();
+        int vCount = mesh.VertexCount();
+
+        float minX = float.MaxValue; float minY = float.MaxValue; float minZ = float.MaxValue;
+        float maxX = -float.MaxValue; float maxY = -float.MaxValue; float maxZ = -float.MaxValue;
+        Vector3[] mapped = new Vector3[vCount];
+
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            float sx = (float)((double)v[o] * scale);
+            float sy = (float)((double)v[o + 1] * scale);
+            float sz = (float)((double)v[o + 2] * scale);
+            // Right-handed det=+1 rotation from Y-up (X right, Y up, Z front) to Z-up slicer build plate (X right, Y=-Z back, Z=Y up)
+            Vector3 mp = zUpBuildPlate ? new Vector3(sx, -sz, sy) : new Vector3(sx, sy, sz);
+            mapped[i] = mp;
+            if (mp.X < minX) { minX = mp.X; } if (mp.X > maxX) { maxX = mp.X; }
+            if (mp.Y < minY) { minY = mp.Y; } if (mp.Y > maxY) { maxY = mp.Y; }
+            if (mp.Z < minZ) { minZ = mp.Z; } if (mp.Z > maxZ) { maxZ = mp.Z; }
+        }
+
+        double dx = (double)maxX - (double)minX;
+        double dy = (double)maxY - (double)minY;
+        double dz = (double)maxZ - (double)minZ;
+        double diag = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+        double weldTol = Math.Max(1.0e-6, diag * 1.0e-6);
+        double invCell = 1.0 / weldTol;
+        double tolSq = weldTol * weldTol;
+
+        Dictionary<long, List<int>> grid = new Dictionary<long, List<int>>();
+        outVerts = new List<Vector3>(vCount);
+        int[] vToW = new int[vCount];
+
+        for (int i = 0; i < vCount; i = i + 1) {
+            Vector3 mp = mapped[i];
+            int cx = (int)Math.Floor(((double)mp.X - (double)minX) * invCell);
+            int cy = (int)Math.Floor(((double)mp.Y - (double)minY) * invCell);
+            int cz = (int)Math.Floor(((double)mp.Z - (double)minZ) * invCell);
+
+            int found = -1;
+            for (int ox = -1; ox <= 1 && found < 0; ox = ox + 1) {
+                for (int oy = -1; oy <= 1 && found < 0; oy = oy + 1) {
+                    for (int oz = -1; oz <= 1 && found < 0; oz = oz + 1) {
+                        long hKey = ThreeMfExporter.PackCellKey(cx + ox, cy + oy, cz + oz);
+                        List<int> bucket = null;
+                        if (grid.TryGetValue(hKey, out bucket)) {
+                            for (int b = 0; b < bucket.Count; b = b + 1) {
+                                int cand = bucket[b];
+                                Vector3 cp = outVerts[cand];
+                                double ex = (double)mp.X - (double)cp.X;
+                                double ey = (double)mp.Y - (double)cp.Y;
+                                double ez = (double)mp.Z - (double)cp.Z;
+                                if (ex * ex + ey * ey + ez * ez <= tolSq) {
+                                    found = cand;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (found < 0) {
+                found = outVerts.Count;
+                outVerts.Add(mp);
+                long ownKey = ThreeMfExporter.PackCellKey(cx, cy, cz);
+                List<int> ownBucket = null;
+                if (!grid.TryGetValue(ownKey, out ownBucket)) {
+                    ownBucket = new List<int>(4);
+                    grid[ownKey] = ownBucket;
+                }
+                ownBucket.Add(found);
+            }
+            vToW[i] = found;
+        }
+
+        outTris = new List<int>(ix.Length);
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            int i0 = vToW[(int)ix[t]];
+            int i1 = vToW[(int)ix[t + 1]];
+            int i2 = vToW[(int)ix[t + 2]];
+            if (i0 == i1 || i1 == i2 || i2 == i0) { continue; }
+            outTris.Add(i0);
+            outTris.Add(i1);
+            outTris.Add(i2);
+        }
+    }
+
+    // Round-trip 3MF OPC ZIP importer: verifies ZIP central directory + CRC-32 checksums on all OPC parts,
+    // parses `<model>`, `<basematerials>`, `<object><mesh>`, and `<build><item>`, and reconstructs `List<PartRecord>`.
+    public static List<PartRecord> ImportParts(byte[] archiveBytes) {
+        if (archiveBytes == null || archiveBytes.Length < 22) {
+            throw new ArgumentException("invalid or truncated 3MF ZIP archive");
+        }
+
+        Dictionary<string, byte[]> files = ThreeMfExporter.ExtractZipStoreEntries(archiveBytes);
+        byte[] ctBytes = null;
+        byte[] relBytes = null;
+        if (!files.TryGetValue("[Content_Types].xml", out ctBytes) || ctBytes == null) {
+            throw new IOException("3MF package missing [Content_Types].xml");
+        }
+        if (!files.TryGetValue("_rels/.rels", out relBytes) || relBytes == null) {
+            throw new IOException("3MF package missing _rels/.rels");
+        }
+
+        string relXml = Encoding.UTF8.GetString(relBytes);
+        string modelTarget = "3D/3dmodel.model";
+        int tgtIdx = relXml.IndexOf("Target=\"");
+        if (tgtIdx >= 0) {
+            int qStart = tgtIdx + 8;
+            int qEnd = relXml.IndexOf("\"", qStart);
+            if (qEnd > qStart) {
+                string rawTgt = relXml.Substring(qStart, qEnd - qStart).Trim();
+                if (rawTgt.StartsWith("/")) { rawTgt = rawTgt.Substring(1); }
+                if (rawTgt != "") { modelTarget = rawTgt; }
+            }
+        }
+
+        byte[] modelBytes = null;
+        if (!files.TryGetValue(modelTarget, out modelBytes) || modelBytes == null) {
+            throw new IOException("3MF package missing model entry '" + modelTarget + "'");
+        }
+
+        string xml = Encoding.UTF8.GetString(modelBytes);
+        return ThreeMfExporter.ParseThreeMfModelXml(xml);
+    }
+
+    private static List<PartRecord> ParseThreeMfModelXml(string xml) {
+        string unitCode = "mm";
+        double unitScale = 0.001;
+        bool invertZUpToYUp = false;
+
+        int modelTagPos = xml.IndexOf("<model");
+        if (modelTagPos < 0) {
+            throw new IOException("3MF model XML missing <model> root element");
+        }
+        int modelTagEnd = xml.IndexOf(">", modelTagPos);
+        if (modelTagEnd > modelTagPos) {
+            string modelOpen = xml.Substring(modelTagPos, modelTagEnd - modelTagPos + 1);
+            string uAttr = ThreeMfExporter.ReadXmlAttr(modelOpen, "unit");
+            if (uAttr != "") {
+                ThreeMfExporter.FromThreeMfUnitName(uAttr, out unitCode, out unitScale);
+            }
+        }
+
+        if (xml.IndexOf("<metadata name=\"ZanCoordFrame\">ZUpFromYUp</metadata>") >= 0) {
+            invertZUpToYUp = true;
+        }
+
+        // Parse <basematerials id="..."> colors & optional MatSlot_N indices
+        Dictionary<long, int> matColors = new Dictionary<long, int>();
+        Dictionary<long, int> matSlots = new Dictionary<long, int>();
+        int bmSearch = 0;
+        while (true) {
+            int bmStart = xml.IndexOf("<basematerials", bmSearch);
+            if (bmStart < 0) { break; }
+            int bmOpenEnd = xml.IndexOf(">", bmStart);
+            int bmClose = xml.IndexOf("</basematerials>", bmOpenEnd > 0 ? bmOpenEnd : bmStart);
+            if (bmOpenEnd < 0 || bmClose < 0) { break; }
+            string bmTag = xml.Substring(bmStart, bmOpenEnd - bmStart + 1);
+            int bmId = 0;
+            int.TryParse(ThreeMfExporter.ReadXmlAttr(bmTag, "id"), out bmId);
+
+            string bmBody = xml.Substring(bmOpenEnd + 1, bmClose - (bmOpenEnd + 1));
+            int basePos = 0;
+            int pIdx = 0;
+            while (true) {
+                int bStart = bmBody.IndexOf("<base", basePos);
+                if (bStart < 0) { break; }
+                int bEnd = bmBody.IndexOf(">", bStart);
+                if (bEnd < 0) { break; }
+                string bTag = bmBody.Substring(bStart, bEnd - bStart + 1);
+                int packedColor = ThreeMfExporter.ParseHexDisplayColor(ThreeMfExporter.ReadXmlAttr(bTag, "displaycolor"));
+                string bName = ThreeMfExporter.ReadXmlAttr(bTag, "name");
+                int slot = -1;
+                if (bName.StartsWith("MatSlot_")) {
+                    if (!int.TryParse(bName.Substring(8), out slot)) { slot = -1; }
+                }
+                long mKey = ((long)bmId << 32) | (long)(uint)pIdx;
+                matColors[mKey] = packedColor;
+                matSlots[mKey] = slot;
+                pIdx = pIdx + 1;
+                basePos = bEnd + 1;
+            }
+            bmSearch = bmClose + 16;
+        }
+
+        // Parse <object id="..."> meshes
+        Dictionary<int, Parsed3MfObject> objectsById = new Dictionary<int, Parsed3MfObject>();
+        int objSearch = 0;
+        while (true) {
+            int oStart = xml.IndexOf("<object", objSearch);
+            if (oStart < 0) { break; }
+            int oOpenEnd = xml.IndexOf(">", oStart);
+            int oClose = xml.IndexOf("</object>", oOpenEnd > 0 ? oOpenEnd : oStart);
+            if (oOpenEnd < 0 || oClose < 0) { break; }
+
+            string oTag = xml.Substring(oStart, oOpenEnd - oStart + 1);
+            Parsed3MfObject po = new Parsed3MfObject();
+            int.TryParse(ThreeMfExporter.ReadXmlAttr(oTag, "id"), out po.Id);
+            po.Name = ThreeMfExporter.UnescapeXml(ThreeMfExporter.ReadXmlAttr(oTag, "name"));
+            if (!int.TryParse(ThreeMfExporter.ReadXmlAttr(oTag, "pid"), out po.Pid)) { po.Pid = -1; }
+            if (!int.TryParse(ThreeMfExporter.ReadXmlAttr(oTag, "pindex"), out po.PIndex)) { po.PIndex = -1; }
+
+            string oBody = xml.Substring(oOpenEnd + 1, oClose - (oOpenEnd + 1));
+            int vPos = 0;
+            while (true) {
+                int vs = oBody.IndexOf("<vertex", vPos);
+                if (vs < 0) { break; }
+                int ve = oBody.IndexOf(">", vs);
+                if (ve < 0) { break; }
+                string vTag = oBody.Substring(vs, ve - vs + 1);
+                double vx = 0.0; double vy = 0.0; double vz = 0.0;
+                double.TryParse(ThreeMfExporter.ReadXmlAttr(vTag, "x"), out vx);
+                double.TryParse(ThreeMfExporter.ReadXmlAttr(vTag, "y"), out vy);
+                double.TryParse(ThreeMfExporter.ReadXmlAttr(vTag, "z"), out vz);
+                po.Verts.Add(new Vector3((float)vx, (float)vy, (float)vz));
+                vPos = ve + 1;
+            }
+
+            int tPos = 0;
+            while (true) {
+                int ts = oBody.IndexOf("<triangle", tPos);
+                if (ts < 0) { break; }
+                int te = oBody.IndexOf(">", ts);
+                if (te < 0) { break; }
+                string tTag = oBody.Substring(ts, te - ts + 1);
+                int i1 = -1; int i2 = -1; int i3 = -1;
+                if (int.TryParse(ThreeMfExporter.ReadXmlAttr(tTag, "v1"), out i1)
+                    && int.TryParse(ThreeMfExporter.ReadXmlAttr(tTag, "v2"), out i2)
+                    && int.TryParse(ThreeMfExporter.ReadXmlAttr(tTag, "v3"), out i3)) {
+                    if (i1 >= 0 && i1 < po.Verts.Count && i2 >= 0 && i2 < po.Verts.Count && i3 >= 0 && i3 < po.Verts.Count) {
+                        po.Tris.Add(i1); po.Tris.Add(i2); po.Tris.Add(i3);
+                    }
+                }
+                tPos = te + 1;
+            }
+
+            if (po.Id > 0 && po.Verts.Count >= 3 && po.Tris.Count >= 3) {
+                objectsById[po.Id] = po;
+            }
+            objSearch = oClose + 9;
+        }
+
+        // Parse <build><item objectid="..." [transform="m00 m01 m02 m10 m11 m12 m20 m21 m22 m30 m31 m32"] /></build>
+        List<PartRecord> result = new List<PartRecord>();
+        int buildStart = xml.IndexOf("<build");
+        int buildEnd = buildStart >= 0 ? xml.IndexOf("</build>", buildStart) : -1;
+        if (buildStart >= 0 && buildEnd > buildStart) {
+            string bSec = xml.Substring(buildStart, buildEnd - buildStart);
+            int itemPos = 0;
+            while (true) {
+                int isIdx = bSec.IndexOf("<item", itemPos);
+                if (isIdx < 0) { break; }
+                int ieIdx = bSec.IndexOf(">", isIdx);
+                if (ieIdx < 0) { break; }
+                string iTag = bSec.Substring(isIdx, ieIdx - isIdx + 1);
+                int refObjId = 0;
+                if (int.TryParse(ThreeMfExporter.ReadXmlAttr(iTag, "objectid"), out refObjId)) {
+                    Parsed3MfObject po = null;
+                    if (objectsById.TryGetValue(refObjId, out po) && po != null) {
+                        double[] mat12 = ThreeMfExporter.ParseOptionalTransform12(ThreeMfExporter.ReadXmlAttr(iTag, "transform"));
+                        PartRecord rec = ThreeMfExporter.InstantiatePartFrom3MfObject(
+                            po, mat12, invertZUpToYUp, unitCode, unitScale, matColors, matSlots, result.Count);
+                        result.Add(rec);
+                    }
+                }
+                itemPos = ieIdx + 1;
+            }
+        }
+
+        if (result.Count == 0) {
+            throw new IOException("3MF package contains zero build items");
+        }
+        return result;
+    }
+
+    private static PartRecord InstantiatePartFrom3MfObject(Parsed3MfObject po, double[] mat12,
+                                                           bool invertZUpToYUp, string unitCode, double unitScale,
+                                                           Dictionary<long, int> matColors,
+                                                           Dictionary<long, int> matSlots, int fallbackIdx) {
+        Mesh3D raw = new Mesh3D();
+        for (int i = 0; i < po.Verts.Count; i = i + 1) {
+            Vector3 p = po.Verts[i];
+            double x = (double)p.X;
+            double y = (double)p.Y;
+            double z = (double)p.Z;
+            if (mat12 != null) {
+                double tx = x * mat12[0] + y * mat12[3] + z * mat12[6] + mat12[9];
+                double ty = x * mat12[1] + y * mat12[4] + z * mat12[7] + mat12[10];
+                double tz = x * mat12[2] + y * mat12[5] + z * mat12[8] + mat12[11];
+                x = tx; y = ty; z = tz;
+            }
+            // Inverse of (sx, -sz, sy) is (x_3mf, z_3mf, -y_3mf)!
+            Vector3 wp = invertZUpToYUp
+                ? new Vector3((float)x, (float)z, (float)(-y))
+                : new Vector3((float)x, (float)y, (float)z);
+            raw.Vertex(wp.X, wp.Y, wp.Z, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f);
+        }
+        for (int t = 0; t + 2 < po.Tris.Count; t = t + 3) {
+            raw.Triangle(po.Tris[t], po.Tris[t + 1], po.Tris[t + 2]);
+        }
+
+        Mesh3D shaded = MeshRefiner.RecomputeNormals(raw, 38.0f);
+        int col = 0;
+        int matSlot = -1;
+        if (po.Pid > 0 && po.PIndex >= 0) {
+            long mKey = ((long)po.Pid << 32) | (long)(uint)po.PIndex;
+            matColors.TryGetValue(mKey, out col);
+            if (!matSlots.TryGetValue(mKey, out matSlot)) { matSlot = -1; }
+        }
+        string name = po.Name != "" ? po.Name : ("part_" + fallbackIdx.ToString());
+        return new PartRecord(name, shaded, col, matSlot, null, unitCode, unitScale);
+    }
+
+    private static double[] ParseOptionalTransform12(string attr) {
+        if (attr == null || attr.Trim() == "") { return null; }
+        List<string> toks = attr.Trim().Split(' ');
+        List<double> nums = new List<double>(12);
+        for (int i = 0; i < toks.Count; i = i + 1) {
+            string t = toks[i].Trim();
+            if (t == "") { continue; }
+            double v = 0.0;
+            if (!double.TryParse(t, out v)) { return null; }
+            nums.Add(v);
+        }
+        return nums.Count == 12 ? nums.ToArray() : null;
+    }
+
+    private static string ReadXmlAttr(string tagText, string attrName) {
+        string pat = attrName + "=\"";
+        int idx = tagText.IndexOf(pat);
+        if (idx < 0) { return ""; }
+        int vStart = idx + pat.Length;
+        int vEnd = tagText.IndexOf("\"", vStart);
+        if (vEnd < 0) { return ""; }
+        return tagText.Substring(vStart, vEnd - vStart);
+    }
+
+    private static string FormatColorRgba(PartRecord rec) {
+        int col = rec.Color;
+        if (col == 0 && rec.Mesh != null && rec.Mesh.Colored() && rec.Mesh.VertexCount() > 0) {
+            float[] v = rec.Mesh.VertexArray();
+            int r0 = Math.Clamp((int)Math.Round((double)v[8] * 255.0), 0, 255);
+            int g0 = Math.Clamp((int)Math.Round((double)v[9] * 255.0), 0, 255);
+            int b0 = Math.Clamp((int)Math.Round((double)v[10] * 255.0), 0, 255);
+            int a0 = Math.Clamp((int)Math.Round((double)v[11] * 255.0), 0, 255);
+            return "#" + ThreeMfExporter.ByteHex(r0) + ThreeMfExporter.ByteHex(g0)
+                 + ThreeMfExporter.ByteHex(b0) + ThreeMfExporter.ByteHex(a0);
+        }
+        if (col == 0) { return "#D8DEE9FF"; }
+        int r = (col >> 16) & 255;
+        int g = (col >> 8) & 255;
+        int b = col & 255;
+        int a = ((col >> 24) & 255) == 0 ? 255 : ((col >> 24) & 255);
+        return "#" + ThreeMfExporter.ByteHex(r) + ThreeMfExporter.ByteHex(g)
+             + ThreeMfExporter.ByteHex(b) + ThreeMfExporter.ByteHex(a);
+    }
+
+    private static int ParseHexDisplayColor(string hex) {
+        if (hex == null || !hex.StartsWith("#") || (hex.Length != 7 && hex.Length != 9)) {
+            return 0;
+        }
+        int r = ThreeMfExporter.ParseHexByte(hex, 1);
+        int g = ThreeMfExporter.ParseHexByte(hex, 3);
+        int b = ThreeMfExporter.ParseHexByte(hex, 5);
+        int a = hex.Length == 9 ? ThreeMfExporter.ParseHexByte(hex, 7) : 255;
+        if (r < 0 || g < 0 || b < 0 || a < 0) { return 0; }
+        if (r == 0xD8 && g == 0xDE && b == 0xE9 && a == 0xFF) { return 0; }
+        return (a << 24) | (r << 16) | (g << 8) | b;
+    }
+
+    private static int ParseHexByte(string s, int offset) {
+        int hi = ThreeMfExporter.HexNibble(s[offset] & 255);
+        int lo = ThreeMfExporter.HexNibble(s[offset + 1] & 255);
+        return (hi < 0 || lo < 0) ? -1 : ((hi << 4) | lo);
+    }
+
+    private static int HexNibble(int ch) {
+        if (ch >= 48 && ch <= 57) { return ch - 48; }
+        if (ch >= 65 && ch <= 70) { return ch - 55; }
+        if (ch >= 97 && ch <= 102) { return ch - 87; }
+        return -1;
+    }
+
+    private static string ByteHex(int v) {
+        string digits = "0123456789ABCDEF";
+        int hi = (v >> 4) & 15;
+        int lo = v & 15;
+        return digits.Substring(hi, 1) + digits.Substring(lo, 1);
+    }
+
+    private static string ToThreeMfUnitName(string unit) {
+        if (unit == "mm") { return "millimeter"; }
+        if (unit == "cm") { return "centimeter"; }
+        if (unit == "in") { return "inch"; }
+        if (unit == "m") { return "meter"; }
+        return "millimeter";
+    }
+
+    private static void FromThreeMfUnitName(string mfUnit, out string code, out double scaleToMeters) {
+        string u = mfUnit.Trim().ToLower();
+        if (u == "millimeter") { code = "mm"; scaleToMeters = 0.001; return; }
+        if (u == "centimeter") { code = "cm"; scaleToMeters = 0.01; return; }
+        if (u == "inch") { code = "in"; scaleToMeters = 0.0254; return; }
+        if (u == "foot") { code = "ft"; scaleToMeters = 0.3048; return; }
+        if (u == "micron") { code = "um"; scaleToMeters = 0.000001; return; }
+        code = "m";
+        scaleToMeters = 1.0;
+    }
+
+    private static string FmtCoord(float v) {
+        double d = Math.Round((double)v * 100000.0) / 100000.0;
+        if (Math.Abs(d) < 1.0e-9) { return "0"; }
+        return d.ToString();
+    }
+
+    private static string EscapeXml(string s) {
+        if (s == null || s == "") { return ""; }
+        StringBuilder sb = new StringBuilder(s.Length + 8);
+        int chunkStart = 0;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            string rep = "";
+            if (c == 38) { rep = "&amp;"; }
+            else if (c == 60) { rep = "&lt;"; }
+            else if (c == 62) { rep = "&gt;"; }
+            else if (c == 34) { rep = "&quot;"; }
+            else if (c == 39) { rep = "&apos;"; }
+            if (rep != "") {
+                if (i > chunkStart) { sb.Append(s.Substring(chunkStart, i - chunkStart)); }
+                sb.Append(rep);
+                chunkStart = i + 1;
+            }
+        }
+        if (chunkStart == 0) { return s; }
+        if (chunkStart < s.Length) { sb.Append(s.Substring(chunkStart, s.Length - chunkStart)); }
+        return sb.ToString();
+    }
+
+    private static string UnescapeXml(string s) {
+        if (s == null || s.IndexOf("&") < 0) { return s == null ? "" : s; }
+        return s.Replace("&quot;", "\"")
+                .Replace("&apos;", "'")
+                .Replace("&lt;", "<")
+                .Replace("&gt;", ">")
+                .Replace("&amp;", "&");
+    }
+
+    private static ArchiveFile MakeEntry(string path, byte[] data) {
+        ArchiveFile f = new ArchiveFile();
+        f.Path = path;
+        f.Data = data;
+        f.Crc32 = ThreeMfExporter.ComputeCrc32(data, 0, data.Length);
+        return f;
+    }
+
+    private static byte[] BuildZipStoreArchive(List<ArchiveFile> entries) {
+        int totalBytes = 22;
+        byte[][] pathBytes = new byte[entries.Count][];
+        for (int i = 0; i < entries.Count; i = i + 1) {
+            pathBytes[i] = Encoding.UTF8.GetBytes(entries[i].Path);
+            totalBytes = totalBytes + 30 + pathBytes[i].Length + entries[i].Data.Length + 46 + pathBytes[i].Length;
+        }
+
+        byte[] zip = new byte[totalBytes];
+        int pos = 0;
+        for (int i = 0; i < entries.Count; i = i + 1) {
+            ArchiveFile e = entries[i];
+            byte[] nb = pathBytes[i];
+            e.LocalOffset = pos;
+
+            ThreeMfExporter.WriteU32(zip, ref pos, ZipSigLocal);
+            ThreeMfExporter.WriteU16(zip, ref pos, 20);      // version needed 2.0
+            ThreeMfExporter.WriteU16(zip, ref pos, 0x0800);  // UTF-8 filename bit
+            ThreeMfExporter.WriteU16(zip, ref pos, 0);       // method 0 = STORE
+            ThreeMfExporter.WriteU16(zip, ref pos, 0);       // mod time
+            ThreeMfExporter.WriteU16(zip, ref pos, 0x5995);  // mod date (2026-12-21)
+            ThreeMfExporter.WriteU32(zip, ref pos, e.Crc32);
+            ThreeMfExporter.WriteU32(zip, ref pos, (uint)e.Data.Length);
+            ThreeMfExporter.WriteU32(zip, ref pos, (uint)e.Data.Length);
+            ThreeMfExporter.WriteU16(zip, ref pos, (ushort)nb.Length);
+            ThreeMfExporter.WriteU16(zip, ref pos, 0);       // extra len
+            NativeMemory.Copy((nint)zip + (nint)pos, (nint)nb, nb.Length);
+            pos = pos + nb.Length;
+            if (e.Data.Length > 0) {
+                NativeMemory.Copy((nint)zip + (nint)pos, (nint)e.Data, e.Data.Length);
+                pos = pos + e.Data.Length;
+            }
+        }
+
+        int cdStart = pos;
+        for (int i = 0; i < entries.Count; i = i + 1) {
+            ArchiveFile e = entries[i];
+            byte[] nb = pathBytes[i];
+            ThreeMfExporter.WriteU32(zip, ref pos, ZipSigCentral);
+            ThreeMfExporter.WriteU16(zip, ref pos, 20);      // version made by
+            ThreeMfExporter.WriteU16(zip, ref pos, 20);      // version needed
+            ThreeMfExporter.WriteU16(zip, ref pos, 0x0800);  // UTF-8 filename bit
+            ThreeMfExporter.WriteU16(zip, ref pos, 0);       // STORE
+            ThreeMfExporter.WriteU16(zip, ref pos, 0);
+            ThreeMfExporter.WriteU16(zip, ref pos, 0x5995);
+            ThreeMfExporter.WriteU32(zip, ref pos, e.Crc32);
+            ThreeMfExporter.WriteU32(zip, ref pos, (uint)e.Data.Length);
+            ThreeMfExporter.WriteU32(zip, ref pos, (uint)e.Data.Length);
+            ThreeMfExporter.WriteU16(zip, ref pos, (ushort)nb.Length);
+            ThreeMfExporter.WriteU16(zip, ref pos, 0);       // extra
+            ThreeMfExporter.WriteU16(zip, ref pos, 0);       // comment
+            ThreeMfExporter.WriteU16(zip, ref pos, 0);       // disk start
+            ThreeMfExporter.WriteU16(zip, ref pos, 0);       // internal attr
+            ThreeMfExporter.WriteU32(zip, ref pos, 0u);      // external attr
+            ThreeMfExporter.WriteU32(zip, ref pos, (uint)e.LocalOffset);
+            NativeMemory.Copy((nint)zip + (nint)pos, (nint)nb, nb.Length);
+            pos = pos + nb.Length;
+        }
+        int cdSize = pos - cdStart;
+
+        ThreeMfExporter.WriteU32(zip, ref pos, ZipSigEocd);
+        ThreeMfExporter.WriteU16(zip, ref pos, 0);
+        ThreeMfExporter.WriteU16(zip, ref pos, 0);
+        ThreeMfExporter.WriteU16(zip, ref pos, (ushort)entries.Count);
+        ThreeMfExporter.WriteU16(zip, ref pos, (ushort)entries.Count);
+        ThreeMfExporter.WriteU32(zip, ref pos, (uint)cdSize);
+        ThreeMfExporter.WriteU32(zip, ref pos, (uint)cdStart);
+        ThreeMfExporter.WriteU16(zip, ref pos, 0);
+        return zip;
+    }
+
+    private static Dictionary<string, byte[]> ExtractZipStoreEntries(byte[] zip) {
+        int eocd = -1;
+        int minScan = Math.Max(0, zip.Length - 22 - 65535);
+        for (int s = zip.Length - 22; s >= minScan; s = s - 1) {
+            if (ThreeMfExporter.ReadU32(zip, s) == ZipSigEocd) {
+                int cLen = (int)ThreeMfExporter.ReadU16(zip, s + 20);
+                if (s + 22 + cLen == zip.Length) {
+                    eocd = s;
+                    break;
+                }
+            }
+        }
+        if (eocd < 0) {
+            throw new IOException("3MF ZIP missing End of Central Directory signature");
+        }
+
+        int count = (int)ThreeMfExporter.ReadU16(zip, eocd + 10);
+        int cdSize = (int)ThreeMfExporter.ReadU32(zip, eocd + 12);
+        int cdOffset = (int)ThreeMfExporter.ReadU32(zip, eocd + 16);
+        if (cdOffset < 0 || cdSize < 0 || (long)cdOffset + (long)cdSize > (long)zip.Length) {
+            throw new IOException("3MF ZIP central directory out of bounds");
+        }
+
+        Dictionary<string, byte[]> map = new Dictionary<string, byte[]>();
+        int p = cdOffset;
+        int cdEnd = cdOffset + cdSize;
+
+        for (int i = 0; i < count; i = i + 1) {
+            if (p + 46 > cdEnd || ThreeMfExporter.ReadU32(zip, p) != ZipSigCentral) {
+                throw new IOException("3MF ZIP malformed central directory record");
+            }
+            int method = (int)ThreeMfExporter.ReadU16(zip, p + 10);
+            uint expectedCrc = ThreeMfExporter.ReadU32(zip, p + 16);
+            int cSize = (int)ThreeMfExporter.ReadU32(zip, p + 20);
+            int uSize = (int)ThreeMfExporter.ReadU32(zip, p + 24);
+            int nLen = (int)ThreeMfExporter.ReadU16(zip, p + 28);
+            int xLen = (int)ThreeMfExporter.ReadU16(zip, p + 30);
+            int mLen = (int)ThreeMfExporter.ReadU16(zip, p + 32);
+            int lho = (int)ThreeMfExporter.ReadU32(zip, p + 42);
+            if (p + 46 + nLen + xLen + mLen > cdEnd) {
+                throw new IOException("3MF ZIP entry name exceeds central directory");
+            }
+
+            byte[] nameBuf = new byte[nLen];
+            if (nLen > 0) {
+                NativeMemory.Copy((nint)nameBuf, (nint)zip + (nint)(p + 46), nLen);
+            }
+            string name = Encoding.UTF8.GetString(nameBuf);
+            if (name.StartsWith("/")) { name = name.Substring(1); }
+            p = p + 46 + nLen + xLen + mLen;
+
+            if (name.EndsWith("/")) { continue; }
+            if (method != 0) {
+                throw new IOException("3MF ZIP unsupported compression method " + method.ToString() + " on '" + name + "'");
+            }
+            if (lho < 0 || (long)lho + 30L > (long)zip.Length || ThreeMfExporter.ReadU32(zip, lho) != ZipSigLocal) {
+                throw new IOException("3MF ZIP invalid local file header for '" + name + "'");
+            }
+            int lnLen = (int)ThreeMfExporter.ReadU16(zip, lho + 26);
+            int lxLen = (int)ThreeMfExporter.ReadU16(zip, lho + 28);
+            int dataPos = lho + 30 + lnLen + lxLen;
+            if (cSize != uSize || cSize < 0 || (long)dataPos + (long)cSize > (long)zip.Length) {
+                throw new IOException("3MF ZIP payload bounds mismatch for '" + name + "'");
+            }
+
+            uint actualCrc = ThreeMfExporter.ComputeCrc32(zip, dataPos, uSize);
+            if (actualCrc != expectedCrc) {
+                throw new IOException("3MF ZIP CRC-32 checksum mismatch for '" + name + "'");
+            }
+
+            byte[] payload = new byte[uSize];
+            if (uSize > 0) {
+                NativeMemory.Copy((nint)payload, (nint)zip + (nint)dataPos, uSize);
+            }
+            map[name] = payload;
+        }
+        return map;
+    }
+
+    private static uint ComputeCrc32(byte[] buf, int offset, int length) {
+        if (ThreeMfExporter.crcTable == null) {
+            uint[] tbl = new uint[256];
+            for (uint n = 0u; n < 256u; n = n + 1u) {
+                uint c = n;
+                for (int k = 0; k < 8; k = k + 1) {
+                    c = (c & 1u) != 0u ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+                }
+                tbl[n] = c;
+            }
+            ThreeMfExporter.crcTable = tbl;
+        }
+        uint[] table = ThreeMfExporter.crcTable;
+        uint crc = 0xFFFFFFFFu;
+        int end = offset + length;
+        for (int i = offset; i < end; i = i + 1) {
+            uint idx = (crc ^ (uint)(buf[i] & 255)) & 0xFFu;
+            crc = table[idx] ^ (crc >> 8);
+        }
+        return crc ^ 0xFFFFFFFFu;
+    }
+
+    private static void WriteU16(byte[] dst, ref int pos, ushort val) {
+        dst[pos] = (byte)(val & 255);
+        dst[pos + 1] = (byte)((val >> 8) & 255);
+        pos = pos + 2;
+    }
+
+    private static void WriteU32(byte[] dst, ref int pos, uint val) {
+        dst[pos] = (byte)(val & 255u);
+        dst[pos + 1] = (byte)((val >> 8) & 255u);
+        dst[pos + 2] = (byte)((val >> 16) & 255u);
+        dst[pos + 3] = (byte)((val >> 24) & 255u);
+        pos = pos + 4;
+    }
+
+    private static ushort ReadU16(byte[] src, int pos) {
+        return (ushort)((src[pos] & 255) | ((src[pos + 1] & 255) << 8));
+    }
+
+    private static uint ReadU32(byte[] src, int pos) {
+        return (uint)(src[pos] & 255)
+             | ((uint)(src[pos + 1] & 255) << 8)
+             | ((uint)(src[pos + 2] & 255) << 16)
+             | ((uint)(src[pos + 3] & 255) << 24);
+    }
+
+    private static long PackCellKey(int cx, int cy, int cz) {
+        long ux = (long)(cx + 1048576) & 0x1FFFFFL;
+        long uy = (long)(cy + 1048576) & 0x1FFFFFL;
+        long uz = (long)(cz + 1048576) & 0x1FFFFFL;
+        return (ux << 42) | (uy << 21) | uz;
+    }
+}

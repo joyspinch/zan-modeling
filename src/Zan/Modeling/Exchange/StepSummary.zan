@@ -1,0 +1,37 @@
+using System;
+
+namespace Zan.Modeling.Exchange;
+
+// Quantitative structural & topological verification summary parsed back from an ISO 10303-21 STEP AP214 document.
+public sealed class StepSummary {
+    public bool HeaderValid;
+    public string UnitName = "";
+    public int TotalEntities;
+    public int UnresolvedRefs;
+
+    public int ProductCount;
+    public int SolidCount;
+    public int ClosedShellCount;
+    public int AdvancedFaceCount;
+
+    public int PlaneCount;
+    public int CylinderCount;
+    public int ConeCount;
+    public int SphereCount;
+    public int TorusCount;
+
+    public int CircleEdgeCount;
+    public int LineEdgeCount;
+    public int OrientedEdgeCount;
+    public int UnpairedEdgeCurves;
+
+    public bool IsValidClosedBrep() {
+        return this.HeaderValid
+            && this.UnresolvedRefs == 0
+            && this.SolidCount > 0
+            && this.ClosedShellCount >= this.SolidCount
+            && this.AdvancedFaceCount >= 4
+            && this.OrientedEdgeCount >= 6
+            && this.UnpairedEdgeCurves == 0;
+    }
+}
