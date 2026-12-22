@@ -1,0 +1,825 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using System.Text;
+using Zan.Drawing.Imaging;
+using Zan.Drawing.Imaging.Codecs;
+using Zan.Game.Render3D;
+using Zan.Modeling.Pipe;
+using Zan.Render3D.Software;
+
+namespace Zan.Modeling.Reconstruction;
+
+// Pure-Zan orthogonal 3-view (Front XY, Side ZY, Top XZ) 3D reconstructor superseding Python triview_to_pipe.py.
+// Performs foreground segmentation, 3-view physical dimension inference, multi-channel adaptive RDP station selection,
+// step-discontinuity splitting, color-band wrap() extraction, and in-memory SoftRaster3D IoU closed-loop calibration.
+public static class ThreeViewPipeBuilder {
+    private sealed class ViewMask {
+        public int Width;
+        public int Height;
+        public bool[] Mask;
+        public byte[] Rgb;
+    }
+
+    public static ThreeViewResult ReconstructFromPreviewPng(byte[] fourQuadPreviewPng, int maxStations = 36,
+                                                            bool extractWraps = true) {
+        if (fourQuadPreviewPng == null) { throw new ArgumentNullException("fourQuadPreviewPng"); }
+        DecodedImage img = PngCodec.Decode(fourQuadPreviewPng);
+        if (img == null || img.Width < 16 || img.Height < 16) {
+            throw new ArgumentException("Could not decode 4-quadrant preview PNG.");
+        }
+        int hw = img.Width / 2;
+        int hh = img.Height / 2;
+        ViewMask f = ThreeViewPipeBuilder.CropSubRegion(img.Pixels, img.Width, 0, 0, hw, hh);
+        ViewMask s = ThreeViewPipeBuilder.CropSubRegion(img.Pixels, img.Width, hw, 0, hw, hh);
+        ViewMask t = ThreeViewPipeBuilder.CropSubRegion(img.Pixels, img.Width, 0, hh, hw, hh);
+        return ThreeViewPipeBuilder.ReconstructCore(f, s, t, Vector3.Zero, "auto", maxStations, extractWraps);
+    }
+
+    public static ThreeViewResult Reconstruct(byte[] frontPng, byte[] sidePng, byte[] topPng,
+                                              Vector3 targetSize, string axisMode = "auto",
+                                              int maxStations = 36, bool extractWraps = true) {
+        if (frontPng == null || sidePng == null || topPng == null) {
+            throw new ArgumentNullException("frontPng, sidePng, and topPng are required.");
+        }
+        DecodedImage df = PngCodec.Decode(frontPng);
+        DecodedImage ds = PngCodec.Decode(sidePng);
+        DecodedImage dt = PngCodec.Decode(topPng);
+        if (df == null || ds == null || dt == null) {
+            throw new ArgumentException("Could not decode one or more orthogonal view PNGs.");
+        }
+        ViewMask f = ThreeViewPipeBuilder.CropSubRegion(df.Pixels, df.Width, 0, 0, df.Width, df.Height);
+        ViewMask s = ThreeViewPipeBuilder.CropSubRegion(ds.Pixels, ds.Width, 0, 0, ds.Width, ds.Height);
+        ViewMask t = ThreeViewPipeBuilder.CropSubRegion(dt.Pixels, dt.Width, 0, 0, dt.Width, dt.Height);
+        return ThreeViewPipeBuilder.ReconstructCore(f, s, t, targetSize, axisMode, maxStations, extractWraps);
+    }
+
+    private static ThreeViewResult ReconstructCore(ViewMask fRaw, ViewMask sRaw, ViewMask tRaw,
+                                                   Vector3 targetSize, string axisMode,
+                                                   int maxStations, bool extractWraps) {
+        Vector3 dims = (targetSize.X > 0.0f && targetSize.Y > 0.0f && targetSize.Z > 0.0f)
+            ? targetSize
+            : ThreeViewPipeBuilder.InferDimensions(fRaw, sRaw, tRaw);
+
+        string axis = axisMode != null ? axisMode.Trim().ToLower() : "auto";
+        if (axis != "z" && axis != "y") {
+            axis = dims.Z >= dims.Y * 1.15f ? "z" : "y";
+        }
+
+        int stations = Math.Clamp(maxStations, 6, 96);
+        string bestPipe = "";
+        List<Mesh3D> bestParts = null;
+        List<int> bestColors = null;
+        float bestMeanIoU = -1.0f;
+        float bestF = 0.0f;
+        float bestS = 0.0f;
+        float bestT = 0.0f;
+        bool[] bestPredF = null;
+        bool[] bestPredS = null;
+        bool[] bestPredT = null;
+
+        if (axis == "z") {
+            double[] exps = new double[] { 2.0, 3.2, 5.0, 8.0, 12.0 };
+            for (int e = 0; e < exps.Length; e = e + 1) {
+                string candPipe = ThreeViewPipeBuilder.BuildHullPipe(sRaw, tRaw, dims, exps[e], stations, extractWraps);
+                List<int> cols = new List<int>();
+                List<int> mats = new List<int>();
+                List<Mesh3D> parts = ModelingScript.Evaluate(candPipe, cols, mats);
+                float fi; float si; float ti;
+                bool[] pf; bool[] ps; bool[] pt;
+                ThreeViewPipeBuilder.EvaluateOrthogonalIoU(parts, cols, fRaw, sRaw, tRaw,
+                                                           out fi, out si, out ti, out pf, out ps, out pt);
+                float mean = (fi + si + ti) / 3.0f;
+                if (mean > bestMeanIoU) {
+                    bestMeanIoU = mean;
+                    bestPipe = candPipe;
+                    bestParts = parts;
+                    bestColors = cols;
+                    bestF = fi; bestS = si; bestT = ti;
+                    bestPredF = pf; bestPredS = ps; bestPredT = pt;
+                }
+            }
+        } else {
+            bestPipe = ThreeViewPipeBuilder.BuildLoftPipe(fRaw, sRaw, dims, stations);
+            List<int> cols = new List<int>();
+            List<int> mats = new List<int>();
+            bestParts = ModelingScript.Evaluate(bestPipe, cols, mats);
+            bestColors = cols;
+            ThreeViewPipeBuilder.EvaluateOrthogonalIoU(bestParts, bestColors, fRaw, sRaw, tRaw,
+                                                       out bestF, out bestS, out bestT,
+                                                       out bestPredF, out bestPredS, out bestPredT);
+            bestMeanIoU = (bestF + bestS + bestT) / 3.0f;
+        }
+
+        ThreeViewResult res = new ThreeViewResult();
+        res.Axis = axis;
+        res.SizeX = dims.X;
+        res.SizeY = dims.Y;
+        res.SizeZ = dims.Z;
+        res.FrontIoU = bestF;
+        res.SideIoU = bestS;
+        res.TopIoU = bestT;
+        res.MeanIoU = bestMeanIoU;
+        res.PipeSource = bestPipe;
+        res.Parts = bestParts;
+        res.Colors = bestColors;
+        res.CompareOverlayPng = ThreeViewPipeBuilder.EncodeCompareOverlay(fRaw, sRaw, tRaw, bestPredF, bestPredS, bestPredT);
+        return res;
+    }
+
+    private static ViewMask CropSubRegion(byte[] rgba, int fullW, int ox, int oy, int rw, int rh) {
+        bool hasAlpha = false;
+        for (int y = 0; y < rh && !hasAlpha; y = y + 1) {
+            for (int x = 0; x < rw; x = x + 1) {
+                int p = ((oy + y) * fullW + (ox + x)) * 4;
+                if ((rgba[p + 3] & 255) < 248) { hasAlpha = true; break; }
+            }
+        }
+
+        int c0 = (oy * fullW + ox) * 4;
+        int c1 = (oy * fullW + (ox + rw - 1)) * 4;
+        int c2 = ((oy + rh - 1) * fullW + ox) * 4;
+        int c3 = ((oy + rh - 1) * fullW + (ox + rw - 1)) * 4;
+        int bgR = ((rgba[c0] & 255) + (rgba[c1] & 255) + (rgba[c2] & 255) + (rgba[c3] & 255)) / 4;
+        int bgG = ((rgba[c0 + 1] & 255) + (rgba[c1 + 1] & 255) + (rgba[c2 + 1] & 255) + (rgba[c3 + 1] & 255)) / 4;
+        int bgB = ((rgba[c0 + 2] & 255) + (rgba[c1 + 2] & 255) + (rgba[c2 + 2] & 255) + (rgba[c3 + 2] & 255)) / 4;
+
+        bool[] rawMask = new bool[rw * rh];
+        int minX = rw; int minY = rh; int maxX = -1; int maxY = -1;
+        for (int y = 0; y < rh; y = y + 1) {
+            for (int x = 0; x < rw; x = x + 1) {
+                int p = ((oy + y) * fullW + (ox + x)) * 4;
+                bool fg;
+                if (hasAlpha) {
+                    fg = (rgba[p + 3] & 255) > 32;
+                } else {
+                    int dr = (rgba[p] & 255) - bgR;
+                    int dg = (rgba[p + 1] & 255) - bgG;
+                    int db = (rgba[p + 2] & 255) - bgB;
+                    fg = (dr * dr + dg * dg + db * db) > (18 * 18);
+                }
+                rawMask[y * rw + x] = fg;
+                if (fg) {
+                    if (x < minX) { minX = x; }
+                    if (x > maxX) { maxX = x; }
+                    if (y < minY) { minY = y; }
+                    if (y > maxY) { maxY = y; }
+                }
+            }
+        }
+        if (maxX < minX || maxY < minY) {
+            throw new ArgumentException("No foreground silhouette pixels detected in orthogonal view.");
+        }
+
+        int cw = maxX - minX + 1;
+        int ch = maxY - minY + 1;
+        ViewMask vm = new ViewMask();
+        vm.Width = cw;
+        vm.Height = ch;
+        vm.Mask = new bool[cw * ch];
+        vm.Rgb = new byte[cw * ch * 3];
+        for (int y = 0; y < ch; y = y + 1) {
+            for (int x = 0; x < cw; x = x + 1) {
+                int dstIdx = y * cw + x;
+                vm.Mask[dstIdx] = rawMask[(minY + y) * rw + (minX + x)];
+                int srcP = ((oy + minY + y) * fullW + (ox + minX + x)) * 4;
+                vm.Rgb[dstIdx * 3 + 0] = rgba[srcP + 0];
+                vm.Rgb[dstIdx * 3 + 1] = rgba[srcP + 1];
+                vm.Rgb[dstIdx * 3 + 2] = rgba[srcP + 2];
+            }
+        }
+        return vm;
+    }
+
+    private static Vector3 InferDimensions(ViewMask f, ViewMask s, ViewMask t) {
+        double yOverX = (double)f.Height / Math.Max(1.0, (double)f.Width);
+        double zOverY = (double)s.Width / Math.Max(1.0, (double)s.Height);
+        double zOverXDirect = (double)t.Width / Math.Max(1.0, (double)t.Height);
+        double zOverX = Math.Sqrt((yOverX * zOverY) * zOverXDirect);
+        double xDim = 1.0;
+        double yDim = yOverX;
+        double zDim = zOverX;
+        double scale = 10.0 / Math.Max(xDim, Math.Max(yDim, zDim));
+        return new Vector3((float)(xDim * scale), (float)(yDim * scale), (float)(zDim * scale));
+    }
+
+    private static ViewMask ResizeView(ViewMask src, int targetW, int targetH) {
+        ViewMask dst = new ViewMask();
+        dst.Width = targetW;
+        dst.Height = targetH;
+        dst.Mask = new bool[targetW * targetH];
+        dst.Rgb = new byte[targetW * targetH * 3];
+        for (int y = 0; y < targetH; y = y + 1) {
+            int sy = Math.Clamp((y * src.Height) / targetH, 0, src.Height - 1);
+            for (int x = 0; x < targetW; x = x + 1) {
+                int sx = Math.Clamp((x * src.Width) / targetW, 0, src.Width - 1);
+                int si = sy * src.Width + sx;
+                int di = y * targetW + x;
+                dst.Mask[di] = src.Mask[si];
+                dst.Rgb[di * 3 + 0] = src.Rgb[si * 3 + 0];
+                dst.Rgb[di * 3 + 1] = src.Rgb[si * 3 + 1];
+                dst.Rgb[di * 3 + 2] = src.Rgb[si * 3 + 2];
+            }
+        }
+        return dst;
+    }
+
+    private static void SpanAtCols(ViewMask vm, out double[] botNorm, out double[] topNorm) {
+        int w = vm.Width;
+        int h = vm.Height;
+        botNorm = new double[w];
+        topNorm = new double[w];
+        bool[] valid = new bool[w];
+        double invH = 1.0 / (double)Math.Max(1, h - 1);
+
+        for (int c = 0; c < w; c = c + 1) {
+            int yMin = h;
+            int yMax = -1;
+            for (int r = 0; r < h; r = r + 1) {
+                if (vm.Mask[r * w + c]) {
+                    if (r < yMin) { yMin = r; }
+                    if (r > yMax) { yMax = r; }
+                }
+            }
+            if (yMax >= yMin) {
+                valid[c] = true;
+                topNorm[c] = 1.0 - (double)yMin * invH;
+                botNorm[c] = 1.0 - (double)yMax * invH;
+            }
+        }
+        ThreeViewPipeBuilder.FillMissing1D(valid, botNorm);
+        ThreeViewPipeBuilder.FillMissing1D(valid, topNorm);
+    }
+
+    private static void SpanAtRows(ViewMask vm, out double[] leftNorm, out double[] rightNorm) {
+        int w = vm.Width;
+        int h = vm.Height;
+        leftNorm = new double[h];
+        rightNorm = new double[h];
+        bool[] valid = new bool[h];
+        double invW = 1.0 / (double)Math.Max(1, w - 1);
+
+        for (int r = 0; r < h; r = r + 1) {
+            int imgRow = h - 1 - r;
+            int xMin = w;
+            int xMax = -1;
+            for (int c = 0; c < w; c = c + 1) {
+                if (vm.Mask[imgRow * w + c]) {
+                    if (c < xMin) { xMin = c; }
+                    if (c > xMax) { xMax = c; }
+                }
+            }
+            if (xMax >= xMin) {
+                valid[r] = true;
+                leftNorm[r] = (double)xMin * invW;
+                rightNorm[r] = (double)xMax * invW;
+            }
+        }
+        ThreeViewPipeBuilder.FillMissing1D(valid, leftNorm);
+        ThreeViewPipeBuilder.FillMissing1D(valid, rightNorm);
+    }
+
+    private static void FillMissing1D(bool[] valid, double[] vals) {
+        int n = vals.Length;
+        int first = -1;
+        for (int i = 0; i < n; i = i + 1) {
+            if (valid[i]) { first = i; break; }
+        }
+        if (first < 0) { return; }
+        for (int i = 0; i < first; i = i + 1) { vals[i] = vals[first]; }
+        int prev = first;
+        for (int i = first + 1; i < n; i = i + 1) {
+            if (valid[i]) {
+                if (i > prev + 1) {
+                    for (int k = prev + 1; k < i; k = k + 1) {
+                        double t = (double)(k - prev) / (double)(i - prev);
+                        vals[k] = vals[prev] + (vals[i] - vals[prev]) * t;
+                    }
+                }
+                prev = i;
+            }
+        }
+        for (int i = prev + 1; i < n; i = i + 1) { vals[i] = vals[prev]; }
+    }
+
+    private static List<int> RdpIndices(double[] c0, double[] c1, double[] c2, double[] c3,
+                                        int start, int count, int maxPoints, double eps) {
+        if (count <= maxPoints) {
+            List<int> all = new List<int>(count);
+            for (int i = 0; i < count; i = i + 1) { all.Add(i); }
+            return all;
+        }
+        bool[] keep = new bool[count];
+        keep[0] = true;
+        keep[count - 1] = true;
+        ThreeViewPipeBuilder.RdpRecurse(c0, c1, c2, c3, start, 0, count - 1, eps, keep);
+
+        List<int> selected = new List<int>();
+        for (int i = 0; i < count; i = i + 1) {
+            if (keep[i]) { selected.Add(i); }
+        }
+        if (selected.Count > maxPoints) {
+            List<int> sub = new List<int>(maxPoints);
+            for (int k = 0; k < maxPoints; k = k + 1) {
+                int idx = selected[(k * (selected.Count - 1)) / Math.Max(1, maxPoints - 1)];
+                if (sub.Count == 0 || sub[sub.Count - 1] != idx) { sub.Add(idx); }
+            }
+            return sub;
+        }
+        return selected;
+    }
+
+    private static void RdpRecurse(double[] c0, double[] c1, double[] c2, double[] c3,
+                                   int baseOff, int i0, int i1, double eps, bool[] keep) {
+        if (i1 - i0 <= 1) { return; }
+        int a = baseOff + i0;
+        int b = baseOff + i1;
+        double v0 = c0[b] - c0[a];
+        double v1 = c1[b] - c1[a];
+        double v2 = c2[b] - c2[a];
+        double v3 = c3[b] - c3[a];
+        double vLen2 = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+
+        int bestIdx = -1;
+        double bestDist = -1.0;
+        for (int i = i0 + 1; i < i1; i = i + 1) {
+            int p = baseOff + i;
+            double w0 = c0[p] - c0[a];
+            double w1 = c1[p] - c1[a];
+            double w2 = c2[p] - c2[a];
+            double w3 = c3[p] - c3[a];
+            double t = vLen2 > 1.0e-12 ? Math.Clamp((w0 * v0 + w1 * v1 + w2 * v2 + w3 * v3) / vLen2, 0.0, 1.0) : 0.0;
+            double d0 = w0 - t * v0;
+            double d1 = w1 - t * v1;
+            double d2 = w2 - t * v2;
+            double d3 = w3 - t * v3;
+            double dist = Math.Sqrt(d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3);
+            if (dist > bestDist) {
+                bestDist = dist;
+                bestIdx = i;
+            }
+        }
+        if (bestDist > eps && bestIdx >= 0) {
+            keep[bestIdx] = true;
+            ThreeViewPipeBuilder.RdpRecurse(c0, c1, c2, c3, baseOff, i0, bestIdx, eps, keep);
+            ThreeViewPipeBuilder.RdpRecurse(c0, c1, c2, c3, baseOff, bestIdx, i1, eps, keep);
+        }
+    }
+
+    private static int DominantRgb(ViewMask vm, int rowStart, int rowEnd) {
+        Dictionary<int, int> bins = new Dictionary<int, int>();
+        int bestBin = 0;
+        int bestCount = -1;
+        int r0 = Math.Clamp(rowStart, 0, vm.Height);
+        int r1 = Math.Clamp(rowEnd, 0, vm.Height);
+        for (int y = r0; y < r1; y = y + 1) {
+            for (int x = 0; x < vm.Width; x = x + 1) {
+                int idx = y * vm.Width + x;
+                if (!vm.Mask[idx]) { continue; }
+                int qr = ((vm.Rgb[idx * 3 + 0] & 255) >> 4) << 4 | 8;
+                int qg = ((vm.Rgb[idx * 3 + 1] & 255) >> 4) << 4 | 8;
+                int qb = ((vm.Rgb[idx * 3 + 2] & 255) >> 4) << 4 | 8;
+                int packed = (qr << 16) | (qg << 8) | qb;
+                int cnt = 0;
+                bins.TryGetValue(packed, out cnt);
+                cnt = cnt + 1;
+                bins[packed] = cnt;
+                if (cnt > bestCount) { bestCount = cnt; bestBin = packed; }
+            }
+        }
+        if (bestCount <= 0) { return 0xC8D2DC; }
+        long sumR = 0; long sumG = 0; long sumB = 0; int hits = 0;
+        for (int y = r0; y < r1; y = y + 1) {
+            for (int x = 0; x < vm.Width; x = x + 1) {
+                int idx = y * vm.Width + x;
+                if (!vm.Mask[idx]) { continue; }
+                int qr = ((vm.Rgb[idx * 3 + 0] & 255) >> 4) << 4 | 8;
+                int qg = ((vm.Rgb[idx * 3 + 1] & 255) >> 4) << 4 | 8;
+                int qb = ((vm.Rgb[idx * 3 + 2] & 255) >> 4) << 4 | 8;
+                if (((qr << 16) | (qg << 8) | qb) == bestBin) {
+                    sumR = sumR + (vm.Rgb[idx * 3 + 0] & 255);
+                    sumG = sumG + (vm.Rgb[idx * 3 + 1] & 255);
+                    sumB = sumB + (vm.Rgb[idx * 3 + 2] & 255);
+                    hits = hits + 1;
+                }
+            }
+        }
+        if (hits == 0) { return bestBin; }
+        return ((int)(sumR / hits) << 16) | ((int)(sumG / hits) << 8) | (int)(sumB / hits);
+    }
+
+    private static string BuildHullPipe(ViewMask sRaw, ViewMask tRaw, Vector3 dims,
+                                        double exponent, int maxStations, bool extractWraps) {
+        int res = 256;
+        ViewMask s = ThreeViewPipeBuilder.ResizeView(sRaw, res, res);
+        ViewMask t = ThreeViewPipeBuilder.ResizeView(tRaw, res, res);
+
+        double[] yBotN; double[] yTopN;
+        double[] xBotN; double[] xTopN;
+        ThreeViewPipeBuilder.SpanAtCols(s, out yBotN, out yTopN);
+        ThreeViewPipeBuilder.SpanAtCols(t, out xBotN, out xTopN);
+
+        double X = (double)dims.X;
+        double Y = (double)dims.Y;
+        double Z = (double)dims.Z;
+
+        double[] halfW = new double[res];
+        double[] centerX = new double[res];
+        double[] baseY = new double[res];
+        double[] topY = new double[res];
+        double[] n0 = new double[res];
+        double[] n1 = new double[res];
+        double[] n2 = new double[res];
+        double[] n3 = new double[res];
+
+        double minH = 0.004 * Y;
+        for (int i = 0; i < res; i = i + 1) {
+            halfW[i] = Math.Max(0.004 * X, 0.5 * (xTopN[i] - xBotN[i]) * X);
+            centerX[i] = (0.5 * (xTopN[i] + xBotN[i]) - 0.5) * X;
+            double b = yBotN[i] * Y;
+            double tp = yTopN[i] * Y;
+            if (tp - b < minH) {
+                double mid = 0.5 * (tp + b);
+                tp = mid + 0.5 * minH;
+                b = mid - 0.5 * minH;
+            }
+            baseY[i] = b;
+            topY[i] = tp;
+            n0[i] = halfW[i] / Math.Max(1.0e-6, X);
+            n1[i] = topY[i] / Math.Max(1.0e-6, Y);
+            n2[i] = baseY[i] / Math.Max(1.0e-6, Y);
+            n3[i] = centerX[i] / Math.Max(1.0e-6, X);
+        }
+
+        List<int> stations = ThreeViewPipeBuilder.RdpIndices(n0, n1, n2, n3, 0, res, maxStations, 0.006);
+        int mainRgb = ThreeViewPipeBuilder.DominantRgb(s, 0, res);
+        int mr = (mainRgb >> 16) & 255;
+        int mg = (mainRgb >> 8) & 255;
+        int mb = mainRgb & 255;
+
+        StringBuilder sb = new StringBuilder();
+        sb.Append("# Pure-Zan 1:1 3D reconstruction from 3 orthogonal views (Z-axis hull)\n");
+        sb.Append("hull(8,64," + ThreeViewPipeBuilder.Fmt(exponent));
+        for (int k = 0; k < stations.Count; k = k + 1) {
+            int idx = stations[k];
+            double zCoord = Z * (double)idx / (double)(res - 1);
+            sb.Append(", " + ThreeViewPipeBuilder.Fmt(zCoord)
+                    + "," + ThreeViewPipeBuilder.Fmt(halfW[idx])
+                    + "," + ThreeViewPipeBuilder.Fmt(topY[idx])
+                    + "," + ThreeViewPipeBuilder.Fmt(baseY[idx])
+                    + "," + ThreeViewPipeBuilder.Fmt(centerX[idx]));
+        }
+        sb.Append(") | rgb(" + mr.ToString() + "," + mg.ToString() + "," + mb.ToString() + ")\n");
+
+        if (extractWraps) {
+            ThreeViewPipeBuilder.AppendSecondaryWraps(sb, s, res, Y, Z, topY, baseY, mr, mg, mb);
+        }
+        return sb.ToString();
+    }
+
+    private static void AppendSecondaryWraps(StringBuilder sb, ViewMask s, int res, double Y, double Z,
+                                             double[] topY, double[] baseY, int mr, int mg, int mb) {
+        Dictionary<int, int> featBins = new Dictionary<int, int>();
+        for (int i = 0; i < res * res; i = i + 1) {
+            if (!s.Mask[i]) { continue; }
+            int pr = s.Rgb[i * 3 + 0] & 255;
+            int pg = s.Rgb[i * 3 + 1] & 255;
+            int pb = s.Rgb[i * 3 + 2] & 255;
+            int dr = pr - mr; int dg = pg - mg; int db = pb - mb;
+            if (dr * dr + dg * dg + db * db <= 55 * 55) { continue; }
+            int bin = (((pr >> 5) << 5 | 16) << 16) | (((pg >> 5) << 5 | 16) << 8) | ((pb >> 5) << 5 | 16);
+            int c = 0;
+            featBins.TryGetValue(bin, out c);
+            featBins[bin] = c + 1;
+        }
+
+        int wrapCount = 0;
+        for (int rank = 0; rank < 2; rank = rank + 1) {
+            int bestBin = -1;
+            int bestCnt = 35;
+            foreach (int bk in featBins) {
+                int c = 0;
+                featBins.TryGetValue(bk, out c);
+                if (c > bestCnt) { bestCnt = c; bestBin = bk; }
+            }
+            if (bestBin < 0) { break; }
+            featBins[bestBin] = 0;
+
+            int tr = (bestBin >> 16) & 255;
+            int tg = (bestBin >> 8) & 255;
+            int tb = bestBin & 255;
+
+            bool[] colHas = new bool[res];
+            for (int col = 0; col < res; col = col + 1) {
+                for (int row = 0; row < res; row = row + 1) {
+                    int idx = row * res + col;
+                    if (!s.Mask[idx]) { continue; }
+                    int dr = (s.Rgb[idx * 3 + 0] & 255) - tr;
+                    int dg = (s.Rgb[idx * 3 + 1] & 255) - tg;
+                    int db = (s.Rgb[idx * 3 + 2] & 255) - tb;
+                    if (dr * dr + dg * dg + db * db < 42 * 42) { colHas[col] = true; break; }
+                }
+            }
+
+            int colCursor = 0;
+            while (colCursor < res && wrapCount < 8) {
+                while (colCursor < res && !colHas[colCursor]) { colCursor = colCursor + 1; }
+                if (colCursor >= res) { break; }
+                int runStart = colCursor;
+                int runEnd = colCursor;
+                while (colCursor < res) {
+                    if (colHas[colCursor]) { runEnd = colCursor; colCursor = colCursor + 1; }
+                    else if (colCursor + 1 < res && colHas[colCursor + 1]) { colCursor = colCursor + 1; }
+                    else { break; }
+                }
+                if (runEnd - runStart >= 6) {
+                    int samples = Math.Min(8, runEnd - runStart + 1);
+                    List<string> pts = new List<string>();
+                    for (int sp = 0; sp < samples; sp = sp + 1) {
+                        int col = runStart + (sp * (runEnd - runStart)) / Math.Max(1, samples - 1);
+                        int yMin = res; int yMax = -1;
+                        for (int row = 0; row < res; row = row + 1) {
+                            int idx = row * res + col;
+                            if (!s.Mask[idx]) { continue; }
+                            int dr = (s.Rgb[idx * 3 + 0] & 255) - tr;
+                            int dg = (s.Rgb[idx * 3 + 1] & 255) - tg;
+                            int db = (s.Rgb[idx * 3 + 2] & 255) - tb;
+                            if (dr * dr + dg * dg + db * db < 42 * 42) {
+                                if (row < yMin) { yMin = row; }
+                                if (row > yMax) { yMax = row; }
+                            }
+                        }
+                        if (yMax >= yMin) {
+                            double yHi = (1.0 - (double)yMin / (double)(res - 1)) * Y;
+                            double yLo = (1.0 - (double)yMax / (double)(res - 1)) * Y;
+                            double cyLoc = 0.5 * (topY[col] + baseY[col]);
+                            double ryLoc = Math.Max(1.0e-4, 0.5 * (topY[col] - baseY[col]));
+                            double uHi = Math.Clamp((yHi - cyLoc) / ryLoc, -1.0, 1.0);
+                            double uLo = Math.Clamp((yLo - cyLoc) / ryLoc, -1.0, 1.0);
+                            double aHi = Math.Acos(uHi) * 180.0 / Math.PI;
+                            double aLo = Math.Acos(uLo) * 180.0 / Math.PI;
+                            double angC = 0.5 * (aHi + aLo);
+                            double angH = Math.Max(1.0, 0.5 * Math.Abs(aLo - aHi));
+                            double zCoord = Z * (double)col / (double)(res - 1);
+                            pts.Add(ThreeViewPipeBuilder.Fmt(zCoord) + "," + ThreeViewPipeBuilder.Fmt(angC) + "," + ThreeViewPipeBuilder.Fmt(angH));
+                        }
+                    }
+                    if (pts.Count >= 2) {
+                        double off = 0.015 + 0.003 * (double)rank;
+                        sb.Append("wrap(10,12," + ThreeViewPipeBuilder.Fmt(off));
+                        for (int p = 0; p < pts.Count; p = p + 1) { sb.Append(", " + pts[p]); }
+                        sb.Append(") | mirror(0) | rgb(" + tr.ToString() + "," + tg.ToString() + "," + tb.ToString() + ")\n");
+                        wrapCount = wrapCount + 1;
+                    }
+                }
+            }
+        }
+    }
+
+    private static string BuildLoftPipe(ViewMask fRaw, ViewMask sRaw, Vector3 dims, int maxStations) {
+        int res = 256;
+        ViewMask f = ThreeViewPipeBuilder.ResizeView(fRaw, res, res);
+        ViewMask s = ThreeViewPipeBuilder.ResizeView(sRaw, res, res);
+
+        double[] fXl; double[] fXr;
+        double[] sZl; double[] sZr;
+        ThreeViewPipeBuilder.SpanAtRows(f, out fXl, out fXr);
+        ThreeViewPipeBuilder.SpanAtRows(s, out sZl, out sZr);
+
+        double X = (double)dims.X;
+        double Y = (double)dims.Y;
+        double Z = (double)dims.Z;
+
+        double[] rx = new double[res];
+        double[] cx = new double[res];
+        double[] frontZ = new double[res];
+        double[] backZ = new double[res];
+        double[] n0 = new double[res];
+        double[] n1 = new double[res];
+        double[] n2 = new double[res];
+        double[] n3 = new double[res];
+
+        for (int i = 0; i < res; i = i + 1) {
+            rx[i] = Math.Max(0.004 * X, 0.5 * (fXr[i] - fXl[i]) * X);
+            cx[i] = (0.5 * (fXl[i] + fXr[i]) - 0.5) * X;
+            double fz = (sZr[i] - 0.5) * Z;
+            double bz = (sZl[i] - 0.5) * Z;
+            double midZ = 0.5 * (fz + bz);
+            double hz = Math.Max(0.004 * Z, 0.5 * (fz - bz));
+            frontZ[i] = midZ + hz;
+            backZ[i] = midZ - hz;
+            n0[i] = rx[i] / Math.Max(1.0e-6, X);
+            n1[i] = frontZ[i] / Math.Max(1.0e-6, Z);
+            n2[i] = backZ[i] / Math.Max(1.0e-6, Z);
+            n3[i] = cx[i] / Math.Max(1.0e-6, X);
+        }
+
+        // Split at sharp profile jumps so stepped pedestals/shoulders remain crisp
+        List<int> cuts = new List<int>();
+        cuts.Add(0);
+        int cursor = 1;
+        while (cursor < res - 4) {
+            double jump = Math.Max(
+                Math.Max(Math.Abs(n0[cursor] - n0[cursor - 1]), Math.Abs(n1[cursor] - n1[cursor - 1])),
+                Math.Max(Math.Abs(n2[cursor] - n2[cursor - 1]), Math.Abs(n3[cursor] - n3[cursor - 1])));
+            if (jump > 0.06 && (cursor - cuts[cuts.Count - 1]) >= 6) {
+                cuts.Add(cursor);
+                cursor = cursor + 6;
+            } else {
+                cursor = cursor + 1;
+            }
+        }
+        cuts.Add(res);
+
+        int mainRgb = ThreeViewPipeBuilder.DominantRgb(f, 0, res);
+        StringBuilder sb = new StringBuilder();
+        sb.Append("# Pure-Zan 1:1 3D reconstruction from 3 orthogonal views (Y-axis segmented loft)\n");
+        int segCount = cuts.Count - 1;
+        int perSegMax = Math.Max(4, maxStations / Math.Max(1, segCount));
+
+        for (int sg = 0; sg < segCount; sg = sg + 1) {
+            int s0 = cuts[sg];
+            int s1 = cuts[sg + 1];
+            List<int> localPts = ThreeViewPipeBuilder.RdpIndices(n0, n1, n2, n3, s0, s1 - s0, perSegMax, 0.004);
+            int segRows = Math.Max(4, Math.Min(48, (s1 - s0) / 2));
+            int segRgb = ThreeViewPipeBuilder.DominantRgb(f, Math.Max(0, res - s1), Math.Min(res, res - s0));
+            if (segRgb == 0xC8D2DC) { segRgb = mainRgb; }
+            int sr = (segRgb >> 16) & 255;
+            int sgg = (segRgb >> 8) & 255;
+            int sbCol = segRgb & 255;
+
+            sb.Append("loft(" + segRows.ToString() + ",64");
+            for (int k = 0; k < localPts.Count; k = k + 1) {
+                int idx = s0 + localPts[k];
+                double yCoord = Y * (double)idx / (double)(res - 1);
+                sb.Append(", " + ThreeViewPipeBuilder.Fmt(yCoord)
+                        + "," + ThreeViewPipeBuilder.Fmt(rx[idx])
+                        + "," + ThreeViewPipeBuilder.Fmt(frontZ[idx])
+                        + "," + ThreeViewPipeBuilder.Fmt(backZ[idx])
+                        + "," + ThreeViewPipeBuilder.Fmt(cx[idx]));
+            }
+            sb.Append(") | rgb(" + sr.ToString() + "," + sgg.ToString() + "," + sbCol.ToString() + ")\n");
+        }
+        return sb.ToString();
+    }
+
+    private static void EvaluateOrthogonalIoU(List<Mesh3D> parts, List<int> colors,
+                                              ViewMask fRef, ViewMask sRef, ViewMask tRef,
+                                              out float fIoU, out float sIoU, out float tIoU,
+                                              out bool[] fPred, out bool[] sPred, out bool[] tPred) {
+        float[] min = new float[] { float.MaxValue, float.MaxValue, float.MaxValue };
+        float[] max = new float[] { -float.MaxValue, -float.MaxValue, -float.MaxValue };
+        for (int k = 0; k < parts.Count; k = k + 1) {
+            float[] v = parts[k].VertexArray();
+            int step = parts[k].StrideFloats();
+            for (int i = 0; i < v.Length; i = i + step) {
+                for (int j = 0; j < 3; j = j + 1) {
+                    if (v[i + j] < min[j]) { min[j] = v[i + j]; }
+                    if (v[i + j] > max[j]) { max[j] = v[i + j]; }
+                }
+            }
+        }
+        double[] box = new double[6];
+        for (int j = 0; j < 3; j = j + 1) {
+            box[j] = Math.Max(1.0e-4, (double)max[j] - (double)min[j]);
+            box[j + 3] = 0.5 * ((double)max[j] + (double)min[j]);
+        }
+
+        int rw = 320;
+        int rh = 320;
+        SoftRaster3D raster = new SoftRaster3D();
+        try {
+            if (!raster.Resize(rw, rh)) { throw new InvalidOperationException("SoftRaster3D allocation failed."); }
+            raster.ZeroToOneDepth = false;
+            raster.Ambient = 1.0f;
+            raster.ClearLights();
+
+            fIoU = ThreeViewPipeBuilder.RenderOrthoAndIoU(raster, rw, rh, parts, colors, box, 0.0, 0.0, fRef, out fPred);
+            sIoU = ThreeViewPipeBuilder.RenderOrthoAndIoU(raster, rw, rh, parts, colors, box, Math.PI * 0.5, 0.0, sRef, out sPred);
+            tIoU = ThreeViewPipeBuilder.RenderOrthoAndIoU(raster, rw, rh, parts, colors, box, Math.PI * 0.5, Math.PI * 0.5, tRef, out tPred);
+        } finally {
+            raster.Dispose();
+        }
+    }
+
+    private static float RenderOrthoAndIoU(SoftRaster3D raster, int rw, int rh, List<Mesh3D> parts, List<int> colors,
+                                           double[] box, double yaw, double pitch, ViewMask refView, out bool[] predResized) {
+        float c = (float)Math.Cos(yaw);
+        float s = (float)Math.Sin(yaw);
+        float a = (float)Math.Cos(pitch);
+        float b = (float)Math.Sin(pitch);
+        double sx = Math.Abs(box[0] * (double)c) + Math.Abs(box[2] * (double)s);
+        double sz = Math.Abs(box[0] * (double)s) + Math.Abs(box[2] * (double)c);
+        double scale = 1.80 / Math.Max(sx / (double)rw, (box[1] * (double)a + sz * (double)b) / (double)rh);
+        float fx = (float)(scale / (double)rw);
+        float fy = (float)(scale / (double)rh);
+        float fz = (float)(1.90 / Math.Max(1.0e-4, sz * (double)a + box[1] * (double)b));
+
+        raster.SetMvp(new float[] {
+            fx * c, 0.0f, fx * s, 0.0f,
+            fy * b * s, fy * a, -fy * b * c, 0.0f,
+            fz * a * s, -fz * b, -fz * a * c, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f
+        });
+        raster.Clear(0xFF000000);
+
+        for (int k = 0; k < parts.Count; k = k + 1) {
+            float[] v = parts[k].VertexArray();
+            ushort[] ix = parts[k].IndexArray();
+            int step = parts[k].StrideFloats();
+            int[] ids = new int[ix.Length];
+            for (int i = 0; i < ix.Length; i = i + 1) { ids[i] = (int)ix[i]; }
+            for (int i = 0; i < v.Length; i = i + step) {
+                v[i + 0] = v[i + 0] - (float)box[3];
+                v[i + 1] = v[i + 1] - (float)box[4];
+                v[i + 2] = v[i + 2] - (float)box[5];
+            }
+            raster.TintArgb = unchecked((int)0xFFFFFFFF);
+            raster.DrawTrianglesArray(v, step, 0, 3, -1, ids);
+        }
+
+        int minX = rw; int minY = rh; int maxX = -1; int maxY = -1;
+        bool[] hit = new bool[rw * rh];
+        for (int y = 0; y < rh; y = y + 1) {
+            for (int x = 0; x < rw; x = x + 1) {
+                int rgb = raster.ReadPixel(x, y) & 0xFFFFFF;
+                if (rgb != 0) {
+                    hit[y * rw + x] = true;
+                    if (x < minX) { minX = x; }
+                    if (x > maxX) { maxX = x; }
+                    if (y < minY) { minY = y; }
+                    if (y > maxY) { maxY = y; }
+                }
+            }
+        }
+
+        predResized = new bool[refView.Width * refView.Height];
+        if (maxX < minX || maxY < minY) { return 0.0f; }
+
+        int cw = maxX - minX + 1;
+        int ch = maxY - minY + 1;
+        int inter = 0;
+        int uni = 0;
+        for (int y = 0; y < refView.Height; y = y + 1) {
+            int sy = minY + Math.Clamp((y * ch) / refView.Height, 0, ch - 1);
+            for (int x = 0; x < refView.Width; x = x + 1) {
+                int sx2 = minX + Math.Clamp((x * cw) / refView.Width, 0, cw - 1);
+                bool p = hit[sy * rw + sx2];
+                bool r = refView.Mask[y * refView.Width + x];
+                predResized[y * refView.Width + x] = p;
+                if (p && r) { inter = inter + 1; }
+                if (p || r) { uni = uni + 1; }
+            }
+        }
+        return uni > 0 ? (float)inter / (float)uni : 0.0f;
+    }
+
+    private static byte[] EncodeCompareOverlay(ViewMask fRef, ViewMask sRef, ViewMask tRef,
+                                               bool[] fPred, bool[] sPred, bool[] tPred) {
+        int panelH = 220;
+        int w0 = Math.Max(32, (int)Math.Round((double)fRef.Width * (double)panelH / (double)Math.Max(1, fRef.Height)));
+        int w1 = Math.Max(32, (int)Math.Round((double)sRef.Width * (double)panelH / (double)Math.Max(1, sRef.Height)));
+        int w2 = Math.Max(32, (int)Math.Round((double)tRef.Width * (double)panelH / (double)Math.Max(1, tRef.Height)));
+        int gap = 12;
+        int totalW = w0 + gap + w1 + gap + w2;
+        byte[] rgba = new byte[totalW * panelH * 4];
+        for (int i = 0; i < totalW * panelH; i = i + 1) {
+            rgba[i * 4 + 0] = 32;
+            rgba[i * 4 + 1] = 36;
+            rgba[i * 4 + 2] = 44;
+            rgba[i * 4 + 3] = 255;
+        }
+        ThreeViewPipeBuilder.BlitPanel(rgba, totalW, 0, w0, panelH, fRef, fPred);
+        ThreeViewPipeBuilder.BlitPanel(rgba, totalW, w0 + gap, w1, panelH, sRef, sPred);
+        ThreeViewPipeBuilder.BlitPanel(rgba, totalW, w0 + gap + w1 + gap, w2, panelH, tRef, tPred);
+        return Png.Encode(totalW, panelH, rgba);
+    }
+
+    private static void BlitPanel(byte[] rgba, int strideW, int ox, int pw, int ph, ViewMask refV, bool[] pred) {
+        for (int y = 0; y < ph; y = y + 1) {
+            int sy = Math.Clamp((y * refV.Height) / ph, 0, refV.Height - 1);
+            for (int x = 0; x < pw; x = x + 1) {
+                int sx = Math.Clamp((x * refV.Width) / pw, 0, refV.Width - 1);
+                bool r = refV.Mask[sy * refV.Width + sx];
+                bool p = pred != null && pred[sy * refV.Width + sx];
+                int off = (y * strideW + (ox + x)) * 4;
+                if (r && p) {
+                    rgba[off] = 232; rgba[off + 1] = 238; rgba[off + 2] = 248;
+                } else if (r) {
+                    rgba[off] = 56; rgba[off + 1] = 198; rgba[off + 2] = 112;
+                } else if (p) {
+                    rgba[off] = 232; rgba[off + 1] = 76; rgba[off + 2] = 76;
+                } else {
+                    rgba[off] = 20; rgba[off + 1] = 24; rgba[off + 2] = 30;
+                }
+                rgba[off + 3] = 255;
+            }
+        }
+    }
+
+    private static string Fmt(double v) {
+        double r = Math.Round(v * 10000.0) / 10000.0;
+        if (Math.Abs(r) < 1.0e-7) { return "0"; }
+        return r.ToString();
+    }
+}

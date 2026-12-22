@@ -1,0 +1,28 @@
+namespace Zan.Modeling.Inspection;
+
+// Fixed-width pairwise assembly contact & clearance diagnostic record (4-byte aligned value struct).
+public struct ContactPair {
+    public int PartA;
+    public int PartB;
+    public int Kind;
+    public float MinDistance;
+    public float PenetrationDepth;
+
+    public static ContactPair Create(int partA, int partB, ContactKind kind,
+                                     float minDistance, float penetrationDepth) {
+        ContactPair p = new ContactPair();
+        p.PartA = partA;
+        p.PartB = partB;
+        p.Kind = (int)kind;
+        p.MinDistance = minDistance;
+        p.PenetrationDepth = penetrationDepth;
+        return p;
+    }
+
+    public string KindLabel() {
+        if (this.Kind == (int)ContactKind.Intersecting) { return "INTERSECTING"; }
+        if (this.Kind == (int)ContactKind.Contact) { return "CONTACT"; }
+        if (this.Kind == (int)ContactKind.NearGap) { return "NEAR_GAP"; }
+        return "DISJOINT";
+    }
+}

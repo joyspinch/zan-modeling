@@ -1,0 +1,156 @@
+using System;
+using System.Collections.Generic;
+using Zan.Game.Render3D;
+using Zan.Modeling.Pipe;
+
+namespace Zan.Modeling.Inspection;
+
+// Deterministic two-tier BVH pairwise contact graph & floating-part craftsmanship inspector for multi-part 3D assemblies.
+public static class AssemblyInspector {
+    public static AssemblyReport InspectParts(List<PartRecord> parts,
+                                              float contactTol = -1.0f,
+                                              float nearGapTol = -1.0f,
+                                              bool strictManifold = false) {
+        if (parts == null || parts.Count == 0) {
+            AssemblyReport empty = new AssemblyReport();
+            empty.Mesh.Error = "expected at least one part";
+            return empty;
+        }
+        List<Mesh3D> meshes = new List<Mesh3D>(parts.Count);
+        List<string> names = new List<string>(parts.Count);
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            meshes.Add(parts[i].Mesh);
+            names.Add(parts[i].Name != null && parts[i].Name != "" ? parts[i].Name : ("part_" + i.ToString()));
+        }
+        return AssemblyInspector.InspectMeshes(meshes, names, contactTol, nearGapTol, strictManifold);
+    }
+
+    public static AssemblyReport InspectMeshes(List<Mesh3D> meshes,
+                                               List<string> partNames = null,
+                                               float contactTol = -1.0f,
+                                               float nearGapTol = -1.0f,
+                                               bool strictManifold = false) {
+        AssemblyReport rep = new AssemblyReport();
+        rep.Mesh = strictManifold ? MeshInspector.CheckStrict(meshes) : MeshInspector.Check(meshes);
+        if (!rep.Mesh.Valid()) {
+            return rep;
+        }
+
+        int n = meshes.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            string nm = (partNames != null && i < partNames.Count && partNames[i] != null && partNames[i] != "")
+                ? partNames[i]
+                : ("part_" + i.ToString());
+            rep.PartNames.Add(nm);
+        }
+
+        float dx = rep.Mesh.Max[0] - rep.Mesh.Min[0];
+        float dy = rep.Mesh.Max[1] - rep.Mesh.Min[1];
+        float dz = rep.Mesh.Max[2] - rep.Mesh.Min[2];
+        float diag = (float)Math.Sqrt((double)(dx * dx + dy * dy + dz * dz));
+
+        float cTol = contactTol > 0.0f ? contactTol : Math.Max(1.0e-4f, diag * 2.5e-4f);
+        float gTol = nearGapTol > 0.0f ? nearGapTol : Math.Max(cTol * 8.0f, diag * 0.015f);
+        if (gTol <= cTol) { gTol = cTol * 4.0f; }
+        rep.ContactTolerance = cTol;
+        rep.NearGapTolerance = gTol;
+
+        if (n <= 1) {
+            return rep;
+        }
+
+        FlatTriBvh[] bvhs = new FlatTriBvh[n];
+        for (int i = 0; i < n; i = i + 1) {
+            bvhs[i] = new FlatTriBvh(meshes[i]);
+        }
+
+        List<List<int>> supportGraph = new List<List<int>>(n);
+        for (int i = 0; i < n; i = i + 1) { supportGraph.Add(new List<int>()); }
+
+        for (int i = 0; i < n; i = i + 1) {
+            FlatTriBvh bi = bvhs[i];
+            for (int j = i + 1; j < n; j = j + 1) {
+                FlatTriBvh bj = bvhs[j];
+                float boxDist = AssemblyInspector.RootBoxDistance(bi, bj);
+                if (boxDist > gTol) {
+                    rep.Pairs.Add(ContactPair.Create(i, j, ContactKind.Disjoint, boxDist, 0.0f));
+                    rep.DisjointCount = rep.DisjointCount + 1;
+                    continue;
+                }
+
+                float minDist;
+                float penDepth;
+                FlatTriBvh.MeasurePair(bi, bj, cTol, gTol, out minDist, out penDepth);
+
+                if (penDepth > cTol) {
+                    rep.Pairs.Add(ContactPair.Create(i, j, ContactKind.Intersecting, 0.0f, penDepth));
+                    rep.IntersectingCount = rep.IntersectingCount + 1;
+                    supportGraph[i].Add(j);
+                    supportGraph[j].Add(i);
+                } else if (minDist <= cTol) {
+                    rep.Pairs.Add(ContactPair.Create(i, j, ContactKind.Contact, minDist, 0.0f));
+                    rep.ContactCount = rep.ContactCount + 1;
+                    supportGraph[i].Add(j);
+                    supportGraph[j].Add(i);
+                } else if (minDist <= gTol) {
+                    rep.Pairs.Add(ContactPair.Create(i, j, ContactKind.NearGap, minDist, 0.0f));
+                    rep.NearGapCount = rep.NearGapCount + 1;
+                } else {
+                    rep.Pairs.Add(ContactPair.Create(i, j, ContactKind.Disjoint, minDist, 0.0f));
+                    rep.DisjointCount = rep.DisjointCount + 1;
+                }
+            }
+        }
+
+        // BFS from grounded parts (touching global MinY floor within contactTol) to identify floating disconnected parts.
+        float floorY = rep.Mesh.Min[1];
+        bool[] grounded = new bool[n];
+        int[] bfsQueue = new int[n];
+        int qHead = 0;
+        int qTail = 0;
+        for (int i = 0; i < n; i = i + 1) {
+            if (bvhs[i].NodeCount > 0 && bvhs[i].NMinY[0] <= floorY + cTol) {
+                grounded[i] = true;
+                bfsQueue[qTail] = i;
+                qTail = qTail + 1;
+            }
+        }
+        while (qHead < qTail) {
+            int cur = bfsQueue[qHead];
+            qHead = qHead + 1;
+            List<int> nbrs = supportGraph[cur];
+            for (int k = 0; k < nbrs.Count; k = k + 1) {
+                int nb = nbrs[k];
+                if (!grounded[nb]) {
+                    grounded[nb] = true;
+                    bfsQueue[qTail] = nb;
+                    qTail = qTail + 1;
+                }
+            }
+        }
+        for (int i = 0; i < n; i = i + 1) {
+            if (!grounded[i]) {
+                rep.FloatingParts.Add(i);
+            }
+        }
+
+        return rep;
+    }
+
+    private static float RootBoxDistance(FlatTriBvh a, FlatTriBvh b) {
+        if (a.NodeCount <= 0 || b.NodeCount <= 0) { return float.MaxValue; }
+        float dx = 0.0f;
+        if (a.NMaxX[0] < b.NMinX[0]) { dx = b.NMinX[0] - a.NMaxX[0]; }
+        else if (b.NMaxX[0] < a.NMinX[0]) { dx = a.NMinX[0] - b.NMaxX[0]; }
+
+        float dy = 0.0f;
+        if (a.NMaxY[0] < b.NMinY[0]) { dy = b.NMinY[0] - a.NMaxY[0]; }
+        else if (b.NMaxY[0] < a.NMinY[0]) { dy = a.NMinY[0] - b.NMaxY[0]; }
+
+        float dz = 0.0f;
+        if (a.NMaxZ[0] < b.NMinZ[0]) { dz = b.NMinZ[0] - a.NMaxZ[0]; }
+        else if (b.NMaxZ[0] < a.NMinZ[0]) { dz = a.NMinZ[0] - b.NMaxZ[0]; }
+
+        return (float)Math.Sqrt((double)(dx * dx + dy * dy + dz * dz));
+    }
+}

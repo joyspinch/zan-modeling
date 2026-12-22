@@ -1,0 +1,115 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Json;
+
+namespace Zan.Modeling.Inspection;
+
+// Multi-part assembly topology, manifoldness, pairwise contact graph, and floating-part craftsmanship report.
+public sealed class AssemblyReport {
+    public MeshReport Mesh = new MeshReport();
+    public List<string> PartNames = new List<string>();
+    public List<ContactPair> Pairs = new List<ContactPair>();
+    public List<int> FloatingParts = new List<int>();
+    public int ContactCount;
+    public int NearGapCount;
+    public int IntersectingCount;
+    public int DisjointCount;
+    public float ContactTolerance;
+    public float NearGapTolerance;
+
+    public bool CleanCraftsmanship() {
+        return this.Mesh.IsWatertightManifold()
+            && this.IntersectingCount == 0
+            && this.NearGapCount == 0
+            && this.FloatingParts.Count == 0;
+    }
+
+    public ContactKind GetRelation(int partA, int partB) {
+        int lo = Math.Min(partA, partB);
+        int hi = Math.Max(partA, partB);
+        for (int i = 0; i < this.Pairs.Count; i = i + 1) {
+            ContactPair cp = this.Pairs[i];
+            if (cp.PartA == lo && cp.PartB == hi) {
+                return (ContactKind)cp.Kind;
+            }
+        }
+        return ContactKind.Disjoint;
+    }
+
+    public string SummaryLine() {
+        if (!this.Mesh.Valid()) {
+            return this.Mesh.SummaryLine();
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.Append(this.Mesh.SummaryLine());
+        sb.Append(" contacts=[");
+        bool first = true;
+        for (int i = 0; i < this.Pairs.Count; i = i + 1) {
+            ContactPair cp = this.Pairs[i];
+            if (cp.Kind == (int)ContactKind.Disjoint) { continue; }
+            if (!first) { sb.Append(", "); }
+            first = false;
+            string na = cp.PartA < this.PartNames.Count ? this.PartNames[cp.PartA] : ("p" + cp.PartA.ToString());
+            string nb = cp.PartB < this.PartNames.Count ? this.PartNames[cp.PartB] : ("p" + cp.PartB.ToString());
+            sb.Append(na + "-" + nb + ":" + cp.KindLabel());
+            if (cp.Kind == (int)ContactKind.NearGap) {
+                sb.Append("(gap=" + MeshReport.Fmt((double)cp.MinDistance, 4) + ")");
+            } else if (cp.Kind == (int)ContactKind.Intersecting) {
+                sb.Append("(depth=" + MeshReport.Fmt((double)cp.PenetrationDepth, 4) + ")");
+            }
+        }
+        sb.Append("]");
+        if (this.FloatingParts.Count > 0) {
+            sb.Append(" floating=[");
+            for (int f = 0; f < this.FloatingParts.Count; f = f + 1) {
+                if (f > 0) { sb.Append(","); }
+                int idx = this.FloatingParts[f];
+                sb.Append(idx < this.PartNames.Count ? this.PartNames[idx] : ("p" + idx.ToString()));
+            }
+            sb.Append("]");
+        }
+        return sb.ToString();
+    }
+
+    public string ToJson() {
+        JsonValue root = JsonValue.NewObject();
+        root.PutBool("valid", this.Mesh.Valid());
+        root.PutBool("watertight", this.Mesh.IsWatertightManifold());
+        root.PutBool("cleanCraftsmanship", this.CleanCraftsmanship());
+        if (!this.Mesh.Valid()) {
+            root.PutStr("error", this.Mesh.Error);
+            return root.ToJson();
+        }
+        root.PutInt("parts", this.Mesh.Parts);
+        root.PutInt("eulerGenus", this.Mesh.EulerGenus);
+        root.PutDouble("volume", this.Mesh.Volume);
+        root.PutInt("contactCount", this.ContactCount);
+        root.PutInt("nearGapCount", this.NearGapCount);
+        root.PutInt("intersectingCount", this.IntersectingCount);
+        root.PutInt("disjointCount", this.DisjointCount);
+
+        JsonValue pairArr = JsonValue.NewArray();
+        for (int i = 0; i < this.Pairs.Count; i = i + 1) {
+            ContactPair cp = this.Pairs[i];
+            JsonValue item = JsonValue.NewObject();
+            item.PutInt("partA", cp.PartA);
+            item.PutInt("partB", cp.PartB);
+            if (cp.PartA < this.PartNames.Count) { item.PutStr("nameA", this.PartNames[cp.PartA]); }
+            if (cp.PartB < this.PartNames.Count) { item.PutStr("nameB", this.PartNames[cp.PartB]); }
+            item.PutStr("kind", cp.KindLabel());
+            item.PutDouble("minDistance", (double)cp.MinDistance);
+            item.PutDouble("penetrationDepth", (double)cp.PenetrationDepth);
+            pairArr.Append(item);
+        }
+        root.Put("contacts", pairArr);
+
+        JsonValue floatArr = JsonValue.NewArray();
+        for (int i = 0; i < this.FloatingParts.Count; i = i + 1) {
+            int idx = this.FloatingParts[i];
+            floatArr.AppendStr(idx < this.PartNames.Count ? this.PartNames[idx] : ("p" + idx.ToString()));
+        }
+        root.Put("floatingParts", floatArr);
+        return root.ToJson();
+    }
+}

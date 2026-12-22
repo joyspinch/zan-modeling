@@ -1,0 +1,105 @@
+using System;
+using System.Collections.Generic;
+using Zan.Game.Render3D;
+
+namespace Zan.Modeling.Pipe;
+
+// Single-source part entity holding Mesh3D geometry, material/color attributes, declared unit scale,
+// cached world AABB bounds, and per-triangle analytic CadSurfaceTag metadata (replacing parallel lists).
+public sealed class PartRecord {
+    public string Name = "";
+    public Mesh3D Mesh;
+    public int Color;
+    public int MaterialSlot = -1;
+    public string Unit = "m";
+    public double UnitScaleToMeters = 1.0;
+    public CadSurfaceTag[] FaceTags;
+    public float[] Min = new float[3];
+    public float[] Max = new float[3];
+
+    public PartRecord(string name, Mesh3D mesh, int color = 0, int materialSlot = -1,
+                      CadSurfaceTag[] faceTags = null, string unit = "m", double unitScaleToMeters = 1.0) {
+        if (mesh == null) { throw new ArgumentNullException("mesh"); }
+        this.Name = name == null || name == "" ? "part" : name;
+        this.Mesh = mesh;
+        this.Color = color;
+        this.MaterialSlot = materialSlot;
+        this.Unit = unit == null || unit == "" ? "m" : unit;
+        this.UnitScaleToMeters = unitScaleToMeters > 0.0 ? unitScaleToMeters : 1.0;
+        int triCount = mesh.IndexCount() / 3;
+        this.FaceTags = (faceTags != null && faceTags.Length == triCount) ? faceTags : null;
+        this.RecomputeBounds();
+    }
+
+    public int TriangleCount() {
+        return this.Mesh == null ? 0 : (this.Mesh.IndexCount() / 3);
+    }
+
+    public bool HasAnalyticTags() {
+        return this.FaceTags != null && this.FaceTags.Length == this.TriangleCount();
+    }
+
+    public int CountFacesOfKind(CadSurfaceKind kind) {
+        if (!this.HasAnalyticTags()) { return 0; }
+        int target = (int)kind;
+        int cnt = 0;
+        for (int i = 0; i < this.FaceTags.Length; i = i + 1) {
+            if (this.FaceTags[i].Kind == target) { cnt = cnt + 1; }
+        }
+        return cnt;
+    }
+
+    public int CountDistinctGroupsOfKind(CadSurfaceKind kind) {
+        if (!this.HasAnalyticTags()) { return 0; }
+        int target = (int)kind;
+        HashSet<int> seen = new HashSet<int>();
+        for (int i = 0; i < this.FaceTags.Length; i = i + 1) {
+            if (this.FaceTags[i].Kind == target && this.FaceTags[i].GroupId > 0) {
+                seen.Add(this.FaceTags[i].GroupId);
+            }
+        }
+        return seen.Count();
+    }
+
+    public void RecomputeBounds() {
+        if (this.Mesh == null || this.Mesh.VertexCount() == 0) {
+            for (int d = 0; d < 3; d = d + 1) { this.Min[d] = 0.0f; this.Max[d] = 0.0f; }
+            return;
+        }
+        float[] v = this.Mesh.VertexArray();
+        int step = this.Mesh.StrideFloats();
+        this.Min[0] = v[0]; this.Min[1] = v[1]; this.Min[2] = v[2];
+        this.Max[0] = v[0]; this.Max[1] = v[1]; this.Max[2] = v[2];
+        for (int i = step; i < v.Length; i = i + step) {
+            for (int d = 0; d < 3; d = d + 1) {
+                float c = v[i + d];
+                if (c < this.Min[d]) { this.Min[d] = c; }
+                if (c > this.Max[d]) { this.Max[d] = c; }
+            }
+        }
+    }
+
+    public PartRecord CloneWithRemappedGroups(Mesh3D newMesh, ref int nextGroupId) {
+        CadSurfaceTag[] newTags = null;
+        int triCount = newMesh.IndexCount() / 3;
+        if (this.FaceTags != null && this.FaceTags.Length == triCount) {
+            newTags = new CadSurfaceTag[triCount];
+            Dictionary<int, int> groupMap = new Dictionary<int, int>();
+            for (int i = 0; i < triCount; i = i + 1) {
+                CadSurfaceTag src = this.FaceTags[i];
+                if (src.Kind == (int)CadSurfaceKind.Unclassified || src.GroupId <= 0) {
+                    newTags[i] = src;
+                } else {
+                    int mapped = 0;
+                    if (!groupMap.TryGetValue(src.GroupId, out mapped)) {
+                        mapped = nextGroupId;
+                        nextGroupId = nextGroupId + 1;
+                        groupMap[src.GroupId] = mapped;
+                    }
+                    newTags[i] = src.WithGroup(mapped);
+                }
+            }
+        }
+        return new PartRecord(this.Name, newMesh, this.Color, this.MaterialSlot, newTags, this.Unit, this.UnitScaleToMeters);
+    }
+}

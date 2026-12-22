@@ -1,0 +1,11 @@
+namespace Zan.Modeling.Pipe;
+
+// Analytic B-Rep surface classification carried per triangle from primitive construction through transforms and CSG.
+public enum CadSurfaceKind {
+    Unclassified = 0,
+    Plane = 1,
+    Cylinder = 2,
+    Cone = 3,
+    Sphere = 4,
+    Torus = 5
+}

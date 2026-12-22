@@ -1,0 +1,1321 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Game.Render3D.Modeling;
+using Zan.Game.Render3D.Modeling.Strands;
+using Zan.Modeling.Architecture;
+using Zan.Modeling.Characters;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.Sdf;
+using Zan.Modeling.Vehicles;
+
+namespace Zan.Modeling.Pipe;
+
+// High-precision general-purpose parametric 3D modeling script engine (.pipe v2).
+// 100% backward-compatible with Zan.Game.Render3D.Modeling.ModelPipe while adding:
+// - `units("mm"|"cm"|"m"|"in")` model unit declaration & `EvaluateParts` returning `List<PartRecord>` with `CadSurfaceTag[]`
+// - `let name = expr` variables & full arithmetic expressions (+, -, *, /, unary -, parentheses, pi, sin, cos, abs, sqrt)
+// - `@reg = ...` named part registers & `use(@reg)` reusable component instancing
+// - Exact AABB-localized, T-junction-stitched double-precision BSP CSG booleans: `csg_union(@reg)`, `csg_sub(@reg)`, `csg_intersect(@reg)`
+// - Organic + hard-surface SDF chains: `sdf_sphere(...) | sdf_capsule(...) | sdf_sub_box(...) | sdf_build(voxel, sharp, smooth)`
+// - Mesh topology, AI repair & LOD operators: `shell(t)`, `taubin(passes)`, `subdivide(levels)`, `simplify(ratio)`, `crease(deg)`, `ai_repair(ratio, passes)`
+// - General parametric primitives & kits: `bevel_box`, `sphere`, `torus`, `cone`, `extrude`, `revolve`, `annulus`, `helix`,
+//   `tube`, `patch`, `strand`, `character(preset, "key=val;...")`, `train(variant, cars, track)`, `station_platform(len, bays, width)`.
+public static partial class ModelingScript {
+    private const int MaxParts = 4096;
+    private const int MaxTotalVertices = 4194304;
+
+    private sealed class EvalContext {
+        public Dictionary<string, double> Vars = new Dictionary<string, double>();
+        public Dictionary<string, List<PartRecord>> Registers = new Dictionary<string, List<PartRecord>>();
+        public Dictionary<string, MacroDef> Macros = new Dictionary<string, MacroDef>();
+        public int MacroDepth = 0;
+        public LoftProfile ActiveHull;
+        public double HullExponent;
+        public SdfVolume ActiveSdf;
+        public int CurrentMaterial = -1;
+        public string UnitName = "m";
+        public double UnitScaleToMeters = 1.0;
+        public int NextSurfaceGroupId = 1;
+        public int NextPartIndex = 0;
+    }
+
+    public static List<Mesh3D> Evaluate(string source) {
+        return ModelingScript.Evaluate(source, new List<int>(), new List<int>());
+    }
+
+    public static List<Mesh3D> Evaluate(string source, List<int> colors) {
+        return ModelingScript.Evaluate(source, colors, new List<int>());
+    }
+
+    public static List<Mesh3D> Evaluate(string source, List<int> colors, List<int> materials) {
+        if (colors == null || materials == null || colors == materials || colors.Count != 0 || materials.Count != 0) {
+            throw new ArgumentException("expected separate empty color and material lists");
+        }
+        List<PartRecord> records = ModelingScript.EvaluateParts(source);
+        List<Mesh3D> meshes = new List<Mesh3D>(records.Count);
+        for (int i = 0; i < records.Count; i = i + 1) {
+            PartRecord rec = records[i];
+            meshes.Add(rec.Mesh);
+            colors.Add(rec.Color);
+            materials.Add(rec.MaterialSlot);
+        }
+        return meshes;
+    }
+
+    public static List<PartRecord> EvaluateParts(string source) {
+        if (source == null || source.Length > 524288) {
+            throw new ArgumentException("invalid model script source");
+        }
+
+        EvalContext ctx = new EvalContext();
+        ctx.Vars["pi"] = Math.PI;
+        List<PartRecord> parts = new List<PartRecord>();
+        int totalVertices = 0;
+
+        List<string> rawLines = ModelingScript.MergeMultilineStatements(source);
+        for (int lineIdx = 0; lineIdx < rawLines.Count; lineIdx = lineIdx + 1) {
+            string line = ModelingScript.StripInlineComment(rawLines[lineIdx]).Trim();
+            if (line == "") { continue; }
+
+            // 0. Top-level unit declaration: units("mm" | "cm" | "m" | "in")
+            if (line.StartsWith("units(") && line.EndsWith(")") && ModelingScript.IndexOfUnquoted(line, '|') < 0) {
+                string uArg = ModelingScript.Unquote(line.Substring(6, line.Length - 7).Trim()).Trim().ToLower();
+                ModelingScript.ApplyUnitSetting(ctx, uArg, lineIdx + 1);
+                continue;
+            }
+
+            // 1. Variable declaration: let <ident> = <expr>
+            if (line.StartsWith("let ") || line.StartsWith("let\t")) {
+                int eq = line.IndexOf("=");
+                if (eq <= 4) {
+                    throw new ArgumentException("line " + (lineIdx + 1).ToString() + ": expected 'let name = expr'");
+                }
+                string varName = line.Substring(4, eq - 4).Trim();
+                if (!ModelingScript.IsValidIdentifier(varName)) {
+                    throw new ArgumentException("line " + (lineIdx + 1).ToString() + ": invalid variable name '" + varName + "'");
+                }
+                double val = ModelingScript.EvalExpr(line.Substring(eq + 1), ctx.Vars);
+                ctx.Vars[varName] = val;
+                continue;
+            }
+
+            // 1b. Parametric macro definition: def <name>(<params>) = <pipeline>
+            if (line.StartsWith("def ") || line.StartsWith("def\t")) {
+                ModelingScript.RegisterMacro(ctx, line, lineIdx + 1);
+                continue;
+            }
+
+            // 2. Optional register assignment (`@name = ...`) or named scene part (`name = ...`)
+            string assignRegister = "";
+            string namedPart = "";
+            int eqPos = ModelingScript.IndexOfUnquoted(line, '=');
+            int pipePos = ModelingScript.IndexOfUnquoted(line, '|');
+            int parenPos = ModelingScript.IndexOfUnquoted(line, '(');
+            if (eqPos > 0 && (pipePos < 0 || eqPos < pipePos) && (parenPos < 0 || eqPos < parenPos)) {
+                string lhs = line.Substring(0, eqPos).Trim();
+                if (lhs.StartsWith("@")) {
+                    assignRegister = lhs.Substring(1).Trim();
+                    if (!ModelingScript.IsValidIdentifier(assignRegister)) {
+                        throw new ArgumentException("line " + (lineIdx + 1).ToString() + ": invalid register '@" + assignRegister + "'");
+                    }
+                    line = line.Substring(eqPos + 1).Trim();
+                } else if (ModelingScript.IsValidIdentifier(lhs)) {
+                    namedPart = lhs;
+                    line = line.Substring(eqPos + 1).Trim();
+                }
+            }
+
+            List<string> steps = ModelingScript.SplitTopLevel(line, '|');
+            if (steps.Count == 0 || steps.Count > 64) {
+                throw new ArgumentException("line " + (lineIdx + 1).ToString() + ": invalid pipeline length");
+            }
+
+            List<PartRecord> localParts = new List<PartRecord>();
+            ctx.CurrentMaterial = -1;
+            ctx.ActiveSdf = null;
+
+            for (int stepIdx = 0; stepIdx < steps.Count; stepIdx = stepIdx + 1) {
+                try {
+                    ModelingScript.ApplyStep(ctx, localParts, totalVertices, steps[stepIdx].Trim());
+                } catch (Exception ex) {
+                    throw new ArgumentException("line " + (lineIdx + 1).ToString() + ", step " + (stepIdx + 1).ToString() + ": " + ex.Message);
+                }
+            }
+
+            if (ctx.ActiveSdf != null && localParts.Count == 0) {
+                List<Mesh3D> autoSdf = ctx.ActiveSdf.BuildHighResParts(0.015f, 0.5f, 2, true, 0.5f);
+                for (int k = 0; k < autoSdf.Count; k = k + 1) {
+                    localParts.Add(new PartRecord("sdf_" + k.ToString(), autoSdf[k], 0, ctx.CurrentMaterial,
+                                                  null, ctx.UnitName, ctx.UnitScaleToMeters));
+                }
+                ctx.ActiveSdf = null;
+            }
+
+            for (int k = 0; k < localParts.Count; k = k + 1) {
+                if (ctx.CurrentMaterial >= 0) {
+                    localParts[k].MaterialSlot = ctx.CurrentMaterial;
+                }
+                localParts[k].Unit = ctx.UnitName;
+                localParts[k].UnitScaleToMeters = ctx.UnitScaleToMeters;
+            }
+
+            if (assignRegister != "") {
+                for (int k = 0; k < localParts.Count; k = k + 1) {
+                    localParts[k].Name = localParts.Count == 1
+                        ? assignRegister
+                        : (assignRegister + "_" + k.ToString());
+                }
+                ctx.Registers[assignRegister] = localParts;
+            } else {
+                if (namedPart != "") {
+                    for (int k = 0; k < localParts.Count; k = k + 1) {
+                        localParts[k].Name = localParts.Count == 1
+                            ? namedPart
+                            : (namedPart + "_" + k.ToString());
+                    }
+                    // Named scene parts are also addressable as `@name` in downstream booleans/placements!
+                    ctx.Registers[namedPart] = new List<PartRecord>(localParts);
+                }
+                if (parts.Count + localParts.Count > MaxParts) {
+                    throw new ArgumentException("model exceeds " + MaxParts.ToString() + " parts");
+                }
+                for (int k = 0; k < localParts.Count; k = k + 1) {
+                    PartRecord rec = localParts[k];
+                    if (namedPart == "" && (rec.Name == "" || rec.Name == "part")) {
+                        rec.Name = "part_" + ctx.NextPartIndex.ToString();
+                    }
+                    ctx.NextPartIndex = ctx.NextPartIndex + 1;
+                    totalVertices = totalVertices + rec.Mesh.VertexCount();
+                    if (totalVertices > MaxTotalVertices) {
+                        throw new ArgumentException("model exceeds " + MaxTotalVertices.ToString() + " vertices");
+                    }
+                    ModelPipe.Inspect(rec.Mesh);
+                    rec.RecomputeBounds();
+                    parts.Add(rec);
+                }
+            }
+        }
+
+        if (parts.Count == 0) {
+            throw new ArgumentException("empty model");
+        }
+        return parts;
+    }
+
+    private static void ApplyUnitSetting(EvalContext ctx, string unitCode, int lineNo) {
+        if (unitCode == "mm" || unitCode == "millimeter" || unitCode == "millimeters") {
+            ctx.UnitName = "mm";
+            ctx.UnitScaleToMeters = 0.001;
+            return;
+        }
+        if (unitCode == "cm" || unitCode == "centimeter" || unitCode == "centimeters") {
+            ctx.UnitName = "cm";
+            ctx.UnitScaleToMeters = 0.01;
+            return;
+        }
+        if (unitCode == "m" || unitCode == "meter" || unitCode == "meters" || unitCode == "metre" || unitCode == "metres") {
+            ctx.UnitName = "m";
+            ctx.UnitScaleToMeters = 1.0;
+            return;
+        }
+        if (unitCode == "in" || unitCode == "inch" || unitCode == "inches") {
+            ctx.UnitName = "in";
+            ctx.UnitScaleToMeters = 0.0254;
+            return;
+        }
+        throw new ArgumentException("line " + lineNo.ToString() + ": unsupported unit '" + unitCode + "' (expected mm, cm, m, or in)");
+    }
+
+    private static void ApplyStep(EvalContext ctx, List<PartRecord> parts,
+                                  int existingVertices, string step) {
+        int lp = step.IndexOf("(");
+        if (lp <= 0 || !step.EndsWith(")")) {
+            throw new ArgumentException("expected operation(arguments): " + step);
+        }
+        string op = step.Substring(0, lp).Trim();
+        string argBody = step.Substring(lp + 1, step.Length - lp - 2).Trim();
+        List<string> rawArgs = argBody == "" ? new List<string>() : ModelingScript.SplitTopLevel(argBody, ',');
+
+        // A. SDF volume construction pipeline
+        if (op.StartsWith("sdf_")) {
+            ModelingScript.ApplySdfStep(ctx, parts, op, rawArgs);
+            return;
+        }
+
+        // B. Component instantiation, comprehensions, macros, parametric characters & vehicles at head of pipeline
+        if (parts.Count == 0) {
+            if (op == "use" || op == "emit") {
+                if (rawArgs.Count != 1) { throw new ArgumentException("use(@name) expects 1 register argument"); }
+                string regName = ModelingScript.ParseRegisterRef(rawArgs[0]);
+                List<PartRecord> regParts = null;
+                if (!ctx.Registers.TryGetValue(regName, out regParts)) {
+                    throw new ArgumentException("unknown register '@" + regName + "'");
+                }
+                for (int i = 0; i < regParts.Count; i = i + 1) {
+                    Mesh3D clonedMesh = MeshRefiner.TransformMesh(regParts[i].Mesh, Vector3.Zero, Quaternion.Identity, Vector3.One);
+                    PartRecord clonedRec = regParts[i].CloneWithRemappedGroups(clonedMesh, ref ctx.NextSurfaceGroupId);
+                    parts.Add(clonedRec);
+                }
+                return;
+            }
+            if (op == "for") {
+                ModelingScript.ApplyForComprehension(ctx, parts, existingVertices, rawArgs);
+                return;
+            }
+            if (ModelingScript.TryApplyMacro(ctx, parts, existingVertices, op, rawArgs)) {
+                return;
+            }
+            if (op == "character") {
+                if (rawArgs.Count < 1 || rawArgs.Count > 3) {
+                    throw new ArgumentException("character(preset, [\"key=val;...\"|height], [detail]) expects 1..3 arguments");
+                }
+                HumanoidParams hp = HumanoidParams.FromPreset(rawArgs[0]);
+                if (rawArgs.Count >= 2) {
+                    string a1 = rawArgs[1].Trim();
+                    if (ModelingScript.IsQuotedString(a1) || a1.IndexOf("=") >= 0) {
+                        hp.ApplyOverrides(a1);
+                        if (rawArgs.Count == 3) {
+                            string a2 = rawArgs[2].Trim();
+                            if (ModelingScript.IsQuotedString(a2) || a2.IndexOf("=") >= 0) {
+                                hp.ApplyOverrides(a2);
+                            } else {
+                                hp.Detail = (float)ModelingScript.EvalExpr(a2, ctx.Vars);
+                            }
+                        }
+                    } else {
+                        hp.Height = (float)ModelingScript.EvalExpr(a1, ctx.Vars);
+                        if (rawArgs.Count == 3) {
+                            hp.Detail = (float)ModelingScript.EvalExpr(rawArgs[2], ctx.Vars);
+                        }
+                    }
+                }
+                HumanoidModel hm = HumanoidBuilder.Build(hp, false);
+                for (int i = 0; i < hm.Parts.Count; i = i + 1) {
+                    string pName = i < hm.PartNames.Count ? hm.PartNames[i] : ("char_" + i.ToString());
+                    parts.Add(new PartRecord(pName, hm.Parts[i], 0, -1, null, ctx.UnitName, ctx.UnitScaleToMeters));
+                }
+                return;
+            }
+            if (op == "train") {
+                string variant = "cr400af";
+                int cars = 1;
+                bool withTrack = false;
+                if (rawArgs.Count >= 1) {
+                    string a0 = rawArgs[0].Trim();
+                    if (ModelingScript.IsQuotedString(a0) || ModelingScript.IsAlphaVariantToken(a0, ctx.Vars)) {
+                        variant = ModelingScript.Unquote(a0);
+                        if (rawArgs.Count >= 2) {
+                            cars = ModelingScript.RequireInt(ModelingScript.EvalExpr(rawArgs[1], ctx.Vars), 1, 8);
+                        }
+                        if (rawArgs.Count >= 3) {
+                            withTrack = ModelingScript.EvalExpr(rawArgs[2], ctx.Vars) > 0.5;
+                        }
+                    } else {
+                        cars = ModelingScript.RequireInt(ModelingScript.EvalExpr(a0, ctx.Vars), 1, 8);
+                        if (rawArgs.Count >= 2) {
+                            withTrack = ModelingScript.EvalExpr(rawArgs[1], ctx.Vars) > 0.5;
+                        }
+                    }
+                }
+                List<Mesh3D> trainMeshes = HighSpeedTrain.BuildVariantMeshes(variant, cars, withTrack);
+                for (int i = 0; i < trainMeshes.Count; i = i + 1) {
+                    parts.Add(new PartRecord("train_" + i.ToString(), trainMeshes[i], 0, -1, null, ctx.UnitName, ctx.UnitScaleToMeters));
+                }
+                return;
+            }
+
+            double[] a = ModelingScript.EvalNumericArgs(rawArgs, ctx.Vars);
+            List<Mesh3D> archKit = ModelingScript.TryBuildArchitectureKit(op, a);
+            if (archKit != null) {
+                for (int i = 0; i < archKit.Count; i = i + 1) {
+                    parts.Add(new PartRecord(op + "_" + i.ToString(), archKit[i], 0, -1, null, ctx.UnitName, ctx.UnitScaleToMeters));
+                }
+                return;
+            }
+            Mesh3D primMesh = ModelingScript.BuildPrimitive(ctx, op, a);
+            CadSurfaceTag[] primTags = CadSurfaceTag.BuildForPrimitive(primMesh, op, a, ref ctx.NextSurfaceGroupId);
+            parts.Add(new PartRecord(op, primMesh, 0, -1, primTags, ctx.UnitName, ctx.UnitScaleToMeters));
+            return;
+        }
+
+        // C. Register-referencing CSG Boolean operators (propagating analytic CadSurfaceTags across cuts/unions!)
+        if (op == "csg_union" || op == "csg_sub" || op == "csg_intersect") {
+            if (rawArgs.Count != 1) { throw new ArgumentException(op + "(@cutter) expects 1 register argument"); }
+            string regName = ModelingScript.ParseRegisterRef(rawArgs[0]);
+            List<PartRecord> cutters = null;
+            if (!ctx.Registers.TryGetValue(regName, out cutters) || cutters.Count == 0) {
+                throw new ArgumentException("unknown or empty cutter register '@" + regName + "'");
+            }
+            CsgOp csgOp = op == "csg_union" ? CsgOp.Union : (op == "csg_sub" ? CsgOp.Subtract : CsgOp.Intersect);
+            List<PartRecord> current = new List<PartRecord>(parts);
+            parts.Clear();
+
+            for (int i = 0; i < current.Count; i = i + 1) {
+                PartRecord baseRec = current[i];
+                Mesh3D target = baseRec.Color != 0 && !baseRec.Mesh.Colored()
+                    ? MeshRefiner.TintMesh(baseRec.Mesh, baseRec.Color & 0xFFFFFF)
+                    : baseRec.Mesh;
+                List<PartRecord> working = new List<PartRecord>();
+                working.Add(new PartRecord(baseRec.Name, target, baseRec.Color, baseRec.MaterialSlot,
+                                           baseRec.FaceTags, ctx.UnitName, ctx.UnitScaleToMeters));
+
+                for (int c = 0; c < cutters.Count; c = c + 1) {
+                    PartRecord cutRec = cutters[c];
+                    Mesh3D cutCloneMesh = MeshRefiner.TransformMesh(cutRec.Mesh, Vector3.Zero, Quaternion.Identity, Vector3.One);
+                    PartRecord freshCutter = cutRec.CloneWithRemappedGroups(cutCloneMesh, ref ctx.NextSurfaceGroupId);
+
+                    List<PartRecord> nextChunks = new List<PartRecord>();
+                    for (int w = 0; w < working.Count; w = w + 1) {
+                        PartRecord wRec = working[w];
+                        List<CadSurfaceTag> palette = new List<CadSurfaceTag>();
+                        palette.Add(CadSurfaceTag.Unclassified()); // slot 0 = unclassified
+                        int[] payA = ModelingScript.EncodeFaceTags(wRec.FaceTags, wRec.TriangleCount(), palette);
+                        int[] payB = ModelingScript.EncodeFaceTags(freshCutter.FaceTags, freshCutter.TriangleCount(), palette);
+
+                        List<int[]> outPayloads;
+                        List<Mesh3D> resMeshes = MeshBoolean.ApplyPartsTagged(
+                            wRec.Mesh, payA, freshCutter.Mesh, payB, csgOp, out outPayloads, 35.0f);
+                        for (int r = 0; r < resMeshes.Count; r = r + 1) {
+                            CadSurfaceTag[] decoded = ModelingScript.DecodeFaceTags(
+                                r < outPayloads.Count ? outPayloads[r] : null,
+                                resMeshes[r].IndexCount() / 3,
+                                palette);
+                            int outCol = resMeshes[r].Colored() ? 0 : baseRec.Color;
+                            nextChunks.Add(new PartRecord(baseRec.Name, resMeshes[r], outCol, baseRec.MaterialSlot,
+                                                          decoded, ctx.UnitName, ctx.UnitScaleToMeters));
+                        }
+                    }
+                    working = nextChunks;
+                }
+                for (int w = 0; w < working.Count; w = w + 1) {
+                    parts.Add(working[w]);
+                }
+            }
+            return;
+        }
+        if (op == "on" || op == "align" || op == "cut_at") {
+            ModelingScript.ApplyPlacementStep(ctx, parts, op, rawArgs);
+            return;
+        }
+        if (op == "chamfer" || op == "fillet") {
+            ModelingScript.ApplyBevelStep(ctx, parts, op, rawArgs);
+            return;
+        }
+        if (op == "cloth_drape_on") {
+            if (rawArgs.Count < 1 || rawArgs.Count > 6) {
+                throw new ArgumentException("cloth_drape_on(@collider, [iters], [gravity], [pinTop], [ease], [bendStiff]) expects 1..6 arguments");
+            }
+            string regName = ModelingScript.ParseRegisterRef(rawArgs[0]);
+            List<PartRecord> colliderRecs = null;
+            if (!ctx.Registers.TryGetValue(regName, out colliderRecs) || colliderRecs.Count == 0) {
+                throw new ArgumentException("unknown or empty collider register '@" + regName + "'");
+            }
+            List<Mesh3D> colliders = new List<Mesh3D>(colliderRecs.Count);
+            for (int i = 0; i < colliderRecs.Count; i = i + 1) { colliders.Add(colliderRecs[i].Mesh); }
+            int iters = rawArgs.Count >= 2 ? ModelingScript.RequireInt(ModelingScript.EvalExpr(rawArgs[1], ctx.Vars), 2, 120) : 24;
+            float grav = rawArgs.Count >= 3 ? (float)Math.Clamp(ModelingScript.EvalExpr(rawArgs[2], ctx.Vars), -0.8, 0.8) : 0.028f;
+            float pinTop = rawArgs.Count >= 4 ? (float)Math.Clamp(ModelingScript.EvalExpr(rawArgs[3], ctx.Vars), 0.0, 0.90) : 0.08f;
+            float ease = rawArgs.Count >= 5 ? (float)Math.Clamp(ModelingScript.EvalExpr(rawArgs[4], ctx.Vars), 0.96, 1.18) : 1.022f;
+            float bend = rawArgs.Count >= 6 ? (float)Math.Clamp(ModelingScript.EvalExpr(rawArgs[5], ctx.Vars), 0.01, 0.92) : 0.36f;
+            float[] caps = ClothDraper.ExtractMeshCapsules(colliders, 0.015f, 180);
+            for (int k = 0; k < parts.Count; k = k + 1) {
+                parts[k].Mesh = ClothDraper.DrapeMesh(parts[k].Mesh, caps, iters, grav, pinTop, ease, bend, 0.0f, 68.0f, -0.45f);
+                parts[k].FaceTags = null;
+                parts[k].RecomputeBounds();
+            }
+            return;
+        }
+
+        // D. Numeric transform, color, pattern, AI post-processing, and mesh-refinement steps
+        double[] args = ModelingScript.EvalNumericArgs(rawArgs, ctx.Vars);
+        if (op == "material" && args.Length == 1) {
+            int slot = ModelingScript.RequireInt(args[0], 0, 255);
+            ctx.CurrentMaterial = slot;
+            for (int k = 0; k < parts.Count; k = k + 1) { parts[k].MaterialSlot = slot; }
+            return;
+        }
+        if (op == "rgb" && args.Length == 3) {
+            int r = ModelingScript.RequireInt(args[0], 0, 255);
+            int g = ModelingScript.RequireInt(args[1], 0, 255);
+            int b = ModelingScript.RequireInt(args[2], 0, 255);
+            int packed = unchecked((int)0xFF000000) | (r << 16) | (g << 8) | b;
+            for (int k = 0; k < parts.Count; k = k + 1) {
+                if (parts[k].Mesh.Colored()) {
+                    parts[k].Mesh = MeshRefiner.TintMesh(parts[k].Mesh, (r << 16) | (g << 8) | b);
+                    parts[k].Color = 0;
+                } else {
+                    parts[k].Color = packed;
+                }
+            }
+            return;
+        }
+        if (op == "ai_repair" && (args.Length >= 0 && args.Length <= 2)) {
+            float ratio = args.Length >= 1 ? (float)Math.Clamp(args[0], 0.05, 1.0) : 0.50f;
+            int passes = args.Length == 2 ? ModelingScript.RequireInt(args[1], 0, 16) : 3;
+            for (int k = 0; k < parts.Count; k = k + 1) {
+                AiPostProcessResult rep = AiMeshPostProcessor.Process(parts[k].Mesh, ratio, passes, 42.0f, 128, 0.0f, "PipeAi");
+                Mesh3D repaired = ratio < 0.995f
+                    ? MeshRefiner.RecomputeNormals(MeshSimplifier.SimplifyRatio(rep.CleanedHighMesh, ratio, 42.0f), 42.0f)
+                    : rep.CleanedHighMesh;
+                parts[k].Mesh = repaired;
+                parts[k].FaceTags = null;
+                parts[k].RecomputeBounds();
+            }
+            return;
+        }
+        if (op == "taubin" && (args.Length == 1 || args.Length == 2)) {
+            int passes = ModelingScript.RequireInt(args[0], 1, 32);
+            float crease = args.Length == 2 ? (float)args[1] : 55.0f;
+            for (int k = 0; k < parts.Count; k = k + 1) {
+                parts[k].Mesh = MeshRefiner.TaubinSmooth(parts[k].Mesh, passes, 0.48f, -0.51f, crease);
+                parts[k].FaceTags = null;
+                parts[k].RecomputeBounds();
+            }
+            return;
+        }
+        if (op == "subdivide" && (args.Length == 1 || args.Length == 2)) {
+            int levels = ModelingScript.RequireInt(args[0], 1, 3);
+            float crease = args.Length == 2 ? (float)args[1] : 42.0f;
+            for (int k = 0; k < parts.Count; k = k + 1) {
+                parts[k].Mesh = MeshRefiner.SubdivideLoop(parts[k].Mesh, levels, crease);
+                parts[k].FaceTags = null;
+                parts[k].RecomputeBounds();
+            }
+            return;
+        }
+        if (op == "simplify" && args.Length == 1) {
+            float ratio = (float)Math.Clamp(args[0], 0.02, 1.0);
+            for (int k = 0; k < parts.Count; k = k + 1) {
+                parts[k].Mesh = MeshSimplifier.SimplifyRatio(parts[k].Mesh, ratio, 42.0f);
+                parts[k].FaceTags = null;
+                parts[k].RecomputeBounds();
+            }
+            return;
+        }
+        if (op == "shell" && (args.Length == 1 || args.Length == 4)) {
+            float thick = (float)args[0];
+            Vector3 openDir = args.Length == 4
+                ? new Vector3((float)args[1], (float)args[2], (float)args[3])
+                : Vector3.UnitY;
+            float thresh = (args.Length == 4 && openDir.LengthSquared() < 1.0e-8f) ? 2.0f : 0.72f;
+            for (int k = 0; k < parts.Count; k = k + 1) {
+                parts[k].Mesh = MeshRefiner.Shell(parts[k].Mesh, thick, openDir, thresh);
+                parts[k].FaceTags = null;
+                parts[k].RecomputeBounds();
+            }
+            return;
+        }
+        if (op == "crease" && args.Length == 1) {
+            float angle = (float)Math.Clamp(args[0], 1.0, 179.0);
+            for (int k = 0; k < parts.Count; k = k + 1) {
+                int[] inPay = null;
+                if (parts[k].HasAnalyticTags()) {
+                    inPay = new int[parts[k].FaceTags.Length];
+                    for (int t = 0; t < inPay.Length; t = t + 1) { inPay[t] = t; }
+                }
+                int[] outPay;
+                Mesh3D rebuilt = MeshRefiner.RecomputeNormalsTagged(parts[k].Mesh, inPay, out outPay, angle);
+                if (inPay != null && outPay != null) {
+                    CadSurfaceTag[] mapped = new CadSurfaceTag[outPay.Length];
+                    for (int t = 0; t < outPay.Length; t = t + 1) { mapped[t] = parts[k].FaceTags[outPay[t]]; }
+                    parts[k].FaceTags = mapped;
+                } else {
+                    parts[k].FaceTags = null;
+                }
+                parts[k].Mesh = rebuilt;
+                parts[k].RecomputeBounds();
+            }
+            return;
+        }
+        if (op == "metric_uv" && (args.Length == 0 || args.Length == 1)) {
+            float tileMeters = args.Length == 1 ? (float)Math.Clamp(args[0], 0.05, 100.0) : 1.60f;
+            for (int k = 0; k < parts.Count; k = k + 1) {
+                CadSurfaceTag[] oldTags = parts[k].FaceTags;
+                Mesh3D uvMesh = HardSurfaceOps.ApplyMetricBoxUvs(parts[k].Mesh, tileMeters);
+                parts[k].Mesh = uvMesh;
+                if (oldTags != null && oldTags.Length != uvMesh.IndexCount() / 3) {
+                    parts[k].FaceTags = null;
+                }
+            }
+            return;
+        }
+        if (op == "cloth_drape" && args.Length <= 4) {
+            int iters = args.Length >= 1 ? ModelingScript.RequireInt(args[0], 2, 80) : 18;
+            float grav = args.Length >= 2 ? (float)Math.Clamp(args[1], -0.5, 0.5) : 0.024f;
+            float pinTop = args.Length >= 3 ? (float)Math.Clamp(args[2], 0.0, 0.90) : 0.12f;
+            float ease = args.Length >= 4 ? (float)Math.Clamp(args[3], 0.96, 1.18) : 1.020f;
+            for (int k = 0; k < parts.Count; k = k + 1) {
+                parts[k].Mesh = ClothDraper.DrapeMesh(parts[k].Mesh, null, iters, grav, pinTop, ease, 0.42f, 0.0f, 68.0f, -0.45f);
+                parts[k].FaceTags = null;
+                parts[k].RecomputeBounds();
+            }
+            return;
+        }
+        if (op == "mirror" || op == "radial" || op == "repeat") {
+            if (args.Length != (op == "repeat" ? 4 : 1)) {
+                throw new ArgumentException("invalid pattern arguments for " + op);
+            }
+            int copies = op == "mirror" ? 2 : ModelingScript.RequireInt(args[0], 2, 512);
+            int localVerts = 0;
+            int baseCount = parts.Count;
+            for (int k = 0; k < baseCount; k = k + 1) { localVerts = localVerts + parts[k].Mesh.VertexCount(); }
+            if (baseCount * copies > MaxParts || existingVertices + (long)localVerts * copies > MaxTotalVertices) {
+                throw new ArgumentException("pattern exceeds mesh budget");
+            }
+            for (int j = 1; j < copies; j = j + 1) {
+                string action = op == "mirror" ? "mirror" : (op == "repeat" ? "move" : "yaw");
+                double[] param = op == "mirror"
+                    ? args
+                    : (op == "repeat"
+                        ? new double[] { (double)j * args[1], (double)j * args[2], (double)j * args[3] }
+                        : new double[] { 360.0 * (double)j / (double)copies });
+                for (int k = 0; k < baseCount; k = k + 1) {
+                    Mesh3D trMesh = ModelingScript.ApplyTransformSingle(parts[k].Mesh, action, param);
+                    PartRecord cloned = parts[k].CloneWithRemappedGroups(trMesh, ref ctx.NextSurfaceGroupId);
+                    cloned.FaceTags = ModelingScript.TransformFaceTags(cloned.FaceTags, action, param);
+                    cloned.Name = parts[k].Name + "_" + j.ToString();
+                    parts.Add(cloned);
+                }
+            }
+            return;
+        }
+
+        for (int k = 0; k < parts.Count; k = k + 1) {
+            parts[k].Mesh = ModelingScript.ApplyTransformSingle(parts[k].Mesh, op, args);
+            parts[k].FaceTags = ModelingScript.TransformFaceTags(parts[k].FaceTags, op, args);
+            parts[k].RecomputeBounds();
+        }
+    }
+
+    private static int[] EncodeFaceTags(CadSurfaceTag[] tags, int triCount, List<CadSurfaceTag> palette) {
+        if (tags == null || tags.Length != triCount) { return null; }
+        int[] payloads = new int[triCount];
+        Dictionary<long, int> slotCache = new Dictionary<long, int>();
+        for (int t = 0; t < triCount; t = t + 1) {
+            CadSurfaceTag tag = tags[t];
+            if (tag.Kind == (int)CadSurfaceKind.Unclassified) {
+                payloads[t] = 0;
+                continue;
+            }
+            long key = ((long)tag.GroupId << 8) | (long)(tag.Kind & 255);
+            int slot = 0;
+            if (tag.GroupId <= 0 || !slotCache.TryGetValue(key, out slot)) {
+                slot = palette.Count;
+                palette.Add(tag);
+                if (tag.GroupId > 0) { slotCache[key] = slot; }
+            }
+            payloads[t] = slot << 1;
+        }
+        return payloads;
+    }
+
+    private static CadSurfaceTag[] DecodeFaceTags(int[] payloads, int triCount, List<CadSurfaceTag> palette) {
+        if (payloads == null || payloads.Length != triCount || palette == null) { return null; }
+        CadSurfaceTag[] tags = new CadSurfaceTag[triCount];
+        bool anyAnalytic = false;
+        for (int t = 0; t < triCount; t = t + 1) {
+            int p = payloads[t];
+            int slot = p >> 1;
+            bool flipped = (p & 1) != 0;
+            if (slot > 0 && slot < palette.Count) {
+                CadSurfaceTag src = palette[slot];
+                tags[t] = flipped ? src.FlipOrientation() : src;
+                if (tags[t].Kind != (int)CadSurfaceKind.Unclassified) { anyAnalytic = true; }
+            } else {
+                tags[t] = CadSurfaceTag.Unclassified();
+            }
+        }
+        return anyAnalytic ? tags : null;
+    }
+
+    private static CadSurfaceTag[] TransformFaceTags(CadSurfaceTag[] tags, string op, double[] a) {
+        if (tags == null) { return null; }
+        CadSurfaceTag[] dst = new CadSurfaceTag[tags.Length];
+        if (op == "move") {
+            for (int i = 0; i < tags.Length; i = i + 1) { dst[i] = tags[i].Translate(a[0], a[1], a[2]); }
+            return dst;
+        }
+        if (op == "scale") {
+            for (int i = 0; i < tags.Length; i = i + 1) { dst[i] = tags[i].Scale(a[0], a[1], a[2]); }
+            return dst;
+        }
+        if (op == "mirror") {
+            for (int i = 0; i < tags.Length; i = i + 1) { dst[i] = tags[i].MirrorX(a[0]); }
+            return dst;
+        }
+        if (op == "yaw" || op == "pitch" || op == "roll") {
+            double rad = a[0] * Math.PI / 180.0;
+            double c = Math.Cos(rad);
+            double s = Math.Sin(rad);
+            int axA = op == "pitch" ? 1 : (op == "roll" ? 0 : 2);
+            int axB = (axA + 1) % 3;
+            for (int i = 0; i < tags.Length; i = i + 1) { dst[i] = tags[i].RotateInPlane(axA, axB, c, s); }
+            return dst;
+        }
+        return tags;
+    }
+
+    private static void ApplySdfStep(EvalContext ctx, List<PartRecord> parts,
+                                     string op, List<string> rawArgs) {
+        double[] a = ModelingScript.EvalNumericArgs(rawArgs, ctx.Vars);
+        if (ctx.ActiveSdf == null) { ctx.ActiveSdf = new SdfVolume(); }
+        SdfVolume vol = ctx.ActiveSdf;
+
+        if (op == "sdf_sphere" && (a.Length == 5 || a.Length == 8)) {
+            int rgb = a.Length == 8 ? ModelingScript.PackRgb(a[5], a[6], a[7]) : 0xD8DEE9;
+            vol.AddSphere(new Vector3((float)a[0], (float)a[1], (float)a[2]), (float)a[3], (float)a[4], rgb);
+            return;
+        }
+        if (op == "sdf_capsule" && (a.Length == 9 || a.Length == 12)) {
+            int rgb = a.Length == 12 ? ModelingScript.PackRgb(a[9], a[10], a[11]) : 0xD8DEE9;
+            vol.AddCapsule(
+                new Vector3((float)a[0], (float)a[1], (float)a[2]),
+                new Vector3((float)a[3], (float)a[4], (float)a[5]),
+                (float)a[6], (float)a[7], (float)a[8], rgb);
+            return;
+        }
+        if (op == "sdf_box" && (a.Length == 8 || a.Length == 11)) {
+            int rgb = a.Length == 11 ? ModelingScript.PackRgb(a[8], a[9], a[10]) : 0xD8DEE9;
+            vol.AddRoundedBox(
+                new Vector3((float)a[0], (float)a[1], (float)a[2]),
+                new Vector3((float)a[3], (float)a[4], (float)a[5]),
+                (float)a[6], Quaternion.Identity, (float)a[7], rgb);
+            return;
+        }
+        if (op == "sdf_torus" && (a.Length == 6 || a.Length == 9)) {
+            int rgb = a.Length == 9 ? ModelingScript.PackRgb(a[6], a[7], a[8]) : 0xD8DEE9;
+            vol.AddTorus(new Vector3((float)a[0], (float)a[1], (float)a[2]), (float)a[3], (float)a[4],
+                         Quaternion.Identity, (float)a[5], rgb);
+            return;
+        }
+        if (op == "sdf_cyl" && (a.Length == 9 || a.Length == 12)) {
+            int rgb = a.Length == 12 ? ModelingScript.PackRgb(a[9], a[10], a[11]) : 0xD8DEE9;
+            vol.AddCylinder(
+                new Vector3((float)a[0], (float)a[1], (float)a[2]),
+                new Vector3((float)a[3], (float)a[4], (float)a[5]),
+                (float)a[6], (float)a[7], (float)a[8], rgb);
+            return;
+        }
+        if (op == "sdf_sub_sphere" && a.Length == 5) {
+            vol.SubtractSphere(new Vector3((float)a[0], (float)a[1], (float)a[2]), (float)a[3], (float)a[4]);
+            return;
+        }
+        if (op == "sdf_sub_box" && a.Length == 8) {
+            vol.SubtractRoundedBox(
+                new Vector3((float)a[0], (float)a[1], (float)a[2]),
+                new Vector3((float)a[3], (float)a[4], (float)a[5]),
+                (float)a[6], Quaternion.Identity, (float)a[7]);
+            return;
+        }
+        if (op == "sdf_sub_cyl" && a.Length == 9) {
+            vol.SubtractCylinder(
+                new Vector3((float)a[0], (float)a[1], (float)a[2]),
+                new Vector3((float)a[3], (float)a[4], (float)a[5]),
+                (float)a[6], (float)a[7], (float)a[8]);
+            return;
+        }
+        if (op == "sdf_build" && (a.Length >= 1 && a.Length <= 3)) {
+            float voxel = (float)a[0];
+            float sharp = a.Length >= 2 ? (float)a[1] : 0.55f;
+            int smooth = a.Length >= 3 ? ModelingScript.RequireInt(a[2], 0, 16) : 2;
+            List<Mesh3D> built = vol.BuildHighResParts(voxel, sharp, smooth, true, 0.5f);
+            for (int i = 0; i < built.Count; i = i + 1) {
+                parts.Add(new PartRecord("sdf_" + i.ToString(), built[i], 0, ctx.CurrentMaterial,
+                                         null, ctx.UnitName, ctx.UnitScaleToMeters));
+            }
+            ctx.ActiveSdf = null;
+            return;
+        }
+        throw new ArgumentException("invalid SDF step: " + op);
+    }
+
+    private static List<Mesh3D> TryBuildArchitectureKit(string op, double[] a) {
+        if (op == "fluted_column" && (a.Length == 2 || a.Length == 3)) {
+            int flutes = a.Length == 3 ? ModelingScript.RequireInt(a[2], 8, 32) : 20;
+            return ClassicalArchitecture.FlutedColumn(Vector3.Zero, (float)a[0], (float)a[1], flutes);
+        }
+        if (op == "archway_bay" && a.Length == 5) {
+            return ClassicalArchitecture.MoldedArchwayBay(
+                Vector3.Zero, (float)a[0], (float)a[1], (float)a[2], (float)a[3], (float)a[4]);
+        }
+        if (op == "cupola_dome" && (a.Length == 3 || a.Length == 5)) {
+            int wins = a.Length == 5 ? ModelingScript.RequireInt(a[3], 6, 24) : 12;
+            int ribs = a.Length == 5 ? ModelingScript.RequireInt(a[4], 8, 32) : 16;
+            return ClassicalArchitecture.RibbedCupolaDome(
+                Vector3.Zero, (float)a[0], (float)a[1], (float)a[2], wins, ribs);
+        }
+        if (op == "balustrade" && (a.Length == 2 || a.Length == 3)) {
+            int cnt = a.Length == 3 ? ModelingScript.RequireInt(a[2], 2, 32) : 7;
+            float halfL = (float)(a[0] * 0.5);
+            return ClassicalArchitecture.BalustradeSpan(
+                new Vector3(-halfL, 0.0f, 0.0f), new Vector3(halfL, 0.0f, 0.0f), (float)a[1], cnt);
+        }
+        if (op == "grand_stairs" && (a.Length == 2 || a.Length == 4)) {
+            float rise = a.Length == 4 ? (float)a[2] : 0.15f;
+            float run = a.Length == 4 ? (float)a[3] : 0.34f;
+            return ClassicalArchitecture.GrandStaircase(
+                Vector3.Zero, (float)a[0], ModelingScript.RequireInt(a[1], 1, 32), rise, run);
+        }
+        if (op == "park_bench" && (a.Length == 0 || a.Length == 1)) {
+            float len = a.Length == 1 ? (float)a[0] : 1.68f;
+            return ClassicalArchitecture.ParkBench(Vector3.Zero, 0.0f, len);
+        }
+        if (op == "topiary_urn" && (a.Length == 0 || a.Length == 1)) {
+            float sc = a.Length == 1 ? (float)a[0] : 1.0f;
+            return ClassicalArchitecture.TopiaryUrnPlanter(Vector3.Zero, sc);
+        }
+        if (op == "street_lamp" && (a.Length == 0 || a.Length == 1)) {
+            float h = a.Length == 1 ? (float)a[0] : 3.35f;
+            return ClassicalArchitecture.HexLanternStreetLamp(Vector3.Zero, h);
+        }
+        if (op == "cr400af_train" && (a.Length >= 0 && a.Length <= 2)) {
+            int cars = a.Length >= 1 ? ModelingScript.RequireInt(a[0], 1, 8) : 1;
+            bool withTrack = a.Length == 2 ? (a[1] > 0.5) : false;
+            return HighSpeedTrain.BuildTrainMeshes(cars, withTrack);
+        }
+        if (op == "cr400bf_train" && (a.Length >= 0 && a.Length <= 2)) {
+            int cars = a.Length >= 1 ? ModelingScript.RequireInt(a[0], 1, 8) : 1;
+            bool withTrack = a.Length == 2 ? (a[1] > 0.5) : false;
+            return HighSpeedTrain.BuildVariantMeshes("cr400bf", cars, withTrack);
+        }
+        if (op == "cw350_bogie" && a.Length == 0) {
+            return HighSpeedTrain.BuildCw350BogieMeshes();
+        }
+        if (op == "pantograph_dsa380" && a.Length == 0) {
+            return HighSpeedTrain.BuildPantographDsa380Meshes();
+        }
+        if (op == "hsr_track" && (a.Length >= 0 && a.Length <= 2)) {
+            float len = a.Length >= 1 ? (float)a[0] : 28.0f;
+            int masts = a.Length == 2 ? ModelingScript.RequireInt(a[1], 0, 16) : 2;
+            return RailwayEnvironment.BuildTrackSpanMeshes(len, masts);
+        }
+        if (op == "station_platform" && (a.Length >= 0 && a.Length <= 3)) {
+            float len = a.Length >= 1 ? (float)a[0] : 26.0f;
+            int bays = a.Length >= 2 ? ModelingScript.RequireInt(a[1], 0, 24) : 3;
+            float width = a.Length == 3 ? (float)a[2] : 5.20f;
+            return StationPlatform.BuildPlatformMeshes(len, bays, width);
+        }
+        if (op == "ai_synthetic_raw" && (a.Length == 0 || a.Length == 1)) {
+            int res = a.Length == 1 ? ModelingScript.RequireInt(a[0], 24, 72) : 48;
+            return new List<Mesh3D>() { AiMeshPostProcessor.BuildSyntheticRawAiSculpture(res) };
+        }
+        return null;
+    }
+
+    private static Mesh3D BuildPrimitive(EvalContext ctx, string op, double[] a) {
+        if (op == "wrap" && a.Length >= 9 && ctx.ActiveHull != null) {
+            double[] marks = new double[a.Length - 3];
+            for (int i = 0; i < marks.Length; i = i + 1) { marks[i] = a[i + 3]; }
+            return ctx.ActiveHull.Wrap(ctx.HullExponent, ModelingScript.RequireInt(a[0], 1, 4096),
+                                       ModelingScript.RequireInt(a[1], 1, 4096), a[2], marks);
+        }
+        if (op == "sweep" && a.Length == 15) {
+            Vector3 start = new Vector3((float)a[3], (float)a[4], (float)a[5]);
+            Vector3 middle = new Vector3((float)a[7], (float)a[8], (float)a[9]);
+            Vector3 end = new Vector3((float)a[11], (float)a[12], (float)a[13]);
+            return new SweepProfile(start, middle, end, a[6], a[10], a[14], a[2])
+                .Build(ModelingScript.RequireInt(a[0], 2, 4096), ModelingScript.RequireInt(a[1], 4, 4096));
+        }
+        if ((op == "rim" || op == "dome") && a.Length == 7) {
+            OvalProfile oval = new OvalProfile((float)a[0], (float)a[1], a[2], ModelingScript.RequireInt(a[3], 8, 4096));
+            if (op == "rim") { return oval.Rim((float)a[4], (float)a[5], (float)a[6]); }
+            return oval.Dome((float)a[4], (float)a[5], ModelingScript.RequireInt(a[6], 1, 4096));
+        }
+        if (op == "band" && a.Length == 6) {
+            return ArcBand.Build((float)a[0], (float)a[1], (float)a[2], (float)a[3], (float)a[4],
+                                 ModelingScript.RequireInt(a[5], 4, 4096));
+        }
+        if (op == "rounded" && a.Length == 5) {
+            return RoundedBox.Build((float)a[0], (float)a[1], (float)a[2], (float)a[3],
+                                    ModelingScript.RequireInt(a[4], 1, 4096));
+        }
+        if (op == "box" && a.Length == 3 && a[0] > 0.0 && a[1] > 0.0 && a[2] > 0.0) {
+            return Primitives3D.CreateCube((float)a[0], (float)a[1], (float)a[2]);
+        }
+        if (op == "bevel_box" && a.Length == 4) {
+            return Shapes.BeveledBox((float)a[0], (float)a[1], (float)a[2], (float)a[3]);
+        }
+        if (op == "cylinder" && a.Length == 3 && a[0] > 0.0 && a[1] > 0.0) {
+            double r = a[0];
+            double h = a[1] * 0.5;
+            return new LoftProfile(new double[] { -h, r, r, -r, 0.0, h, r, r, -r, 0.0 })
+                .Build(2, ModelingScript.RequireInt(a[2], 6, 4096));
+        }
+        if (op == "cone" && a.Length == 4 && a[0] >= 0.0 && a[1] >= 0.0 && a[2] > 0.0) {
+            float rb = (float)a[0];
+            float rt = (float)a[1];
+            float hh = (float)(a[2] * 0.5);
+            int segs = ModelingScript.RequireInt(a[3], 6, 512);
+            return Shapes.Revolve(new Vector2[] { new Vector2(rb, -hh), new Vector2(rt, hh) }, segs, true);
+        }
+        if (op == "sphere" && a.Length == 2 && a[0] > 0.0) {
+            return ModelingScript.BuildUvSphere((float)a[0], ModelingScript.RequireInt(a[1], 8, 256));
+        }
+        if (op == "torus" && a.Length == 4 && a[0] > 0.0 && a[1] > 0.0) {
+            return ModelingScript.BuildAnalyticTorus(
+                (float)a[0], (float)a[1],
+                ModelingScript.RequireInt(a[2], 8, 256),
+                ModelingScript.RequireInt(a[3], 6, 128));
+        }
+        if (op == "annulus" && a.Length >= 7 && (a.Length % 2) == 1) {
+            int segs = ModelingScript.RequireInt(a[0], 6, 256);
+            int n = (a.Length - 1) / 2;
+            Vector2[] prof = new Vector2[n];
+            for (int i = 0; i < n; i = i + 1) {
+                prof[i] = new Vector2((float)a[1 + i * 2], (float)a[2 + i * 2]);
+            }
+            return HardSurfaceOps.RevolveAnnulus(prof, segs);
+        }
+        if (op == "helix" && (a.Length >= 3 && a.Length <= 5) && a[0] > 0.0 && a[1] > 0.0 && a[2] > 0.0) {
+            float turns = a.Length >= 4 ? (float)a[3] : 4.5f;
+            int samples = a.Length == 5 ? ModelingScript.RequireInt(a[4], 12, 512) : 64;
+            return HardSurfaceOps.BuildHelicalSpring((float)a[0], (float)a[1], (float)a[2], turns, samples, 8);
+        }
+        if (op == "extrude" && a.Length >= 7 && (a.Length % 2) == 1) {
+            float h = (float)a[0];
+            int n = (a.Length - 1) / 2;
+            Vector2[] poly = new Vector2[n];
+            for (int i = 0; i < n; i = i + 1) {
+                poly[i] = new Vector2((float)a[1 + i * 2], (float)a[2 + i * 2]);
+            }
+            return Shapes.Extrude(poly, h);
+        }
+        if (op == "revolve" && a.Length >= 5 && (a.Length % 2) == 1) {
+            int segs = ModelingScript.RequireInt(a[0], 6, 512);
+            int n = (a.Length - 1) / 2;
+            Vector2[] prof = new Vector2[n];
+            for (int i = 0; i < n; i = i + 1) {
+                prof[i] = new Vector2((float)a[1 + i * 2], (float)a[2 + i * 2]);
+            }
+            return Shapes.Revolve(prof, segs, true);
+        }
+        if (op == "tube" && a.Length >= 8 && ((a.Length - 2) % 3) == 0) {
+            float rad = (float)a[0];
+            int segs = ModelingScript.RequireInt(a[1], 4, 256);
+            int n = (a.Length - 2) / 3;
+            Vector3[] path = new Vector3[n];
+            for (int i = 0; i < n; i = i + 1) {
+                path[i] = new Vector3((float)a[2 + i * 3], (float)a[3 + i * 3], (float)a[4 + i * 3]);
+            }
+            return Shapes.SweepTube(path, rad, segs, true);
+        }
+        if (op == "patch" && a.Length >= 14 && ((a.Length - 2) % 3) == 0) {
+            int cols = ModelingScript.RequireInt(a[0], 2, 128);
+            int divs = ModelingScript.RequireInt(a[1], 1, 128);
+            int n = (a.Length - 2) / 3;
+            Vector3[] ctrl = new Vector3[n];
+            for (int i = 0; i < n; i = i + 1) {
+                ctrl[i] = new Vector3((float)a[2 + i * 3], (float)a[3 + i * 3], (float)a[4 + i * 3]);
+            }
+            return new SurfacePatch3D(cols, ctrl).Build(divs, false);
+        }
+        if (op == "strand" && a.Length >= 12 && ((a.Length - 2) % 5) == 0) {
+            int steps = ModelingScript.RequireInt(a[0], 1, 128);
+            int sides = ModelingScript.RequireInt(a[1], 3, 128);
+            int n = (a.Length - 2) / 5;
+            StrandKnot3D[] knots = new StrandKnot3D[n];
+            for (int i = 0; i < n; i = i + 1) {
+                int o = 2 + i * 5;
+                knots[i] = new StrandKnot3D(
+                    new Vector3((float)a[o], (float)a[o + 1], (float)a[o + 2]),
+                    (float)a[o + 3], (float)a[o + 4], 0.0f);
+            }
+            Strand3D st = new Strand3D(knots, Vector3.UnitX, steps, sides);
+            return MeshRefiner.StrandToMesh(st, 0xCBD5E1, 0xCBD5E1, true);
+        }
+        if (op == "hull" && a.Length >= 13) {
+            double[] stations = new double[a.Length - 3];
+            for (int k = 0; k < stations.Length; k = k + 1) { stations[k] = a[k + 3]; }
+            ctx.ActiveHull = new LoftProfile(stations);
+            ctx.HullExponent = a[2];
+            return ctx.ActiveHull.Hull(ModelingScript.RequireInt(a[0], 1, 4096),
+                                       ModelingScript.RequireInt(a[1], 8, 4096), a[2]);
+        }
+        if (op == "panel" && a.Length == 3 && a[0] > 0.0 && a[1] > 0.0 && a[2] > 0.0) {
+            double x = 0.5 * a[0]; double y = 0.5 * a[1]; double z = 0.5 * a[2];
+            return new LoftProfile(new double[] { -z, x, y, -y, 0.0, z, x, y, -y, 0.0 }).Hull(1, 40, 6.0);
+        }
+        if (op == "loft" && a.Length >= 12) {
+            double[] knots = new double[a.Length - 2];
+            for (int k = 0; k < knots.Length; k = k + 1) { knots[k] = a[k + 2]; }
+            return new LoftProfile(knots).Build(ModelingScript.RequireInt(a[0], 2, 4096),
+                                                ModelingScript.RequireInt(a[1], 4, 4096));
+        }
+        throw new ArgumentException("invalid primitive: " + op);
+    }
+
+    private static Mesh3D ApplyTransformSingle(Mesh3D mesh, string op, double[] a) {
+        bool move = op == "move";
+        bool scale = op == "scale";
+        bool spin = op == "yaw" || op == "pitch" || op == "roll";
+        bool flip = op == "mirror";
+        if (!(move || scale || spin || flip) || a.Length != ((spin || flip) ? 1 : 3)) {
+            throw new ArgumentException("invalid transform operation: " + op);
+        }
+        if (scale && (a[0] <= 0.0 || a[1] <= 0.0 || a[2] <= 0.0)) {
+            throw new ArgumentException("scale must be positive");
+        }
+
+        float c = spin ? (float)Math.Cos(a[0] * Math.PI / 180.0) : 1.0f;
+        float s = spin ? (float)Math.Sin(a[0] * Math.PI / 180.0) : 0.0f;
+        float[] v = mesh.VertexArray();
+        ushort[] ix = mesh.IndexArray();
+        int step = mesh.StrideFloats();
+        bool colored = mesh.Colored();
+        Mesh3D dst = new Mesh3D();
+
+        for (int i = 0; i < v.Length; i = i + step) {
+            for (int d = 0; d < 3; d = d + 1) {
+                if (move) { v[i + d] = v[i + d] + (float)a[d]; }
+                if (scale) {
+                    v[i + d] = v[i + d] * (float)a[d];
+                    v[i + d + 3] = v[i + d + 3] / (float)a[d];
+                }
+            }
+            if (flip) {
+                v[i] = 2.0f * (float)a[0] - v[i];
+                v[i + 3] = -v[i + 3];
+            }
+            if (spin) {
+                int x = op == "pitch" ? 1 : (op == "roll" ? 0 : 2);
+                int y = (x + 1) % 3;
+                for (int j = i; j <= i + 3; j = j + 3) {
+                    float old = v[j + x];
+                    v[j + x] = c * old - s * v[j + y];
+                    v[j + y] = s * old + c * v[j + y];
+                }
+            }
+            Vector3 n = MeshRefiner.SafeUnit(new Vector3(v[i + 3], v[i + 4], v[i + 5]));
+            if (colored) {
+                dst.VertexC(v[i], v[i + 1], v[i + 2], n.X, n.Y, n.Z, v[i + 6], v[i + 7],
+                            v[i + 8], v[i + 9], v[i + 10], v[i + 11]);
+            } else {
+                dst.Vertex(v[i], v[i + 1], v[i + 2], n.X, n.Y, n.Z, v[i + 6], v[i + 7]);
+            }
+        }
+        for (int i = 0; i + 2 < ix.Length; i = i + 3) {
+            dst.Triangle((int)ix[i], (int)ix[i + (flip ? 2 : 1)], (int)ix[i + (flip ? 1 : 2)]);
+        }
+        return dst;
+    }
+
+    private static Mesh3D BuildUvSphere(float r, int uSegs) {
+        int vSegs = Math.Max(6, uSegs / 2);
+        Vector2[] prof = new Vector2[vSegs + 1];
+        for (int i = 0; i <= vSegs; i = i + 1) {
+            double phi = -Math.PI * 0.5 + Math.PI * (double)i / (double)vSegs;
+            float rx = i == 0 || i == vSegs ? 0.0f : (float)(Math.Cos(phi) * (double)r);
+            float y = (float)(Math.Sin(phi) * (double)r);
+            prof[i] = new Vector2(Math.Max(0.0f, rx), y);
+        }
+        return Shapes.Revolve(prof, uSegs, false);
+    }
+
+    private static Mesh3D BuildAnalyticTorus(float majorR, float minorR, int uSegs, int vSegs) {
+        Mesh3D m = new Mesh3D();
+        int pitch = vSegs + 1;
+        for (int iu = 0; iu <= uSegs; iu = iu + 1) {
+            double u = 2.0 * Math.PI * (double)iu / (double)uSegs;
+            float cu = (float)Math.Cos(u);
+            float su = (float)Math.Sin(u);
+            for (int iv = 0; iv <= vSegs; iv = iv + 1) {
+                double v = 2.0 * Math.PI * (double)iv / (double)vSegs;
+                float cv = (float)Math.Cos(v);
+                float sv = (float)Math.Sin(v);
+                float ringR = majorR + minorR * cv;
+                Vector3 pos = new Vector3(ringR * cu, minorR * sv, ringR * su);
+                Vector3 nrm = MeshRefiner.SafeUnit(new Vector3(cu * cv, sv, su * cv));
+                m.Vertex(pos.X, pos.Y, pos.Z, nrm.X, nrm.Y, nrm.Z,
+                         (float)iu / (float)uSegs, (float)iv / (float)vSegs);
+            }
+        }
+        for (int iu = 0; iu < uSegs; iu = iu + 1) {
+            int r0 = iu * pitch;
+            int r1 = (iu + 1) * pitch;
+            for (int iv = 0; iv < vSegs; iv = iv + 1) {
+                m.Triangle(r0 + iv, r1 + iv + 1, r1 + iv);
+                m.Triangle(r0 + iv, r0 + iv + 1, r1 + iv + 1);
+            }
+        }
+        return MeshRefiner.RecomputeNormals(m, 80.0f);
+    }
+
+    private static bool IsQuotedString(string s) {
+        string t = s.Trim();
+        return t.Length >= 2 && (t[0] & 255) == 34 && (t[t.Length - 1] & 255) == 34;
+    }
+
+    private static string Unquote(string s) {
+        string t = s.Trim();
+        if (t.Length >= 2 && (t[0] & 255) == 34 && (t[t.Length - 1] & 255) == 34) {
+            return t.Substring(1, t.Length - 2);
+        }
+        return t;
+    }
+
+    private static bool IsAlphaVariantToken(string tok, Dictionary<string, double> vars) {
+        if (!ModelingScript.IsValidIdentifier(tok)) { return false; }
+        double dummy;
+        return !vars.TryGetValue(tok, out dummy);
+    }
+
+    private static string ParseRegisterRef(string tok) {
+        string t = tok.Trim();
+        if (t.StartsWith("@")) { t = t.Substring(1).Trim(); }
+        if (!ModelingScript.IsValidIdentifier(t)) {
+            throw new ArgumentException("expected @register name, got '" + tok + "'");
+        }
+        return t;
+    }
+
+    private static int PackRgb(double r, double g, double b) {
+        int ri = ModelingScript.RequireInt(r, 0, 255);
+        int gi = ModelingScript.RequireInt(g, 0, 255);
+        int bi = ModelingScript.RequireInt(b, 0, 255);
+        return (ri << 16) | (gi << 8) | bi;
+    }
+
+    private static int RequireInt(double v, int minVal, int maxVal) {
+        double rounded = Math.Round(v);
+        if (Math.Abs(v - rounded) > 1.0e-6 || rounded < (double)minVal || rounded > (double)maxVal) {
+            throw new ArgumentException("expected integer in [" + minVal.ToString() + ".." + maxVal.ToString() + "]");
+        }
+        return (int)rounded;
+    }
+
+    private static double[] EvalNumericArgs(List<string> rawArgs, Dictionary<string, double> vars) {
+        double[] res = new double[rawArgs.Count];
+        for (int i = 0; i < rawArgs.Count; i = i + 1) {
+            res[i] = ModelingScript.EvalExpr(rawArgs[i], vars);
+        }
+        return res;
+    }
+
+    private static double EvalExpr(string expr, Dictionary<string, double> vars) {
+        int cursor = 0;
+        double val = ModelingScript.ParseAddSub(expr, ref cursor, vars);
+        ModelingScript.SkipWs(expr, ref cursor);
+        if (cursor != expr.Length) {
+            throw new ArgumentException("unexpected token in expression '" + expr + "'");
+        }
+        if (!double.IsFinite(val) || !float.IsFinite((float)val)) {
+            throw new ArgumentException("non-finite expression value: " + expr);
+        }
+        return val;
+    }
+
+    private static double ParseAddSub(string s, ref int pos, Dictionary<string, double> vars) {
+        double left = ModelingScript.ParseMulDiv(s, ref pos, vars);
+        while (true) {
+            ModelingScript.SkipWs(s, ref pos);
+            if (pos >= s.Length) { break; }
+            int ch = s[pos] & 255;
+            if (ch != 43 && ch != 45) { break; }
+            pos = pos + 1;
+            double right = ModelingScript.ParseMulDiv(s, ref pos, vars);
+            left = ch == 43 ? (left + right) : (left - right);
+        }
+        return left;
+    }
+
+    private static double ParseMulDiv(string s, ref int pos, Dictionary<string, double> vars) {
+        double left = ModelingScript.ParseUnary(s, ref pos, vars);
+        while (true) {
+            ModelingScript.SkipWs(s, ref pos);
+            if (pos >= s.Length) { break; }
+            int ch = s[pos] & 255;
+            if (ch != 42 && ch != 47) { break; }
+            pos = pos + 1;
+            double right = ModelingScript.ParseUnary(s, ref pos, vars);
+            if (ch == 47) {
+                if (Math.Abs(right) < 1.0e-15) { throw new ArgumentException("division by zero"); }
+                left = left / right;
+            } else {
+                left = left * right;
+            }
+        }
+        return left;
+    }
+
+    private static double ParseUnary(string s, ref int pos, Dictionary<string, double> vars) {
+        ModelingScript.SkipWs(s, ref pos);
+        if (pos < s.Length) {
+            int ch = s[pos] & 255;
+            if (ch == 43) { pos = pos + 1; return ModelingScript.ParseUnary(s, ref pos, vars); }
+            if (ch == 45) { pos = pos + 1; return -ModelingScript.ParseUnary(s, ref pos, vars); }
+        }
+        return ModelingScript.ParsePrimary(s, ref pos, vars);
+    }
+
+    private static double ParsePrimary(string s, ref int pos, Dictionary<string, double> vars) {
+        ModelingScript.SkipWs(s, ref pos);
+        if (pos >= s.Length) { throw new ArgumentException("unexpected end of expression"); }
+        int ch = s[pos] & 255;
+        if (ch == 40) {
+            pos = pos + 1;
+            double inner = ModelingScript.ParseAddSub(s, ref pos, vars);
+            ModelingScript.SkipWs(s, ref pos);
+            if (pos >= s.Length || (s[pos] & 255) != 41) {
+                throw new ArgumentException("missing closing ')'");
+            }
+            pos = pos + 1;
+            return inner;
+        }
+
+        if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95) {
+            int start = pos;
+            while (pos < s.Length) {
+                int c = s[pos] & 255;
+                if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) {
+                    pos = pos + 1;
+                } else {
+                    break;
+                }
+            }
+            string ident = s.Substring(start, pos - start);
+            ModelingScript.SkipWs(s, ref pos);
+            if (pos < s.Length && (s[pos] & 255) == 40) {
+                pos = pos + 1;
+                double arg = ModelingScript.ParseAddSub(s, ref pos, vars);
+                ModelingScript.SkipWs(s, ref pos);
+                if (pos >= s.Length || (s[pos] & 255) != 41) {
+                    throw new ArgumentException("missing ')' after " + ident);
+                }
+                pos = pos + 1;
+                if (ident == "sin") { return Math.Sin(arg * Math.PI / 180.0); }
+                if (ident == "cos") { return Math.Cos(arg * Math.PI / 180.0); }
+                if (ident == "abs") { return Math.Abs(arg); }
+                if (ident == "sqrt") { return Math.Sqrt(arg); }
+                throw new ArgumentException("unknown function '" + ident + "'");
+            }
+            double v = 0.0;
+            if (!vars.TryGetValue(ident, out v)) {
+                throw new ArgumentException("unknown variable '" + ident + "'");
+            }
+            return v;
+        }
+
+        int numStart = pos;
+        while (pos < s.Length) {
+            int c = s[pos] & 255;
+            if ((c >= 48 && c <= 57) || c == 46) {
+                pos = pos + 1;
+            } else if ((c == 101 || c == 69) && pos > numStart) {
+                pos = pos + 1;
+                if (pos < s.Length && ((s[pos] & 255) == 43 || (s[pos] & 255) == 45)) {
+                    pos = pos + 1;
+                }
+            } else {
+                break;
+            }
+        }
+        if (pos == numStart) {
+            throw new ArgumentException("expected number in '" + s + "'");
+        }
+        string numTok = s.Substring(numStart, pos - numStart);
+        double parsed = 0.0;
+        if (!double.TryParse(numTok, out parsed)) {
+            throw new ArgumentException("invalid number '" + numTok + "'");
+        }
+        return parsed;
+    }
+
+    private static void SkipWs(string s, ref int pos) {
+        while (pos < s.Length) {
+            int c = s[pos] & 255;
+            if (c == 32 || c == 9 || c == 13 || c == 10) { pos = pos + 1; } else { break; }
+        }
+    }
+
+    private static bool IsValidIdentifier(string s) {
+        if (s == null || s.Length == 0) { return false; }
+        int c0 = s[0] & 255;
+        if (!((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 97 + 25) || c0 == 95)) { return false; }
+        for (int i = 1; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Quote-aware comment stripper so hex colors like "top=#8B1E2B" inside quotes are preserved intact.
+    private static string StripInlineComment(string s) {
+        bool inQuotes = false;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c == 34) { inQuotes = !inQuotes; }
+            else if (c == 35 && !inQuotes) { return s.Substring(0, i); }
+        }
+        return s;
+    }
+
+    private static int IndexOfUnquoted(string s, char target) {
+        bool inQuotes = false;
+        int code = (int)target & 255;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c == 34) { inQuotes = !inQuotes; }
+            else if (c == code && !inQuotes) { return i; }
+        }
+        return -1;
+    }
+
+    private static List<string> MergeMultilineStatements(string source) {
+        List<string> raw = source.Split('\n');
+        List<string> merged = new List<string>(raw.Count);
+        string acc = "";
+        int depth = 0;
+        bool inQuotes = false;
+        for (int i = 0; i < raw.Count; i = i + 1) {
+            string clean = ModelingScript.StripInlineComment(raw[i]).Trim();
+            if (clean == "") { continue; }
+            if (acc == "" && !inQuotes && depth == 0 && clean.StartsWith("|") && merged.Count > 0) {
+                int lastIdx = merged.Count - 1;
+                acc = merged[lastIdx];
+                merged.RemoveAt(lastIdx);
+            }
+            for (int k = 0; k < clean.Length; k = k + 1) {
+                int c = clean[k] & 255;
+                if (c == 34) { inQuotes = !inQuotes; }
+                else if (!inQuotes) {
+                    if (c == 40) { depth = depth + 1; }
+                    else if (c == 41 && depth > 0) { depth = depth - 1; }
+                }
+            }
+            acc = acc == "" ? clean : (acc + " " + clean);
+            if (!inQuotes && depth == 0 && !clean.EndsWith("|") && !clean.EndsWith(",")) {
+                merged.Add(acc);
+                acc = "";
+            }
+        }
+        if (acc != "") { merged.Add(acc); }
+        return merged;
+    }
+
+    private static List<string> SplitTopLevel(string s, char sep) {
+        List<string> res = new List<string>();
+        int depth = 0;
+        bool inQuotes = false;
+        int start = 0;
+        int sepCode = (int)sep & 255;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c == 34) {
+                inQuotes = !inQuotes;
+            } else if (!inQuotes) {
+                if (c == 40) { depth = depth + 1; }
+                else if (c == 41 && depth > 0) { depth = depth - 1; }
+                else if (c == sepCode && depth == 0) {
+                    res.Add(s.Substring(start, i - start).Trim());
+                    start = i + 1;
+                }
+            }
+        }
+        res.Add(s.Substring(start, s.Length - start).Trim());
+        return res;
+    }
+}

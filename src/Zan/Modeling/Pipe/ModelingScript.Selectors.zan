@@ -1,0 +1,53 @@
+using System;
+using System.Collections.Generic;
+using Zan.Game.Render3D;
+using Zan.Modeling.MeshOps;
+
+namespace Zan.Modeling.Pipe;
+
+public static partial class ModelingScript {
+    // Dispatches semantic edge/rim local beveling:
+    //   chamfer(selector, width)
+    //   fillet(selector, radius, [segments=4])
+    private static void ApplyBevelStep(EvalContext ctx, List<PartRecord> parts,
+                                       string op, List<string> rawArgs) {
+        bool isFillet = op == "fillet";
+        if (rawArgs.Count < 2 || rawArgs.Count > (isFillet ? 3 : 2)) {
+            throw new ArgumentException(isFillet
+                ? "fillet(selector, radius, [segments=4]) expects 2..3 arguments"
+                : "chamfer(selector, width) expects 2 arguments");
+        }
+
+        string selector = ModelingScript.Unquote(rawArgs[0]).Trim();
+        if (selector == "") {
+            throw new ArgumentException(op + " selector cannot be empty");
+        }
+        double width = ModelingScript.EvalExpr(rawArgs[1], ctx.Vars);
+        if (!double.IsFinite(width) || width <= 1.0e-6) {
+            throw new ArgumentException(op + " width/radius must be positive");
+        }
+
+        int segs = 1;
+        if (isFillet) {
+            segs = rawArgs.Count == 3
+                ? ModelingScript.RequireInt(ModelingScript.EvalExpr(rawArgs[2], ctx.Vars), 1, 32)
+                : 4;
+        }
+
+        for (int k = 0; k < parts.Count; k = k + 1) {
+            CadSurfaceTag[] outTags;
+            Mesh3D beveled = EdgeBeveler.Apply(
+                parts[k].Mesh,
+                parts[k].FaceTags,
+                selector,
+                (float)width,
+                segs,
+                isFillet,
+                ref ctx.NextSurfaceGroupId,
+                out outTags);
+            parts[k].Mesh = beveled;
+            parts[k].FaceTags = outTags;
+            parts[k].RecomputeBounds();
+        }
+    }
+}

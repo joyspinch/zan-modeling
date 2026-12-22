@@ -1,0 +1,323 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling.MeshOps;
+
+namespace Zan.Modeling.Pipe;
+
+public static partial class ModelingScript {
+    private static void ApplyPlacementStep(EvalContext ctx, List<PartRecord> parts,
+                                           string op, List<string> rawArgs) {
+        if (op == "on") {
+            ModelingScript.ApplyOnAnchor(ctx, parts, rawArgs);
+            return;
+        }
+        if (op == "align") {
+            ModelingScript.ApplyAlignStep(ctx, parts, rawArgs);
+            return;
+        }
+        if (op == "cut_at") {
+            ModelingScript.ApplyCutAtStep(ctx, parts, rawArgs);
+            return;
+        }
+        throw new ArgumentException("unknown placement step: " + op);
+    }
+
+    // Relational surface placement: `on(@anchor, [face="top"], [offset=0.0])`
+    // Eliminates manual half-height coordinate math while ensuring bit-exact float32 surface contact when offset == 0.
+    private static void ApplyOnAnchor(EvalContext ctx, List<PartRecord> parts, List<string> rawArgs) {
+        if (rawArgs.Count < 1 || rawArgs.Count > 3) {
+            throw new ArgumentException("on(@anchor, [face], [offset]) expects 1..3 arguments");
+        }
+        List<PartRecord> anchorParts = ModelingScript.LookupAnchorRegister(ctx, rawArgs[0]);
+        float[] aMin; float[] aMax;
+        ModelingScript.ComputeGroupBounds(anchorParts, out aMin, out aMax);
+        float[] sMin; float[] sMax;
+        ModelingScript.ComputeGroupBounds(parts, out sMin, out sMax);
+
+        string face = "top";
+        double offset = 0.0;
+        if (rawArgs.Count >= 2) {
+            string arg1 = rawArgs[1].Trim();
+            string unq1 = ModelingScript.Unquote(arg1).Trim().ToLower();
+            if (ModelingScript.IsAnchorFaceToken(unq1)) {
+                face = unq1;
+                if (rawArgs.Count == 3) {
+                    offset = ModelingScript.EvalExpr(rawArgs[2], ctx.Vars);
+                }
+            } else if (rawArgs.Count == 2) {
+                offset = ModelingScript.EvalExpr(arg1, ctx.Vars);
+            } else {
+                throw new ArgumentException("invalid face token '" + arg1 + "' in on(...)");
+            }
+        }
+
+        int normalAxis = 1;
+        bool positiveSide = true;
+        if (face == "top" || face == "+y" || face == "up") {
+            normalAxis = 1; positiveSide = true;
+        } else if (face == "bottom" || face == "bot" || face == "-y" || face == "down") {
+            normalAxis = 1; positiveSide = false;
+        } else if (face == "right" || face == "+x") {
+            normalAxis = 0; positiveSide = true;
+        } else if (face == "left" || face == "-x") {
+            normalAxis = 0; positiveSide = false;
+        } else if (face == "front" || face == "+z") {
+            normalAxis = 2; positiveSide = true;
+        } else if (face == "back" || face == "rear" || face == "-z") {
+            normalAxis = 2; positiveSide = false;
+        }
+
+        int tanA = (normalAxis + 1) % 3;
+        int tanB = (normalAxis + 2) % 3;
+
+        double[] delta = new double[] { 0.0, 0.0, 0.0 };
+        float sCenterA = 0.5f * (sMin[tanA] + sMax[tanA]);
+        float sCenterB = 0.5f * (sMin[tanB] + sMax[tanB]);
+        // Center tangent axes automatically if the part has not been pre-offset from the local origin.
+        if (Math.Abs(sCenterA) <= 1.0e-5f && Math.Abs(sCenterB) <= 1.0e-5f) {
+            delta[tanA] = 0.5 * ((double)aMin[tanA] + (double)aMax[tanA]) - (double)sCenterA;
+            delta[tanB] = 0.5 * ((double)aMin[tanB] + (double)aMax[tanB]) - (double)sCenterB;
+        }
+
+        float targetPlane = positiveSide
+            ? (aMax[normalAxis] + (float)offset)
+            : (aMin[normalAxis] - (float)offset);
+        float sourceFace = positiveSide ? sMin[normalAxis] : sMax[normalAxis];
+        delta[normalAxis] = (double)targetPlane - (double)sourceFace;
+
+        ModelingScript.TranslateGroupWithExactSnap(parts, delta, normalAxis, sourceFace, targetPlane);
+    }
+
+    // Relational alignment: `align(axis, min|center|max, [@anchor | targetVal], [margin=0.0])`
+    private static void ApplyAlignStep(EvalContext ctx, List<PartRecord> parts, List<string> rawArgs) {
+        if (rawArgs.Count < 2 || rawArgs.Count > 4) {
+            throw new ArgumentException("align(axis, min|center|max, [@anchor|value], [margin]) expects 2..4 arguments");
+        }
+        string axisSpec = ModelingScript.Unquote(rawArgs[0]).Trim().ToLower();
+        string modeSpec = ModelingScript.Unquote(rawArgs[1]).Trim().ToLower();
+        int mode = -1;
+        if (modeSpec == "min" || modeSpec == "lo" || modeSpec == "start") { mode = 0; }
+        else if (modeSpec == "center" || modeSpec == "centre" || modeSpec == "mid") { mode = 1; }
+        else if (modeSpec == "max" || modeSpec == "hi" || modeSpec == "end") { mode = 2; }
+        else {
+            throw new ArgumentException("invalid align mode '" + modeSpec + "' (expected min, center, or max)");
+        }
+
+        bool hasAnchor = false;
+        float[] aMin = null;
+        float[] aMax = null;
+        double scalarTarget = 0.0;
+        if (rawArgs.Count >= 3) {
+            string arg2 = rawArgs[2].Trim();
+            if (arg2.StartsWith("@") || ModelingScript.IsRegisteredAnchorToken(ctx, arg2)) {
+                List<PartRecord> anchorParts = ModelingScript.LookupAnchorRegister(ctx, arg2);
+                ModelingScript.ComputeGroupBounds(anchorParts, out aMin, out aMax);
+                hasAnchor = true;
+            } else {
+                scalarTarget = ModelingScript.EvalExpr(arg2, ctx.Vars);
+            }
+        }
+        double margin = rawArgs.Count == 4 ? ModelingScript.EvalExpr(rawArgs[3], ctx.Vars) : 0.0;
+
+        bool[] useAxis = new bool[3];
+        for (int i = 0; i < axisSpec.Length; i = i + 1) {
+            int c = axisSpec[i] & 255;
+            if (c == 120) { useAxis[0] = true; }
+            else if (c == 121) { useAxis[1] = true; }
+            else if (c == 122) { useAxis[2] = true; }
+            else {
+                throw new ArgumentException("invalid align axis '" + axisSpec + "' (expected x, y, z, xz, xy, yz, or xyz)");
+            }
+        }
+        if (!useAxis[0] && !useAxis[1] && !useAxis[2]) {
+            throw new ArgumentException("align axis cannot be empty");
+        }
+
+        float[] sMin; float[] sMax;
+        ModelingScript.ComputeGroupBounds(parts, out sMin, out sMax);
+
+        for (int ax = 0; ax < 3; ax = ax + 1) {
+            if (!useAxis[ax]) { continue; }
+            double targetVal = scalarTarget;
+            if (hasAnchor) {
+                targetVal = mode == 0 ? (double)aMin[ax]
+                          : (mode == 2 ? (double)aMax[ax] : 0.5 * ((double)aMin[ax] + (double)aMax[ax]));
+            }
+            targetVal = targetVal + margin;
+            double selfVal = mode == 0 ? (double)sMin[ax]
+                           : (mode == 2 ? (double)sMax[ax] : 0.5 * ((double)sMin[ax] + (double)sMax[ax]));
+            double[] delta = new double[] { 0.0, 0.0, 0.0 };
+            delta[ax] = targetVal - selfVal;
+            if (mode == 0 || mode == 2) {
+                float srcExtreme = mode == 0 ? sMin[ax] : sMax[ax];
+                ModelingScript.TranslateGroupWithExactSnap(parts, delta, ax, srcExtreme, (float)targetVal);
+            } else {
+                ModelingScript.TranslateGroupWithExactSnap(parts, delta, -1, 0.0f, 0.0f);
+            }
+        }
+    }
+
+    // Multi-coordinate localized boolean subtraction: `cut_at(@cutter, x1, z1, [x2, z2, ...])`
+    // Automatically aligns the cutter's Y center to the host's Y center so holes pierce plates at any elevation.
+    private static void ApplyCutAtStep(EvalContext ctx, List<PartRecord> parts, List<string> rawArgs) {
+        if (rawArgs.Count < 3 || ((rawArgs.Count - 1) % 2) != 0) {
+            throw new ArgumentException("cut_at(@cutter, x1, z1, [x2, z2, ...]) expects @cutter followed by (x, z) pairs");
+        }
+        List<PartRecord> cutters = ModelingScript.LookupAnchorRegister(ctx, rawArgs[0]);
+        float[] hMin; float[] hMax;
+        ModelingScript.ComputeGroupBounds(parts, out hMin, out hMax);
+        float[] cMin; float[] cMax;
+        ModelingScript.ComputeGroupBounds(cutters, out cMin, out cMax);
+
+        double hostMidY = 0.5 * ((double)hMin[1] + (double)hMax[1]);
+        double cutMidX = 0.5 * ((double)cMin[0] + (double)cMax[0]);
+        double cutMidY = 0.5 * ((double)cMin[1] + (double)cMax[1]);
+        double cutMidZ = 0.5 * ((double)cMin[2] + (double)cMax[2]);
+
+        int pairCount = (rawArgs.Count - 1) / 2;
+        double[] coords = new double[pairCount * 2];
+        for (int i = 0; i < coords.Length; i = i + 1) {
+            coords[i] = ModelingScript.EvalExpr(rawArgs[1 + i], ctx.Vars);
+        }
+
+        List<PartRecord> current = new List<PartRecord>(parts);
+        parts.Clear();
+
+        for (int i = 0; i < current.Count; i = i + 1) {
+            PartRecord baseRec = current[i];
+            Mesh3D target = baseRec.Color != 0 && !baseRec.Mesh.Colored()
+                ? MeshRefiner.TintMesh(baseRec.Mesh, baseRec.Color & 0xFFFFFF)
+                : baseRec.Mesh;
+            List<PartRecord> working = new List<PartRecord>();
+            working.Add(new PartRecord(baseRec.Name, target, baseRec.Color, baseRec.MaterialSlot,
+                                       baseRec.FaceTags, ctx.UnitName, ctx.UnitScaleToMeters));
+
+            for (int p = 0; p < pairCount; p = p + 1) {
+                double tx = coords[p * 2] - cutMidX;
+                double ty = hostMidY - cutMidY;
+                double tz = coords[p * 2 + 1] - cutMidZ;
+                double[] moveArg = new double[] { tx, ty, tz };
+
+                for (int c = 0; c < cutters.Count; c = c + 1) {
+                    PartRecord cutTemplate = cutters[c];
+                    Mesh3D placedMesh = ModelingScript.ApplyTransformSingle(cutTemplate.Mesh, "move", moveArg);
+                    PartRecord placedCutter = cutTemplate.CloneWithRemappedGroups(placedMesh, ref ctx.NextSurfaceGroupId);
+                    placedCutter.FaceTags = ModelingScript.TransformFaceTags(placedCutter.FaceTags, "move", moveArg);
+
+                    List<PartRecord> nextChunks = new List<PartRecord>();
+                    for (int w = 0; w < working.Count; w = w + 1) {
+                        PartRecord wRec = working[w];
+                        List<CadSurfaceTag> palette = new List<CadSurfaceTag>();
+                        palette.Add(CadSurfaceTag.Unclassified());
+                        int[] payA = ModelingScript.EncodeFaceTags(wRec.FaceTags, wRec.TriangleCount(), palette);
+                        int[] payB = ModelingScript.EncodeFaceTags(placedCutter.FaceTags, placedCutter.TriangleCount(), palette);
+
+                        List<int[]> outPayloads;
+                        List<Mesh3D> resMeshes = MeshBoolean.ApplyPartsTagged(
+                            wRec.Mesh, payA, placedCutter.Mesh, payB, CsgOp.Subtract, out outPayloads, 35.0f);
+                        for (int r = 0; r < resMeshes.Count; r = r + 1) {
+                            CadSurfaceTag[] decoded = ModelingScript.DecodeFaceTags(
+                                r < outPayloads.Count ? outPayloads[r] : null,
+                                resMeshes[r].IndexCount() / 3,
+                                palette);
+                            int outCol = resMeshes[r].Colored() ? 0 : baseRec.Color;
+                            nextChunks.Add(new PartRecord(baseRec.Name, resMeshes[r], outCol, baseRec.MaterialSlot,
+                                                          decoded, ctx.UnitName, ctx.UnitScaleToMeters));
+                        }
+                    }
+                    working = nextChunks;
+                }
+            }
+
+            for (int w = 0; w < working.Count; w = w + 1) {
+                parts.Add(working[w]);
+            }
+        }
+    }
+
+    private static bool IsAnchorFaceToken(string s) {
+        return s == "top" || s == "+y" || s == "up"
+            || s == "bottom" || s == "bot" || s == "-y" || s == "down"
+            || s == "right" || s == "+x"
+            || s == "left" || s == "-x"
+            || s == "front" || s == "+z"
+            || s == "back" || s == "rear" || s == "-z";
+    }
+
+    private static bool IsRegisteredAnchorToken(EvalContext ctx, string tok) {
+        string clean = ModelingScript.Unquote(tok).Trim();
+        if (clean.StartsWith("@")) { clean = clean.Substring(1).Trim(); }
+        if (!ModelingScript.IsValidIdentifier(clean)) { return false; }
+        double varVal = 0.0;
+        if (ctx.Vars.TryGetValue(clean, out varVal)) { return false; }
+        return ctx.Registers.ContainsKey(clean);
+    }
+
+    private static List<PartRecord> LookupAnchorRegister(EvalContext ctx, string rawToken) {
+        string clean = ModelingScript.Unquote(rawToken).Trim();
+        if (clean.StartsWith("@")) { clean = clean.Substring(1).Trim(); }
+        if (!ModelingScript.IsValidIdentifier(clean)) {
+            throw new ArgumentException("expected @anchor part/register name, got '" + rawToken + "'");
+        }
+        List<PartRecord> found = null;
+        if (!ctx.Registers.TryGetValue(clean, out found) || found == null || found.Count == 0) {
+            throw new ArgumentException("unknown or empty anchor '@" + clean + "'");
+        }
+        return found;
+    }
+
+    private static void ComputeGroupBounds(List<PartRecord> group, out float[] minB, out float[] maxB) {
+        minB = new float[] { float.MaxValue, float.MaxValue, float.MaxValue };
+        maxB = new float[] { -float.MaxValue, -float.MaxValue, -float.MaxValue };
+        for (int i = 0; i < group.Count; i = i + 1) {
+            group[i].RecomputeBounds();
+            for (int d = 0; d < 3; d = d + 1) {
+                if (group[i].Min[d] < minB[d]) { minB[d] = group[i].Min[d]; }
+                if (group[i].Max[d] > maxB[d]) { maxB[d] = group[i].Max[d]; }
+            }
+        }
+    }
+
+    private static void TranslateGroupWithExactSnap(List<PartRecord> parts, double[] delta,
+                                                    int snapAxis, float srcFaceCoord, float targetPlaneCoord) {
+        float dx = (float)delta[0];
+        float dy = (float)delta[1];
+        float dz = (float)delta[2];
+        float snapEps = Math.Max(1.0e-5f, Math.Abs(srcFaceCoord) * 1.0e-6f);
+
+        for (int k = 0; k < parts.Count; k = k + 1) {
+            Mesh3D src = parts[k].Mesh;
+            float[] v = src.VertexArray();
+            ushort[] ix = src.IndexArray();
+            int step = src.StrideFloats();
+            bool colored = src.Colored();
+            Mesh3D dst = new Mesh3D();
+            dst.EnsureCapacity(src.VertexCount(), ix.Length, colored);
+
+            for (int i = 0; i < v.Length; i = i + step) {
+                float px = v[i] + dx;
+                float py = v[i + 1] + dy;
+                float pz = v[i + 2] + dz;
+                if (snapAxis == 0 && Math.Abs(v[i] - srcFaceCoord) <= snapEps) { px = targetPlaneCoord; }
+                else if (snapAxis == 1 && Math.Abs(v[i + 1] - srcFaceCoord) <= snapEps) { py = targetPlaneCoord; }
+                else if (snapAxis == 2 && Math.Abs(v[i + 2] - srcFaceCoord) <= snapEps) { pz = targetPlaneCoord; }
+
+                if (colored) {
+                    dst.VertexC(px, py, pz, v[i + 3], v[i + 4], v[i + 5], v[i + 6], v[i + 7],
+                                v[i + 8], v[i + 9], v[i + 10], v[i + 11]);
+                } else {
+                    dst.Vertex(px, py, pz, v[i + 3], v[i + 4], v[i + 5], v[i + 6], v[i + 7]);
+                }
+            }
+            for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+                dst.Triangle((int)ix[t], (int)ix[t + 1], (int)ix[t + 2]);
+            }
+
+            parts[k].Mesh = dst;
+            parts[k].FaceTags = ModelingScript.TransformFaceTags(parts[k].FaceTags, "move", delta);
+            parts[k].RecomputeBounds();
+        }
+    }
+}

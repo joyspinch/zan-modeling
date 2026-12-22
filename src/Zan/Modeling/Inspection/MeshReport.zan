@@ -9,11 +9,50 @@ public class MeshReport {
     public int Triangles;
     public int NonUnitNormals;
     public int ReversedFaces;
+    public int WeldedVertices;
+    public int UniqueEdges;
+    public int BoundaryEdges;
+    public int NonManifoldEdges;
+    public int DisconnectedShells;
+    public int EulerCharacteristic;
+    public int EulerGenus = -1;
+    public double Volume;
+    public double SurfaceArea;
+    public float MinWallThickness;
+    public float MedWallThickness;
     public float[] Min = new float[3];
     public float[] Max = new float[3];
     public string Error = "";
 
     public bool Valid() { return this.Error == "" && this.Triangles > 0; }
+
+    public bool IsWatertightManifold() {
+        return this.Valid()
+            && this.BoundaryEdges == 0
+            && this.NonManifoldEdges == 0
+            && this.ReversedFaces == 0;
+    }
+
+    public string SummaryLine() {
+        if (!this.Valid()) {
+            return "ERR " + (this.Error == "" ? "empty mesh" : this.Error);
+        }
+        string wt = (this.BoundaryEdges == 0 && this.NonManifoldEdges == 0) ? "ok" : "open";
+        float sx = this.Max[0] - this.Min[0];
+        float sy = this.Max[1] - this.Min[1];
+        float sz = this.Max[2] - this.Min[2];
+        return "OK parts=" + this.Parts.ToString()
+            + " WT=" + wt
+            + " B=" + this.BoundaryEdges.ToString()
+            + " NM=" + this.NonManifoldEdges.ToString()
+            + " shells=" + this.DisconnectedShells.ToString()
+            + " g=" + this.EulerGenus.ToString()
+            + " vol=" + MeshReport.Fmt(this.Volume, 4)
+            + " minWall=" + MeshReport.Fmt((double)this.MinWallThickness, 4)
+            + " size=[" + MeshReport.Fmt((double)sx, 3)
+            + "," + MeshReport.Fmt((double)sy, 3)
+            + "," + MeshReport.Fmt((double)sz, 3) + "]";
+    }
 
     public string ToJson() {
         JsonValue result = JsonValue.NewObject();
@@ -22,9 +61,21 @@ public class MeshReport {
             result.PutStr("error", this.Error == "" ? "empty mesh" : this.Error);
             return result.ToJson();
         }
+        result.PutBool("watertight", this.IsWatertightManifold());
         result.PutInt("parts", this.Parts);
         result.PutInt("vertices", this.Vertices);
+        result.PutInt("weldedVertices", this.WeldedVertices);
         result.PutInt("triangles", this.Triangles);
+        result.PutInt("uniqueEdges", this.UniqueEdges);
+        result.PutInt("boundaryEdges", this.BoundaryEdges);
+        result.PutInt("nonManifoldEdges", this.NonManifoldEdges);
+        result.PutInt("shells", this.DisconnectedShells);
+        result.PutInt("eulerCharacteristic", this.EulerCharacteristic);
+        result.PutInt("eulerGenus", this.EulerGenus);
+        result.PutDouble("volume", this.Volume);
+        result.PutDouble("surfaceArea", this.SurfaceArea);
+        result.PutDouble("minWallThickness", (double)this.MinWallThickness);
+        result.PutDouble("medWallThickness", (double)this.MedWallThickness);
         result.PutInt("nonUnitNormals", this.NonUnitNormals);
         result.PutInt("reversedFaces", this.ReversedFaces);
         JsonValue lo = JsonValue.NewArray();
@@ -36,5 +87,12 @@ public class MeshReport {
         result.Put("min", lo);
         result.Put("max", hi);
         return result.ToJson();
+    }
+
+    internal static string Fmt(double v, int digits) {
+        double scale = 1.0;
+        for (int i = 0; i < digits; i = i + 1) { scale = scale * 10.0; }
+        double rounded = Math.Round(v * scale) / scale;
+        return rounded.ToString();
     }
 }

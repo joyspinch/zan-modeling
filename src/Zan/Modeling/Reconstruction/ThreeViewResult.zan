@@ -1,0 +1,36 @@
+using System.Collections.Generic;
+using Zan.Game.Render3D;
+using Zan.Json;
+
+namespace Zan.Modeling.Reconstruction;
+
+public sealed class ThreeViewResult {
+    public string Axis = "z";
+    public float SizeX;
+    public float SizeY;
+    public float SizeZ;
+    public float FrontIoU;
+    public float SideIoU;
+    public float TopIoU;
+    public float MeanIoU;
+    public string PipeSource = "";
+    public List<Mesh3D> Parts = new List<Mesh3D>();
+    public List<int> Colors = new List<int>();
+    public byte[] CompareOverlayPng;
+
+    public string ToJson() {
+        JsonValue o = JsonValue.NewObject();
+        o.PutStr("axis", this.Axis);
+        JsonValue sz = JsonValue.NewArray();
+        sz.Append(JsonValue.NewDouble((double)this.SizeX));
+        sz.Append(JsonValue.NewDouble((double)this.SizeY));
+        sz.Append(JsonValue.NewDouble((double)this.SizeZ));
+        o.Put("sizeXYZ", sz);
+        o.PutDouble("frontIoU", (double)this.FrontIoU);
+        o.PutDouble("sideIoU", (double)this.SideIoU);
+        o.PutDouble("topIoU", (double)this.TopIoU);
+        o.PutDouble("meanIoU", (double)this.MeanIoU);
+        o.PutInt("parts", this.Parts != null ? this.Parts.Count : 0);
+        return o.ToJson();
+    }
+}

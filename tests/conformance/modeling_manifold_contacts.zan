@@ -1,0 +1,207 @@
+using System;
+using System.Collections.Generic;
+using Zan.Game.Render3D;
+using Zan.Modeling.Inspection;
+using Zan.Modeling.Pipe;
+
+class ModelingManifoldContactsTest {
+    public static int Main() {
+        try {
+            return ModelingManifoldContactsTest.Run();
+        } catch (Exception ex) {
+            Console.WriteLine("FAIL: " + ex.Message);
+            return 99;
+        }
+    }
+
+    private static int Run() {
+        // 1. Analytic primitives: units("mm"), welded topology, Euler genus, exact volume, wall thickness & CadSurfaceTag
+        List<PartRecord> boxParts = ModelingScript.EvaluateParts(
+            "units(\"mm\")\n" +
+            "plate = box(120, 8, 80)\n");
+        if (boxParts.Count != 1 || boxParts[0].Name != "plate" || boxParts[0].Unit != "mm"
+            || Math.Abs(boxParts[0].UnitScaleToMeters - 0.001) > 1.0e-9) {
+            return 1;
+        }
+        PartRecord plateOnly = boxParts[0];
+        if (!plateOnly.HasAnalyticTags()
+            || plateOnly.CountFacesOfKind(CadSurfaceKind.Plane) != 12
+            || plateOnly.CountDistinctGroupsOfKind(CadSurfaceKind.Plane) != 6) {
+            return 2;
+        }
+
+        MeshReport boxRep = MeshInspector.CheckStrict(new List<Mesh3D>() { plateOnly.Mesh });
+        if (!boxRep.IsWatertightManifold()
+            || boxRep.WeldedVertices != 8
+            || boxRep.UniqueEdges != 18
+            || boxRep.Triangles != 12
+            || boxRep.BoundaryEdges != 0
+            || boxRep.NonManifoldEdges != 0
+            || boxRep.DisconnectedShells != 1
+            || boxRep.EulerGenus != 0
+            || Math.Abs(boxRep.Volume - 76800.0) > 0.5
+            || Math.Abs((double)boxRep.MinWallThickness - 8.0) > 0.05) {
+            Console.WriteLine("BOX_REP_MISMATCH: " + boxRep.ToJson());
+            return 3;
+        }
+
+        // Analytic Torus -> genus g = 1, wall thickness = 2 * minorR = 10.0
+        List<PartRecord> torusParts = ModelingScript.EvaluateParts("torus(20, 5, 32, 16)");
+        MeshReport torusRep = MeshInspector.CheckStrict(new List<Mesh3D>() { torusParts[0].Mesh });
+        if (!torusRep.IsWatertightManifold()
+            || torusRep.EulerGenus != 1
+            || torusRep.DisconnectedShells != 1
+            || torusParts[0].CountDistinctGroupsOfKind(CadSurfaceKind.Torus) != 1
+            || Math.Abs((double)torusRep.MinWallThickness - 10.0) > 0.35) {
+            Console.WriteLine("TORUS_REP_MISMATCH: " + torusRep.ToJson());
+            return 4;
+        }
+
+        // 2. Five-hole CSG flange plate: AABB-localized T-junction-stitched BSP boolean -> WT=ok NM=0 g=5
+        //    AND analytic cylinder/plane CadSurfaceTags preserved across all 5 sequential csg_sub operations!
+        string flange5Script =
+            "units(\"mm\")\n" +
+            "@center_bore = cylinder(12, 24, 32)\n" +
+            "@b1 = cylinder(5, 24, 24) | move(-42, 0, -24)\n" +
+            "@b2 = cylinder(5, 24, 24) | move(-42, 0,  24)\n" +
+            "@b3 = cylinder(5, 24, 24) | move( 42, 0, -24)\n" +
+            "@b4 = cylinder(5, 24, 24) | move( 42, 0,  24)\n" +
+            "flange = box(120, 8, 80) | csg_sub(@center_bore) | csg_sub(@b1) | csg_sub(@b2) | csg_sub(@b3) | csg_sub(@b4)\n";
+        List<PartRecord> flangeParts = ModelingScript.EvaluateParts(flange5Script);
+        if (flangeParts.Count != 1) { return 5; }
+        PartRecord flange = flangeParts[0];
+        MeshReport flangeRep = MeshInspector.CheckStrict(new List<Mesh3D>() { flange.Mesh });
+        double expectedFlangeVol = 76800.0 - 8.0 * (Math.PI * 144.0 + 4.0 * Math.PI * 25.0);
+        if (!flangeRep.IsWatertightManifold()
+            || flangeRep.BoundaryEdges != 0
+            || flangeRep.NonManifoldEdges != 0
+            || flangeRep.DisconnectedShells != 1
+            || flangeRep.EulerGenus != 5
+            || Math.Abs(flangeRep.Volume - expectedFlangeVol) > 120.0) {
+            Console.WriteLine("FLANGE_REP_MISMATCH: " + flangeRep.ToJson());
+            return 6;
+        }
+        if (!flange.HasAnalyticTags()
+            || flange.CountDistinctGroupsOfKind(CadSurfaceKind.Cylinder) != 5
+            || flange.CountDistinctGroupsOfKind(CadSurfaceKind.Plane) != 6) {
+            Console.WriteLine("FLANGE_TAGS_MISMATCH: cyl=" + flange.CountDistinctGroupsOfKind(CadSurfaceKind.Cylinder).ToString()
+                + " plane=" + flange.CountDistinctGroupsOfKind(CadSurfaceKind.Plane).ToString());
+            return 7;
+        }
+
+        // Missed hole drilled in thin air outside plate -> still watertight, but EulerGenus drops to 4!
+        string missedHoleScript =
+            "units(\"mm\")\n" +
+            "@center_bore = cylinder(12, 24, 32)\n" +
+            "@b1 = cylinder(5, 24, 24) | move(-42, 0, -24)\n" +
+            "@b2 = cylinder(5, 24, 24) | move(-42, 0,  24)\n" +
+            "@b3 = cylinder(5, 24, 24) | move( 42, 0, -24)\n" +
+            "@b_air = cylinder(5, 24, 24) | move(190, 0, 24)\n" +
+            "flange = box(120, 8, 80) | csg_sub(@center_bore) | csg_sub(@b1) | csg_sub(@b2) | csg_sub(@b3) | csg_sub(@b_air)\n";
+        List<PartRecord> missedParts = ModelingScript.EvaluateParts(missedHoleScript);
+        MeshReport missedRep = MeshInspector.CheckStrict(new List<Mesh3D>() { missedParts[0].Mesh });
+        if (!missedRep.IsWatertightManifold() || missedRep.EulerGenus != 4) {
+            return 8;
+        }
+
+        // 3. Open boundary & non-manifold edge detection in Check vs CheckStrict
+        Mesh3D cube = Primitives3D.CreateCube(10.0f, 10.0f, 10.0f);
+        float[] cv = cube.VertexArray();
+        ushort[] cix = cube.IndexArray();
+        int cStep = cube.StrideFloats();
+
+        // Build an open box missing its last triangle -> 3 open boundary edges
+        Mesh3D openCube = new Mesh3D();
+        for (int i = 0; i < cv.Length; i = i + cStep) {
+            openCube.Vertex(cv[i], cv[i + 1], cv[i + 2], cv[i + 3], cv[i + 4], cv[i + 5], cv[i + 6], cv[i + 7]);
+        }
+        for (int i = 0; i + 5 < cix.Length; i = i + 3) {
+            openCube.Triangle((int)cix[i], (int)cix[i + 1], (int)cix[i + 2]);
+        }
+        MeshReport openSoft = MeshInspector.Check(new List<Mesh3D>() { openCube });
+        MeshReport openStrict = MeshInspector.CheckStrict(new List<Mesh3D>() { openCube });
+        if (!openSoft.Valid() || openSoft.IsWatertightManifold() || openSoft.BoundaryEdges != 3 || openSoft.EulerGenus != -1) {
+            return 9;
+        }
+        if (openStrict.Valid() || openStrict.Error.IndexOf("non-watertight") < 0) {
+            return 10;
+        }
+
+        // Build a non-manifold mesh: closed cube + extra fin triangle attached along top front edge (-5,5,5)->(5,5,5)
+        Mesh3D finCube = new Mesh3D();
+        finCube.AppendFrom(cube);
+        int fa = finCube.Vertex(-5.0f, 5.0f, 5.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+        int fb = finCube.Vertex( 5.0f, 5.0f, 5.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f);
+        int fc = finCube.Vertex( 0.0f, 9.0f, 5.0f, 0.0f, 0.0f, 1.0f, 0.5f, 1.0f);
+        finCube.Triangle(fa, fb, fc);
+        MeshReport finStrict = MeshInspector.CheckStrict(new List<Mesh3D>() { finCube });
+        if (finStrict.Valid() || finStrict.NonManifoldEdges < 1) {
+            return 11;
+        }
+
+        // 4. Thin-wall shelled enclosure wall-thickness measurement (uniform box shell + beveled lip detection)
+        List<PartRecord> uniformShellParts = ModelingScript.EvaluateParts(
+            "units(\"mm\")\n" +
+            "tray = box(60, 24, 50) | shell(3.0)\n");
+        MeshReport uniformShellRep = MeshInspector.CheckStrict(new List<Mesh3D>() { uniformShellParts[0].Mesh });
+        if (!uniformShellRep.IsWatertightManifold()
+            || Math.Abs((double)uniformShellRep.MinWallThickness - 3.0) > 0.05
+            || Math.Abs((double)uniformShellRep.MedWallThickness - 3.0) > 0.05) {
+            Console.WriteLine("UNIFORM_SHELL_REP_MISMATCH: " + uniformShellRep.ToJson());
+            return 12;
+        }
+        List<PartRecord> bevelShellParts = ModelingScript.EvaluateParts(
+            "units(\"mm\")\n" +
+            "bevel_tray = bevel_box(60, 24, 50, 2.0) | shell(3.0)\n");
+        MeshReport bevelShellRep = MeshInspector.CheckStrict(new List<Mesh3D>() { bevelShellParts[0].Mesh });
+        if (!bevelShellRep.IsWatertightManifold()
+            || Math.Abs((double)bevelShellRep.MedWallThickness - 3.0) > 0.05
+            || bevelShellRep.MinWallThickness <= 0.5f
+            || bevelShellRep.MinWallThickness >= 2.5f) {
+            Console.WriteLine("BEVEL_SHELL_REP_MISMATCH: " + bevelShellRep.ToJson());
+            return 12;
+        }
+
+        // 5. Multi-part AssemblyInspector contact graph: CONTACT vs NEAR_GAP (floating) vs INTERSECTING vs DISJOINT
+        string flawedAsmScript =
+            "units(\"mm\")\n" +
+            "base_plate = box(100, 10, 80)\n" +
+            "flush_boss = cylinder(10, 20, 24) | move(-28, 15, -15)\n" +
+            "hover_block = box(16, 16, 16) | move(28, 13.8, -15)\n" +
+            "sunk_pin = cylinder(6, 20, 20) | move(0, 12.5, 22)\n";
+        List<PartRecord> flawedAsm = ModelingScript.EvaluateParts(flawedAsmScript);
+        AssemblyReport asmRep = AssemblyInspector.InspectParts(flawedAsm, 0.05f, 2.0f, true);
+        if (!asmRep.Mesh.IsWatertightManifold()
+            || asmRep.CleanCraftsmanship()
+            || asmRep.GetRelation(0, 1) != ContactKind.Contact
+            || asmRep.GetRelation(0, 2) != ContactKind.NearGap
+            || asmRep.GetRelation(0, 3) != ContactKind.Intersecting
+            || asmRep.GetRelation(1, 2) != ContactKind.Disjoint) {
+            Console.WriteLine("ASM_GRAPH_MISMATCH: " + asmRep.ToJson());
+            return 13;
+        }
+        // Only hover_block (index 2) is floating; base_plate (0) is grounded, flush_boss (1) & sunk_pin (3) touch base_plate!
+        if (asmRep.FloatingParts.Count != 1 || asmRep.FloatingParts[0] != 2) {
+            Console.WriteLine("ASM_FLOAT_MISMATCH: " + asmRep.ToJson());
+            return 14;
+        }
+
+        // Clean 2-part assembly passes CleanCraftsmanship() with 0 warnings
+        List<PartRecord> cleanAsm = ModelingScript.EvaluateParts(
+            "units(\"mm\")\n" +
+            "base_plate = box(100, 10, 80)\n" +
+            "flush_boss = cylinder(10, 20, 24) | move(0, 15, 0)\n");
+        AssemblyReport cleanRep = AssemblyInspector.InspectParts(cleanAsm, 0.05f, 2.0f, true);
+        if (!cleanRep.CleanCraftsmanship()
+            || cleanRep.ContactCount != 1
+            || cleanRep.NearGapCount != 0
+            || cleanRep.IntersectingCount != 0
+            || cleanRep.FloatingParts.Count != 0) {
+            Console.WriteLine("CLEAN_ASM_MISMATCH: " + cleanRep.ToJson());
+            return 15;
+        }
+
+        Console.WriteLine("PASS watertight manifold, Euler genus, analytic CadSurfaceTag CSG propagation, wall thickness, and BVH contact graph");
+        return 0;
+    }
+}

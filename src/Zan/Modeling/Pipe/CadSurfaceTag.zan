@@ -1,0 +1,444 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+
+namespace Zan.Modeling.Pipe;
+
+// Fixed-width analytic surface descriptor attached to Mesh3D faces at primitive creation time.
+// Eliminates blind mesh-to-B-Rep guessing for standard primitives and survives rigid transforms, uniform scales, mirrors, and CSG booleans.
+public struct CadSurfaceTag {
+    public int Kind;
+    public int GroupId;
+    public double Ox;
+    public double Oy;
+    public double Oz;
+    public double Ax;
+    public double Ay;
+    public double Az;
+    public double Radius1;
+    public double Radius2;
+
+    public static CadSurfaceTag Unclassified() {
+        CadSurfaceTag t = new CadSurfaceTag();
+        t.Kind = (int)CadSurfaceKind.Unclassified;
+        t.GroupId = 0;
+        return t;
+    }
+
+    public static CadSurfaceTag MakePlane(int groupId, double ox, double oy, double oz,
+                                          double nx, double ny, double nz) {
+        CadSurfaceTag t = new CadSurfaceTag();
+        t.Kind = (int)CadSurfaceKind.Plane;
+        t.GroupId = groupId;
+        t.Ox = ox;
+        t.Oy = oy;
+        t.Oz = oz;
+        CadSurfaceTag.SetUnitAxis(ref t, nx, ny, nz);
+        return t;
+    }
+
+    public static CadSurfaceTag MakeCylinder(int groupId, double ox, double oy, double oz,
+                                             double ax, double ay, double az, double radius) {
+        CadSurfaceTag t = new CadSurfaceTag();
+        t.Kind = (int)CadSurfaceKind.Cylinder;
+        t.GroupId = groupId;
+        t.Ox = ox;
+        t.Oy = oy;
+        t.Oz = oz;
+        CadSurfaceTag.SetUnitAxis(ref t, ax, ay, az);
+        t.Radius1 = radius;
+        return t;
+    }
+
+    public static CadSurfaceTag MakeCone(int groupId, double ox, double oy, double oz,
+                                         double ax, double ay, double az,
+                                         double radiusAtOrigin, double slopePerUnit) {
+        CadSurfaceTag t = new CadSurfaceTag();
+        t.Kind = (int)CadSurfaceKind.Cone;
+        t.GroupId = groupId;
+        t.Ox = ox;
+        t.Oy = oy;
+        t.Oz = oz;
+        CadSurfaceTag.SetUnitAxis(ref t, ax, ay, az);
+        t.Radius1 = radiusAtOrigin;
+        t.Radius2 = slopePerUnit;
+        return t;
+    }
+
+    public static CadSurfaceTag MakeSphere(int groupId, double cx, double cy, double cz, double radius) {
+        CadSurfaceTag t = new CadSurfaceTag();
+        t.Kind = (int)CadSurfaceKind.Sphere;
+        t.GroupId = groupId;
+        t.Ox = cx;
+        t.Oy = cy;
+        t.Oz = cz;
+        t.Ay = 1.0;
+        t.Radius1 = radius;
+        return t;
+    }
+
+    public static CadSurfaceTag MakeTorus(int groupId, double cx, double cy, double cz,
+                                          double ax, double ay, double az,
+                                          double majorRadius, double minorRadius) {
+        CadSurfaceTag t = new CadSurfaceTag();
+        t.Kind = (int)CadSurfaceKind.Torus;
+        t.GroupId = groupId;
+        t.Ox = cx;
+        t.Oy = cy;
+        t.Oz = cz;
+        CadSurfaceTag.SetUnitAxis(ref t, ax, ay, az);
+        t.Radius1 = majorRadius;
+        t.Radius2 = minorRadius;
+        return t;
+    }
+
+    public CadSurfaceTag WithGroup(int newGroupId) {
+        CadSurfaceTag c = this;
+        c.GroupId = newGroupId;
+        return c;
+    }
+
+    public CadSurfaceTag FlipOrientation() {
+        if (this.Kind == (int)CadSurfaceKind.Plane) {
+            CadSurfaceTag c = this;
+            c.Ax = -this.Ax;
+            c.Ay = -this.Ay;
+            c.Az = -this.Az;
+            return c;
+        }
+        return this;
+    }
+
+    public CadSurfaceTag Translate(double dx, double dy, double dz) {
+        if (this.Kind == (int)CadSurfaceKind.Unclassified) { return this; }
+        CadSurfaceTag c = this;
+        c.Ox = this.Ox + dx;
+        c.Oy = this.Oy + dy;
+        c.Oz = this.Oz + dz;
+        return c;
+    }
+
+    public CadSurfaceTag RotateInPlane(int axisA, int axisB, double cosA, double sinA) {
+        if (this.Kind == (int)CadSurfaceKind.Unclassified) { return this; }
+        CadSurfaceTag c = this;
+        double oa = CadSurfaceTag.GetCoord(this.Ox, this.Oy, this.Oz, axisA);
+        double ob = CadSurfaceTag.GetCoord(this.Ox, this.Oy, this.Oz, axisB);
+        CadSurfaceTag.SetCoord(ref c.Ox, ref c.Oy, ref c.Oz, axisA, cosA * oa - sinA * ob);
+        CadSurfaceTag.SetCoord(ref c.Ox, ref c.Oy, ref c.Oz, axisB, sinA * oa + cosA * ob);
+
+        double aa = CadSurfaceTag.GetCoord(this.Ax, this.Ay, this.Az, axisA);
+        double ab = CadSurfaceTag.GetCoord(this.Ax, this.Ay, this.Az, axisB);
+        double na = cosA * aa - sinA * ab;
+        double nb = sinA * aa + cosA * ab;
+        double nx = this.Ax;
+        double ny = this.Ay;
+        double nz = this.Az;
+        CadSurfaceTag.SetCoord(ref nx, ref ny, ref nz, axisA, na);
+        CadSurfaceTag.SetCoord(ref nx, ref ny, ref nz, axisB, nb);
+        CadSurfaceTag.SetUnitAxis(ref c, nx, ny, nz);
+        return c;
+    }
+
+    public CadSurfaceTag MirrorX(double mirrorX) {
+        if (this.Kind == (int)CadSurfaceKind.Unclassified) { return this; }
+        CadSurfaceTag c = this;
+        c.Ox = 2.0 * mirrorX - this.Ox;
+        c.Ax = -this.Ax;
+        return c;
+    }
+
+    public CadSurfaceTag Scale(double sx, double sy, double sz) {
+        if (this.Kind == (int)CadSurfaceKind.Unclassified) { return this; }
+        CadSurfaceTag c = this;
+        c.Ox = this.Ox * sx;
+        c.Oy = this.Oy * sy;
+        c.Oz = this.Oz * sz;
+
+        bool uniform = Math.Abs(sx - sy) <= 1.0e-7 * Math.Max(1.0, Math.Abs(sx))
+                    && Math.Abs(sy - sz) <= 1.0e-7 * Math.Max(1.0, Math.Abs(sy));
+        if (uniform) {
+            c.Radius1 = this.Radius1 * sx;
+            if (this.Kind == (int)CadSurfaceKind.Torus) {
+                c.Radius2 = this.Radius2 * sx;
+            }
+            return c;
+        }
+
+        if (this.Kind == (int)CadSurfaceKind.Plane) {
+            CadSurfaceTag.SetUnitAxis(ref c, this.Ax / sx, this.Ay / sy, this.Az / sz);
+            return c;
+        }
+
+        // Check axis-aligned cylinder or cone scaled uniformly perpendicular to its revolution axis.
+        if (this.Kind == (int)CadSurfaceKind.Cylinder || this.Kind == (int)CadSurfaceKind.Cone) {
+            if (Math.Abs(this.Ay) > 0.9999 && Math.Abs(sx - sz) <= 1.0e-7 * Math.Max(1.0, Math.Abs(sx))) {
+                c.Radius1 = this.Radius1 * sx;
+                if (this.Kind == (int)CadSurfaceKind.Cone) {
+                    c.Radius2 = this.Radius2 * (sx / sy);
+                }
+                return c;
+            }
+            if (Math.Abs(this.Ax) > 0.9999 && Math.Abs(sy - sz) <= 1.0e-7 * Math.Max(1.0, Math.Abs(sy))) {
+                c.Radius1 = this.Radius1 * sy;
+                if (this.Kind == (int)CadSurfaceKind.Cone) {
+                    c.Radius2 = this.Radius2 * (sy / sx);
+                }
+                return c;
+            }
+            if (Math.Abs(this.Az) > 0.9999 && Math.Abs(sx - sy) <= 1.0e-7 * Math.Max(1.0, Math.Abs(sx))) {
+                c.Radius1 = this.Radius1 * sx;
+                if (this.Kind == (int)CadSurfaceKind.Cone) {
+                    c.Radius2 = this.Radius2 * (sx / sz);
+                }
+                return c;
+            }
+        }
+
+        return CadSurfaceTag.Unclassified();
+    }
+
+    public static CadSurfaceTag[] BuildForPrimitive(Mesh3D mesh, string op, double[] a, ref int nextGroupId) {
+        if (mesh == null) { return null; }
+        int triCount = mesh.IndexCount() / 3;
+        if (triCount <= 0) { return null; }
+
+        if (op == "box" || op == "bevel_box") {
+            return CadSurfaceTag.TagPlanarClusters(mesh, ref nextGroupId, 0.9995);
+        }
+        if (op == "cylinder" && a != null && a.Length == 3) {
+            double rad = a[0];
+            CadSurfaceTag[] tags = new CadSurfaceTag[triCount];
+            int topG = nextGroupId; nextGroupId = nextGroupId + 1;
+            int botG = nextGroupId; nextGroupId = nextGroupId + 1;
+            int sideG = nextGroupId; nextGroupId = nextGroupId + 1;
+            double hh = a[1] * 0.5;
+            CadSurfaceTag topTag = CadSurfaceTag.MakePlane(topG, 0.0, hh, 0.0, 0.0, 1.0, 0.0);
+            CadSurfaceTag botTag = CadSurfaceTag.MakePlane(botG, 0.0, -hh, 0.0, 0.0, -1.0, 0.0);
+            CadSurfaceTag sideTag = CadSurfaceTag.MakeCylinder(sideG, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, rad);
+            float[] v = mesh.VertexArray();
+            ushort[] ix = mesh.IndexArray();
+            int step = mesh.StrideFloats();
+            for (int t = 0; t < triCount; t = t + 1) {
+                Vector3 fn = CadSurfaceTag.FaceNormal(v, ix, step, t);
+                if (fn.Y > 0.92f) { tags[t] = topTag; }
+                else if (fn.Y < -0.92f) { tags[t] = botTag; }
+                else { tags[t] = sideTag; }
+            }
+            return tags;
+        }
+        if (op == "cone" && a != null && a.Length == 4) {
+            double rb = a[0];
+            double rt = a[1];
+            double h = a[2];
+            double hh = h * 0.5;
+            CadSurfaceTag[] tags = new CadSurfaceTag[triCount];
+            int topG = nextGroupId; nextGroupId = nextGroupId + 1;
+            int botG = nextGroupId; nextGroupId = nextGroupId + 1;
+            int sideG = nextGroupId; nextGroupId = nextGroupId + 1;
+            CadSurfaceTag topTag = CadSurfaceTag.MakePlane(topG, 0.0, hh, 0.0, 0.0, 1.0, 0.0);
+            CadSurfaceTag botTag = CadSurfaceTag.MakePlane(botG, 0.0, -hh, 0.0, 0.0, -1.0, 0.0);
+            CadSurfaceTag sideTag = Math.Abs(rt - rb) <= 1.0e-7
+                ? CadSurfaceTag.MakeCylinder(sideG, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, rb)
+                : CadSurfaceTag.MakeCone(sideG, 0.0, -hh, 0.0, 0.0, 1.0, 0.0, rb, (rt - rb) / h);
+            float[] v = mesh.VertexArray();
+            ushort[] ix = mesh.IndexArray();
+            int step = mesh.StrideFloats();
+            for (int t = 0; t < triCount; t = t + 1) {
+                Vector3 fn = CadSurfaceTag.FaceNormal(v, ix, step, t);
+                if (fn.Y > 0.995f) { tags[t] = topTag; }
+                else if (fn.Y < -0.995f) { tags[t] = botTag; }
+                else { tags[t] = sideTag; }
+            }
+            return tags;
+        }
+        if (op == "sphere" && a != null && a.Length == 2) {
+            int g = nextGroupId; nextGroupId = nextGroupId + 1;
+            CadSurfaceTag sp = CadSurfaceTag.MakeSphere(g, 0.0, 0.0, 0.0, a[0]);
+            CadSurfaceTag[] tags = new CadSurfaceTag[triCount];
+            for (int t = 0; t < triCount; t = t + 1) { tags[t] = sp; }
+            return tags;
+        }
+        if (op == "torus" && a != null && a.Length == 4) {
+            int g = nextGroupId; nextGroupId = nextGroupId + 1;
+            CadSurfaceTag tr = CadSurfaceTag.MakeTorus(g, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, a[0], a[1]);
+            CadSurfaceTag[] tags = new CadSurfaceTag[triCount];
+            for (int t = 0; t < triCount; t = t + 1) { tags[t] = tr; }
+            return tags;
+        }
+        if (op == "extrude") {
+            return CadSurfaceTag.TagPlanarClusters(mesh, ref nextGroupId, 0.9995);
+        }
+        if ((op == "annulus" || op == "revolve") && a != null && a.Length >= 5) {
+            return CadSurfaceTag.TagRevolvedY(mesh, ref nextGroupId);
+        }
+        return null;
+    }
+
+    public static CadSurfaceTag[] TagPlanarClusters(Mesh3D mesh, ref int nextGroupId, double minDot) {
+        int triCount = mesh.IndexCount() / 3;
+        float[] v = mesh.VertexArray();
+        ushort[] ix = mesh.IndexArray();
+        int step = mesh.StrideFloats();
+
+        List<CadSurfaceTag> clusters = new List<CadSurfaceTag>();
+        List<double> planeOffsets = new List<double>();
+        CadSurfaceTag[] tags = new CadSurfaceTag[triCount];
+
+        for (int t = 0; t < triCount; t = t + 1) {
+            int i0 = (int)ix[t * 3] * step;
+            double ox = (double)v[i0];
+            double oy = (double)v[i0 + 1];
+            double oz = (double)v[i0 + 2];
+            Vector3 fn = CadSurfaceTag.FaceNormal(v, ix, step, t);
+            double nx = (double)fn.X;
+            double ny = (double)fn.Y;
+            double nz = (double)fn.Z;
+            double w = nx * ox + ny * oy + nz * oz;
+
+            int hit = -1;
+            for (int c = 0; c < clusters.Count; c = c + 1) {
+                CadSurfaceTag ct = clusters[c];
+                double dot = ct.Ax * nx + ct.Ay * ny + ct.Az * nz;
+                if (dot >= minDot && Math.Abs(planeOffsets[c] - w) <= 1.0e-4) {
+                    hit = c;
+                    break;
+                }
+            }
+            if (hit < 0) {
+                int gid = nextGroupId;
+                nextGroupId = nextGroupId + 1;
+                CadSurfaceTag created = CadSurfaceTag.MakePlane(gid, ox, oy, oz, nx, ny, nz);
+                hit = clusters.Count;
+                clusters.Add(created);
+                planeOffsets.Add(w);
+            }
+            tags[t] = clusters[hit];
+        }
+        return tags;
+    }
+
+    private static CadSurfaceTag[] TagRevolvedY(Mesh3D mesh, ref int nextGroupId) {
+        int triCount = mesh.IndexCount() / 3;
+        float[] v = mesh.VertexArray();
+        ushort[] ix = mesh.IndexArray();
+        int step = mesh.StrideFloats();
+        CadSurfaceTag[] tags = new CadSurfaceTag[triCount];
+
+        List<CadSurfaceTag> bands = new List<CadSurfaceTag>();
+        for (int t = 0; t < triCount; t = t + 1) {
+            int o0 = (int)ix[t * 3 + 0] * step;
+            int o1 = (int)ix[t * 3 + 1] * step;
+            int o2 = (int)ix[t * 3 + 2] * step;
+            Vector3 fn = CadSurfaceTag.FaceNormal(v, ix, step, t);
+            double r0 = Math.Sqrt((double)v[o0] * v[o0] + (double)v[o0 + 2] * v[o0 + 2]);
+            double r1 = Math.Sqrt((double)v[o1] * v[o1] + (double)v[o1 + 2] * v[o1 + 2]);
+            double r2 = Math.Sqrt((double)v[o2] * v[o2] + (double)v[o2 + 2] * v[o2 + 2]);
+            double y0 = (double)v[o0 + 1];
+            double y1 = (double)v[o1 + 1];
+            double y2 = (double)v[o2 + 1];
+
+            if (Math.Abs(fn.Y) > 0.998f) {
+                double yAvg = (y0 + y1 + y2) / 3.0;
+                double ny = fn.Y >= 0.0f ? 1.0 : -1.0;
+                int hit = -1;
+                for (int b = 0; b < bands.Count; b = b + 1) {
+                    CadSurfaceTag bt = bands[b];
+                    if (bt.Kind == (int)CadSurfaceKind.Plane
+                        && bt.Ay * ny > 0.99 && Math.Abs(bt.Oy - yAvg) <= 1.0e-4) {
+                        hit = b;
+                        break;
+                    }
+                }
+                if (hit < 0) {
+                    int gid = nextGroupId; nextGroupId = nextGroupId + 1;
+                    hit = bands.Count;
+                    bands.Add(CadSurfaceTag.MakePlane(gid, 0.0, yAvg, 0.0, 0.0, ny, 0.0));
+                }
+                tags[t] = bands[hit];
+            } else {
+                double rMin = Math.Min(r0, Math.Min(r1, r2));
+                double rMax = Math.Max(r0, Math.Max(r1, r2));
+                if (rMax - rMin <= 1.0e-4) {
+                    double rAvg = (r0 + r1 + r2) / 3.0;
+                    int hit = -1;
+                    for (int b = 0; b < bands.Count; b = b + 1) {
+                        CadSurfaceTag bt = bands[b];
+                        if (bt.Kind == (int)CadSurfaceKind.Cylinder && Math.Abs(bt.Radius1 - rAvg) <= 1.0e-4) {
+                            hit = b;
+                            break;
+                        }
+                    }
+                    if (hit < 0) {
+                        int gid = nextGroupId; nextGroupId = nextGroupId + 1;
+                        hit = bands.Count;
+                        bands.Add(CadSurfaceTag.MakeCylinder(gid, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, rAvg));
+                    }
+                    tags[t] = bands[hit];
+                } else {
+                    double yAtMin = r0 <= r1 && r0 <= r2 ? y0 : (r1 <= r2 ? y1 : y2);
+                    double yAtMax = r0 >= r1 && r0 >= r2 ? y0 : (r1 >= r2 ? y1 : y2);
+                    double dy = yAtMax - yAtMin;
+                    if (Math.Abs(dy) > 1.0e-6) {
+                        double slope = (rMax - rMin) / dy;
+                        double rAtZero = rMin - slope * yAtMin;
+                        int hit = -1;
+                        for (int b = 0; b < bands.Count; b = b + 1) {
+                            CadSurfaceTag bt = bands[b];
+                            if (bt.Kind == (int)CadSurfaceKind.Cone
+                                && Math.Abs(bt.Radius1 - rAtZero) <= 1.0e-3
+                                && Math.Abs(bt.Radius2 - slope) <= 1.0e-3) {
+                                hit = b;
+                                break;
+                            }
+                        }
+                        if (hit < 0) {
+                            int gid = nextGroupId; nextGroupId = nextGroupId + 1;
+                            hit = bands.Count;
+                            bands.Add(CadSurfaceTag.MakeCone(gid, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, rAtZero, slope));
+                        }
+                        tags[t] = bands[hit];
+                    } else {
+                        tags[t] = CadSurfaceTag.Unclassified();
+                    }
+                }
+            }
+        }
+        return tags;
+    }
+
+    private static Vector3 FaceNormal(float[] v, ushort[] ix, int step, int triIdx) {
+        int i0 = (int)ix[triIdx * 3 + 0] * step;
+        int i1 = (int)ix[triIdx * 3 + 1] * step;
+        int i2 = (int)ix[triIdx * 3 + 2] * step;
+        Vector3 p0 = new Vector3(v[i0], v[i0 + 1], v[i0 + 2]);
+        Vector3 p1 = new Vector3(v[i1], v[i1 + 1], v[i1 + 2]);
+        Vector3 p2 = new Vector3(v[i2], v[i2 + 1], v[i2 + 2]);
+        Vector3 cr = Vector3.Cross(Vector3.Subtract(p1, p0), Vector3.Subtract(p2, p0));
+        float lenSq = cr.LengthSquared();
+        if (lenSq <= 1.0e-18f) { return Vector3.UnitY; }
+        return Vector3.Multiply(cr, 1.0f / (float)Math.Sqrt((double)lenSq));
+    }
+
+    private static void SetUnitAxis(ref CadSurfaceTag t, double ax, double ay, double az) {
+        double lenSq = ax * ax + ay * ay + az * az;
+        if (lenSq <= 1.0e-24) {
+            t.Ax = 0.0; t.Ay = 1.0; t.Az = 0.0;
+            return;
+        }
+        double inv = 1.0 / Math.Sqrt(lenSq);
+        t.Ax = ax * inv;
+        t.Ay = ay * inv;
+        t.Az = az * inv;
+    }
+
+    private static double GetCoord(double x, double y, double z, int axis) {
+        return axis == 0 ? x : (axis == 1 ? y : z);
+    }
+
+    private static void SetCoord(ref double x, ref double y, ref double z, int axis, double val) {
+        if (axis == 0) { x = val; }
+        else if (axis == 1) { y = val; }
+        else { z = val; }
+    }
+}

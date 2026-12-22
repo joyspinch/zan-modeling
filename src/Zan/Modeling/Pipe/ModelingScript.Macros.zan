@@ -1,0 +1,260 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling.MeshOps;
+
+namespace Zan.Modeling.Pipe;
+
+public static partial class ModelingScript {
+    private const int MaxMacroDepth = 16;
+    private const int MaxForIterations = 1024;
+
+    private sealed class MacroDef {
+        public string Name = "";
+        public string[] ParamNames;
+        public string[] DefaultExprs;
+        public int RequiredCount;
+        public string BodyPipeline = "";
+    }
+
+    private static void RegisterMacro(EvalContext ctx, string line, int lineNo) {
+        string rest = line.Substring(3).Trim();
+        int lp = rest.IndexOf("(");
+        if (lp <= 0) {
+            throw new ArgumentException("line " + lineNo.ToString() + ": expected 'def name(params) = pipeline'");
+        }
+        string name = rest.Substring(0, lp).Trim();
+        if (!ModelingScript.IsValidIdentifier(name)) {
+            throw new ArgumentException("line " + lineNo.ToString() + ": invalid macro name '" + name + "'");
+        }
+
+        int rp = ModelingScript.FindMatchingCloseParen(rest, lp);
+        if (rp < 0) {
+            throw new ArgumentException("line " + lineNo.ToString() + ": missing ')' in macro signature '" + name + "'");
+        }
+
+        string afterSig = rest.Substring(rp + 1).Trim();
+        if (!afterSig.StartsWith("=")) {
+            throw new ArgumentException("line " + lineNo.ToString() + ": expected '=' after macro signature '" + name + "'");
+        }
+        string body = afterSig.Substring(1).Trim();
+        if (body == "") {
+            throw new ArgumentException("line " + lineNo.ToString() + ": empty macro body for '" + name + "'");
+        }
+
+        string paramStr = rest.Substring(lp + 1, rp - lp - 1).Trim();
+        List<string> rawParams = paramStr == "" ? new List<string>() : ModelingScript.SplitTopLevel(paramStr, ',');
+        string[] pNames = new string[rawParams.Count];
+        string[] pDefaults = new string[rawParams.Count];
+        int reqCount = 0;
+        bool seenOptional = false;
+
+        for (int i = 0; i < rawParams.Count; i = i + 1) {
+            string p = rawParams[i].Trim();
+            int eq = p.IndexOf("=");
+            if (eq >= 0) {
+                string pn = p.Substring(0, eq).Trim();
+                string defExpr = p.Substring(eq + 1).Trim();
+                if (!ModelingScript.IsValidIdentifier(pn) || defExpr == "") {
+                    throw new ArgumentException("line " + lineNo.ToString() + ": invalid default parameter '" + p + "'");
+                }
+                pNames[i] = pn;
+                pDefaults[i] = defExpr;
+                seenOptional = true;
+            } else {
+                if (seenOptional) {
+                    throw new ArgumentException("line " + lineNo.ToString() + ": required parameter '" + p + "' cannot follow optional parameter");
+                }
+                if (!ModelingScript.IsValidIdentifier(p)) {
+                    throw new ArgumentException("line " + lineNo.ToString() + ": invalid parameter name '" + p + "'");
+                }
+                pNames[i] = p;
+                pDefaults[i] = "";
+                reqCount = reqCount + 1;
+            }
+        }
+
+        MacroDef def = new MacroDef();
+        def.Name = name;
+        def.ParamNames = pNames;
+        def.DefaultExprs = pDefaults;
+        def.RequiredCount = reqCount;
+        def.BodyPipeline = body;
+        ctx.Macros[name] = def;
+    }
+
+    private static int FindMatchingCloseParen(string s, int openIdx) {
+        int depth = 0;
+        bool inQuotes = false;
+        for (int i = openIdx; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c == 34) {
+                inQuotes = !inQuotes;
+            } else if (!inQuotes) {
+                if (c == 40) { depth = depth + 1; }
+                else if (c == 41) {
+                    depth = depth - 1;
+                    if (depth == 0) { return i; }
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static bool TryApplyMacro(EvalContext ctx, List<PartRecord> parts, int existingVertices,
+                                      string op, List<string> rawArgs) {
+        MacroDef macro = null;
+        if (!ctx.Macros.TryGetValue(op, out macro) || macro == null) {
+            return false;
+        }
+        if (ctx.MacroDepth >= MaxMacroDepth) {
+            throw new ArgumentException("macro recursion limit (" + MaxMacroDepth.ToString() + ") exceeded in '" + op + "'");
+        }
+        if (rawArgs.Count < macro.RequiredCount || rawArgs.Count > macro.ParamNames.Length) {
+            throw new ArgumentException("macro '" + op + "' expects " + macro.RequiredCount.ToString()
+                + ".." + macro.ParamNames.Length.ToString() + " arguments, got " + rawArgs.Count.ToString());
+        }
+
+        double[] boundVals = new double[macro.ParamNames.Length];
+        for (int i = 0; i < rawArgs.Count; i = i + 1) {
+            boundVals[i] = ModelingScript.EvalExpr(rawArgs[i], ctx.Vars);
+        }
+
+        Dictionary<string, double> savedVars = ctx.Vars;
+        Dictionary<string, double> scoped = ModelingScript.CloneVars(savedVars);
+        for (int i = 0; i < macro.ParamNames.Length; i = i + 1) {
+            double val = i < rawArgs.Count
+                ? boundVals[i]
+                : ModelingScript.EvalExpr(macro.DefaultExprs[i], scoped);
+            scoped[macro.ParamNames[i]] = val;
+        }
+
+        ctx.Vars = scoped;
+        ctx.MacroDepth = ctx.MacroDepth + 1;
+        try {
+            List<PartRecord> built = ModelingScript.EvaluateInlinePipeline(ctx, macro.BodyPipeline, existingVertices);
+            for (int i = 0; i < built.Count; i = i + 1) {
+                parts.Add(built[i]);
+            }
+        } finally {
+            ctx.MacroDepth = ctx.MacroDepth - 1;
+            ctx.Vars = savedVars;
+        }
+        return true;
+    }
+
+    // Evaluates `for(var, count, body)` | `for(var, start, stop, body)` | `for(var, start, stop, step, body)`
+    private static void ApplyForComprehension(EvalContext ctx, List<PartRecord> parts,
+                                              int existingVertices, List<string> rawArgs) {
+        if (rawArgs.Count < 3 || rawArgs.Count > 5) {
+            throw new ArgumentException("for(var, [start], stop, [step], pipeline) expects 3..5 arguments");
+        }
+        string iterVar = rawArgs[0].Trim();
+        if (!ModelingScript.IsValidIdentifier(iterVar)) {
+            throw new ArgumentException("invalid loop variable '" + iterVar + "' in for(...)");
+        }
+
+        double startVal = 0.0;
+        double stopVal = 0.0;
+        double stepVal = 1.0;
+        string bodyPipe = "";
+
+        if (rawArgs.Count == 3) {
+            stopVal = ModelingScript.EvalExpr(rawArgs[1], ctx.Vars);
+            bodyPipe = rawArgs[2].Trim();
+        } else if (rawArgs.Count == 4) {
+            startVal = ModelingScript.EvalExpr(rawArgs[1], ctx.Vars);
+            stopVal = ModelingScript.EvalExpr(rawArgs[2], ctx.Vars);
+            bodyPipe = rawArgs[3].Trim();
+            if (stopVal < startVal) { stepVal = -1.0; }
+        } else {
+            startVal = ModelingScript.EvalExpr(rawArgs[1], ctx.Vars);
+            stopVal = ModelingScript.EvalExpr(rawArgs[2], ctx.Vars);
+            stepVal = ModelingScript.EvalExpr(rawArgs[3], ctx.Vars);
+            bodyPipe = rawArgs[4].Trim();
+        }
+
+        if (Math.Abs(stepVal) <= 1.0e-12) {
+            throw new ArgumentException("for(...) step cannot be zero");
+        }
+        if (bodyPipe == "") {
+            throw new ArgumentException("for(...) body pipeline cannot be empty");
+        }
+
+        Dictionary<string, double> savedVars = ctx.Vars;
+        Dictionary<string, double> loopVars = ModelingScript.CloneVars(savedVars);
+        ctx.Vars = loopVars;
+
+        int runningVerts = existingVertices;
+        int iters = 0;
+        try {
+            double cur = startVal;
+            while ((stepVal > 0.0 && cur < stopVal - 1.0e-9) || (stepVal < 0.0 && cur > stopVal + 1.0e-9)) {
+                iters = iters + 1;
+                if (iters > MaxForIterations) {
+                    throw new ArgumentException("for(...) exceeds " + MaxForIterations.ToString() + " iterations");
+                }
+                loopVars[iterVar] = cur;
+                List<PartRecord> itemParts = ModelingScript.EvaluateInlinePipeline(ctx, bodyPipe, runningVerts);
+                if (parts.Count + itemParts.Count > MaxParts) {
+                    throw new ArgumentException("for(...) exceeds " + MaxParts.ToString() + " parts");
+                }
+                for (int k = 0; k < itemParts.Count; k = k + 1) {
+                    runningVerts = runningVerts + itemParts[k].Mesh.VertexCount();
+                    if (runningVerts > MaxTotalVertices) {
+                        throw new ArgumentException("for(...) exceeds " + MaxTotalVertices.ToString() + " vertices");
+                    }
+                    parts.Add(itemParts[k]);
+                }
+                cur = startVal + (double)iters * stepVal;
+            }
+        } finally {
+            ctx.Vars = savedVars;
+        }
+    }
+
+    private static List<PartRecord> EvaluateInlinePipeline(EvalContext ctx, string pipeText, int existingVertices) {
+        List<string> steps = ModelingScript.SplitTopLevel(pipeText, '|');
+        if (steps.Count == 0 || steps.Count > 64) {
+            throw new ArgumentException("invalid inline pipeline: " + pipeText);
+        }
+        int savedMat = ctx.CurrentMaterial;
+        SdfVolume savedSdf = ctx.ActiveSdf;
+        ctx.CurrentMaterial = -1;
+        ctx.ActiveSdf = null;
+
+        List<PartRecord> subParts = new List<PartRecord>();
+        try {
+            for (int i = 0; i < steps.Count; i = i + 1) {
+                ModelingScript.ApplyStep(ctx, subParts, existingVertices, steps[i].Trim());
+            }
+            if (ctx.ActiveSdf != null && subParts.Count == 0) {
+                List<Mesh3D> autoSdf = ctx.ActiveSdf.BuildHighResParts(0.015f, 0.5f, 2, true, 0.5f);
+                for (int k = 0; k < autoSdf.Count; k = k + 1) {
+                    subParts.Add(new PartRecord("sdf_" + k.ToString(), autoSdf[k], 0, ctx.CurrentMaterial,
+                                                null, ctx.UnitName, ctx.UnitScaleToMeters));
+                }
+                ctx.ActiveSdf = null;
+            }
+            for (int k = 0; k < subParts.Count; k = k + 1) {
+                if (ctx.CurrentMaterial >= 0) { subParts[k].MaterialSlot = ctx.CurrentMaterial; }
+            }
+        } finally {
+            ctx.CurrentMaterial = savedMat;
+            ctx.ActiveSdf = savedSdf;
+        }
+        return subParts;
+    }
+
+    private static Dictionary<string, double> CloneVars(Dictionary<string, double> src) {
+        Dictionary<string, double> dst = new Dictionary<string, double>();
+        foreach (string k in src) {
+            double v = 0.0;
+            if (src.TryGetValue(k, out v)) {
+                dst[k] = v;
+            }
+        }
+        return dst;
+    }
+}

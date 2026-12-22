@@ -1,0 +1,2333 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling.Pipe;
+
+namespace Zan.Modeling.MeshOps;
+
+// Half-edge topological feature-edge selector and watertight local chamfer/fillet reconstructor.
+// Supports boolean expressions (`&`, `+`, `|`, `!`, parentheses) over semantic selectors:
+//   `all`, `vertical`, `horizontal`, `top_rim` (`top`), `bottom_rim` (`bottom`),
+//   `outer_rim`, `inner_rim`, `convex`, `concave`.
+// Preserves 2-manifold watertightness (`BoundaryEdges == 0 && NonManifoldEdges == 0`) across
+// multi-hole CSG plates, vertical corner fillets, rim countersinks, and trihedral corners,
+// while emitting exact analytic `CadSurfaceTag` metadata (`Plane`, `Cylinder`, `Cone`, `Torus`, `Sphere`).
+public static class EdgeBeveler {
+    private const int FlagVertical = 1;
+    private const int FlagHorizontal = 2;
+    private const int FlagTopRim = 4;
+    private const int FlagBottomRim = 8;
+    private const int FlagOuterRim = 16;
+    private const int FlagInnerRim = 32;
+    private const int FlagConvex = 64;
+    private const int FlagConcave = 128;
+
+    private sealed class BevelTopology {
+        public Vector3[] WeldedPos;
+        public Vector2[] WeldedUv;
+        public Vector4[] WeldedColor;
+        public bool Colored;
+        public float Diag;
+
+        public int TriCount;
+        public int[] TriW;
+        public int[] TriOrigIdx;
+        public Vector3[] TriNormal;
+        public float[] TriArea2;
+        public CadSurfaceTag[] OrigTags;
+
+        public int EdgeCount;
+        public int[] HeFrom;
+        public int[] HeTo;
+        public int[] HeTri;
+        public int[] HeTwin;
+        public int[] HeEdge;
+        public int[] EdgeHe0;
+        public int[] EdgeHe1;
+
+        public int ClusterCount;
+        public int[] TriCluster;
+        public bool[] ClusterIsPlanar;
+        public Vector3[] ClusterNormal;
+        public Vector3[] ClusterOrigin;
+        public CadSurfaceTag[] ClusterTag;
+
+        public bool[] EdgeIsSharp;
+        public int[] EdgeFlags;
+        public bool[] EdgeSelected;
+
+        public int[] VertOneHe;
+        public int[] VertSelDeg;
+        public int[] CornerSector;
+        public int SectorCount;
+        public int[] SectorVert;
+        public int[] SectorFirstHe;
+        public int[] SectorLastHe;
+        public int[] SectorPosId;
+
+        public int[][] EdgeRail0;
+        public int[][] EdgeRail1;
+        public Vector3[] EdgeArcCenter0;
+        public Vector3[] EdgeArcCenter1;
+
+        public List<Vector3> OutPositions = new List<Vector3>();
+        public List<int> OutTris = new List<int>();
+        public List<CadSurfaceTag> OutTriTags = new List<CadSurfaceTag>();
+    }
+
+    public static Mesh3D Apply(Mesh3D src, CadSurfaceTag[] srcTags, string selectorExpr,
+                               float width, int segments, ref int nextGroupId,
+                               out CadSurfaceTag[] outTags) {
+        return EdgeBeveler.Apply(src, srcTags, selectorExpr, width, segments, segments > 1, ref nextGroupId, out outTags);
+    }
+
+    public static Mesh3D Apply(Mesh3D src, CadSurfaceTag[] srcTags, string selectorExpr,
+                               float width, int segments, bool isFillet, ref int nextGroupId,
+                               out CadSurfaceTag[] outTags) {
+        if (src == null || src.VertexCount() < 4 || src.IndexCount() < 12) {
+            throw new ArgumentException("cannot bevel empty or degenerate mesh");
+        }
+        if (!float.IsFinite(width) || width <= 1.0e-6f) {
+            throw new ArgumentException("bevel width/radius must be positive");
+        }
+        int segs = isFillet ? Math.Clamp(segments, 1, 32) : 1;
+
+        BevelTopology topo = EdgeBeveler.BuildManifoldTopology(src, srcTags);
+        EdgeBeveler.BuildPlanarClusters(topo, ref nextGroupId);
+        EdgeBeveler.ClassifySharpEdgesAndLoops(topo);
+
+        int selectedCount = EdgeBeveler.EvaluateSelectorOnEdges(topo, selectorExpr);
+        if (selectedCount == 0) {
+            throw new ArgumentException("selector '" + selectorExpr + "' matched 0 sharp feature edges");
+        }
+
+        EdgeBeveler.BuildVertexSectorsAndOffsets(topo, width, segs, isFillet);
+        EdgeBeveler.BuildEdgeRails(topo, width, segs, isFillet);
+        EdgeBeveler.ValidateEdgeClearances(topo);
+
+        EdgeBeveler.EmitPlanarAndCurvedFaces(topo, segs);
+        EdgeBeveler.EmitBevelStrips(topo, width, segs, isFillet, ref nextGroupId);
+        EdgeBeveler.EmitCornerPatches(topo, width, segs, isFillet, ref nextGroupId);
+
+        return EdgeBeveler.AssembleOutputMesh(topo, out outTags);
+    }
+
+    private static BevelTopology BuildManifoldTopology(Mesh3D src, CadSurfaceTag[] srcTags) {
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        int rawTriCount = ix.Length / 3;
+        bool colored = src.Colored();
+
+        float minX = float.MaxValue; float minY = float.MaxValue; float minZ = float.MaxValue;
+        float maxX = -float.MaxValue; float maxY = -float.MaxValue; float maxZ = -float.MaxValue;
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            float px = v[o]; float py = v[o + 1]; float pz = v[o + 2];
+            if (px < minX) { minX = px; } if (px > maxX) { maxX = px; }
+            if (py < minY) { minY = py; } if (py > maxY) { maxY = py; }
+            if (pz < minZ) { minZ = pz; } if (pz > maxZ) { maxZ = pz; }
+        }
+        float dx = maxX - minX; float dy = maxY - minY; float dz = maxZ - minZ;
+        float diag = (float)Math.Sqrt((double)dx * dx + (double)dy * dy + (double)dz * dz);
+        if (diag <= 1.0e-7f) {
+            throw new ArgumentException("cannot bevel zero-extent mesh");
+        }
+
+        double weldTol = Math.Max(1.0e-5, (double)diag * 2.0e-6);
+        double invCell = 1.0 / weldTol;
+        double tolSq = weldTol * weldTol;
+
+        Dictionary<long, List<int>> grid = new Dictionary<long, List<int>>();
+        List<Vector3> wPos = new List<Vector3>(vCount);
+        List<Vector2> wUv = new List<Vector2>(vCount);
+        List<Vector4> wCol = colored ? new List<Vector4>(vCount) : null;
+        int[] vToW = new int[vCount];
+
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            float px = v[o]; float py = v[o + 1]; float pz = v[o + 2];
+            int cx = (int)Math.Floor(((double)px - (double)minX) * invCell);
+            int cy = (int)Math.Floor(((double)py - (double)minY) * invCell);
+            int cz = (int)Math.Floor(((double)pz - (double)minZ) * invCell);
+
+            int found = -1;
+            for (int ox = -1; ox <= 1 && found < 0; ox = ox + 1) {
+                for (int oy = -1; oy <= 1 && found < 0; oy = oy + 1) {
+                    for (int oz = -1; oz <= 1 && found < 0; oz = oz + 1) {
+                        long hKey = EdgeBeveler.PackCellKey(cx + ox, cy + oy, cz + oz);
+                        List<int> bucket = null;
+                        if (grid.TryGetValue(hKey, out bucket)) {
+                            for (int b = 0; b < bucket.Count; b = b + 1) {
+                                int cand = bucket[b];
+                                Vector3 cp = wPos[cand];
+                                double ex = (double)px - (double)cp.X;
+                                double ey = (double)py - (double)cp.Y;
+                                double ez = (double)pz - (double)cp.Z;
+                                if (ex * ex + ey * ey + ez * ez <= tolSq) {
+                                    found = cand;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (found < 0) {
+                found = wPos.Count;
+                wPos.Add(new Vector3(px, py, pz));
+                wUv.Add(new Vector2(v[o + 6], v[o + 7]));
+                if (colored) {
+                    wCol.Add(new Vector4(v[o + 8], v[o + 9], v[o + 10], v[o + 11]));
+                }
+                long ownKey = EdgeBeveler.PackCellKey(cx, cy, cz);
+                List<int> ownBucket = null;
+                if (!grid.TryGetValue(ownKey, out ownBucket)) {
+                    ownBucket = new List<int>(4);
+                    grid[ownKey] = ownBucket;
+                }
+                ownBucket.Add(found);
+            }
+            vToW[i] = found;
+        }
+
+        List<int> triList = new List<int>(rawTriCount * 3);
+        List<int> origIdxList = new List<int>(rawTriCount);
+        List<Vector3> triNList = new List<Vector3>(rawTriCount);
+        List<float> triA2List = new List<float>(rawTriCount);
+
+        for (int t = 0; t < rawTriCount; t = t + 1) {
+            int w0 = vToW[(int)ix[t * 3 + 0]];
+            int w1 = vToW[(int)ix[t * 3 + 1]];
+            int w2 = vToW[(int)ix[t * 3 + 2]];
+            if (w0 == w1 || w1 == w2 || w2 == w0) { continue; }
+            Vector3 cr = Vector3.Cross(Vector3.Subtract(wPos[w1], wPos[w0]), Vector3.Subtract(wPos[w2], wPos[w0]));
+            float area2 = cr.Length();
+            if (area2 <= 1.0e-11f) { continue; }
+            triList.Add(w0);
+            triList.Add(w1);
+            triList.Add(w2);
+            origIdxList.Add(t);
+            triNList.Add(Vector3.Multiply(cr, 1.0f / area2));
+            triA2List.Add(area2);
+        }
+
+        int triCount = origIdxList.Count;
+        if (triCount < 4) {
+            throw new InvalidOperationException("cannot bevel degenerate mesh with fewer than 4 valid faces");
+        }
+
+        int heCount = triCount * 3;
+        int[] heFrom = new int[heCount];
+        int[] heTo = new int[heCount];
+        int[] heTri = new int[heCount];
+        int[] heTwin = new int[heCount];
+        int[] heEdge = new int[heCount];
+        int[] vertOneHe = new int[wPos.Count];
+        for (int i = 0; i < vertOneHe.Length; i = i + 1) { vertOneHe[i] = -1; }
+        for (int h = 0; h < heCount; h = h + 1) { heTwin[h] = -1; heEdge[h] = -1; }
+
+        Dictionary<long, int> firstHeByEdge = new Dictionary<long, int>();
+        List<int> edgeHe0 = new List<int>(heCount / 2);
+        List<int> edgeHe1 = new List<int>(heCount / 2);
+
+        for (int t = 0; t < triCount; t = t + 1) {
+            for (int k = 0; k < 3; k = k + 1) {
+                int h = t * 3 + k;
+                int u = triList[t * 3 + k];
+                int w = triList[t * 3 + ((k + 1) % 3)];
+                heFrom[h] = u;
+                heTo[h] = w;
+                heTri[h] = t;
+                if (vertOneHe[u] < 0) { vertOneHe[u] = h; }
+
+                int lo = u < w ? u : w;
+                int hi = u < w ? w : u;
+                long eKey = ((long)lo << 32) | (long)(uint)hi;
+                int prevHe = -1;
+                if (!firstHeByEdge.TryGetValue(eKey, out prevHe)) {
+                    firstHeByEdge[eKey] = h;
+                } else if (prevHe >= 0) {
+                    if (heFrom[prevHe] != w || heTo[prevHe] != u) {
+                        throw new InvalidOperationException("cannot bevel non-manifold or inconsistently oriented mesh");
+                    }
+                    int eIdx = edgeHe0.Count;
+                    edgeHe0.Add(prevHe);
+                    edgeHe1.Add(h);
+                    heTwin[prevHe] = h;
+                    heTwin[h] = prevHe;
+                    heEdge[prevHe] = eIdx;
+                    heEdge[h] = eIdx;
+                    firstHeByEdge[eKey] = -2;
+                } else {
+                    throw new InvalidOperationException("cannot bevel non-manifold mesh (edge shared by >2 faces)");
+                }
+            }
+        }
+
+        for (int h = 0; h < heCount; h = h + 1) {
+            if (heTwin[h] < 0) {
+                throw new InvalidOperationException("cannot bevel non-watertight mesh with open boundary edges");
+            }
+        }
+
+        BevelTopology topo = new BevelTopology();
+        topo.WeldedPos = wPos.ToArray();
+        topo.WeldedUv = wUv.ToArray();
+        topo.WeldedColor = colored ? wCol.ToArray() : null;
+        topo.Colored = colored;
+        topo.Diag = diag;
+        topo.TriCount = triCount;
+        topo.TriW = triList.ToArray();
+        topo.TriOrigIdx = origIdxList.ToArray();
+        topo.TriNormal = triNList.ToArray();
+        topo.TriArea2 = triA2List.ToArray();
+        topo.OrigTags = (srcTags != null && srcTags.Length == rawTriCount) ? srcTags : null;
+        topo.EdgeCount = edgeHe0.Count;
+        topo.HeFrom = heFrom;
+        topo.HeTo = heTo;
+        topo.HeTri = heTri;
+        topo.HeTwin = heTwin;
+        topo.HeEdge = heEdge;
+        topo.EdgeHe0 = edgeHe0.ToArray();
+        topo.EdgeHe1 = edgeHe1.ToArray();
+        topo.VertOneHe = vertOneHe;
+        topo.OutPositions.AddRange(topo.WeldedPos);
+        return topo;
+    }
+
+    private static bool IsCurvedSurfaceTag(CadSurfaceTag tag) {
+        return tag.Kind == (int)CadSurfaceKind.Cylinder
+            || tag.Kind == (int)CadSurfaceKind.Cone
+            || tag.Kind == (int)CadSurfaceKind.Sphere
+            || tag.Kind == (int)CadSurfaceKind.Torus;
+    }
+
+    private static void BuildPlanarClusters(BevelTopology topo, ref int nextGroupId) {
+        int triCount = topo.TriCount;
+        int[] triCluster = new int[triCount];
+        for (int t = 0; t < triCount; t = t + 1) { triCluster[t] = -1; }
+
+        List<bool> cIsPlanar = new List<bool>();
+        List<Vector3> cNormal = new List<Vector3>();
+        List<Vector3> cOrigin = new List<Vector3>();
+        List<CadSurfaceTag> cTag = new List<CadSurfaceTag>();
+        Queue<int> queue = new Queue<int>();
+        float planeTol = Math.Max(1.0e-3f, topo.Diag * 1.0e-4f);
+
+        for (int seed = 0; seed < triCount; seed = seed + 1) {
+            if (triCluster[seed] >= 0) { continue; }
+            int cid = cIsPlanar.Count;
+            int seedOrig = topo.TriOrigIdx[seed];
+            bool seedCurved = topo.OrigTags != null && EdgeBeveler.IsCurvedSurfaceTag(topo.OrigTags[seedOrig]);
+
+            if (seedCurved) {
+                triCluster[seed] = cid;
+                cIsPlanar.Add(false);
+                cNormal.Add(topo.TriNormal[seed]);
+                cOrigin.Add(topo.WeldedPos[topo.TriW[seed * 3]]);
+                cTag.Add(topo.OrigTags[seedOrig]);
+                continue;
+            }
+
+            Vector3 seedN = topo.TriNormal[seed];
+            Vector3 seedO = topo.WeldedPos[topo.TriW[seed * 3]];
+            double sumNx = 0.0; double sumNy = 0.0; double sumNz = 0.0;
+            double sumOx = 0.0; double sumOy = 0.0; double sumOz = 0.0;
+            double sumW = 0.0;
+            CadSurfaceTag foundPlaneTag = CadSurfaceTag.Unclassified();
+
+            triCluster[seed] = cid;
+            queue.Enqueue(seed);
+
+            while (queue.Count() > 0) {
+                int cur = queue.Dequeue();
+                double w = (double)topo.TriArea2[cur];
+                Vector3 cn = topo.TriNormal[cur];
+                Vector3 p0 = topo.WeldedPos[topo.TriW[cur * 3 + 0]];
+                Vector3 p1 = topo.WeldedPos[topo.TriW[cur * 3 + 1]];
+                Vector3 p2 = topo.WeldedPos[topo.TriW[cur * 3 + 2]];
+                sumNx = sumNx + (double)cn.X * w;
+                sumNy = sumNy + (double)cn.Y * w;
+                sumNz = sumNz + (double)cn.Z * w;
+                sumOx = sumOx + ((double)p0.X + (double)p1.X + (double)p2.X) * (w / 3.0);
+                sumOy = sumOy + ((double)p0.Y + (double)p1.Y + (double)p2.Y) * (w / 3.0);
+                sumOz = sumOz + ((double)p0.Z + (double)p1.Z + (double)p2.Z) * (w / 3.0);
+                sumW = sumW + w;
+
+                int origIdx = topo.TriOrigIdx[cur];
+                if (foundPlaneTag.Kind == (int)CadSurfaceKind.Unclassified && topo.OrigTags != null) {
+                    if (topo.OrigTags[origIdx].Kind == (int)CadSurfaceKind.Plane) {
+                        foundPlaneTag = topo.OrigTags[origIdx];
+                    }
+                }
+
+                for (int k = 0; k < 3; k = k + 1) {
+                    int nb = topo.HeTri[topo.HeTwin[cur * 3 + k]];
+                    if (triCluster[nb] >= 0) { continue; }
+                    int nbOrig = topo.TriOrigIdx[nb];
+                    if (topo.OrigTags != null && EdgeBeveler.IsCurvedSurfaceTag(topo.OrigTags[nbOrig])) {
+                        continue;
+                    }
+                    if (Vector3.Dot(seedN, topo.TriNormal[nb]) < 0.9995f) { continue; }
+                    Vector3 np0 = topo.WeldedPos[topo.TriW[nb * 3]];
+                    if (Math.Abs(Vector3.Dot(seedN, Vector3.Subtract(np0, seedO))) > planeTol) { continue; }
+                    triCluster[nb] = cid;
+                    queue.Enqueue(nb);
+                }
+            }
+
+            Vector3 unitN = MeshRefiner.SafeUnit(new Vector3((float)sumNx, (float)sumNy, (float)sumNz));
+            Vector3 avgO = sumW > 1.0e-12
+                ? new Vector3((float)(sumOx / sumW), (float)(sumOy / sumW), (float)(sumOz / sumW))
+                : seedO;
+            if (foundPlaneTag.Kind == (int)CadSurfaceKind.Unclassified) {
+                int gid = nextGroupId;
+                nextGroupId = nextGroupId + 1;
+                foundPlaneTag = CadSurfaceTag.MakePlane(gid, (double)avgO.X, (double)avgO.Y, (double)avgO.Z,
+                                                        (double)unitN.X, (double)unitN.Y, (double)unitN.Z);
+            }
+            cIsPlanar.Add(true);
+            cNormal.Add(unitN);
+            cOrigin.Add(avgO);
+            cTag.Add(foundPlaneTag);
+        }
+
+        topo.ClusterCount = cIsPlanar.Count;
+        topo.TriCluster = triCluster;
+        topo.ClusterIsPlanar = cIsPlanar.ToArray();
+        topo.ClusterNormal = cNormal.ToArray();
+        topo.ClusterOrigin = cOrigin.ToArray();
+        topo.ClusterTag = cTag.ToArray();
+    }
+
+    private static void ClassifySharpEdgesAndLoops(BevelTopology topo) {
+        int eCount = topo.EdgeCount;
+        bool[] isSharp = new bool[eCount];
+        int[] flags = new int[eCount];
+
+        for (int e = 0; e < eCount; e = e + 1) {
+            int h0 = topo.EdgeHe0[e];
+            int h1 = topo.EdgeHe1[e];
+            int t0 = topo.HeTri[h0];
+            int t1 = topo.HeTri[h1];
+            int c0 = topo.TriCluster[t0];
+            int c1 = topo.TriCluster[t1];
+            if (c0 == c1) { continue; }
+
+            if (topo.OrigTags != null) {
+                CadSurfaceTag tag0 = topo.OrigTags[topo.TriOrigIdx[t0]];
+                CadSurfaceTag tag1 = topo.OrigTags[topo.TriOrigIdx[t1]];
+                if (tag0.GroupId > 0 && tag0.GroupId == tag1.GroupId && EdgeBeveler.IsCurvedSurfaceTag(tag0)) {
+                    continue;
+                }
+            }
+
+            Vector3 n0 = topo.ClusterIsPlanar[c0] ? topo.ClusterNormal[c0] : topo.TriNormal[t0];
+            Vector3 n1 = topo.ClusterIsPlanar[c1] ? topo.ClusterNormal[c1] : topo.TriNormal[t1];
+            float cosAngle = Vector3.Dot(n0, n1);
+            if (cosAngle >= 0.8829f) { continue; }
+
+            isSharp[e] = true;
+            Vector3 pU = topo.WeldedPos[topo.HeFrom[h0]];
+            Vector3 pV = topo.WeldedPos[topo.HeTo[h0]];
+            Vector3 eDir = MeshRefiner.SafeUnit(Vector3.Subtract(pV, pU));
+
+            int f = 0;
+            if (Math.Abs(eDir.Y) >= 0.90f) { f = f | FlagVertical; }
+            if (Math.Abs(eDir.Y) <= 0.15f) { f = f | FlagHorizontal; }
+            if (n0.Y >= 0.80f || n1.Y >= 0.80f) { f = f | FlagTopRim; }
+            if (n0.Y <= -0.80f || n1.Y <= -0.80f) { f = f | FlagBottomRim; }
+
+            float crossDot = Vector3.Dot(Vector3.Cross(n0, n1), eDir);
+            if (crossDot > 1.0e-4f) { f = f | FlagConvex; }
+            else if (crossDot < -1.0e-4f) { f = f | FlagConcave; }
+            flags[e] = f;
+        }
+
+        // Classify outer_rim vs inner_rim by 2D signed boundary loop area on horizontal/near-horizontal planar clusters.
+        List<int>[] clusterBndHes = new List<int>[topo.ClusterCount];
+        for (int h = 0; h < topo.HeFrom.Length; h = h + 1) {
+            int cOwn = topo.TriCluster[topo.HeTri[h]];
+            if (!topo.ClusterIsPlanar[cOwn]) { continue; }
+            if (Math.Abs(topo.ClusterNormal[cOwn].Y) < 0.80f) { continue; }
+            int cTwin = topo.TriCluster[topo.HeTri[topo.HeTwin[h]]];
+            if (cOwn == cTwin) { continue; }
+            if (clusterBndHes[cOwn] == null) { clusterBndHes[cOwn] = new List<int>(); }
+            clusterBndHes[cOwn].Add(h);
+        }
+
+        for (int c = 0; c < topo.ClusterCount; c = c + 1) {
+            List<int> bHes = clusterBndHes[c];
+            if (bHes == null || bHes.Count < 3) { continue; }
+            Vector3 axisU; Vector3 axisV;
+            EdgeBeveler.BuildPlaneBasis(topo.ClusterNormal[c], out axisU, out axisV);
+            Vector3 origin = topo.ClusterOrigin[c];
+
+            List<List<int>> loops = EdgeBeveler.TraceClusterBoundaryHeLoops(topo, bHes, origin, axisU, axisV);
+            for (int l = 0; l < loops.Count; l = l + 1) {
+                List<int> loop = loops[l];
+                double area2 = 0.0;
+                for (int i = 0; i < loop.Count; i = i + 1) {
+                    Vector3 pa = Vector3.Subtract(topo.WeldedPos[topo.HeFrom[loop[i]]], origin);
+                    Vector3 pb = Vector3.Subtract(topo.WeldedPos[topo.HeTo[loop[i]]], origin);
+                    double ax = (double)Vector3.Dot(pa, axisU);
+                    double ay = (double)Vector3.Dot(pa, axisV);
+                    double bx = (double)Vector3.Dot(pb, axisU);
+                    double by = (double)Vector3.Dot(pb, axisV);
+                    area2 = area2 + (ax * by - bx * ay);
+                }
+                int rimFlag = area2 >= 0.0 ? FlagOuterRim : FlagInnerRim;
+                for (int i = 0; i < loop.Count; i = i + 1) {
+                    int eIdx = topo.HeEdge[loop[i]];
+                    if (isSharp[eIdx]) {
+                        flags[eIdx] = flags[eIdx] | rimFlag;
+                    }
+                }
+            }
+        }
+
+        topo.EdgeIsSharp = isSharp;
+        topo.EdgeFlags = flags;
+    }
+
+    private static void BuildPlaneBasis(Vector3 normal, out Vector3 axisU, out Vector3 axisV) {
+        Vector3 refAxis = Math.Abs(normal.X) < 0.9f ? Vector3.UnitX : Vector3.UnitZ;
+        axisU = MeshRefiner.SafeUnit(Vector3.Cross(refAxis, normal));
+        axisV = MeshRefiner.SafeUnit(Vector3.Cross(normal, axisU));
+    }
+
+    private static List<List<int>> TraceClusterBoundaryHeLoops(BevelTopology topo, List<int> bHes,
+                                                               Vector3 origin, Vector3 axisU, Vector3 axisV) {
+        Dictionary<int, List<int>> outByVert = new Dictionary<int, List<int>>();
+        for (int i = 0; i < bHes.Count; i = i + 1) {
+            int h = bHes[i];
+            int u = topo.HeFrom[h];
+            List<int> list = null;
+            if (!outByVert.TryGetValue(u, out list)) {
+                list = new List<int>(2);
+                outByVert[u] = list;
+            }
+            list.Add(h);
+        }
+
+        HashSet<int> used = new HashSet<int>();
+        List<List<int>> loops = new List<List<int>>();
+
+        for (int i = 0; i < bHes.Count; i = i + 1) {
+            int startHe = bHes[i];
+            if (used.Contains(startHe)) { continue; }
+            List<int> loop = new List<int>();
+            int curHe = startHe;
+            int startVert = topo.HeFrom[startHe];
+
+            while (true) {
+                used.Add(curHe);
+                loop.Add(curHe);
+                int nextVert = topo.HeTo[curHe];
+                if (nextVert == startVert) { break; }
+
+                List<int> cands = null;
+                if (!outByVert.TryGetValue(nextVert, out cands) || cands.Count == 0) { break; }
+
+                int chosen = -1;
+                if (cands.Count == 1) {
+                    if (!used.Contains(cands[0])) { chosen = cands[0]; }
+                } else {
+                    Vector3 pPrev = Vector3.Subtract(topo.WeldedPos[topo.HeFrom[curHe]], origin);
+                    Vector3 pCur = Vector3.Subtract(topo.WeldedPos[nextVert], origin);
+                    Vector3 dIn = Vector3.Subtract(pCur, pPrev);
+                    Vector2 inDir = new Vector2(Vector3.Dot(dIn, axisU), Vector3.Dot(dIn, axisV));
+                    double bestScore = -1.0e30;
+                    for (int k = 0; k < cands.Count; k = k + 1) {
+                        int ch = cands[k];
+                        if (used.Contains(ch)) { continue; }
+                        Vector3 pNext = Vector3.Subtract(topo.WeldedPos[topo.HeTo[ch]], origin);
+                        Vector3 dOut = Vector3.Subtract(pNext, pCur);
+                        Vector2 outDir = new Vector2(Vector3.Dot(dOut, axisU), Vector3.Dot(dOut, axisV));
+                        double ang = Math.Atan2(
+                            (double)inDir.X * outDir.Y - (double)inDir.Y * outDir.X,
+                            (double)inDir.X * outDir.X + (double)inDir.Y * outDir.Y);
+                        if (ang > bestScore) {
+                            bestScore = ang;
+                            chosen = ch;
+                        }
+                    }
+                }
+                if (chosen < 0) { break; }
+                curHe = chosen;
+            }
+            if (loop.Count >= 3) {
+                loops.Add(loop);
+            }
+        }
+        return loops;
+    }
+
+    private static int EvaluateSelectorOnEdges(BevelTopology topo, string expr) {
+        bool[] sel = new bool[topo.EdgeCount];
+        int count = 0;
+        int dummyPos = 0;
+        EdgeBeveler.ParseSelectorOr(expr, ref dummyPos, 0);
+        EdgeBeveler.SkipSelectorWs(expr, ref dummyPos);
+        if (dummyPos != expr.Length) {
+            throw new ArgumentException("unexpected token in edge selector '" + expr + "'");
+        }
+
+        for (int e = 0; e < topo.EdgeCount; e = e + 1) {
+            if (!topo.EdgeIsSharp[e]) { continue; }
+            int pos = 0;
+            bool match = EdgeBeveler.ParseSelectorOr(expr, ref pos, topo.EdgeFlags[e]);
+            if (match) {
+                sel[e] = true;
+                count = count + 1;
+            }
+        }
+        topo.EdgeSelected = sel;
+        return count;
+    }
+
+    private static bool ParseSelectorOr(string s, ref int pos, int flags) {
+        bool left = EdgeBeveler.ParseSelectorAnd(s, ref pos, flags);
+        while (true) {
+            EdgeBeveler.SkipSelectorWs(s, ref pos);
+            if (pos >= s.Length) { break; }
+            int ch = s[pos] & 255;
+            if (ch != 43 && ch != 124) { break; }
+            pos = pos + 1;
+            if (ch == 124 && pos < s.Length && (s[pos] & 255) == 124) { pos = pos + 1; }
+            bool right = EdgeBeveler.ParseSelectorAnd(s, ref pos, flags);
+            left = left || right;
+        }
+        return left;
+    }
+
+    private static bool ParseSelectorAnd(string s, ref int pos, int flags) {
+        bool left = EdgeBeveler.ParseSelectorNot(s, ref pos, flags);
+        while (true) {
+            EdgeBeveler.SkipSelectorWs(s, ref pos);
+            if (pos >= s.Length) { break; }
+            int ch = s[pos] & 255;
+            if (ch != 38) { break; }
+            pos = pos + 1;
+            if (pos < s.Length && (s[pos] & 255) == 38) { pos = pos + 1; }
+            bool right = EdgeBeveler.ParseSelectorNot(s, ref pos, flags);
+            left = left && right;
+        }
+        return left;
+    }
+
+    private static bool ParseSelectorNot(string s, ref int pos, int flags) {
+        EdgeBeveler.SkipSelectorWs(s, ref pos);
+        if (pos < s.Length && ((s[pos] & 255) == 33 || (s[pos] & 255) == 126)) {
+            pos = pos + 1;
+            return !EdgeBeveler.ParseSelectorNot(s, ref pos, flags);
+        }
+        return EdgeBeveler.ParseSelectorAtom(s, ref pos, flags);
+    }
+
+    private static bool ParseSelectorAtom(string s, ref int pos, int flags) {
+        EdgeBeveler.SkipSelectorWs(s, ref pos);
+        if (pos >= s.Length) {
+            throw new ArgumentException("unexpected end of selector '" + s + "'");
+        }
+        if ((s[pos] & 255) == 40) {
+            pos = pos + 1;
+            bool val = EdgeBeveler.ParseSelectorOr(s, ref pos, flags);
+            EdgeBeveler.SkipSelectorWs(s, ref pos);
+            if (pos >= s.Length || (s[pos] & 255) != 41) {
+                throw new ArgumentException("missing ')' in selector '" + s + "'");
+            }
+            pos = pos + 1;
+            return val;
+        }
+
+        int start = pos;
+        while (pos < s.Length) {
+            int c = s[pos] & 255;
+            if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) {
+                pos = pos + 1;
+            } else {
+                break;
+            }
+        }
+        if (pos == start) {
+            throw new ArgumentException("invalid token in selector '" + s + "'");
+        }
+        string tok = s.Substring(start, pos - start).ToLower();
+        if (tok == "all" || tok == "sharp") { return true; }
+        if (tok == "vertical" || tok == "vert") { return (flags & FlagVertical) != 0; }
+        if (tok == "horizontal" || tok == "horiz") { return (flags & FlagHorizontal) != 0; }
+        if (tok == "top_rim" || tok == "top") { return (flags & FlagTopRim) != 0; }
+        if (tok == "bottom_rim" || tok == "bottom" || tok == "bot") { return (flags & FlagBottomRim) != 0; }
+        if (tok == "outer_rim" || tok == "outer") { return (flags & FlagOuterRim) != 0; }
+        if (tok == "inner_rim" || tok == "inner" || tok == "hole" || tok == "holes") { return (flags & FlagInnerRim) != 0; }
+        if (tok == "convex") { return (flags & FlagConvex) != 0; }
+        if (tok == "concave") { return (flags & FlagConcave) != 0; }
+        throw new ArgumentException("unknown edge selector '" + tok + "'");
+    }
+
+    private static void SkipSelectorWs(string s, ref int pos) {
+        while (pos < s.Length) {
+            int c = s[pos] & 255;
+            if (c == 32 || c == 9 || c == 13 || c == 10) { pos = pos + 1; } else { break; }
+        }
+    }
+
+    private static void BuildVertexSectorsAndOffsets(BevelTopology topo, float width, int segs, bool isFillet) {
+        int wCount = topo.WeldedPos.Length;
+        int heCount = topo.HeFrom.Length;
+        int[] vertSelDeg = new int[wCount];
+        int[] cornerSector = new int[heCount];
+        for (int i = 0; i < heCount; i = i + 1) { cornerSector[i] = -1; }
+
+        List<int> secVert = new List<int>();
+        List<int> secFirstHe = new List<int>();
+        List<int> secLastHe = new List<int>();
+        List<int> secPosId = new List<int>();
+
+        for (int v = 0; v < wCount; v = v + 1) {
+            int startHe = topo.VertOneHe[v];
+            if (startHe < 0) { continue; }
+
+            List<int> fan = new List<int>(8);
+            int cur = startHe;
+            int guard = 0;
+            while (true) {
+                fan.Add(cur);
+                int tri = topo.HeTri[cur];
+                int k = cur - tri * 3;
+                int inHe = tri * 3 + ((k + 2) % 3);
+                int nextOut = topo.HeTwin[inHe];
+                cur = nextOut;
+                guard = guard + 1;
+                if (cur == startHe || guard > heCount) { break; }
+            }
+
+            List<int> selIndices = new List<int>();
+            for (int i = 0; i < fan.Count; i = i + 1) {
+                if (topo.EdgeSelected[topo.HeEdge[fan[i]]]) {
+                    selIndices.Add(i);
+                }
+            }
+            int sDeg = selIndices.Count;
+            vertSelDeg[v] = sDeg;
+
+            if (sDeg == 0) {
+                int sid = secVert.Count;
+                secVert.Add(v);
+                secFirstHe.Add(fan[0]);
+                secLastHe.Add(fan[fan.Count - 1]);
+                secPosId.Add(v);
+                for (int i = 0; i < fan.Count; i = i + 1) { cornerSector[fan[i]] = sid; }
+                continue;
+            }
+
+            if (sDeg >= 2) {
+                for (int s = 0; s < sDeg; s = s + 1) {
+                    int idxA = selIndices[s];
+                    int idxB = selIndices[(s + 1) % sDeg];
+                    int countInSec = idxB > idxA ? (idxB - idxA) : (fan.Count - idxA + idxB);
+
+                    List<int> secHes = new List<int>(countInSec);
+                    for (int off = 0; off < countInSec; off = off + 1) {
+                        secHes.Add(fan[(idxA + off) % fan.Count]);
+                    }
+                    int firstOutHe = fan[idxA];
+                    int lastTri = topo.HeTri[secHes[secHes.Count - 1]];
+                    int lastK = secHes[secHes.Count - 1] - lastTri * 3;
+                    int lastInHe = lastTri * 3 + ((lastK + 2) % 3);
+
+                    Vector3 qPos = EdgeBeveler.ComputeMultiEdgeSectorOffset(
+                        topo, v, secHes, firstOutHe, lastInHe, width, isFillet);
+                    int pId = topo.OutPositions.Count;
+                    topo.OutPositions.Add(qPos);
+
+                    int sid = secVert.Count;
+                    secVert.Add(v);
+                    secFirstHe.Add(firstOutHe);
+                    secLastHe.Add(topo.HeTwin[lastInHe]);
+                    secPosId.Add(pId);
+                    for (int off = 0; off < secHes.Count; off = off + 1) {
+                        cornerSector[secHes[off]] = sid;
+                    }
+                }
+                continue;
+            }
+
+            // sDeg == 1: single selected edge ending at a cap surface (e.g. box | fillet(vertical, R))
+            int selPos = selIndices[0];
+            int selOutHe = fan[selPos];
+            int cSideA = topo.TriCluster[topo.HeTri[selOutHe]];
+            int prevIdx = (selPos + fan.Count - 1) % fan.Count;
+            int cSideB = topo.TriCluster[topo.HeTri[fan[prevIdx]]];
+
+            int endA = selPos;
+            while (true) {
+                int nextI = (endA + 1) % fan.Count;
+                if (nextI == prevIdx) { break; }
+                int bridgeEdge = topo.HeEdge[fan[nextI]];
+                int nextCluster = topo.TriCluster[topo.HeTri[fan[nextI]]];
+                if (nextCluster != cSideA && topo.EdgeIsSharp[bridgeEdge]) { break; }
+                endA = nextI;
+            }
+
+            int startB = prevIdx;
+            while (true) {
+                if (startB == endA + 1 || (endA == fan.Count - 1 && startB == 0)) { break; }
+                int enterEdge = topo.HeEdge[fan[startB]];
+                int prevI = (startB + fan.Count - 1) % fan.Count;
+                if (prevI == endA) { break; }
+                int prevCluster = topo.TriCluster[topo.HeTri[fan[prevI]]];
+                if (prevCluster != cSideB && topo.EdgeIsSharp[enterEdge]) { break; }
+                startB = prevI;
+            }
+
+            int capIdxA = (endA + 1) % fan.Count;
+            int capOutHeA = fan[capIdxA];
+            int capOutHeB = fan[startB];
+
+            Vector3 qSideA = EdgeBeveler.ComputeSingleEdgeSlideOffset(topo, v, selOutHe, capOutHeA, width, isFillet);
+            int lastSideBTri = topo.HeTri[fan[prevIdx]];
+            int lastSideBK = fan[prevIdx] - lastSideBTri * 3;
+            int selInHeOnB = lastSideBTri * 3 + ((lastSideBK + 2) % 3);
+            Vector3 qSideB = EdgeBeveler.ComputeSingleEdgeSlideOffset(topo, v, selInHeOnB, capOutHeB, width, isFillet);
+
+            int pidA = topo.OutPositions.Count; topo.OutPositions.Add(qSideA);
+            int pidB = topo.OutPositions.Count; topo.OutPositions.Add(qSideB);
+
+            int sidA = secVert.Count;
+            secVert.Add(v); secFirstHe.Add(selOutHe); secLastHe.Add(capOutHeA); secPosId.Add(pidA);
+            int idxWalk = selPos;
+            while (true) {
+                cornerSector[fan[idxWalk]] = sidA;
+                if (idxWalk == endA) { break; }
+                idxWalk = (idxWalk + 1) % fan.Count;
+            }
+
+            int sidB = secVert.Count;
+            secVert.Add(v); secFirstHe.Add(capOutHeB); secLastHe.Add(selOutHe); secPosId.Add(pidB);
+            idxWalk = startB;
+            while (true) {
+                cornerSector[fan[idxWalk]] = sidB;
+                if (idxWalk == prevIdx) { break; }
+                idxWalk = (idxWalk + 1) % fan.Count;
+            }
+
+            if (capIdxA != startB) {
+                int sidCap = secVert.Count;
+                secVert.Add(v); secFirstHe.Add(capOutHeA); secLastHe.Add(capOutHeB); secPosId.Add(v);
+                idxWalk = capIdxA;
+                while (idxWalk != startB) {
+                    cornerSector[fan[idxWalk]] = sidCap;
+                    idxWalk = (idxWalk + 1) % fan.Count;
+                }
+            }
+        }
+
+        topo.VertSelDeg = vertSelDeg;
+        topo.CornerSector = cornerSector;
+        topo.SectorCount = secVert.Count;
+        topo.SectorVert = secVert.ToArray();
+        topo.SectorFirstHe = secFirstHe.ToArray();
+        topo.SectorLastHe = secLastHe.ToArray();
+        topo.SectorPosId = secPosId.ToArray();
+
+        EdgeBeveler.RelaxCollinearSplitChains(topo);
+    }
+
+    // Redistributes artificial collinear CSG/BSP split vertices proportionally along straight sharp edges
+    // so sub-millimeter T-junction segments near polygon corners never fold over when corners miter inward.
+    private static void RelaxCollinearSplitChains(BevelTopology topo) {
+        int wCount = topo.WeldedPos.Length;
+        bool[] isCollinearMid = new bool[wCount];
+        int[] sharpHeIn = new int[wCount];
+        int[] sharpHeOut = new int[wCount];
+        for (int v = 0; v < wCount; v = v + 1) { sharpHeIn[v] = -1; sharpHeOut[v] = -1; }
+
+        for (int v = 0; v < wCount; v = v + 1) {
+            int startHe = topo.VertOneHe[v];
+            if (startHe < 0) { continue; }
+            int sDeg = topo.VertSelDeg[v];
+            if (sDeg != 0 && sDeg != 2) { continue; }
+
+            List<int> fan = new List<int>(8);
+            List<int> sharpIdx = new List<int>(4);
+            int cur = startHe;
+            for (int guard = 0; guard < topo.HeFrom.Length; guard = guard + 1) {
+                int eIdx = topo.HeEdge[cur];
+                if (topo.EdgeIsSharp[eIdx]) { sharpIdx.Add(fan.Count); }
+                fan.Add(cur);
+                int tri = topo.HeTri[cur];
+                int k = cur - tri * 3;
+                cur = topo.HeTwin[tri * 3 + ((k + 2) % 3)];
+                if (cur == startHe) { break; }
+            }
+            if (sharpIdx.Count != 2) { continue; }
+
+            int hA = fan[sharpIdx[0]];
+            int hB = fan[sharpIdx[1]];
+            bool selA = topo.EdgeSelected[topo.HeEdge[hA]];
+            bool selB = topo.EdgeSelected[topo.HeEdge[hB]];
+            if (selA != selB) { continue; }
+
+            Vector3 pv = topo.WeldedPos[v];
+            Vector3 dToA = MeshRefiner.SafeUnit(Vector3.Subtract(topo.WeldedPos[topo.HeTo[hA]], pv));
+            Vector3 dToB = MeshRefiner.SafeUnit(Vector3.Subtract(topo.WeldedPos[topo.HeTo[hB]], pv));
+            if (Vector3.Dot(dToA, dToB) > -0.9998f) { continue; }
+
+            bool coplanarHalves = true;
+            for (int side = 0; side < 2; side = side + 1) {
+                int i0 = sharpIdx[side];
+                int i1 = sharpIdx[(side + 1) % 2];
+                int cnt = i1 > i0 ? (i1 - i0) : (fan.Count - i0 + i1);
+                Vector3 nRef = topo.TriNormal[topo.HeTri[fan[i0]]];
+                for (int off = 1; off < cnt; off = off + 1) {
+                    Vector3 nCur = topo.TriNormal[topo.HeTri[fan[(i0 + off) % fan.Count]]];
+                    if (Vector3.Dot(nRef, nCur) < 0.9995f) {
+                        coplanarHalves = false;
+                        break;
+                    }
+                }
+            }
+            if (!coplanarHalves) { continue; }
+
+            isCollinearMid[v] = true;
+            sharpHeIn[v] = topo.HeTwin[hA];
+            sharpHeOut[v] = hB;
+        }
+
+        bool[] visitedEdge = new bool[topo.EdgeCount];
+        for (int e = 0; e < topo.EdgeCount; e = e + 1) {
+            if (!topo.EdgeIsSharp[e] || visitedEdge[e]) { continue; }
+            int hStart = topo.EdgeHe0[e];
+            if (isCollinearMid[topo.HeFrom[hStart]] && isCollinearMid[topo.HeTo[hStart]]) {
+                continue;
+            }
+            if (isCollinearMid[topo.HeFrom[hStart]]) {
+                hStart = topo.EdgeHe1[e];
+            }
+            if (isCollinearMid[topo.HeFrom[hStart]]) { continue; }
+
+            List<int> chainHes = new List<int>();
+            int curHe = hStart;
+            while (true) {
+                int ce = topo.HeEdge[curHe];
+                if (visitedEdge[ce]) { break; }
+                visitedEdge[ce] = true;
+                chainHes.Add(curHe);
+                int w = topo.HeTo[curHe];
+                if (!isCollinearMid[w]) { break; }
+                int nextHe = topo.HeEdge[sharpHeOut[w]] != ce ? sharpHeOut[w] : topo.HeTwin[sharpHeIn[w]];
+                curHe = nextHe;
+            }
+            if (chainHes.Count < 2) { continue; }
+
+            int vStart = topo.HeFrom[chainHes[0]];
+            int vEnd = topo.HeTo[chainHes[chainHes.Count - 1]];
+            Vector3 pStart = topo.WeldedPos[vStart];
+            Vector3 pEnd = topo.WeldedPos[vEnd];
+            Vector3 span = Vector3.Subtract(pEnd, pStart);
+            float spanLen = span.Length();
+            if (spanLen <= 1.0e-6f) { continue; }
+            Vector3 spanDir = Vector3.Multiply(span, 1.0f / spanLen);
+
+            int hFirst = chainHes[0];
+            int hLast = chainHes[chainHes.Count - 1];
+            int tLastL = topo.HeTri[hLast];
+            int kLastL = hLast - tLastL * 3;
+            int hLastNextAtEnd = tLastL * 3 + ((kLastL + 1) % 3);
+
+            int twinFirst = topo.HeTwin[hFirst];
+            int tFirstR = topo.HeTri[twinFirst];
+            int kFirstR = twinFirst - tFirstR * 3;
+            int twinFirstNextAtStart = tFirstR * 3 + ((kFirstR + 1) % 3);
+            int twinLast = topo.HeTwin[hLast];
+
+            Vector3 qStartL = topo.OutPositions[topo.SectorPosId[topo.CornerSector[hFirst]]];
+            Vector3 qEndL = topo.OutPositions[topo.SectorPosId[topo.CornerSector[hLastNextAtEnd]]];
+            Vector3 qStartR = topo.OutPositions[topo.SectorPosId[topo.CornerSector[twinFirstNextAtStart]]];
+            Vector3 qEndR = topo.OutPositions[topo.SectorPosId[topo.CornerSector[twinLast]]];
+
+            for (int i = 0; i < chainHes.Count - 1; i = i + 1) {
+                int hNext = chainHes[i + 1];
+                int vMid = topo.HeFrom[hNext];
+                float alpha = Math.Clamp(Vector3.Dot(Vector3.Subtract(topo.WeldedPos[vMid], pStart), spanDir) / spanLen, 0.01f, 0.99f);
+
+                int secL = topo.CornerSector[hNext];
+                int twinNext = topo.HeTwin[hNext];
+                int tNextR = topo.HeTri[twinNext];
+                int kNextR = twinNext - tNextR * 3;
+                int secR = topo.CornerSector[tNextR * 3 + ((kNextR + 1) % 3)];
+
+                if (secL == secR) {
+                    Vector3 qMid = Vector3.Lerp(qStartL, qEndL, alpha);
+                    int pid = topo.SectorPosId[secL];
+                    if (pid < wCount) {
+                        pid = topo.OutPositions.Count;
+                        topo.OutPositions.Add(qMid);
+                        topo.SectorPosId[secL] = pid;
+                    } else {
+                        topo.OutPositions[pid] = qMid;
+                    }
+                } else {
+                    topo.OutPositions[topo.SectorPosId[secL]] = Vector3.Lerp(qStartL, qEndL, alpha);
+                    topo.OutPositions[topo.SectorPosId[secR]] = Vector3.Lerp(qStartR, qEndR, alpha);
+                }
+            }
+        }
+    }
+
+    private static float ComputeEdgeSetback(BevelTopology topo, int heOnSide, float width, bool isFillet) {
+        if (!isFillet) { return width; }
+        int tOwn = topo.HeTri[heOnSide];
+        int tOther = topo.HeTri[topo.HeTwin[heOnSide]];
+        int cOwn = topo.TriCluster[tOwn];
+        int cOther = topo.TriCluster[tOther];
+        Vector3 nOwn = topo.ClusterIsPlanar[cOwn] ? topo.ClusterNormal[cOwn] : topo.TriNormal[tOwn];
+        Vector3 nOther = topo.ClusterIsPlanar[cOther] ? topo.ClusterNormal[cOther] : topo.TriNormal[tOther];
+        float cosTheta = Math.Clamp(Vector3.Dot(nOwn, nOther), -0.94f, 0.9999f);
+        float factor = (float)Math.Sqrt((1.0 - (double)cosTheta) / (1.0 + (double)cosTheta));
+        return width * Math.Clamp(factor, 0.05f, 4.0f);
+    }
+
+    private static Vector3 ComputeInwardEdgeNormalOnFace(BevelTopology topo, int heOnTri) {
+        int tri = topo.HeTri[heOnTri];
+        int c = topo.TriCluster[tri];
+        Vector3 faceN = topo.ClusterIsPlanar[c] ? topo.ClusterNormal[c] : topo.TriNormal[tri];
+        Vector3 pFrom = topo.WeldedPos[topo.HeFrom[heOnTri]];
+        Vector3 pTo = topo.WeldedPos[topo.HeTo[heOnTri]];
+        Vector3 eDir = MeshRefiner.SafeUnit(Vector3.Subtract(pTo, pFrom));
+        Vector3 inward = MeshRefiner.SafeUnit(Vector3.Cross(faceN, eDir));
+        int k = heOnTri - tri * 3;
+        Vector3 pThird = topo.WeldedPos[topo.TriW[tri * 3 + ((k + 2) % 3)]];
+        Vector3 mid = Vector3.Multiply(Vector3.Add(pFrom, pTo), 0.5f);
+        if (Vector3.Dot(inward, Vector3.Subtract(pThird, mid)) < 0.0f) {
+            inward = Vector3.Negate(inward);
+        }
+        return inward;
+    }
+
+    private static Vector3 ComputeMultiEdgeSectorOffset(BevelTopology topo, int v, List<int> secHes,
+                                                        int firstOutHe, int lastInHe,
+                                                        float width, bool isFillet) {
+        Vector3 pv = topo.WeldedPos[v];
+        float dA = EdgeBeveler.ComputeEdgeSetback(topo, firstOutHe, width, isFillet);
+        float dB = EdgeBeveler.ComputeEdgeSetback(topo, lastInHe, width, isFillet);
+        Vector3 tA = EdgeBeveler.ComputeInwardEdgeNormalOnFace(topo, firstOutHe);
+        Vector3 tB = EdgeBeveler.ComputeInwardEdgeNormalOnFace(topo, lastInHe);
+
+        Vector3 n0 = topo.TriNormal[topo.HeTri[secHes[0]]];
+        bool singlePlanarCluster = true;
+        int bestSeamHe = -1;
+        float minSeamDot = 2.0f;
+
+        for (int i = 1; i < secHes.Count; i = i + 1) {
+            int h = secHes[i];
+            int tCur = topo.HeTri[h];
+            int tPrev = topo.HeTri[secHes[i - 1]];
+            Vector3 nPrev = topo.TriNormal[tPrev];
+            Vector3 nCur = topo.TriNormal[tCur];
+            float d = Vector3.Dot(nPrev, nCur);
+            if (d < 0.9995f || Vector3.Dot(n0, nCur) < 0.9995f) {
+                singlePlanarCluster = false;
+            }
+            if (d < 0.9995f && d < minSeamDot) {
+                minSeamDot = d;
+                bestSeamHe = h;
+            }
+        }
+
+        if (!singlePlanarCluster && bestSeamHe >= 0) {
+            Vector3 seamDir = MeshRefiner.SafeUnit(Vector3.Subtract(topo.WeldedPos[topo.HeTo[bestSeamHe]], pv));
+            float projA = Vector3.Dot(seamDir, tA);
+            float projB = Vector3.Dot(seamDir, tB);
+            float slideA = projA > 0.12f ? (dA / projA) : dA;
+            float slideB = projB > 0.12f ? (dB / projB) : dB;
+            float slide = 0.5f * (slideA + slideB);
+            return Vector3.Add(pv, Vector3.Multiply(seamDir, Math.Min(slide, 4.0f * Math.Max(dA, dB))));
+        }
+
+        float g = Vector3.Dot(tA, tB);
+        float denom = 1.0f - g * g;
+        Vector3 delta;
+        if (denom > 1.0e-4f) {
+            float cA = (dA - g * dB) / denom;
+            float cB = (dB - g * dA) / denom;
+            delta = Vector3.Add(Vector3.Multiply(tA, cA), Vector3.Multiply(tB, cB));
+        } else {
+            delta = Vector3.Multiply(tA, 0.5f * (dA + dB));
+        }
+        float maxLen = 4.0f * Math.Max(dA, dB);
+        if (delta.Length() > maxLen) {
+            delta = Vector3.Multiply(MeshRefiner.SafeUnit(delta), maxLen);
+        }
+        return Vector3.Add(pv, delta);
+    }
+
+    private static Vector3 ComputeSingleEdgeSlideOffset(BevelTopology topo, int v, int selHeOnSide,
+                                                        int capBndOutHe, float width, bool isFillet) {
+        Vector3 pv = topo.WeldedPos[v];
+        float d = EdgeBeveler.ComputeEdgeSetback(topo, selHeOnSide, width, isFillet);
+        Vector3 tIn = EdgeBeveler.ComputeInwardEdgeNormalOnFace(topo, selHeOnSide);
+        Vector3 slideDir = MeshRefiner.SafeUnit(Vector3.Subtract(topo.WeldedPos[topo.HeTo[capBndOutHe]], pv));
+        float proj = Vector3.Dot(slideDir, tIn);
+        float dist = proj > 0.12f ? (d / proj) : d;
+        return Vector3.Add(pv, Vector3.Multiply(slideDir, Math.Min(dist, 4.0f * d)));
+    }
+
+    private static void BuildEdgeRails(BevelTopology topo, float width, int segs, bool isFillet) {
+        int eCount = topo.EdgeCount;
+        topo.EdgeRail0 = new int[eCount][];
+        topo.EdgeRail1 = new int[eCount][];
+        topo.EdgeArcCenter0 = new Vector3[eCount];
+        topo.EdgeArcCenter1 = new Vector3[eCount];
+
+        Dictionary<long, int[]> sharedMiterRails = new Dictionary<long, int[]>();
+
+        for (int e = 0; e < eCount; e = e + 1) {
+            if (!topo.EdgeSelected[e]) { continue; }
+            int h0 = topo.EdgeHe0[e];
+            int h1 = topo.EdgeHe1[e];
+            int u = topo.HeFrom[h0];
+            int v = topo.HeTo[h0];
+
+            int t0 = topo.HeTri[h0];
+            int t1 = topo.HeTri[h1];
+            int k0 = h0 - t0 * 3;
+            int k1 = h1 - t1 * 3;
+            int h0NextAtV = t0 * 3 + ((k0 + 1) % 3);
+            int h1NextAtU = t1 * 3 + ((k1 + 1) % 3);
+
+            int pidAu = topo.SectorPosId[topo.CornerSector[h0]];
+            int pidBu = topo.SectorPosId[topo.CornerSector[h1NextAtU]];
+            int pidAv = topo.SectorPosId[topo.CornerSector[h0NextAtV]];
+            int pidBv = topo.SectorPosId[topo.CornerSector[h1]];
+
+            Vector3 nA = topo.ClusterIsPlanar[topo.TriCluster[t0]] ? topo.ClusterNormal[topo.TriCluster[t0]] : topo.TriNormal[t0];
+            Vector3 nB = topo.ClusterIsPlanar[topo.TriCluster[t1]] ? topo.ClusterNormal[topo.TriCluster[t1]] : topo.TriNormal[t1];
+            float sign = (topo.EdgeFlags[e] & FlagConcave) != 0 ? -1.0f : 1.0f;
+
+            Vector3 centerU;
+            topo.EdgeRail0[e] = EdgeBeveler.GetOrCreateEndRail(
+                topo, sharedMiterRails, u, pidAu, pidBu, nA, nB, sign, width, segs, isFillet,
+                topo.ClusterIsPlanar[topo.TriCluster[t0]], topo.ClusterIsPlanar[topo.TriCluster[t1]], out centerU);
+            Vector3 centerV;
+            topo.EdgeRail1[e] = EdgeBeveler.GetOrCreateEndRail(
+                topo, sharedMiterRails, v, pidAv, pidBv, nA, nB, sign, width, segs, isFillet,
+                topo.ClusterIsPlanar[topo.TriCluster[t0]], topo.ClusterIsPlanar[topo.TriCluster[t1]], out centerV);
+            topo.EdgeArcCenter0[e] = centerU;
+            topo.EdgeArcCenter1[e] = centerV;
+        }
+    }
+
+    private static int[] GetOrCreateEndRail(BevelTopology topo, Dictionary<long, int[]> cache,
+                                            int vert, int pidA, int pidB,
+                                            Vector3 nA, Vector3 nB, float sign,
+                                            float width, int segs, bool isFillet,
+                                            bool aPlanar, bool bPlanar, out Vector3 arcCenter) {
+        Vector3 qA = topo.OutPositions[pidA];
+        Vector3 qB = topo.OutPositions[pidB];
+        Vector3 cA = Vector3.Subtract(qA, Vector3.Multiply(nA, sign * width));
+        Vector3 cB = Vector3.Subtract(qB, Vector3.Multiply(nB, sign * width));
+        if (Vector3.DistanceSquared(cA, cB) <= 1.0e-4f * width * width) {
+            arcCenter = Vector3.Multiply(Vector3.Add(cA, cB), 0.5f);
+        } else if (aPlanar && !bPlanar) {
+            arcCenter = cA;
+        } else if (bPlanar && !aPlanar) {
+            arcCenter = cB;
+        } else {
+            float dotA = Math.Abs(Vector3.Dot(Vector3.Subtract(qA, cA), Vector3.Subtract(qB, cA)));
+            float dotB = Math.Abs(Vector3.Dot(Vector3.Subtract(qA, cB), Vector3.Subtract(qB, cB)));
+            arcCenter = dotA <= dotB ? cA : cB;
+        }
+
+        int lo = pidA < pidB ? pidA : pidB;
+        int hi = pidA < pidB ? pidB : pidA;
+        long key = ((long)lo << 32) | (long)(uint)hi;
+        int[] cached = null;
+        if (cache.TryGetValue(key, out cached)) {
+            if (cached[0] == pidA) { return cached; }
+            int[] rev = new int[cached.Length];
+            for (int i = 0; i < cached.Length; i = i + 1) {
+                rev[i] = cached[cached.Length - 1 - i];
+            }
+            return rev;
+        }
+
+        int[] rail = new int[segs + 1];
+        rail[0] = pidA;
+        rail[segs] = pidB;
+
+        if (segs >= 2) {
+            Vector3 vecA = Vector3.Subtract(qA, arcCenter);
+            Vector3 vecB = Vector3.Subtract(qB, arcCenter);
+            float lenA = vecA.Length();
+            float lenB = vecB.Length();
+
+            if (!isFillet || lenA <= 1.0e-7f || lenB <= 1.0e-7f) {
+                for (int k = 1; k < segs; k = k + 1) {
+                    float t = (float)k / (float)segs;
+                    int pid = topo.OutPositions.Count;
+                    topo.OutPositions.Add(Vector3.Lerp(qA, qB, t));
+                    rail[k] = pid;
+                }
+            } else {
+                float cosOmega = Math.Clamp(Vector3.Dot(vecA, vecB) / (lenA * lenB), -0.9995f, 0.9995f);
+                double omega = Math.Acos((double)cosOmega);
+                double sinOmega = Math.Sin(omega);
+                for (int k = 1; k < segs; k = k + 1) {
+                    double t = (double)k / (double)segs;
+                    Vector3 pt;
+                    if (sinOmega > 1.0e-5) {
+                        float w0 = (float)(Math.Sin((1.0 - t) * omega) / sinOmega);
+                        float w1 = (float)(Math.Sin(t * omega) / sinOmega);
+                        pt = Vector3.Add(arcCenter, Vector3.Add(Vector3.Multiply(vecA, w0), Vector3.Multiply(vecB, w1)));
+                    } else {
+                        pt = Vector3.Lerp(qA, qB, (float)t);
+                    }
+                    int pid = topo.OutPositions.Count;
+                    topo.OutPositions.Add(pt);
+                    rail[k] = pid;
+                }
+            }
+        }
+
+        cache[key] = rail;
+        return rail;
+    }
+
+    private static void ValidateEdgeClearances(BevelTopology topo) {
+        for (int e = 0; e < topo.EdgeCount; e = e + 1) {
+            if (!topo.EdgeIsSharp[e]) { continue; }
+            int h0 = topo.EdgeHe0[e];
+            int u = topo.HeFrom[h0];
+            int v = topo.HeTo[h0];
+            Vector3 origU = topo.WeldedPos[u];
+            Vector3 origV = topo.WeldedPos[v];
+            Vector3 origVec = Vector3.Subtract(origV, origU);
+            float origLen = origVec.Length();
+            if (origLen <= 1.0e-7f) { continue; }
+            Vector3 origDir = Vector3.Multiply(origVec, 1.0f / origLen);
+
+            int t0 = topo.HeTri[h0];
+            int k0 = h0 - t0 * 3;
+            int h0NextAtV = t0 * 3 + ((k0 + 1) % 3);
+            Vector3 newU0 = topo.OutPositions[topo.SectorPosId[topo.CornerSector[h0]]];
+            Vector3 newV0 = topo.OutPositions[topo.SectorPosId[topo.CornerSector[h0NextAtV]]];
+            if (Vector3.Dot(Vector3.Subtract(newV0, newU0), origDir) <= 0.04f * origLen) {
+                throw new ArgumentException("bevel width exceeds edge clearance (edge collapsed or inverted)");
+            }
+
+            int h1 = topo.EdgeHe1[e];
+            int t1 = topo.HeTri[h1];
+            int k1 = h1 - t1 * 3;
+            int h1NextAtU = t1 * 3 + ((k1 + 1) % 3);
+            Vector3 newV1 = topo.OutPositions[topo.SectorPosId[topo.CornerSector[h1]]];
+            Vector3 newU1 = topo.OutPositions[topo.SectorPosId[topo.CornerSector[h1NextAtU]]];
+            if (Vector3.Dot(Vector3.Subtract(newV1, newU1), origDir) <= 0.04f * origLen) {
+                throw new ArgumentException("bevel width exceeds edge clearance (adjacent face collapsed or inverted)");
+            }
+        }
+    }
+
+    private static void EmitPlanarAndCurvedFaces(BevelTopology topo, int segs) {
+        bool[] clusterModified = new bool[topo.ClusterCount];
+        List<int>[] clusterBndHes = new List<int>[topo.ClusterCount];
+
+        for (int h = 0; h < topo.HeFrom.Length; h = h + 1) {
+            int tOwn = topo.HeTri[h];
+            int cOwn = topo.TriCluster[tOwn];
+            if (!topo.ClusterIsPlanar[cOwn]) { continue; }
+            int cTwin = topo.TriCluster[topo.HeTri[topo.HeTwin[h]]];
+            if (cOwn == cTwin) { continue; }
+            if (clusterBndHes[cOwn] == null) { clusterBndHes[cOwn] = new List<int>(); }
+            clusterBndHes[cOwn].Add(h);
+            if (topo.VertSelDeg[topo.HeFrom[h]] > 0 || topo.VertSelDeg[topo.HeTo[h]] > 0) {
+                clusterModified[cOwn] = true;
+            }
+        }
+
+        for (int t = 0; t < topo.TriCount; t = t + 1) {
+            int c = topo.TriCluster[t];
+            if (topo.ClusterIsPlanar[c] && clusterModified[c]) {
+                continue;
+            }
+            int p0 = topo.SectorPosId[topo.CornerSector[t * 3 + 0]];
+            int p1 = topo.SectorPosId[topo.CornerSector[t * 3 + 1]];
+            int p2 = topo.SectorPosId[topo.CornerSector[t * 3 + 2]];
+            if (p0 == p1 || p1 == p2 || p2 == p0) { continue; }
+
+            CadSurfaceTag tag = topo.ClusterIsPlanar[c]
+                ? topo.ClusterTag[c]
+                : (topo.OrigTags != null ? topo.OrigTags[topo.TriOrigIdx[t]] : CadSurfaceTag.Unclassified());
+            EdgeBeveler.AddOutTri(topo, p0, p1, p2, tag);
+        }
+
+        for (int c = 0; c < topo.ClusterCount; c = c + 1) {
+            if (!topo.ClusterIsPlanar[c] || !clusterModified[c]) { continue; }
+            List<int> bHes = clusterBndHes[c];
+            if (bHes == null || bHes.Count < 3) { continue; }
+            EdgeBeveler.RetriangulateModifiedPlanarCluster(topo, c, bHes);
+        }
+    }
+
+    private static void RetriangulateModifiedPlanarCluster(BevelTopology topo, int c, List<int> bHes) {
+        Vector3 normal = topo.ClusterNormal[c];
+        Vector3 origin = topo.ClusterOrigin[c];
+        Vector3 axisU; Vector3 axisV;
+        EdgeBeveler.BuildPlaneBasis(normal, out axisU, out axisV);
+
+        List<List<int>> heLoops = EdgeBeveler.TraceClusterBoundaryHeLoops(topo, bHes, origin, axisU, axisV);
+        List<List<int>> outerPosLoops = new List<List<int>>();
+        List<List<Vector2>> outer2DLoops = new List<List<Vector2>>();
+        List<List<int>> holePosLoops = new List<List<int>>();
+        List<List<Vector2>> hole2DLoops = new List<List<Vector2>>();
+
+        for (int l = 0; l < heLoops.Count; l = l + 1) {
+            List<int> heLoop = heLoops[l];
+            double origArea2 = 0.0;
+            for (int i = 0; i < heLoop.Count; i = i + 1) {
+                Vector3 pa = Vector3.Subtract(topo.WeldedPos[topo.HeFrom[heLoop[i]]], origin);
+                Vector3 pb = Vector3.Subtract(topo.WeldedPos[topo.HeTo[heLoop[i]]], origin);
+                origArea2 = origArea2 + ((double)Vector3.Dot(pa, axisU) * Vector3.Dot(pb, axisV)
+                                       - (double)Vector3.Dot(pb, axisU) * Vector3.Dot(pa, axisV));
+            }
+
+            List<int> posLoop = new List<int>(heLoop.Count + 8);
+            for (int i = 0; i < heLoop.Count; i = i + 1) {
+                int hIn = heLoop[(i + heLoop.Count - 1) % heLoop.Count];
+                int hOut = heLoop[i];
+                int v = topo.HeFrom[hOut];
+
+                if (topo.VertSelDeg[v] == 1 && !topo.EdgeSelected[topo.HeEdge[hIn]] && !topo.EdgeSelected[topo.HeEdge[hOut]]) {
+                    int[] capRail = EdgeBeveler.TryFindCapCornerRail(topo, v, hIn, hOut);
+                    if (capRail != null) {
+                        for (int r = 0; r < capRail.Length; r = r + 1) {
+                            if (posLoop.Count == 0 || posLoop[posLoop.Count - 1] != capRail[r]) {
+                                posLoop.Add(capRail[r]);
+                            }
+                        }
+                        continue;
+                    }
+                }
+
+                int pid = topo.SectorPosId[topo.CornerSector[hOut]];
+                if (posLoop.Count == 0 || posLoop[posLoop.Count - 1] != pid) {
+                    posLoop.Add(pid);
+                }
+            }
+            if (posLoop.Count >= 2 && posLoop[0] == posLoop[posLoop.Count - 1]) {
+                posLoop.RemoveAt(posLoop.Count - 1);
+            }
+            if (posLoop.Count < 3) {
+                throw new ArgumentException("bevel width collapsed planar face loop");
+            }
+
+            List<Vector2> pts2D = new List<Vector2>(posLoop.Count);
+            for (int i = 0; i < posLoop.Count; i = i + 1) {
+                Vector3 d = Vector3.Subtract(topo.OutPositions[posLoop[i]], origin);
+                pts2D.Add(new Vector2(Vector3.Dot(d, axisU), Vector3.Dot(d, axisV)));
+            }
+
+            double newArea2 = EdgeBeveler.SignedArea2D(pts2D);
+            if (origArea2 >= 0.0) {
+                if (newArea2 <= 1.0e-6) {
+                    throw new ArgumentException("bevel width inverted or collapsed outer face boundary");
+                }
+                outerPosLoops.Add(posLoop);
+                outer2DLoops.Add(pts2D);
+            } else {
+                if (newArea2 >= -1.0e-6) {
+                    throw new ArgumentException("bevel width inverted or collapsed hole boundary");
+                }
+                holePosLoops.Add(posLoop);
+                hole2DLoops.Add(pts2D);
+            }
+        }
+
+        EdgeBeveler.Validate2DLoopsNonIntersecting(outerPosLoops, outer2DLoops, holePosLoops, hole2DLoops);
+
+        for (int o = 0; o < outerPosLoops.Count; o = o + 1) {
+            List<List<int>> myHolePos = new List<List<int>>();
+            List<List<Vector2>> myHole2D = new List<List<Vector2>>();
+            for (int h = 0; h < holePosLoops.Count; h = h + 1) {
+                if (outerPosLoops.Count == 1 || EdgeBeveler.PointInPolygon2D(hole2DLoops[h][0], outer2DLoops[o])) {
+                    myHolePos.Add(holePosLoops[h]);
+                    myHole2D.Add(hole2DLoops[h]);
+                }
+            }
+            EdgeBeveler.TriangulatePolygonWithHoles(topo, outerPosLoops[o], outer2DLoops[o],
+                                                    myHolePos, myHole2D, topo.ClusterTag[c]);
+        }
+    }
+
+    private static int[] TryFindCapCornerRail(BevelTopology topo, int v, int hInOnCap, int hOutOnCap) {
+        int twinIn = topo.HeTwin[hInOnCap];
+        int twinOut = topo.HeTwin[hOutOnCap];
+        int tSide2 = topo.HeTri[twinOut];
+        int kSide2 = twinOut - tSide2 * 3;
+        int outOnSide2 = tSide2 * 3 + ((kSide2 + 1) % 3);
+
+        int pidIn = topo.SectorPosId[topo.CornerSector[twinIn]];
+        int pidOut = topo.SectorPosId[topo.CornerSector[outOnSide2]];
+        if (pidIn == pidOut) { return null; }
+
+        int startHe = topo.VertOneHe[v];
+        int cur = startHe;
+        int selEdge = -1;
+        for (int guard = 0; guard < topo.HeFrom.Length; guard = guard + 1) {
+            int eIdx = topo.HeEdge[cur];
+            if (topo.EdgeSelected[eIdx]) {
+                selEdge = eIdx;
+                break;
+            }
+            int tri = topo.HeTri[cur];
+            int k = cur - tri * 3;
+            cur = topo.HeTwin[tri * 3 + ((k + 2) % 3)];
+            if (cur == startHe) { break; }
+        }
+        if (selEdge < 0) { return null; }
+
+        int[] rail = topo.HeFrom[topo.EdgeHe0[selEdge]] == v
+            ? topo.EdgeRail0[selEdge]
+            : topo.EdgeRail1[selEdge];
+        if (rail == null || rail.Length < 2) { return null; }
+
+        if (rail[0] == pidIn && rail[rail.Length - 1] == pidOut) {
+            return rail;
+        }
+        if (rail[rail.Length - 1] == pidIn && rail[0] == pidOut) {
+            int[] rev = new int[rail.Length];
+            for (int i = 0; i < rail.Length; i = i + 1) {
+                rev[i] = rail[rail.Length - 1 - i];
+            }
+            return rev;
+        }
+        return null;
+    }
+
+    private static void Validate2DLoopsNonIntersecting(List<List<int>> outerPos, List<List<Vector2>> outer2D,
+                                                       List<List<int>> holePos, List<List<Vector2>> hole2D) {
+        List<int> segPidA = new List<int>();
+        List<int> segPidB = new List<int>();
+        List<Vector2> segPtA = new List<Vector2>();
+        List<Vector2> segPtB = new List<Vector2>();
+
+        for (int o = 0; o < outerPos.Count; o = o + 1) {
+            List<int> pl = outerPos[o]; List<Vector2> ql = outer2D[o];
+            for (int i = 0; i < pl.Count; i = i + 1) {
+                int j = (i + 1) % pl.Count;
+                segPidA.Add(pl[i]); segPidB.Add(pl[j]);
+                segPtA.Add(ql[i]); segPtB.Add(ql[j]);
+            }
+        }
+        for (int h = 0; h < holePos.Count; h = h + 1) {
+            List<int> pl = holePos[h]; List<Vector2> ql = hole2D[h];
+            if (outer2D.Count == 1 && !EdgeBeveler.PointInPolygon2D(ql[0], outer2D[0])) {
+                throw new ArgumentException("bevel width pushed hole boundary outside outer face perimeter");
+            }
+            for (int i = 0; i < pl.Count; i = i + 1) {
+                int j = (i + 1) % pl.Count;
+                segPidA.Add(pl[i]); segPidB.Add(pl[j]);
+                segPtA.Add(ql[i]); segPtB.Add(ql[j]);
+            }
+        }
+
+        int n = segPidA.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            for (int j = i + 1; j < n; j = j + 1) {
+                if (segPidA[i] == segPidA[j] || segPidA[i] == segPidB[j]
+                    || segPidB[i] == segPidA[j] || segPidB[i] == segPidB[j]) {
+                    continue;
+                }
+                if (EdgeBeveler.SegmentsProperlyIntersect2D(segPtA[i], segPtB[i], segPtA[j], segPtB[j])) {
+                    throw new ArgumentException("bevel width causes self-intersecting face boundaries");
+                }
+            }
+        }
+    }
+
+    private static bool SegmentsProperlyIntersect2D(Vector2 a, Vector2 b, Vector2 c, Vector2 d) {
+        if (Math.Max(a.X, b.X) < Math.Min(c.X, d.X) - 1.0e-5f
+            || Math.Max(c.X, d.X) < Math.Min(a.X, b.X) - 1.0e-5f
+            || Math.Max(a.Y, b.Y) < Math.Min(c.Y, d.Y) - 1.0e-5f
+            || Math.Max(c.Y, d.Y) < Math.Min(a.Y, b.Y) - 1.0e-5f) {
+            return false;
+        }
+        Vector2 ba = Vector2.Subtract(b, a);
+        Vector2 dc = Vector2.Subtract(d, c);
+        double d1 = EdgeBeveler.Cross2D(ba, Vector2.Subtract(c, a));
+        double d2 = EdgeBeveler.Cross2D(ba, Vector2.Subtract(d, a));
+        double d3 = EdgeBeveler.Cross2D(dc, Vector2.Subtract(a, c));
+        double d4 = EdgeBeveler.Cross2D(dc, Vector2.Subtract(b, c));
+        return ((d1 > 1.0e-7 && d2 < -1.0e-7) || (d1 < -1.0e-7 && d2 > 1.0e-7))
+            && ((d3 > 1.0e-7 && d4 < -1.0e-7) || (d3 < -1.0e-7 && d4 > 1.0e-7));
+    }
+
+    private static void TriangulatePolygonWithHoles(BevelTopology topo, List<int> outerPos, List<Vector2> outer2D,
+                                                    List<List<int>> holePos, List<List<Vector2>> hole2D,
+                                                    CadSurfaceTag tag) {
+        List<int> polyPos = new List<int>(outerPos);
+        List<Vector2> poly2D = new List<Vector2>(outer2D);
+
+        if (holePos.Count > 0) {
+            int hCount = holePos.Count;
+            int[] order = new int[hCount];
+            int[] rightVertIdx = new int[hCount];
+            float[] maxX = new float[hCount];
+
+            for (int h = 0; h < hCount; h = h + 1) {
+                order[h] = h;
+                List<Vector2> hPts = hole2D[h];
+                int bestIdx = 0;
+                for (int i = 1; i < hPts.Count; i = i + 1) {
+                    if (hPts[i].X > hPts[bestIdx].X
+                        || (hPts[i].X == hPts[bestIdx].X && hPts[i].Y > hPts[bestIdx].Y)) {
+                        bestIdx = i;
+                    }
+                }
+                rightVertIdx[h] = bestIdx;
+                maxX[h] = hPts[bestIdx].X;
+            }
+
+            for (int i = 0; i < hCount - 1; i = i + 1) {
+                for (int j = i + 1; j < hCount; j = j + 1) {
+                    if (maxX[order[j]] > maxX[order[i]]) {
+                        int tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+                    }
+                }
+            }
+
+            for (int hi = 0; hi < hCount; hi = hi + 1) {
+                int h = order[hi];
+                int mIdx = rightVertIdx[h];
+                Vector2 mPt = hole2D[h][mIdx];
+                int bridgeIdx = EdgeBeveler.FindEberlyBridgeVertex(polyPos, poly2D, mPt);
+
+                List<int> mergedPos = new List<int>(polyPos.Count + holePos[h].Count + 2);
+                List<Vector2> merged2D = new List<Vector2>(poly2D.Count + hole2D[h].Count + 2);
+                for (int i = 0; i <= bridgeIdx; i = i + 1) {
+                    mergedPos.Add(polyPos[i]);
+                    merged2D.Add(poly2D[i]);
+                }
+                int hn = holePos[h].Count;
+                for (int k = 0; k <= hn; k = k + 1) {
+                    int idx = (mIdx + k) % hn;
+                    mergedPos.Add(holePos[h][idx]);
+                    merged2D.Add(hole2D[h][idx]);
+                }
+                for (int i = bridgeIdx; i < polyPos.Count; i = i + 1) {
+                    mergedPos.Add(polyPos[i]);
+                    merged2D.Add(poly2D[i]);
+                }
+                polyPos = mergedPos;
+                poly2D = merged2D;
+            }
+        }
+
+        EdgeBeveler.EarClipSimplePolygon(topo, polyPos, poly2D, tag);
+    }
+
+    private static int FindEberlyBridgeVertex(List<int> polyPos, List<Vector2> poly2D, Vector2 mPt) {
+        int n = poly2D.Count;
+        float bestHitX = float.MaxValue;
+        int hitEdgeStart = -1;
+
+        for (int i = 0; i < n; i = i + 1) {
+            int j = (i + 1) % n;
+            Vector2 a = poly2D[i];
+            Vector2 b = poly2D[j];
+            if ((a.Y > mPt.Y && b.Y > mPt.Y) || (a.Y < mPt.Y && b.Y < mPt.Y)) { continue; }
+            if (Math.Abs(b.Y - a.Y) <= 1.0e-8f) {
+                if (Math.Abs(a.Y - mPt.Y) <= 1.0e-7f) {
+                    float hx = Math.Min(a.X, b.X) >= mPt.X ? Math.Min(a.X, b.X) : Math.Max(a.X, b.X);
+                    if (hx >= mPt.X - 1.0e-6f && hx < bestHitX) {
+                        bestHitX = hx;
+                        hitEdgeStart = i;
+                    }
+                }
+                continue;
+            }
+            if (!(a.Y <= mPt.Y && b.Y > mPt.Y)) { continue; }
+            float t = (mPt.Y - a.Y) / (b.Y - a.Y);
+            float xHit = a.X + t * (b.X - a.X);
+            if (xHit >= mPt.X - 1.0e-6f && xHit < bestHitX) {
+                bestHitX = xHit;
+                hitEdgeStart = i;
+            }
+        }
+
+        if (hitEdgeStart < 0) { return 0; }
+        int hitEdgeEnd = (hitEdgeStart + 1) % n;
+        Vector2 iPt = new Vector2(bestHitX, mPt.Y);
+        int pIdx = poly2D[hitEdgeStart].X >= poly2D[hitEdgeEnd].X ? hitEdgeStart : hitEdgeEnd;
+        Vector2 pPt = poly2D[pIdx];
+
+        int chosenPosId = polyPos[pIdx];
+
+        if (Vector2.DistanceSquared(iPt, pPt) > 1.0e-10f) {
+            double bestTan = double.MaxValue;
+            float bestDistSq = float.MaxValue;
+            for (int k = 0; k < n; k = k + 1) {
+                int prev = (k + n - 1) % n;
+                int next = (k + 1) % n;
+                if (EdgeBeveler.Cross2D(Vector2.Subtract(poly2D[k], poly2D[prev]), Vector2.Subtract(poly2D[next], poly2D[k])) >= 0.0) {
+                    continue;
+                }
+                Vector2 rPt = poly2D[k];
+                if (EdgeBeveler.PointInTriangle2DInclusive(rPt, mPt, iPt, pPt)) {
+                    Vector2 dm = Vector2.Subtract(rPt, mPt);
+                    if (dm.X >= -1.0e-6f) {
+                        double tanVal = Math.Abs((double)dm.Y) / Math.Max(1.0e-9, (double)dm.X);
+                        float dSq = dm.LengthSquared();
+                        if (tanVal < bestTan - 1.0e-9 || (Math.Abs(tanVal - bestTan) <= 1.0e-9 && dSq < bestDistSq)) {
+                            bestTan = tanVal;
+                            bestDistSq = dSq;
+                            chosenPosId = polyPos[k];
+                        }
+                    }
+                }
+            }
+        }
+
+        int fallbackIdx = -1;
+        for (int k = 0; k < n; k = k + 1) {
+            if (polyPos[k] != chosenPosId) { continue; }
+            if (fallbackIdx < 0) { fallbackIdx = k; }
+            Vector2 prevPt = poly2D[(k + n - 1) % n];
+            Vector2 curPt = poly2D[k];
+            Vector2 nextPt = poly2D[(k + 1) % n];
+            if (EdgeBeveler.RayInSectorCone2D(prevPt, curPt, nextPt, mPt)) {
+                return k;
+            }
+        }
+        return fallbackIdx >= 0 ? fallbackIdx : pIdx;
+    }
+
+    private static bool RayInSectorCone2D(Vector2 prev, Vector2 cur, Vector2 next, Vector2 target) {
+        Vector2 inEdge = Vector2.Subtract(cur, prev);
+        Vector2 dNext = Vector2.Subtract(next, cur);
+        Vector2 w = Vector2.Subtract(target, cur);
+        double cornerCross = EdgeBeveler.Cross2D(inEdge, dNext);
+        if (cornerCross >= -1.0e-9) {
+            return EdgeBeveler.Cross2D(inEdge, w) >= -1.0e-8 && EdgeBeveler.Cross2D(dNext, w) >= -1.0e-8;
+        }
+        return !(EdgeBeveler.Cross2D(inEdge, w) < -1.0e-8 && EdgeBeveler.Cross2D(dNext, w) < -1.0e-8);
+    }
+
+    private static void EarClipSimplePolygon(BevelTopology topo, List<int> polyPos, List<Vector2> poly2D,
+                                             CadSurfaceTag tag) {
+        int guard = polyPos.Count * polyPos.Count + 64;
+        while (polyPos.Count > 3 && guard > 0) {
+            guard = guard - 1;
+            int n = polyPos.Count;
+
+            bool folded = false;
+            for (int i = 0; i < n; i = i + 1) {
+                int prev = (i + n - 1) % n;
+                int next = (i + 1) % n;
+                if (polyPos[prev] == polyPos[next]) {
+                    if (next > i) {
+                        polyPos.RemoveAt(next); poly2D.RemoveAt(next);
+                        polyPos.RemoveAt(i); poly2D.RemoveAt(i);
+                    } else {
+                        polyPos.RemoveAt(i); poly2D.RemoveAt(i);
+                        polyPos.RemoveAt(next); poly2D.RemoveAt(next);
+                    }
+                    folded = true;
+                    break;
+                }
+            }
+            if (folded) { continue; }
+            if (polyPos.Count <= 3) { break; }
+
+            n = polyPos.Count;
+            int bestEar = EdgeBeveler.FindBestEar(polyPos, poly2D, 1.0e-8, true);
+            if (bestEar < 0) {
+                bestEar = EdgeBeveler.FindBestEar(polyPos, poly2D, 1.0e-12, true);
+            }
+            if (bestEar < 0) {
+                bestEar = EdgeBeveler.FindBestEar(polyPos, poly2D, -1.0e-9, false);
+            }
+            if (bestEar < 0) { break; }
+
+            int iPrev = (bestEar + n - 1) % n;
+            int iNext = (bestEar + 1) % n;
+            EdgeBeveler.AddOutTri(topo, polyPos[iPrev], polyPos[bestEar], polyPos[iNext], tag);
+            polyPos.RemoveAt(bestEar);
+            poly2D.RemoveAt(bestEar);
+        }
+
+        if (polyPos.Count == 3 && polyPos[0] != polyPos[1] && polyPos[1] != polyPos[2] && polyPos[2] != polyPos[0]) {
+            EdgeBeveler.AddOutTri(topo, polyPos[0], polyPos[1], polyPos[2], tag);
+        }
+    }
+
+    private static int FindBestEar(List<int> polyPos, List<Vector2> poly2D, double areaEps, bool strictContain) {
+        int n = polyPos.Count;
+        int bestIdx = -1;
+        double bestQuality = -1.0;
+
+        for (int i = 0; i < n; i = i + 1) {
+            int prev = (i + n - 1) % n;
+            int next = (i + 1) % n;
+            int idA = polyPos[prev];
+            int idB = polyPos[i];
+            int idC = polyPos[next];
+            if (idA == idB || idB == idC || idC == idA) { continue; }
+
+            Vector2 a = poly2D[prev];
+            Vector2 b = poly2D[i];
+            Vector2 c = poly2D[next];
+            Vector2 ba = Vector2.Subtract(b, a);
+            Vector2 ca = Vector2.Subtract(c, a);
+            double cross = EdgeBeveler.Cross2D(ba, ca);
+            if (cross <= areaEps) { continue; }
+
+            bool blocked = false;
+            for (int k = 0; k < n; k = k + 1) {
+                int idP = polyPos[k];
+                if (idP == idA || idP == idB || idP == idC) { continue; }
+                bool hit = strictContain
+                    ? EdgeBeveler.PointInTriangle2DInclusive(poly2D[k], a, b, c)
+                    : EdgeBeveler.PointInTriangle2DStrict(poly2D[k], a, b, c);
+                if (hit) {
+                    blocked = true;
+                    break;
+                }
+            }
+            if (blocked) { continue; }
+
+            double l0 = (double)ba.LengthSquared();
+            double l1 = (double)Vector2.Subtract(c, b).LengthSquared();
+            double l2 = (double)ca.LengthSquared();
+            double denom = l0 + l1 + l2;
+            double quality = denom > 1.0e-18 ? (cross / denom) : 0.0;
+            if (quality > bestQuality) {
+                bestQuality = quality;
+                bestIdx = i;
+            }
+        }
+        return bestIdx;
+    }
+
+    private static double SignedArea2D(List<Vector2> pts) {
+        double sum = 0.0;
+        for (int i = 0; i < pts.Count; i = i + 1) {
+            Vector2 a = pts[i];
+            Vector2 b = pts[(i + 1) % pts.Count];
+            sum = sum + ((double)a.X * b.Y - (double)b.X * a.Y);
+        }
+        return 0.5 * sum;
+    }
+
+    private static double Cross2D(Vector2 a, Vector2 b) {
+        return (double)a.X * (double)b.Y - (double)a.Y * (double)b.X;
+    }
+
+    private static bool PointInTriangle2DInclusive(Vector2 p, Vector2 a, Vector2 b, Vector2 c) {
+        double c0 = EdgeBeveler.Cross2D(Vector2.Subtract(b, a), Vector2.Subtract(p, a));
+        double c1 = EdgeBeveler.Cross2D(Vector2.Subtract(c, b), Vector2.Subtract(p, b));
+        double c2 = EdgeBeveler.Cross2D(Vector2.Subtract(a, c), Vector2.Subtract(p, c));
+        return c0 >= -1.0e-8 && c1 >= -1.0e-8 && c2 >= -1.0e-8;
+    }
+
+    private static bool PointInTriangle2DStrict(Vector2 p, Vector2 a, Vector2 b, Vector2 c) {
+        double c0 = EdgeBeveler.Cross2D(Vector2.Subtract(b, a), Vector2.Subtract(p, a));
+        double c1 = EdgeBeveler.Cross2D(Vector2.Subtract(c, b), Vector2.Subtract(p, b));
+        double c2 = EdgeBeveler.Cross2D(Vector2.Subtract(a, c), Vector2.Subtract(p, c));
+        return c0 > 1.0e-7 && c1 > 1.0e-7 && c2 > 1.0e-7;
+    }
+
+    private static bool PointInPolygon2D(Vector2 p, List<Vector2> poly) {
+        bool inside = false;
+        int n = poly.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            Vector2 a = poly[i];
+            Vector2 b = poly[(i + 1) % n];
+            if (((a.Y > p.Y) != (b.Y > p.Y))
+                && (p.X < (b.X - a.X) * (p.Y - a.Y) / (b.Y - a.Y) + a.X)) {
+                inside = !inside;
+            }
+        }
+        return inside;
+    }
+
+    private static void EmitBevelStrips(BevelTopology topo, float width, int segs, bool isFillet, ref int nextGroupId) {
+        CadSurfaceTag[] edgeAnalyticTag = EdgeBeveler.AssignAnalyticStripTags(topo, width, isFillet, ref nextGroupId);
+
+        for (int e = 0; e < topo.EdgeCount; e = e + 1) {
+            if (!topo.EdgeSelected[e]) { continue; }
+            int[] rU = topo.EdgeRail0[e];
+            int[] rV = topo.EdgeRail1[e];
+            CadSurfaceTag tag = edgeAnalyticTag[e];
+
+            for (int k = 0; k < segs; k = k + 1) {
+                int p00 = rU[k];
+                int p01 = rU[k + 1];
+                int p10 = rV[k];
+                int p11 = rV[k + 1];
+                EdgeBeveler.AddOutTri(topo, p00, p01, p11, tag);
+                EdgeBeveler.AddOutTri(topo, p00, p11, p10, tag);
+            }
+        }
+    }
+
+    private static CadSurfaceTag GetEffectiveTriTag(BevelTopology topo, int triIdx) {
+        int c = topo.TriCluster[triIdx];
+        if (topo.ClusterIsPlanar[c]) { return topo.ClusterTag[c]; }
+        if (topo.OrigTags != null) { return topo.OrigTags[topo.TriOrigIdx[triIdx]]; }
+        return CadSurfaceTag.Unclassified();
+    }
+
+    private static CadSurfaceTag[] AssignAnalyticStripTags(BevelTopology topo, float width, bool isFillet,
+                                                           ref int nextGroupId) {
+        CadSurfaceTag[] tags = new CadSurfaceTag[topo.EdgeCount];
+        bool[] assigned = new bool[topo.EdgeCount];
+        Dictionary<long, CadSurfaceTag> pairTagCache = new Dictionary<long, CadSurfaceTag>();
+
+        // Pass 1: Analytic surface-pair synthesis (`{Plane, Cylinder/Cone}` -> Torus/Cone; `{Plane, Plane}` -> Cylinder/Plane)
+        // Guarantees T-junction sub-edges and partial rounded-corner arcs share one exact GroupId!
+        for (int e = 0; e < topo.EdgeCount; e = e + 1) {
+            if (!topo.EdgeSelected[e]) { continue; }
+            int h0 = topo.EdgeHe0[e];
+            int h1 = topo.EdgeHe1[e];
+            CadSurfaceTag tag0 = EdgeBeveler.GetEffectiveTriTag(topo, topo.HeTri[h0]);
+            CadSurfaceTag tag1 = EdgeBeveler.GetEffectiveTriTag(topo, topo.HeTri[h1]);
+            if (tag0.GroupId <= 0 || tag1.GroupId <= 0 || tag0.GroupId == tag1.GroupId) { continue; }
+
+            int loG = tag0.GroupId < tag1.GroupId ? tag0.GroupId : tag1.GroupId;
+            int hiG = tag0.GroupId < tag1.GroupId ? tag1.GroupId : tag0.GroupId;
+            long pairKey = ((long)loG << 32) | (long)(uint)hiG;
+
+            // Case 1A: Plane + Cylinder/Cone with coaxial normal -> single Torus (fillet) or Cone (chamfer)
+            bool p0c1 = tag0.Kind == (int)CadSurfaceKind.Plane
+                     && (tag1.Kind == (int)CadSurfaceKind.Cylinder || tag1.Kind == (int)CadSurfaceKind.Cone);
+            bool p1c0 = tag1.Kind == (int)CadSurfaceKind.Plane
+                     && (tag0.Kind == (int)CadSurfaceKind.Cylinder || tag0.Kind == (int)CadSurfaceKind.Cone);
+            if (p0c1 || p1c0) {
+                CadSurfaceTag pTag = p0c1 ? tag0 : tag1;
+                CadSurfaceTag cTag = p0c1 ? tag1 : tag0;
+                double axisDot = pTag.Ax * cTag.Ax + pTag.Ay * cTag.Ay + pTag.Az * cTag.Az;
+                if (Math.Abs(axisDot) >= 0.998) {
+                    CadSurfaceTag cached = CadSurfaceTag.Unclassified();
+                    if (!pairTagCache.TryGetValue(pairKey, out cached)) {
+                        Vector3 axis = MeshRefiner.SafeUnit(new Vector3((float)pTag.Ax, (float)pTag.Ay, (float)pTag.Az));
+                        Vector3 cylAxis = MeshRefiner.SafeUnit(new Vector3((float)cTag.Ax, (float)cTag.Ay, (float)cTag.Az));
+                        Vector3 cylOrig = new Vector3((float)cTag.Ox, (float)cTag.Oy, (float)cTag.Oz);
+                        int[] r0 = topo.EdgeRail0[e];
+                        Vector3 pPlane = topo.OutPositions[p0c1 ? r0[0] : r0[r0.Length - 1]];
+                        Vector3 pWall = topo.OutPositions[p0c1 ? r0[r0.Length - 1] : r0[0]];
+
+                        // Project onto cylinder's analytic axis line
+                        Vector3 dPl = Vector3.Subtract(pPlane, cylOrig);
+                        Vector3 axisPtPlane = Vector3.Add(cylOrig, Vector3.Multiply(cylAxis, Vector3.Dot(dPl, cylAxis)));
+                        float rPlane = Vector3.Subtract(pPlane, axisPtPlane).Length();
+
+                        Vector3 dWl = Vector3.Subtract(pWall, cylOrig);
+                        Vector3 axisPtWall = Vector3.Add(cylOrig, Vector3.Multiply(cylAxis, Vector3.Dot(dWl, cylAxis)));
+                        float rWall = Vector3.Subtract(pWall, axisPtWall).Length();
+
+                        int gid = nextGroupId;
+                        nextGroupId = nextGroupId + 1;
+                        if (isFillet) {
+                            cached = CadSurfaceTag.MakeTorus(gid,
+                                (double)axisPtWall.X, (double)axisPtWall.Y, (double)axisPtWall.Z,
+                                (double)axis.X, (double)axis.Y, (double)axis.Z,
+                                (double)rPlane, (double)width);
+                        } else {
+                            float dh = Vector3.Dot(Vector3.Subtract(axisPtWall, axisPtPlane), axis);
+                            double slope = Math.Abs((double)dh) > 1.0e-6
+                                ? (((double)rWall - (double)rPlane) / (double)dh)
+                                : 0.0;
+                            cached = CadSurfaceTag.MakeCone(gid,
+                                (double)axisPtPlane.X, (double)axisPtPlane.Y, (double)axisPtPlane.Z,
+                                (double)axis.X, (double)axis.Y, (double)axis.Z,
+                                (double)rPlane, slope);
+                        }
+                        pairTagCache[pairKey] = cached;
+                    }
+                    tags[e] = cached;
+                    assigned[e] = true;
+                    continue;
+                }
+            }
+
+            // Case 1B: Plane + Plane -> single shared Cylinder (fillet) or Plane (chamfer) across all T-junction splits
+            if (tag0.Kind == (int)CadSurfaceKind.Plane && tag1.Kind == (int)CadSurfaceKind.Plane) {
+                CadSurfaceTag cached = CadSurfaceTag.Unclassified();
+                if (!pairTagCache.TryGetValue(pairKey, out cached)) {
+                    Vector3 pU = topo.WeldedPos[topo.HeFrom[h0]];
+                    Vector3 pV = topo.WeldedPos[topo.HeTo[h0]];
+                    Vector3 axis = MeshRefiner.SafeUnit(Vector3.Subtract(pV, pU));
+                    int gid = nextGroupId;
+                    nextGroupId = nextGroupId + 1;
+                    if (isFillet) {
+                        Vector3 c0 = topo.EdgeArcCenter0[e];
+                        cached = CadSurfaceTag.MakeCylinder(gid, (double)c0.X, (double)c0.Y, (double)c0.Z,
+                                                            (double)axis.X, (double)axis.Y, (double)axis.Z, (double)width);
+                    } else {
+                        int[] rU = topo.EdgeRail0[e];
+                        int[] rV = topo.EdgeRail1[e];
+                        Vector3 a0 = topo.OutPositions[rU[0]];
+                        Vector3 a1 = topo.OutPositions[rU[rU.Length - 1]];
+                        Vector3 b1 = topo.OutPositions[rV[rV.Length - 1]];
+                        Vector3 bn = MeshRefiner.SafeUnit(Vector3.Cross(Vector3.Subtract(a1, a0), Vector3.Subtract(b1, a0)));
+                        cached = CadSurfaceTag.MakePlane(gid, (double)a0.X, (double)a0.Y, (double)a0.Z,
+                                                         (double)bn.X, (double)bn.Y, (double)bn.Z);
+                    }
+                    pairTagCache[pairKey] = cached;
+                }
+                tags[e] = cached;
+                assigned[e] = true;
+            }
+        }
+
+        // Pass 2: Geometric fallback for untagged curved meshes
+        for (int e = 0; e < topo.EdgeCount; e = e + 1) {
+            if (!topo.EdgeSelected[e] || assigned[e]) { continue; }
+
+            List<int> chain = new List<int>();
+            int curE = e;
+            int startV = topo.HeFrom[topo.EdgeHe0[e]];
+            int curV = topo.HeTo[topo.EdgeHe0[e]];
+            chain.Add(curE);
+            bool isClosedLoop = false;
+
+            while (topo.VertSelDeg[curV] == 2) {
+                int nextE = EdgeBeveler.FindOtherSelectedEdgeAtVert(topo, curV, curE);
+                if (nextE < 0 || nextE == e) {
+                    isClosedLoop = nextE == e;
+                    break;
+                }
+                if (assigned[nextE] || chain.Count > topo.EdgeCount) { break; }
+                chain.Add(nextE);
+                int uN = topo.HeFrom[topo.EdgeHe0[nextE]];
+                int vN = topo.HeTo[topo.EdgeHe0[nextE]];
+                curV = uN == curV ? vN : uN;
+                curE = nextE;
+                if (curV == startV) { isClosedLoop = true; break; }
+            }
+
+            if (isClosedLoop && chain.Count >= 6) {
+                CadSurfaceTag rimTag;
+                if (EdgeBeveler.TryFitCircularRimTag(topo, chain, width, isFillet, ref nextGroupId, out rimTag)) {
+                    for (int i = 0; i < chain.Count; i = i + 1) {
+                        tags[chain[i]] = rimTag;
+                        assigned[chain[i]] = true;
+                    }
+                    continue;
+                }
+            }
+
+            int h0 = topo.EdgeHe0[e];
+            Vector3 pU = topo.WeldedPos[topo.HeFrom[h0]];
+            Vector3 pV = topo.WeldedPos[topo.HeTo[h0]];
+            Vector3 axis = MeshRefiner.SafeUnit(Vector3.Subtract(pV, pU));
+            int gid = nextGroupId;
+            nextGroupId = nextGroupId + 1;
+
+            CadSurfaceTag singleTag;
+            if (isFillet) {
+                Vector3 c0 = topo.EdgeArcCenter0[e];
+                singleTag = CadSurfaceTag.MakeCylinder(gid, (double)c0.X, (double)c0.Y, (double)c0.Z,
+                                                       (double)axis.X, (double)axis.Y, (double)axis.Z, (double)width);
+            } else {
+                int[] rU = topo.EdgeRail0[e];
+                int[] rV = topo.EdgeRail1[e];
+                Vector3 a0 = topo.OutPositions[rU[0]];
+                Vector3 a1 = topo.OutPositions[rU[rU.Length - 1]];
+                Vector3 b1 = topo.OutPositions[rV[rV.Length - 1]];
+                Vector3 bn = MeshRefiner.SafeUnit(Vector3.Cross(Vector3.Subtract(a1, a0), Vector3.Subtract(b1, a0)));
+                singleTag = CadSurfaceTag.MakePlane(gid, (double)a0.X, (double)a0.Y, (double)a0.Z,
+                                                    (double)bn.X, (double)bn.Y, (double)bn.Z);
+            }
+            tags[e] = singleTag;
+            assigned[e] = true;
+        }
+        return tags;
+    }
+
+    private static int FindOtherSelectedEdgeAtVert(BevelTopology topo, int v, int prevEdge) {
+        int startHe = topo.VertOneHe[v];
+        int cur = startHe;
+        for (int guard = 0; guard < topo.HeFrom.Length; guard = guard + 1) {
+            int eIdx = topo.HeEdge[cur];
+            if (eIdx != prevEdge && topo.EdgeSelected[eIdx]) {
+                return eIdx;
+            }
+            int tri = topo.HeTri[cur];
+            int k = cur - tri * 3;
+            cur = topo.HeTwin[tri * 3 + ((k + 2) % 3)];
+            if (cur == startHe) { break; }
+        }
+        return -1;
+    }
+
+    private static bool TryFitCircularRimTag(BevelTopology topo, List<int> loopEdges, float width,
+                                             bool isFillet, ref int nextGroupId, out CadSurfaceTag rimTag) {
+        rimTag = CadSurfaceTag.Unclassified();
+        int sharedPlanar = -1;
+        for (int i = 0; i < loopEdges.Count; i = i + 1) {
+            int e = loopEdges[i];
+            int c0 = topo.TriCluster[topo.HeTri[topo.EdgeHe0[e]]];
+            int c1 = topo.TriCluster[topo.HeTri[topo.EdgeHe1[e]]];
+            int cand = topo.ClusterIsPlanar[c0] ? c0 : (topo.ClusterIsPlanar[c1] ? c1 : -1);
+            if (cand < 0) { return false; }
+            if (i == 0) {
+                sharedPlanar = cand;
+            } else if (cand != sharedPlanar) {
+                if (topo.ClusterIsPlanar[c0] && c0 == sharedPlanar) { cand = c0; }
+                else if (topo.ClusterIsPlanar[c1] && c1 == sharedPlanar) { cand = c1; }
+                else { return false; }
+            }
+        }
+
+        Vector3 axis = topo.ClusterNormal[sharedPlanar];
+        List<Vector3> mids = new List<Vector3>(loopEdges.Count);
+        List<float> weights = new List<float>(loopEdges.Count);
+        Vector3 weightedSum = Vector3.Zero;
+        float totalWeight = 0.0f;
+
+        for (int i = 0; i < loopEdges.Count; i = i + 1) {
+            int le = loopEdges[i];
+            Vector3 c0 = topo.EdgeArcCenter0[le];
+            Vector3 c1 = topo.EdgeArcCenter1[le];
+            float w = Vector3.Distance(c0, c1);
+            if (w <= 1.0e-7f) { continue; }
+            Vector3 mid = Vector3.Multiply(Vector3.Add(c0, c1), 0.5f);
+            mids.Add(mid);
+            weights.Add(w);
+            weightedSum = Vector3.Add(weightedSum, Vector3.Multiply(mid, w));
+            totalWeight = totalWeight + w;
+        }
+        if (totalWeight <= 1.0e-6f || mids.Count < 4) { return false; }
+        Vector3 mean = Vector3.Multiply(weightedSum, 1.0f / totalWeight);
+
+        float rWeightedSum = 0.0f;
+        float rMin = float.MaxValue;
+        float rMax = -float.MaxValue;
+        for (int i = 0; i < mids.Count; i = i + 1) {
+            Vector3 d = Vector3.Subtract(mids[i], mean);
+            if (Math.Abs(Vector3.Dot(d, axis)) > 1.0e-2f * Math.Max(1.0f, width)) { return false; }
+            Vector3 radial = Vector3.Subtract(d, Vector3.Multiply(axis, Vector3.Dot(d, axis)));
+            float r = radial.Length();
+            rWeightedSum = rWeightedSum + r * weights[i];
+            if (r < rMin) { rMin = r; }
+            if (r > rMax) { rMax = r; }
+        }
+        float majorR = rWeightedSum / totalWeight;
+        if (majorR <= 1.0e-4f || (rMax - rMin) > 0.06f * Math.Max(1.0f, majorR)) {
+            return false;
+        }
+
+        int gid = nextGroupId;
+        nextGroupId = nextGroupId + 1;
+        if (isFillet) {
+            rimTag = CadSurfaceTag.MakeTorus(gid, (double)mean.X, (double)mean.Y, (double)mean.Z,
+                                             (double)axis.X, (double)axis.Y, (double)axis.Z,
+                                             (double)majorR, (double)width);
+        } else {
+            int e0 = loopEdges[0];
+            Vector3 pA = topo.OutPositions[topo.EdgeRail0[e0][0]];
+            Vector3 pB = topo.OutPositions[topo.EdgeRail0[e0][topo.EdgeRail0[e0].Length - 1]];
+            Vector3 dA = Vector3.Subtract(pA, mean);
+            Vector3 dB = Vector3.Subtract(pB, mean);
+            float hA = Vector3.Dot(dA, axis);
+            float hB = Vector3.Dot(dB, axis);
+            float rA = Vector3.Subtract(dA, Vector3.Multiply(axis, hA)).Length();
+            float rB = Vector3.Subtract(dB, Vector3.Multiply(axis, hB)).Length();
+            double dh = (double)hB - (double)hA;
+            if (Math.Abs(dh) <= 1.0e-6) { return false; }
+            double slope = ((double)rB - (double)rA) / dh;
+            Vector3 coneOrig = Vector3.Add(mean, Vector3.Multiply(axis, hA));
+            rimTag = CadSurfaceTag.MakeCone(gid, (double)coneOrig.X, (double)coneOrig.Y, (double)coneOrig.Z,
+                                            (double)axis.X, (double)axis.Y, (double)axis.Z,
+                                            (double)rA, slope);
+        }
+        return true;
+    }
+
+    private static void EmitCornerPatches(BevelTopology topo, float width, int segs, bool isFillet, ref int nextGroupId) {
+        int wCount = topo.WeldedPos.Length;
+        for (int v = 0; v < wCount; v = v + 1) {
+            int sDeg = topo.VertSelDeg[v];
+            if (sDeg < 3) { continue; }
+
+            int startHe = topo.VertOneHe[v];
+            List<int> selOutHes = new List<int>(sDeg);
+            int cur = startHe;
+            for (int guard = 0; guard < topo.HeFrom.Length; guard = guard + 1) {
+                if (topo.EdgeSelected[topo.HeEdge[cur]]) {
+                    selOutHes.Add(cur);
+                }
+                int tri = topo.HeTri[cur];
+                int k = cur - tri * 3;
+                cur = topo.HeTwin[tri * 3 + ((k + 2) % 3)];
+                if (cur == startHe) { break; }
+            }
+            if (selOutHes.Count < 3) { continue; }
+
+            int m = selOutHes.Count;
+            int[] secPids = new int[m];
+            int[][] bndRails = new int[m][];
+            Vector3 centerSum = Vector3.Zero;
+
+            for (int s = 0; s < m; s = s + 1) {
+                secPids[s] = topo.SectorPosId[topo.CornerSector[selOutHes[s]]];
+                int nextSelOut = selOutHes[(s + 1) % m];
+                int nextEdge = topo.HeEdge[nextSelOut];
+                int[] rawRail = topo.HeFrom[topo.EdgeHe0[nextEdge]] == v
+                    ? topo.EdgeRail0[nextEdge]
+                    : topo.EdgeRail1[nextEdge];
+                Vector3 rawCenter = topo.HeFrom[topo.EdgeHe0[nextEdge]] == v
+                    ? topo.EdgeArcCenter0[nextEdge]
+                    : topo.EdgeArcCenter1[nextEdge];
+                centerSum = Vector3.Add(centerSum, rawCenter);
+
+                int pidNext = topo.SectorPosId[topo.CornerSector[nextSelOut]];
+                if (rawRail[0] == secPids[s] && rawRail[rawRail.Length - 1] == pidNext) {
+                    bndRails[s] = rawRail;
+                } else {
+                    int[] rev = new int[rawRail.Length];
+                    for (int r = 0; r < rawRail.Length; r = r + 1) {
+                        rev[r] = rawRail[rawRail.Length - 1 - r];
+                    }
+                    bndRails[s] = rev;
+                }
+            }
+            Vector3 sphereCenter = Vector3.Multiply(centerSum, 1.0f / (float)m);
+            int gid = nextGroupId;
+            nextGroupId = nextGroupId + 1;
+
+            if (segs == 1 || !isFillet) {
+                Vector3 p0 = topo.OutPositions[secPids[0]];
+                Vector3 p1 = topo.OutPositions[secPids[1]];
+                Vector3 p2 = topo.OutPositions[secPids[2]];
+                Vector3 pn = MeshRefiner.SafeUnit(Vector3.Cross(Vector3.Subtract(p1, p0), Vector3.Subtract(p2, p0)));
+                CadSurfaceTag pTag = CadSurfaceTag.MakePlane(gid, (double)p0.X, (double)p0.Y, (double)p0.Z,
+                                                             (double)pn.X, (double)pn.Y, (double)pn.Z);
+                for (int s = 1; s + 1 < m; s = s + 1) {
+                    EdgeBeveler.AddOutTri(topo, secPids[0], secPids[s], secPids[s + 1], pTag);
+                }
+                continue;
+            }
+
+            CadSurfaceTag sTag = CadSurfaceTag.MakeSphere(
+                gid, (double)sphereCenter.X, (double)sphereCenter.Y, (double)sphereCenter.Z, (double)width);
+
+            if (m == 3) {
+                EdgeBeveler.EmitSphericalTriPatch(topo, bndRails[0], bndRails[1], bndRails[2],
+                                                  sphereCenter, width, segs, sTag);
+            } else {
+                Vector3 apexDir = Vector3.Zero;
+                float rSum = 0.0f;
+                for (int s = 0; s < m; s = s + 1) {
+                    Vector3 d = Vector3.Subtract(topo.OutPositions[secPids[s]], sphereCenter);
+                    rSum = rSum + d.Length();
+                    apexDir = Vector3.Add(apexDir, d);
+                }
+                Vector3 apexPos = Vector3.Add(sphereCenter, Vector3.Multiply(MeshRefiner.SafeUnit(apexDir), rSum / (float)m));
+                int apexPid = topo.OutPositions.Count;
+                topo.OutPositions.Add(apexPos);
+
+                int[][] spokeRails = new int[m][];
+                for (int s = 0; s < m; s = s + 1) {
+                    int[] spoke = new int[segs + 1];
+                    spoke[0] = secPids[s];
+                    spoke[segs] = apexPid;
+                    Vector3 va = Vector3.Subtract(topo.OutPositions[secPids[s]], sphereCenter);
+                    Vector3 vb = Vector3.Subtract(apexPos, sphereCenter);
+                    for (int k = 1; k < segs; k = k + 1) {
+                        float t = (float)k / (float)segs;
+                        Vector3 dir = MeshRefiner.SafeUnit(Vector3.Lerp(va, vb, t));
+                        float rad = va.Length() * (1.0f - t) + vb.Length() * t;
+                        int spPid = topo.OutPositions.Count;
+                        topo.OutPositions.Add(Vector3.Add(sphereCenter, Vector3.Multiply(dir, rad)));
+                        spoke[k] = spPid;
+                    }
+                    spokeRails[s] = spoke;
+                }
+                for (int s = 0; s < m; s = s + 1) {
+                    int[] nextSpoke = spokeRails[(s + 1) % m];
+                    EdgeBeveler.EmitSphericalTriPatch(topo, bndRails[s], nextSpoke,
+                                                      EdgeBeveler.ReverseRail(spokeRails[s]),
+                                                      sphereCenter, width, segs, sTag);
+                }
+            }
+        }
+    }
+
+    private static int[] ReverseRail(int[] rail) {
+        int[] rev = new int[rail.Length];
+        for (int i = 0; i < rail.Length; i = i + 1) {
+            rev[i] = rail[rail.Length - 1 - i];
+        }
+        return rev;
+    }
+
+    private static void EmitSphericalTriPatch(BevelTopology topo, int[] rail01, int[] rail12, int[] rail20,
+                                              Vector3 center, float radius, int segs, CadSurfaceTag tag) {
+        int[][] grid = new int[segs + 1][];
+        for (int i = 0; i <= segs; i = i + 1) {
+            grid[i] = new int[segs - i + 1];
+        }
+
+        for (int k = 0; k <= segs; k = k + 1) {
+            grid[0][k] = rail01[k];
+            grid[k][segs - k] = rail12[k];
+            grid[segs - k][0] = rail20[k];
+        }
+
+        Vector3 v0 = Vector3.Subtract(topo.OutPositions[rail01[0]], center);
+        Vector3 v1 = Vector3.Subtract(topo.OutPositions[rail12[0]], center);
+        Vector3 v2 = Vector3.Subtract(topo.OutPositions[rail20[0]], center);
+        float r0 = v0.Length();
+        float r1 = v1.Length();
+        float r2 = v2.Length();
+
+        for (int i = 1; i < segs; i = i + 1) {
+            for (int j = 1; j < segs - i; j = j + 1) {
+                int k = segs - i - j;
+                float w0 = (float)k / (float)segs;
+                float w1 = (float)j / (float)segs;
+                float w2 = (float)i / (float)segs;
+                Vector3 blend = Vector3.Add(Vector3.Multiply(v0, w0), Vector3.Add(Vector3.Multiply(v1, w1), Vector3.Multiply(v2, w2)));
+                float targetR = r0 * w0 + r1 * w1 + r2 * w2;
+                if (targetR <= 1.0e-6f) { targetR = radius; }
+                Vector3 pt = Vector3.Add(center, Vector3.Multiply(MeshRefiner.SafeUnit(blend), targetR));
+                int pid = topo.OutPositions.Count;
+                topo.OutPositions.Add(pt);
+                grid[i][j] = pid;
+            }
+        }
+
+        for (int i = 0; i < segs; i = i + 1) {
+            for (int j = 0; j < segs - i; j = j + 1) {
+                int a = grid[i][j];
+                int b = grid[i][j + 1];
+                int c = grid[i + 1][j];
+                EdgeBeveler.AddOutTri(topo, a, b, c, tag);
+                if (j + 1 < segs - i) {
+                    int d = grid[i + 1][j + 1];
+                    EdgeBeveler.AddOutTri(topo, b, d, c, tag);
+                }
+            }
+        }
+    }
+
+    private static void AddOutTri(BevelTopology topo, int p0, int p1, int p2, CadSurfaceTag tag) {
+        if (p0 == p1 || p1 == p2 || p2 == p0) { return; }
+        topo.OutTris.Add(p0);
+        topo.OutTris.Add(p1);
+        topo.OutTris.Add(p2);
+        topo.OutTriTags.Add(tag);
+    }
+
+    private static Mesh3D AssembleOutputMesh(BevelTopology topo, out CadSurfaceTag[] outTags) {
+        int outTriCount = topo.OutTriTags.Count;
+        outTags = topo.OutTriTags.ToArray();
+
+        Vector3[] faceAreaNormals = new Vector3[outTriCount];
+        Dictionary<long, Vector3> groupSmoothNormals = new Dictionary<long, Vector3>();
+
+        for (int t = 0; t < outTriCount; t = t + 1) {
+            int p0 = topo.OutTris[t * 3 + 0];
+            int p1 = topo.OutTris[t * 3 + 1];
+            int p2 = topo.OutTris[t * 3 + 2];
+            Vector3 v0 = topo.OutPositions[p0];
+            Vector3 v1 = topo.OutPositions[p1];
+            Vector3 v2 = topo.OutPositions[p2];
+            Vector3 cr = Vector3.Cross(Vector3.Subtract(v1, v0), Vector3.Subtract(v2, v0));
+            faceAreaNormals[t] = cr;
+
+            int gid = outTags[t].GroupId;
+            if (gid > 0 && outTags[t].Kind != (int)CadSurfaceKind.Plane) {
+                for (int k = 0; k < 3; k = k + 1) {
+                    int pk = topo.OutTris[t * 3 + k];
+                    long nKey = ((long)gid << 32) | (long)(uint)pk;
+                    Vector3 acc = Vector3.Zero;
+                    if (groupSmoothNormals.TryGetValue(nKey, out acc)) {
+                        groupSmoothNormals[nKey] = Vector3.Add(acc, cr);
+                    } else {
+                        groupSmoothNormals[nKey] = cr;
+                    }
+                }
+            }
+        }
+
+        Vector4 defCol = topo.Colored && topo.WeldedColor != null && topo.WeldedColor.Length > 0
+            ? topo.WeldedColor[0]
+            : new Vector4(0.85f, 0.87f, 0.90f, 1.0f);
+        float invScale = 1.0f / Math.Max(0.01f, topo.Diag);
+
+        Mesh3D dst = new Mesh3D();
+        Dictionary<long, int> vertByGroupAndPos = new Dictionary<long, int>();
+
+        for (int t = 0; t < outTriCount; t = t + 1) {
+            CadSurfaceTag tag = outTags[t];
+            int gid = tag.GroupId;
+            int[] idx = new int[3];
+
+            for (int k = 0; k < 3; k = k + 1) {
+                int pid = topo.OutTris[t * 3 + k];
+                long vKey = gid > 0
+                    ? (((long)gid << 32) | (long)(uint)pid)
+                    : (((long)(-(t + 1)) << 32) | (long)(uint)pid);
+                int outVi = -1;
+                if (!vertByGroupAndPos.TryGetValue(vKey, out outVi)) {
+                    Vector3 pos = topo.OutPositions[pid];
+                    Vector3 nrm;
+                    if (tag.Kind == (int)CadSurfaceKind.Plane) {
+                        nrm = MeshRefiner.SafeUnit(new Vector3((float)tag.Ax, (float)tag.Ay, (float)tag.Az));
+                        if (Vector3.Dot(nrm, faceAreaNormals[t]) < 0.0f) {
+                            nrm = MeshRefiner.SafeUnit(faceAreaNormals[t]);
+                        }
+                    } else if (gid > 0) {
+                        Vector3 acc = Vector3.Zero;
+                        nrm = groupSmoothNormals.TryGetValue(vKey, out acc)
+                            ? MeshRefiner.SafeUnit(acc)
+                            : MeshRefiner.SafeUnit(faceAreaNormals[t]);
+                    } else {
+                        nrm = MeshRefiner.SafeUnit(faceAreaNormals[t]);
+                    }
+
+                    Vector2 uv = pid < topo.WeldedUv.Length
+                        ? topo.WeldedUv[pid]
+                        : EdgeBeveler.ProjectTriplanarUv(pos, nrm, invScale);
+                    if (topo.Colored) {
+                        Vector4 col = pid < topo.WeldedColor.Length ? topo.WeldedColor[pid] : defCol;
+                        outVi = dst.VertexC(pos.X, pos.Y, pos.Z, nrm.X, nrm.Y, nrm.Z, uv.X, uv.Y,
+                                            col.X, col.Y, col.Z, col.W);
+                    } else {
+                        outVi = dst.Vertex(pos.X, pos.Y, pos.Z, nrm.X, nrm.Y, nrm.Z, uv.X, uv.Y);
+                    }
+                    vertByGroupAndPos[vKey] = outVi;
+                }
+                idx[k] = outVi;
+            }
+            dst.Triangle(idx[0], idx[1], idx[2]);
+        }
+        return dst;
+    }
+
+    private static Vector2 ProjectTriplanarUv(Vector3 pos, Vector3 nrm, float scale) {
+        float ax = Math.Abs(nrm.X);
+        float ay = Math.Abs(nrm.Y);
+        float az = Math.Abs(nrm.Z);
+        if (ay >= ax && ay >= az) { return new Vector2(pos.X * scale, pos.Z * scale); }
+        if (ax >= az) { return new Vector2(pos.Z * scale, pos.Y * scale); }
+        return new Vector2(pos.X * scale, pos.Y * scale);
+    }
+
+    private static long PackCellKey(int cx, int cy, int cz) {
+        long ux = (long)(cx + 1048576) & 0x1FFFFFL;
+        long uy = (long)(cy + 1048576) & 0x1FFFFFL;
+        long uz = (long)(cz + 1048576) & 0x1FFFFFL;
+        return (ux << 42) | (uy << 21) | uz;
+    }
+}

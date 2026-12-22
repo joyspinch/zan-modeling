@@ -1,0 +1,9 @@
+namespace Zan.Modeling.Inspection;
+
+// Pairwise multi-part assembly relationship state matching deterministic CAD craftsmanship lint.
+public enum ContactKind {
+    Disjoint = 0,
+    Contact = 1,
+    NearGap = 2,
+    Intersecting = 3
+}

@@ -1,0 +1,570 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Numerics;
+using System.Text;
+using Zan.Game.Assets;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.Architecture;
+using Zan.Modeling.Characters;
+using Zan.Modeling.Inspection;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.Pipe;
+using Zan.Modeling.Preview;
+using Zan.Modeling.Reconstruction;
+using Zan.Modeling.Scene;
+using Zan.Modeling.Sdf;
+using Zan.Modeling.Textures;
+using Zan.Modeling.Vehicles;
+
+class ModelingHighPrecisionTest {
+    public static int Main() {
+        try {
+            return ModelingHighPrecisionTest.Run();
+        } catch (Exception ex) {
+            Console.WriteLine("FAIL: " + ex.Message);
+            return 99;
+        }
+    }
+
+    private static int Run() {
+        // 1. Sparse narrow-band 8x8x8 SDF + Hermite QEF + Taubin smoothing + 32-bit multi-chunk partitioning
+        SdfVolume vol = new SdfVolume();
+        vol.AddRoundedBox(new Vector3(0.0f, 0.30f, 0.0f), new Vector3(0.28f, 0.22f, 0.20f), 0.03f, Quaternion.Identity, 0.0f, 0x4C78A8);
+        vol.AddCylinder(new Vector3(0.0f, 0.45f, 0.0f), new Vector3(0.0f, 0.72f, 0.0f), 0.14f, 0.015f, 0.025f, 0x72B7B2);
+        vol.AddTorus(new Vector3(0.0f, 0.58f, 0.0f), 0.16f, 0.032f, Quaternion.Identity, 0.018f, 0xF58518);
+        vol.AddCone(new Vector3(0.0f, 0.70f, 0.0f), new Vector3(0.0f, 0.92f, 0.0f), 0.12f, 0.03f, 0.015f, 0xE45756);
+        vol.SubtractCylinder(new Vector3(0.0f, 0.05f, 0.0f), new Vector3(0.0f, 0.98f, 0.0f), 0.055f, 0.004f, 0.008f);
+        vol.IntersectRoundedBox(new Vector3(0.0f, 0.50f, 0.0f), new Vector3(0.26f, 0.46f, 0.26f), 0.02f, Quaternion.Identity, 0.01f);
+
+        List<Mesh3D> sdfChunks = vol.BuildHighResParts(0.010f, 0.65f, 2, true, 0.4f, 2048);
+        MeshReport sdfRep = MeshInspector.Check(sdfChunks);
+        if (sdfChunks.Count < 2 || !sdfRep.Valid() || sdfRep.ReversedFaces != 0 || sdfRep.NonUnitNormals != 0) {
+            return 1;
+        }
+
+        // 2. Double-precision BSP CSG Booleans + Thin-Wall Shell + Loop Subdivision + QEM LOD Decimation
+        Mesh3D baseBox = MeshRefiner.TintMesh(Shapes.BeveledBox(1.2f, 0.8f, 1.0f, 0.08f), 0x3B82F6);
+        Mesh3D boreA = MeshRefiner.TintMesh(
+            Shapes.Revolve(new Vector2[] { new Vector2(0.26f, -0.65f), new Vector2(0.26f, 0.65f) }, 28, true),
+            0xF59E0B);
+        Mesh3D csgSub = MeshBoolean.Subtract(baseBox, boreA, 35.0f);
+        Mesh3D boss = MeshRefiner.TransformMesh(
+            MeshRefiner.TintMesh(Shapes.BeveledBox(0.35f, 0.40f, 0.35f, 0.03f), 0x10B981),
+            new Vector3(0.42f, 0.45f, 0.0f), Quaternion.Identity, Vector3.One);
+        Mesh3D csgUni = MeshBoolean.Union(csgSub, boss, 35.0f);
+        MeshReport csgRep = MeshInspector.Check(new List<Mesh3D>() { csgUni });
+        if (!csgRep.Valid() || csgRep.ReversedFaces != 0) { return 2; }
+
+        Mesh3D shelled = MeshRefiner.Shell(Shapes.BeveledBox(0.9f, 0.6f, 0.9f, 0.06f), 0.06f, Vector3.UnitY, 0.75f);
+        Mesh3D subdiv = MeshRefiner.SubdivideLoop(Shapes.BeveledBox(0.5f, 0.5f, 0.5f, 0.08f), 1, 42.0f);
+        MeshReport subRep = MeshInspector.Check(new List<Mesh3D>() { shelled, subdiv });
+        if (!subRep.Valid() || subRep.ReversedFaces != 0) { return 3; }
+
+        Mesh3D singleHighSdf = vol.BuildMesh(0.014f, true, 0.4f);
+        List<Mesh3D> lods = MeshSimplifier.BuildLodChain(singleHighSdf, new float[] { 1.0f, 0.45f, 0.18f });
+        int t0 = lods[0].IndexCount() / 3;
+        int t1 = lods[1].IndexCount() / 3;
+        int t2 = lods[2].IndexCount() / 3;
+        MeshReport lodRep = MeshInspector.Check(lods);
+        if (lods.Count != 3 || !(t0 > t1 && t1 > t2 && t2 < (int)(t0 * 0.30)) || !lodRep.Valid() || lodRep.ReversedFaces != 0) {
+            return 4;
+        }
+
+        // 3. High-Precision Hybrid Anatomical Characters
+        HumanoidParams qipaoFemale = HumanoidParams.AdultFemale();
+        qipaoFemale.Name = "HeroQipao";
+        qipaoFemale.OutfitStyle = HumanoidOutfitStyle.QipaoDress;
+        qipaoFemale.HairStyle = HumanoidHairStyle.LongFlowing;
+        qipaoFemale.TopRgb = 0x9E2A3A;
+        qipaoFemale.Detail = 1.25f;
+        HumanoidModel femaleHero = HumanoidBuilder.Build(qipaoFemale, true);
+
+        HumanoidParams scholarElder = HumanoidParams.Elder();
+        scholarElder.Detail = 1.20f;
+        HumanoidModel elderHero = HumanoidBuilder.Build(scholarElder, false);
+
+        bool hasHands = false;
+        bool hasStrands = false;
+        bool hasPleats = false;
+        for (int i = 0; i < femaleHero.PartNames.Count; i = i + 1) {
+            string pn = femaleHero.PartNames[i];
+            if (pn.StartsWith("Hands")) { hasHands = true; }
+            if (pn.StartsWith("HairStrand")) { hasStrands = true; }
+            if (pn.StartsWith("SkirtPleats") || pn.StartsWith("DressTrim")) { hasPleats = true; }
+        }
+        bool hasGlasses = false;
+        bool hasLapels = false;
+        for (int i = 0; i < elderHero.PartNames.Count; i = i + 1) {
+            string pn = elderHero.PartNames[i];
+            if (pn.StartsWith("Eyeglasses")) { hasGlasses = true; }
+            if (pn.StartsWith("LeftLapel")) { hasLapels = true; }
+        }
+        MeshReport heroRep = MeshInspector.Check(femaleHero.Parts);
+        MeshReport elderRep = MeshInspector.Check(elderHero.Parts);
+        if (!hasHands || !hasStrands || !hasPleats || !hasGlasses || !hasLapels
+            || !heroRep.Valid() || heroRep.ReversedFaces != 0
+            || !elderRep.Valid() || elderRep.ReversedFaces != 0) {
+            return 5;
+        }
+
+        HumanoidModel femaleLod1 = femaleHero.BuildLod(0.35f);
+        MeshReport charLodRep = MeshInspector.Check(femaleLod1.Parts);
+        if (femaleLod1.TotalTriangles() >= (int)(femaleHero.TotalTriangles() * 0.55) || !charLodRep.Valid()) {
+            return 6;
+        }
+
+        // 4. ModelingScript (.pipe v2) with let variables, @registers, CSG booleans, SDF, shell, patch, strand
+        string script =
+            "let span = 2.4\n" +
+            "let arch_r = span * 0.28\n" +
+            "@cutter = cylinder(arch_r, 1.4, 28) | pitch(90) | move(0, 1.15, 0)\n" +
+            "bevel_box(span, 2.2, 0.55, 0.05) | move(0, 1.1, 0) | csg_sub(@cutter) | rgb(214, 208, 196)\n" +
+            "torus(arch_r + 0.06, 0.05, 32, 12) | pitch(90) | move(0, 1.15, 0.26) | rgb(184, 146, 92)\n" +
+            "sdf_sphere(0, 2.55, 0, 0.28, 0.0, 72, 148, 164) | sdf_sub_cyl(0, 2.1, 0, 0, 2.95, 0, 0.10, 0.01, 0.02) | sdf_build(0.022, 0.55, 2) | simplify(0.6)\n" +
+            "strand(4, 8, -1.0,0.1,0.3,0.05,0.05, -0.9,1.2,0.32,0.04,0.04, -0.6,2.1,0.28,0.02,0.02) | mirror(0) | rgb(56, 72, 88)\n";
+        List<int> sCols = new List<int>();
+        List<int> sMats = new List<int>();
+        List<Mesh3D> scriptParts = ModelingScript.Evaluate(script, sCols, sMats);
+        MeshReport scriptRep = MeshInspector.Check(scriptParts);
+        if (!scriptRep.Valid() || scriptRep.ReversedFaces != 0) { return 7; }
+
+        // 5. Pure-Zan ThreeViewPipeBuilder orthogonal 3-view closed-loop IoU reconstruction
+        List<int> vaseCols = new List<int>();
+        List<Mesh3D> vaseParts = ModelingScript.Evaluate(
+            "revolve(48, 0.24,0.0, 0.42,0.35, 0.20,0.85, 0.30,1.15) | rgb(182,110,86)",
+            vaseCols);
+        byte[] vasePrev = ModelPreview.Render(
+            new List<Mesh3D>() { MeshRefiner.TintMesh(vaseParts[0], 0xB66E56) }, 320);
+        ThreeViewResult tv = ThreeViewPipeBuilder.ReconstructFromPreviewPng(vasePrev, 28, false);
+        MeshReport tvRep = MeshInspector.Check(tv.Parts);
+        if (tv.MeanIoU <= 0.88f || !tvRep.Valid()) { return 8; }
+
+        // 6. Full GLB scene export & GltfLoader round-trip verification
+        SceneBuilder scene = new SceneBuilder();
+        scene.Name = "HighPrecisionScene";
+        scene.AddHumanoid(femaleHero, new Vector3(-0.65f, 0.0f, 0.35f), 16.0f, 1.0f, true);
+        scene.AddHumanoid(elderHero, new Vector3(0.65f, 0.0f, 0.35f), -18.0f, 1.0f, false);
+        for (int i = 0; i < scriptParts.Count; i = i + 1) {
+            int rgb = (i < sCols.Count && sCols[i] != 0) ? (sCols[i] & 0xFFFFFF) : 0xD6D0C4;
+            int matIdx = scene.AddSrgbMaterial("ArchMat_" + i.ToString(), rgb, 0.72f, 0.08f, false);
+            scene.AddMeshAt("Arch_" + i.ToString(), scriptParts[i], new Vector3(0.0f, 0.0f, -0.85f), 0.0f, 1.0f, matIdx, -1);
+        }
+        byte[] glb = GlbExporter.Export(scene);
+        GltfModel loaded = GltfLoader.LoadGlb(glb);
+        if (loaded == null || loaded.Primitives.Count < 18 || loaded.Skeleton == null || loaded.Skeleton.Count() != 23) {
+            return 9;
+        }
+
+        // 7. ClassicalArchitecture reusable kit + .pipe architectural primitives + perspective PCF shadow render
+        List<Mesh3D> archKit = new List<Mesh3D>();
+        List<Mesh3D> colParts = ClassicalArchitecture.FlutedColumn(Vector3.Zero, 4.1f, 0.24f, 20);
+        List<Mesh3D> bayParts = ClassicalArchitecture.MoldedArchwayBay(new Vector3(0.0f, 0.0f, -1.2f), 3.4f, 4.5f, 0.65f, 1.15f, 2.5f);
+        List<Mesh3D> domeParts = ClassicalArchitecture.RibbedCupolaDome(new Vector3(0.0f, 4.5f, -1.2f), 1.8f, 1.3f, 1.6f, 12, 16);
+        for (int i = 0; i < colParts.Count; i = i + 1) { archKit.Add(colParts[i]); }
+        for (int i = 0; i < bayParts.Count; i = i + 1) { archKit.Add(bayParts[i]); }
+        for (int i = 0; i < domeParts.Count; i = i + 1) { archKit.Add(domeParts[i]); }
+        List<Mesh3D> pipeArch = ModelingScript.Evaluate("balustrade(3.2, 0.90, 6)\nstreet_lamp(3.2) | move(2.2, 0, 1.4)");
+        for (int i = 0; i < pipeArch.Count; i = i + 1) { archKit.Add(pipeArch[i]); }
+        MeshReport archKitRep = MeshInspector.Check(archKit);
+        if (!archKitRep.Valid() || archKitRep.ReversedFaces != 0 || archKitRep.NonUnitNormals != 0) {
+            return 10;
+        }
+        ModelViewOptions perspOpt = new ModelViewOptions();
+        perspOpt.Width = 160;
+        perspOpt.Height = 160;
+        perspOpt.Perspective = true;
+        perspOpt.CastShadows = true;
+        perspOpt.SkyGradient = true;
+        byte[] perspPng = ModelCameraPreview.Render(archKit, perspOpt);
+        if (perspPng == null || perspPng.Length < 256) {
+            return 11;
+        }
+
+        // 8. Phase 1 & Phase 2: PBR Texture Baker, Catmull-Clark Crease SubD + Guide-Shell Normal Transfer,
+        //    Fuxing CR400AF High-Speed Train + CW350 Bogie + DSA380 Pantograph + CRTS III Track,
+        //    Textured Clearcoat GLB Export, and GpuPbrSceneRenderer (Metal/VisBuffer Split-Sum IBL)
+        PbrTextureSet skinTex = PbrTextureBaker.BakePoreSkin(128, 128, 0xE4B59B);
+        byte[] albPng = skinTex.GetAlbedoPng();
+        byte[] nrmPng = skinTex.GetNormalPng();
+        byte[] ormPng = skinTex.GetOrmPng();
+        if (albPng == null || albPng.Length < 64 || nrmPng == null || nrmPng.Length < 64 || ormPng == null || ormPng.Length < 64) {
+            return 12;
+        }
+
+        SceneBuilder hsrScene = new SceneBuilder();
+        hsrScene.Name = "CR400AF_Verification";
+        HighSpeedTrain.BuildCr400AfScene(hsrScene, 1, "CR400AF-2146", true, 512);
+        List<Mesh3D> hsrMeshes = hsrScene.BakeWorldMeshes();
+        MeshReport hsrRep = MeshInspector.Check(hsrMeshes);
+        if (!hsrRep.Valid() || hsrRep.ReversedFaces != 0 || hsrRep.NonUnitNormals != 0 || hsrMeshes.Count < 80) {
+            return 13;
+        }
+
+        byte[] hsrGlb = GlbExporter.Export(hsrScene);
+        int jsonLen = (int)BitConverter.ToUInt32(hsrGlb, 12);
+        string hsrJson = Encoding.UTF8.GetString(hsrGlb, 20, jsonLen);
+        if (hsrJson.IndexOf("KHR_materials_clearcoat") < 0
+            || hsrJson.IndexOf("image/png") < 0
+            || hsrJson.IndexOf("TANGENT") < 0
+            || hsrJson.IndexOf("\"BLEND\"") < 0) {
+            return 14;
+        }
+
+        List<Mesh3D> pipeHsr = ModelingScript.Evaluate("cw350_bogie()\npantograph_dsa380() | move(0, 4.0, 0)");
+        MeshReport pipeHsrRep = MeshInspector.Check(pipeHsr);
+        if (!pipeHsrRep.Valid() || pipeHsrRep.ReversedFaces != 0) {
+            return 15;
+        }
+
+        ModelViewOptions pbrOpt = new ModelViewOptions();
+        pbrOpt.Width = 160;
+        pbrOpt.Height = 96;
+        pbrOpt.SkyGradient = true;
+        pbrOpt.CastShadows = true;
+        byte[] pbrPng = GpuPbrSceneRenderer.RenderScene(hsrScene, pbrOpt);
+        if (pbrPng == null || pbrPng.Length < 512) {
+            return 16;
+        }
+
+        // 9. General PbrCanvas Multi-Layer Decal Composer & Micro-Structure Bakers (Albedo-less micro-normal mode)
+        PbrCanvas customCv = new PbrCanvas(256, 128, 0xE6ECF2, 0.24f, 0.32f, 0.012f);
+        customCv.FillRectUv(0.0f, 0.0f, 1.0f, 0.24f, 0x2B333E, 0.44f, 0.50f, 0.01f, -0.02f)
+                .PaintSplineRibbon(new float[] { 0.04f, 0.32f, 0.28f, 0.58f, 0.96f, 0.62f }, 0.016f, 0.028f, 0x0EA5E9, 0.18f, 0.40f)
+                .CarvePanelRect(0.32f, 0.25f, 0.44f, 0.72f, 0.004f, 0.85f)
+                .StampRivets(0.10f, 0.26f, 0.90f, 0.26f, 12, 0.005f, 0.40f)
+                .StampBadgeEmblem(0.20f, 0.45f, 0.06f, 0x0284C7, 0.20f)
+                .StampText("AERO-X1", 0.48f, 0.48f, 2, 0x0F172A, 0.22f)
+                .ApplyVerticalWeathering(0.10f, 0.0f, 0x57534E, 0.18f, 0.30f);
+        PbrTextureSet customCanvasTex = customCv.Build("AeroPod_Livery", 2.2f);
+        PbrTextureSet hairMicro = PbrTextureBaker.BakeKeratinHair(128, 128, -1, false);
+        PbrTextureSet leatherMicro = PbrTextureBaker.BakeCalfskinLeather(128, 128, -1, false);
+        PbrTextureSet graniteStone = PbrTextureBaker.BakeArchitecturalStone(128, 128, 0xD6D2CA, 6, 3);
+        byte[] cvAlb = customCanvasTex.GetAlbedoPng();
+        byte[] hairNrm = hairMicro.GetNormalPng();
+        byte[] lthOrm = leatherMicro.GetOrmPng();
+        byte[] stnAlb = graniteStone.GetAlbedoPng();
+        if (cvAlb == null || cvAlb.Length < 64 || hairMicro.GetAlbedoPng() != null
+            || hairNrm == null || lthOrm == null || stnAlb == null) {
+            return 17;
+        }
+
+        // 10. General HardSurfaceOps.BuildLoftedShellWithApertures on a non-train 12-point custom aerospace pod
+        int podStations = 8;
+        int podSides = 12;
+        Vector3[][] podRings = new Vector3[podStations][];
+        float[] podZ = new float[] { 4.2f, 3.6f, 2.7f, 1.6f, 0.4f, -0.8f, -1.9f, -2.6f };
+        float[] podR = new float[] { 0.32f, 0.68f, 0.98f, 1.12f, 1.14f, 1.04f, 0.78f, 0.42f };
+        for (int s = 0; s < podStations; s = s + 1) {
+            podRings[s] = new Vector3[podSides];
+            for (int c = 0; c < podSides; c = c + 1) {
+                double ang = -Math.PI * 0.5 + 2.0 * Math.PI * (double)c / (double)podSides;
+                float rx = podR[s] * (float)Math.Cos(ang);
+                float ry = 1.25f + podR[s] * 0.86f * (float)Math.Sin(ang);
+                podRings[s][c] = new Vector3(rx, ry, podZ[s]);
+            }
+        }
+        int[] podApertures = new int[] {
+            2, 4, 2, 5, 1,   // Right panoramic canopy window (kind=1)
+            2, 4, 7, 10, 1,  // Left panoramic canopy window (kind=1)
+            1, 2, 5, 7, 2,   // Nose upper sensor lens (kind=2)
+            4, 6, 11, 13, 0  // Bottom gear bay void cutout wrapping seam (kind=0)
+        };
+        Mesh3D podGlass;
+        Mesh3D podInsert;
+        List<Mesh3D> podFrames;
+        Mesh3D podHull = HardSurfaceOps.BuildLoftedShellWithApertures(
+            podRings, null, null,
+            new int[] { 1, 11 }, new float[] { 1.45f, 1.45f },
+            podApertures, 2,
+            true, 0.22f, 0.0f,
+            true, 0.14f, 1.8f,
+            0.022f, 0.004f, 0.030f,
+            out podGlass, out podInsert, out podFrames);
+        List<Mesh3D> podAll = new List<Mesh3D>() { podHull, podGlass, podInsert };
+        for (int i = 0; i < podFrames.Count; i = i + 1) { podAll.Add(podFrames[i]); }
+        MeshReport podRep = MeshInspector.Check(podAll);
+        if (!podRep.Valid() || podRep.ReversedFaces != 0 || podRep.NonUnitNormals != 0 || podFrames.Count != 3) {
+            return 18;
+        }
+
+        // 11. General Parametric FACS Expression, Dental Arch, Conjugate Gaze, Pose & Key-Value Override Characters
+        HumanoidParams hostessP = HumanoidParams.FromPreset("attendant")
+            .ApplyOverrides("name=ExpressHostess;smile=0.78;mouth_open=0.36;brow=0.22;gaze_yaw=14;pose=welcome;top=#7C1D2E;detail=1.15");
+        HumanoidModel hostessM = HumanoidBuilder.Build(hostessP, false);
+        bool hasTeeth = false;
+        for (int i = 0; i < hostessM.PartNames.Count; i = i + 1) {
+            if (hostessM.PartNames[i] == "Teeth") { hasTeeth = true; }
+        }
+        MeshReport hostessRep = MeshInspector.Check(hostessM.Parts);
+        if (!hasTeeth || !hostessRep.Valid() || hostessRep.ReversedFaces != 0 || hostessRep.NonUnitNormals != 0) {
+            return 19;
+        }
+
+        List<Mesh3D> pipeCustomChars = ModelingScript.Evaluate(
+            "character(\"captain\", \"smile=0.35;pose=salute;top=#16243B;accent=#D49B2A\") | move(-0.9, 0, 0)\n" +
+            "annulus(24, 0.30,-0.05, 0.42,-0.05, 0.42,0.05, 0.30,0.05) | move(0.9, 0.5, 0)\n" +
+            "helix(0.10, 0.32, 0.018, 4.0, 48) | move(0.9, 0.8, 0)");
+        MeshReport pipeCharRep = MeshInspector.Check(pipeCustomChars);
+        if (!pipeCharRep.Valid() || pipeCharRep.ReversedFaces != 0) {
+            return 20;
+        }
+
+        // 12. General Streamlined Vehicle Variants (CR400BF Golden Phoenix) & Modular StationPlatform
+        SceneBuilder stationScene = new SceneBuilder();
+        HighSpeedTrain.BuildCr400BfScene(stationScene, 1, "CR400BF-5033", true, 512);
+        StationPlatform.BuildPlatformScene(stationScene, -3.0f, 27.0f, 1.76f, 4.80f, 1.25f, 3, 1, "ZAN SOUTH");
+        stationScene.AddHumanoid(hostessM, new Vector3(2.85f, 1.25f, 16.5f), -65.0f, 1.0f, false);
+        MeshReport stRep = MeshInspector.Check(stationScene.BakeWorldMeshes());
+        if (!stRep.Valid() || stRep.ReversedFaces != 0 || stRep.NonUnitNormals != 0) {
+            return 21;
+        }
+
+        // 13. Open-Source / External AI 3D Mesh Post-Processor (RAW Marching-Cubes + Wavefront OBJ -> Game-Ready PBR GLB)
+        Mesh3D rawAiSoup = AiMeshPostProcessor.BuildSyntheticRawAiSculpture(38);
+        AiPostProcessResult aiRes = AiMeshPostProcessor.Process(rawAiSoup, 0.35f, 3, 42.0f, 256, 1.20f, "GuardianTotem");
+        MeshReport aiRep0 = MeshInspector.Check(new List<Mesh3D>() { aiRes.Lod0, aiRes.Lod1, aiRes.Lod2 });
+        if (aiRes.FlippedComponentsFixed <= 0
+            || !aiRes.GeneratedAtlasUvs
+            || !(aiRes.InputTriangles > aiRes.OutputTriangles && aiRes.OutputTriangles > aiRes.Lod1Triangles && aiRes.Lod1Triangles > aiRes.Lod2Triangles)
+            || aiRes.BakedTextures == null
+            || aiRes.BakedTextures.GetAlbedoPng() == null
+            || !aiRep0.Valid() || aiRep0.ReversedFaces != 0 || aiRep0.NonUnitNormals != 0) {
+            return 22;
+        }
+        byte[] aiGlb = GlbExporter.Export(aiRes.Scene);
+        GltfModel aiReloaded = GltfLoader.LoadGlb(aiGlb);
+        if (aiReloaded == null || aiReloaded.Primitives.Count < 1 || aiReloaded.Images.Count < 3) {
+            return 23;
+        }
+
+        // Wavefront .obj with quad face, vertex RGB, and deliberately inverted face -> repaired manifold asset
+        string rawObj =
+            "# Synthetic external AI Wavefront OBJ\n" +
+            "v -0.5 0.0 -0.5 0.85 0.52 0.34\n" +
+            "v  0.5 0.0 -0.5 0.85 0.52 0.34\n" +
+            "v  0.5 0.0  0.5 0.85 0.52 0.34\n" +
+            "v -0.5 0.0  0.5 0.85 0.52 0.34\n" +
+            "v  0.0 0.9  0.0 0.95 0.80 0.55\n" +
+            "f 1 2 3 4\n" +
+            "f 1 5 2\n" +
+            "f 2 3 5\n" + // Deliberately flipped winding relative to neighbors!
+            "f 3 5 4\n" +
+            "f 4 5 1\n";
+        AiPostProcessResult objRes = AiMeshPostProcessor.ProcessObj(rawObj, 1.0f, 1, 60.0f, 128, 1.0f, "ObjPyramid");
+        MeshReport objRep = MeshInspector.Check(new List<Mesh3D>() { objRes.Lod0 });
+        if (objRes.FlippedComponentsFixed <= 0 || !objRep.Valid() || objRep.ReversedFaces != 0) {
+            return 24;
+        }
+
+        // 14. Metric Tri-Planar Box UVs, .pipe metric_uv(), Anatomical Eye/Silk/Concrete Bakers & Curvature Metallic ORM
+        Mesh3D metricSlab = HardSurfaceOps.ApplyMetricBoxUvs(Shapes.BeveledBox(6.4f, 0.3f, 4.8f, 0.02f), 1.6f);
+        float[] msV = metricSlab.VertexArray();
+        int msStep = metricSlab.StrideFloats();
+        float minSlabU = 0.0f;
+        float maxSlabU = 0.0f;
+        for (int k = 0; k < msV.Length; k = k + msStep) {
+            if (msV[k + 6] < minSlabU) { minSlabU = msV[k + 6]; }
+            if (msV[k + 6] > maxSlabU) { maxSlabU = msV[k + 6]; }
+        }
+        Mesh3D pipeMetric = ModelingScript.Evaluate("bevel_box(4.8, 0.4, 3.2, 0.02) | metric_uv(1.6)")[0];
+        MeshReport pmRep = MeshInspector.Check(new List<Mesh3D>() { metricSlab, pipeMetric });
+        PbrTextureSet eyeTex = PbrTextureBaker.BakeRealisticEye(256, 0x5A3B24);
+        PbrTextureSet silkTex = PbrTextureBaker.BakeSilkDamaskFabric(256, 256, -1);
+        PbrTextureSet concTex = PbrTextureBaker.BakeWeatheredConcrete(256, 256, 0x767A82, 2, 2);
+        byte[] aiOrm = aiRes.BakedTextures.OrmRgba;
+        int maxBakedMetal = 0;
+        for (int p = 2; p < aiOrm.Length; p = p + 4) {
+            if ((int)aiOrm[p] > maxBakedMetal) { maxBakedMetal = (int)aiOrm[p]; }
+        }
+        if ((maxSlabU - minSlabU) < 3.9f || !pmRep.Valid() || pmRep.ReversedFaces != 0
+            || eyeTex.AlbedoRgba == null || silkTex.AlbedoRgba != null || silkTex.OrmRgba == null
+            || concTex.NormalRgba == null || maxBakedMetal < 150) {
+            return 25;
+        }
+
+        // 15. Next-Gen Photorealism Frontier: Feathered Hair Cards, Dual-Layer Parallax Cornea, XPBD ClothDraper & PCSS/SSSSS Render
+        PbrTextureSet hairCardTex = PbrTextureBaker.BakeFeatheredHairCard(256, 256);
+        int transparentFilaments = 0;
+        int opaqueFilaments = 0;
+        for (int p = 3; p < hairCardTex.AlbedoRgba.Length; p = p + 4) {
+            int a = (int)hairCardTex.AlbedoRgba[p];
+            if (a < 25) { transparentFilaments = transparentFilaments + 1; }
+            if (a > 180) { opaqueFilaments = opaqueFilaments + 1; }
+        }
+        if (transparentFilaments < 1000 || opaqueFilaments < 1000 || hairCardTex.NormalRgba == null || hairCardTex.OrmRgba == null) {
+            return 26;
+        }
+
+        HumanoidParams portraitP = HumanoidParams.FromPreset("female");
+        portraitP.Name = "NextGenPortrait";
+        portraitP.Smile = 0.42f;
+        portraitP.MouthOpen = 0.16f;
+        portraitP.RightElbowBendDeg = 48.0f;
+        HumanoidModel portraitModel = HumanoidBuilder.Build(portraitP, false);
+        bool hasLeftCornea = false;
+        bool hasRightCornea = false;
+        bool hasHairCard = false;
+        bool hasBrowLashCard = false;
+        for (int i = 0; i < portraitModel.PartNames.Count; i = i + 1) {
+            string pn = portraitModel.PartNames[i];
+            if (pn == "LeftCornea") { hasLeftCornea = true; }
+            if (pn == "RightCornea") { hasRightCornea = true; }
+            if (pn.StartsWith("HairCard")) { hasHairCard = true; }
+            if (pn.StartsWith("BrowLashCard")) { hasBrowLashCard = true; }
+        }
+        MeshReport nextGenCharRep = MeshInspector.Check(portraitModel.Parts);
+        if (!hasLeftCornea || !hasRightCornea || !hasHairCard || !hasBrowLashCard
+            || !nextGenCharRep.Valid() || nextGenCharRep.ReversedFaces != 0 || nextGenCharRep.NonUnitNormals != 0) {
+            return 27;
+        }
+
+        // General XPBD ClothDraper & .pipe cloth_drape / cloth_drape_on(@collider) verification
+        List<Mesh3D> drapedPipe = ModelingScript.Evaluate(
+            "@pedestal = cylinder(0.36, 0.70, 24) | move(0, 0.35, 0)\n" +
+            "patch(3, 12, -0.55, 0.76, -0.55, 0.0, 0.76, -0.55, 0.55, 0.76, -0.55, -0.55, 0.76, 0.0, 0.0, 0.76, 0.0, 0.55, 0.76, 0.0, -0.55, 0.76, 0.55, 0.0, 0.76, 0.55, 0.55, 0.76, 0.55) | cloth_drape_on(@pedestal, 20, 0.14, 0.0, 1.03)\n" +
+            "cylinder(0.28, 0.80, 24) | subdivide(1) | cloth_drape(16, 0.05, 0.15, 1.04)\n");
+        MeshReport drapeRep = MeshInspector.Check(drapedPipe);
+        float[] tableclothV = drapedPipe[0].VertexArray();
+        int tcStep = drapedPipe[0].StrideFloats();
+        float minDrapedY = 99.0f;
+        float maxDrapedY = -99.0f;
+        for (int k = 0; k < tableclothV.Length; k = k + tcStep) {
+            if (tableclothV[k + 1] < minDrapedY) { minDrapedY = tableclothV[k + 1]; }
+            if (tableclothV[k + 1] > maxDrapedY) { maxDrapedY = tableclothV[k + 1]; }
+        }
+        if (drapedPipe.Count != 2 || !drapeRep.Valid() || drapeRep.ReversedFaces != 0 || drapeRep.NonUnitNormals != 0
+            || minDrapedY >= 0.74f || (maxDrapedY - minDrapedY) < 0.04f) {
+            return 28;
+        }
+
+        // Verify Studio Multi-Softbox HDRI + PCSS + SSSSS + Cornea/HairCard render produces clean PNG
+        SceneBuilder portraitScene = new SceneBuilder();
+        portraitScene.AddHumanoid(portraitModel, Vector3.Zero, 16.0f, 1.0f, false);
+        ModelViewOptions pOpt = new ModelViewOptions();
+        pOpt.Width = 192;
+        pOpt.Height = 192;
+        pOpt.Perspective = true;
+        pOpt.CastShadows = true;
+        pOpt.ContactShadow = true;
+        pOpt.SkyGradient = true;
+        pOpt.HasFocus = true;
+        pOpt.FocusCenter = new Vector3(0.0f, 1.49f, 0.02f);
+        pOpt.FocusRadius = 0.20f;
+        byte[] nextGenPng = GpuPbrSceneRenderer.RenderScene(portraitScene, pOpt);
+        if (nextGenPng == null || nextGenPng.Length < 4000) {
+            return 29;
+        }
+
+        // 16. CC0 1.0 Real Anatomical Human Mesh & 67-Target MorphableHuman Engine + External .target ASCII Loader
+        if (!MorphableHuman.IsAvailable()) {
+            return 30;
+        }
+        List<string> builtInTargets = MorphableHuman.ListBuiltInTargets();
+        if (builtInTargets == null || builtInTargets.Count != 67) {
+            return 31;
+        }
+
+        HumanoidParams morphA = HumanoidParams.FromPreset("athletic")
+            .ApplyOverrides("ethnicity=african;age=0.34;weight=0.66;smile=0.45;morph:face/cheekbone-l-incr=0.60;morph:face/cheekbone-r-incr=0.60");
+        HumanoidModel modelA = HumanoidBuilder.Build(morphA, true);
+        MeshReport repA = MeshInspector.Check(modelA.Parts);
+        if (!repA.Valid() || repA.ReversedFaces != 0 || repA.NonUnitNormals != 0 || modelA.Rig == null || modelA.Rig.Count() != 23) {
+            return 32;
+        }
+
+        // Verify external MakeHuman `.target` ASCII file loading (decimeter -> meter delta blending)
+        string tmpTarget = Path.Combine(Path.GetTempPath(), "zan_cc0_ext_test.target");
+        try {
+            File.WriteAllText(tmpTarget, "# Custom CC0 morph target test\n0 0.0 0.12 0.05\n120 0.04 -0.02 0.08\n");
+            float[] testBuf = new float[600];
+            int appliedCnt = MorphableHuman.ApplyExternalTargetFile(tmpTarget, 1.0f, testBuf, 200);
+            if (appliedCnt != 2 || Math.Abs(testBuf[1] - 0.012f) > 1.0e-5f) {
+                return 33;
+            }
+            HumanoidParams extP = HumanoidParams.FromPreset("male");
+            extP.SetMorph(tmpTarget, 0.5f);
+            HumanoidModel extM = HumanoidBuilder.Build(extP, false);
+            MeshReport extRep = MeshInspector.Check(extM.Parts);
+            if (!extRep.Valid() || extRep.ReversedFaces != 0 || extRep.NonUnitNormals != 0) {
+                return 34;
+            }
+        } finally {
+            if (File.Exists(tmpTarget)) {
+                File.Delete(tmpTarget);
+            }
+        }
+
+        // 17. Photographed CC0 Radiance `.hdr` Studio IBL + CC0 `cc0_wardrobe.zhw` 3D Garments/Skin/Eyes/Fibers + Hot-Cache Zero-Leak Lifecycle
+        string studioHdrPath = RadianceHdr.ResolveDefaultStudioHdrPath();
+        if (studioHdrPath == "" || !File.Exists(studioHdrPath)) {
+            return 35;
+        }
+        int hdrW = 0;
+        int hdrH = 0;
+        float[] hdrPixels = RadianceHdr.DecodeFile(studioHdrPath, out hdrW, out hdrH);
+        if (hdrPixels == null || hdrW != 1024 || hdrH != 512) {
+            return 36;
+        }
+        List<byte[]> hdrMips = RadianceHdr.BuildPrefilteredMipsFromHdr(
+            hdrPixels, hdrW, hdrH, Vector3.Normalize(new Vector3(0.55f, 0.58f, 0.60f)), 512, 256, 6);
+        if (hdrMips == null || hdrMips.Count != 6 || hdrMips[0].Length != 512 * 256 * 4) {
+            return 37;
+        }
+
+        if (!MorphableWardrobe.IsAvailable()) {
+            return 38;
+        }
+        try {
+            MorphableWardrobe.SetPersistentCache(true);
+            GpuPbrSceneRenderer.SetPersistentCache(true);
+
+            HumanoidParams suitExecP = HumanoidParams.FromPreset("captain")
+                .ApplyOverrides("ethnicity=caucasian;smile=0.25");
+            HumanoidModel suitExecM = HumanoidBuilder.Build(suitExecP, false);
+            MeshReport suitRep = MeshInspector.Check(suitExecM.Parts);
+            if (!suitRep.Valid() || suitRep.ReversedFaces != 0 || suitRep.NonUnitNormals != 0) {
+                return 39;
+            }
+            bool hasRealSkinTex = false;
+            bool has3DFiberBrows = false;
+            bool has3DGroomHair = false;
+            for (int pi = 0; pi < suitExecM.Parts.Count; pi = pi + 1) {
+                string pn = suitExecM.PartNames[pi];
+                PbrTextureSet pt = suitExecM.PartTextures[pi];
+                if (pn == "HeadSkin" && pt != null && pt.Width == 1024 && pt.HasAlbedo() && pt.HasNormal() && pt.HasOrm()) {
+                    hasRealSkinTex = true;
+                }
+                if (pn == "BrowLashCard_3DFiber") {
+                    has3DFiberBrows = true;
+                }
+                if (pn == "HairCard_Groom" && pt != null && pt.HasAlbedo()) {
+                    has3DGroomHair = true;
+                }
+            }
+            if (!hasRealSkinTex || !has3DFiberBrows || !has3DGroomHair) {
+                return 40;
+            }
+
+            SceneBuilder cachedScene = new SceneBuilder();
+            cachedScene.AddHumanoid(suitExecM, Vector3.Zero, 15.0f, 1.0f, false);
+            ModelViewOptions cOpt = new ModelViewOptions();
+            cOpt.Width = 192;
+            cOpt.Height = 144;
+            cOpt.EnvironmentHdrPath = studioHdrPath;
+            byte[] cPng = GpuPbrSceneRenderer.RenderScene(cachedScene, cOpt);
+            if (cPng == null || cPng.Length < 2500) {
+                return 41;
+            }
+        } finally {
+            GpuPbrSceneRenderer.DisposePersistentCache();
+            MorphableWardrobe.DisposePersistentCache();
+            GpuPbrSceneRenderer.SetPersistentCache(false);
+            MorphableWardrobe.SetPersistentCache(false);
+        }
+
+        Console.WriteLine("PASS general PBR canvas, photographed CC0 Radiance HDR studio IBL, CC0 MorphableHuman + 3D .mhclo wardrobe/hair/fiber-brow engine, non-linear PSD skinning, CR400AF/BF + station platform, and zero-leak hot-cache lifecycle");
+        return 0;
+    }
+}

@@ -6,32 +6,92 @@ namespace Zan.Modeling.Inspection;
 
 public static class MeshInspector {
     public static MeshReport Check(List<Mesh3D> parts) {
+        return MeshInspector.CheckInternal(parts, false, true);
+    }
+
+    public static MeshReport CheckStrict(List<Mesh3D> parts) {
+        return MeshInspector.CheckInternal(parts, true, true);
+    }
+
+    private static MeshReport CheckInternal(List<Mesh3D> parts, bool strictManifold, bool measureThickness) {
         MeshReport report = new MeshReport();
         if (parts == null || parts.Count == 0) {
             report.Error = "expected at least one mesh";
             return report;
         }
+
+        int totalTrisEstimate = 0;
         for (int i = 0; i < parts.Count; i = i + 1) {
-            string problem = MeshInspector.Inspect(parts[i], report);
+            if (parts[i] != null) {
+                totalTrisEstimate = totalTrisEstimate + parts[i].IndexCount() / 3;
+            }
+        }
+        bool runWallRays = measureThickness && (strictManifold || totalTrisEstimate <= 32768);
+        List<float> wallSamples = runWallRays ? new List<float>(128) : null;
+
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            string problem = MeshInspector.InspectPart(parts[i], i, report, wallSamples);
             if (problem != "") {
                 report.Error = "part " + i.ToString() + ": " + problem;
                 return report;
             }
         }
+
+        report.EulerCharacteristic = report.WeldedVertices - report.UniqueEdges + report.Triangles;
+        if (report.Triangles > 0 && report.BoundaryEdges == 0 && report.NonManifoldEdges == 0) {
+            report.EulerGenus = report.DisconnectedShells - (report.EulerCharacteristic / 2);
+            if (report.Volume < 0.0) {
+                report.Volume = -report.Volume;
+            }
+        } else {
+            report.EulerGenus = -1;
+        }
+
+        if (wallSamples != null && wallSamples.Count > 0) {
+            MeshInspector.SortFloats(wallSamples);
+            report.MinWallThickness = wallSamples[0];
+            report.MedWallThickness = wallSamples[wallSamples.Count / 2];
+        }
+
+        if (strictManifold) {
+            if (report.BoundaryEdges > 0) {
+                report.Error = "non-watertight mesh: " + report.BoundaryEdges.ToString() + " open boundary edge(s)";
+                return report;
+            }
+            if (report.NonManifoldEdges > 0) {
+                report.Error = "non-manifold mesh: " + report.NonManifoldEdges.ToString() + " non-manifold edge(s)";
+                return report;
+            }
+            if (report.ReversedFaces > 0) {
+                report.Error = "inverted winding: " + report.ReversedFaces.ToString() + " reversed face(s)";
+                return report;
+            }
+        }
+
         return report;
     }
 
-    private static string Inspect(Mesh3D mesh, MeshReport report) {
+    private static string InspectPart(Mesh3D mesh, int partIndex, MeshReport report, List<float> wallSamples) {
         if (mesh == null || mesh.VertexCount() < 3 || mesh.VertexCount() > 65535) { return "expected 3..65535 vertices"; }
         int step = mesh.StrideFloats();
         float[] v = mesh.VertexArray();
         ushort[] ix = mesh.IndexArray();
-        if (v.Length != mesh.VertexCount() * step) { return "mixed vertex layouts"; }
+        int vCount = mesh.VertexCount();
+        if (v.Length != vCount * step) { return "mixed vertex layouts"; }
         if (ix.Length == 0 || ix.Length % 3 != 0) { return "incomplete triangle list"; }
+
+        float pMinX = float.MaxValue; float pMinY = float.MaxValue; float pMinZ = float.MaxValue;
+        float pMaxX = -float.MaxValue; float pMaxY = -float.MaxValue; float pMaxZ = -float.MaxValue;
+
         for (int k = 0; k < v.Length; k = k + step) {
             for (int j = 0; j < step; j = j + 1) {
                 if (!DetMath.IsFinite(v[k + j])) { return "non-finite component at vertex " + (k / step).ToString(); }
             }
+            float px = v[k]; float py = v[k + 1]; float pz = v[k + 2];
+            if (px < pMinX) { pMinX = px; } if (px > pMaxX) { pMaxX = px; }
+            if (py < pMinY) { pMinY = py; } if (py > pMaxY) { pMaxY = py; }
+            if (pz < pMinZ) { pMinZ = pz; } if (pz > pMaxZ) { pMaxZ = pz; }
+
             for (int a = 0; a < 3; a = a + 1) {
                 float x = v[k + a];
                 if (report.Vertices == 0 || x < report.Min[a]) { report.Min[a] = x; }
@@ -43,22 +103,298 @@ public static class MeshInspector {
             if (Math.Abs(len2 - 1.0) > 0.002) { report.NonUnitNormals = report.NonUnitNormals + 1; }
             report.Vertices = report.Vertices + 1;
         }
-        for (int i = 0; i < ix.Length; i = i + 3) {
-            int a = (int)ix[i] * step;
-            int b = (int)ix[i + 1] * step;
-            int c = (int)ix[i + 2] * step;
-            if (a >= v.Length || b >= v.Length || c >= v.Length) { return "index out of bounds at triangle " + (i / 3).ToString(); }
-            double ux = (double)v[b] - v[a]; double uy = (double)v[b + 1] - v[a + 1]; double uz = (double)v[b + 2] - v[a + 2];
-            double vx = (double)v[c] - v[a]; double vy = (double)v[c + 1] - v[a + 1]; double vz = (double)v[c + 2] - v[a + 2];
-            double x = uy * vz - uz * vy; double y = uz * vx - ux * vz; double z = ux * vy - uy * vx;
-            // Compare to squared edge lengths so changing the model's unit cannot hide a collapsed face.
-            double scale = (ux * ux + uy * uy + uz * uz) * (vx * vx + vy * vy + vz * vz);
-            if (x * x + y * y + z * z <= scale * 1.0e-16) { return "degenerate triangle " + (i / 3).ToString(); }
-            double dot = x * ((double)v[a + 3] + v[b + 3] + v[c + 3]) + y * ((double)v[a + 4] + v[b + 4] + v[c + 4]) + z * ((double)v[a + 5] + v[b + 5] + v[c + 5]);
-            if (dot < 0.0) { report.ReversedFaces = report.ReversedFaces + 1; }
+
+        // Spatial-grid boundary-proof vertex welding for topological manifold, shell, and genus analysis.
+        double dx = (double)pMaxX - pMinX;
+        double dy = (double)pMaxY - pMinY;
+        double dz = (double)pMaxZ - pMinZ;
+        double diag = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+        double weldTol = Math.Max(1.0e-6, diag * 2.5e-5);
+        double weldTolSq = weldTol * weldTol;
+        double invCell = 1.0 / (weldTol * 2.0);
+
+        int[] vToW = new int[vCount];
+        int weldedCount = 0;
+        float[] wx = new float[vCount];
+        float[] wy = new float[vCount];
+        float[] wz = new float[vCount];
+        int hashMask = MeshInspector.NextPow2(Math.Max(64, vCount * 2)) - 1;
+        long[] bucketKeys = new long[hashMask + 1];
+        int[] bucketHeads = new int[hashMask + 1];
+        for (int b = 0; b <= hashMask; b = b + 1) { bucketHeads[b] = -1; }
+        int[] nextInChain = new int[vCount];
+        long[] chainGridKey = new long[vCount];
+
+        for (int vi = 0; vi < vCount; vi = vi + 1) {
+            int o = vi * step;
+            float px = v[o]; float py = v[o + 1]; float pz = v[o + 2];
+            int gx = (int)Math.Floor(((double)px - pMinX) * invCell);
+            int gy = (int)Math.Floor(((double)py - pMinY) * invCell);
+            int gz = (int)Math.Floor(((double)pz - pMinZ) * invCell);
+
+            int matched = -1;
+            for (int ox = -1; ox <= 1 && matched < 0; ox = ox + 1) {
+                for (int oy = -1; oy <= 1 && matched < 0; oy = oy + 1) {
+                    for (int oz = -1; oz <= 1 && matched < 0; oz = oz + 1) {
+                        long gk = MeshInspector.PackGridKey(gx + ox, gy + oy, gz + oz);
+                        int slot = MeshInspector.FindBucket(bucketKeys, bucketHeads, hashMask, gk);
+                        if (slot >= 0) {
+                            int cur = bucketHeads[slot];
+                            while (cur >= 0) {
+                                if (chainGridKey[cur] == gk) {
+                                    double ex = (double)wx[cur] - px;
+                                    double ey = (double)wy[cur] - py;
+                                    double ez = (double)wz[cur] - pz;
+                                    if (ex * ex + ey * ey + ez * ez <= weldTolSq) {
+                                        matched = cur;
+                                        break;
+                                    }
+                                }
+                                cur = nextInChain[cur];
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (matched >= 0) {
+                vToW[vi] = matched;
+            } else {
+                int wid = weldedCount;
+                weldedCount = wid + 1;
+                wx[wid] = px; wy[wid] = py; wz[wid] = pz;
+                long ownGk = MeshInspector.PackGridKey(gx, gy, gz);
+                int insSlot = MeshInspector.FindOrCreateBucket(bucketKeys, bucketHeads, hashMask, ownGk);
+                chainGridKey[wid] = ownGk;
+                nextInChain[wid] = bucketHeads[insSlot];
+                bucketHeads[insSlot] = wid;
+                vToW[vi] = wid;
+            }
         }
+
+        int triCount = ix.Length / 3;
+        // Undirected edge table: low 16 bits = forward (lo->hi) count, high 16 bits = reverse (hi->lo) count.
+        Dictionary<long, int> edgeValence = new Dictionary<long, int>(triCount * 2);
+        Dictionary<long, int> edgeFirstTri = new Dictionary<long, int>(triCount * 2);
+        int[] ufParent = new int[triCount];
+        for (int t = 0; t < triCount; t = t + 1) { ufParent[t] = t; }
+        bool[] usedWelded = new bool[weldedCount];
+
+        double partSignedVol6 = 0.0;
+        double partArea2 = 0.0;
+
+        for (int i = 0; i < ix.Length; i = i + 3) {
+            int triIdx = i / 3;
+            int ia = (int)ix[i];
+            int ib = (int)ix[i + 1];
+            int ic = (int)ix[i + 2];
+            int a = ia * step;
+            int b = ib * step;
+            int c = ic * step;
+            if (a >= v.Length || b >= v.Length || c >= v.Length) { return "index out of bounds at triangle " + triIdx.ToString(); }
+
+            double ax = (double)v[a]; double ay = (double)v[a + 1]; double az = (double)v[a + 2];
+            double bx = (double)v[b]; double by = (double)v[b + 1]; double bz = (double)v[b + 2];
+            double cx = (double)v[c]; double cy = (double)v[c + 1]; double cz = (double)v[c + 2];
+
+            double ux = bx - ax; double uy = by - ay; double uz = bz - az;
+            double vx = cx - ax; double vy = cy - ay; double vz = cz - az;
+            double crx = uy * vz - uz * vy;
+            double cry = uz * vx - ux * vz;
+            double crz = ux * vy - uy * vx;
+            double scale = (ux * ux + uy * uy + uz * uz) * (vx * vx + vy * vy + vz * vz);
+            double crSq = crx * crx + cry * cry + crz * crz;
+            if (crSq <= scale * 1.0e-16) { return "degenerate triangle " + triIdx.ToString(); }
+
+            double dot = crx * ((double)v[a + 3] + v[b + 3] + v[c + 3])
+                       + cry * ((double)v[a + 4] + v[b + 4] + v[c + 4])
+                       + crz * ((double)v[a + 5] + v[b + 5] + v[c + 5]);
+            if (dot < 0.0) { report.ReversedFaces = report.ReversedFaces + 1; }
+
+            partArea2 = partArea2 + Math.Sqrt(crSq);
+            partSignedVol6 = partSignedVol6 + (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx));
+
+            int w0 = vToW[ia];
+            int w1 = vToW[ib];
+            int w2 = vToW[ic];
+            usedWelded[w0] = true;
+            usedWelded[w1] = true;
+            usedWelded[w2] = true;
+
+            MeshInspector.AccumulateHalfEdge(edgeValence, edgeFirstTri, ufParent, w0, w1, triIdx);
+            MeshInspector.AccumulateHalfEdge(edgeValence, edgeFirstTri, ufParent, w1, w2, triIdx);
+            MeshInspector.AccumulateHalfEdge(edgeValence, edgeFirstTri, ufParent, w2, w0, triIdx);
+        }
+
+        int activeWelded = 0;
+        for (int w = 0; w < weldedCount; w = w + 1) {
+            if (usedWelded[w]) { activeWelded = activeWelded + 1; }
+        }
+
+        int partBoundary = 0;
+        int partNonManifold = 0;
+        foreach (long ek in edgeValence) {
+            int packed = 0;
+            edgeValence.TryGetValue(ek, out packed);
+            int fwd = packed & 0xFFFF;
+            int rev = (packed >> 16) & 0xFFFF;
+            int tot = fwd + rev;
+            if (tot == 1) {
+                partBoundary = partBoundary + 1;
+            } else if (fwd != 1 || rev != 1) {
+                partNonManifold = partNonManifold + 1;
+            }
+        }
+
+        int partShells = 0;
+        for (int t = 0; t < triCount; t = t + 1) {
+            if (MeshInspector.UfFind(ufParent, t) == t) {
+                partShells = partShells + 1;
+            }
+        }
+
         report.Parts = report.Parts + 1;
-        report.Triangles = report.Triangles + ix.Length / 3;
+        report.Triangles = report.Triangles + triCount;
+        report.WeldedVertices = report.WeldedVertices + activeWelded;
+        report.UniqueEdges = report.UniqueEdges + edgeValence.Count;
+        report.BoundaryEdges = report.BoundaryEdges + partBoundary;
+        report.NonManifoldEdges = report.NonManifoldEdges + partNonManifold;
+        report.DisconnectedShells = report.DisconnectedShells + partShells;
+        report.SurfaceArea = report.SurfaceArea + 0.5 * partArea2;
+        if (partBoundary == 0 && partNonManifold == 0) {
+            report.Volume = report.Volume + Math.Abs(partSignedVol6) / 6.0;
+            if (wallSamples != null && diag > 1.0e-6) {
+                MeshInspector.SamplePartWallThickness(mesh, (float)diag, wallSamples);
+            }
+        }
         return "";
+    }
+
+    private static void SamplePartWallThickness(Mesh3D mesh, float diag, List<float> samples) {
+        FlatTriBvh bvh = new FlatTriBvh(mesh);
+        if (bvh.TriCount < 4) { return; }
+        int maxRays = 96;
+        int stride = Math.Max(1, bvh.TriCount / maxRays);
+        float minRayT = Math.Max(1.0e-5f, diag * 1.0e-4f);
+        float maxRayT = diag * 1.5f;
+        float epsOffset = Math.Max(1.0e-6f, diag * 2.0e-5f);
+
+        for (int t = 0; t < bvh.TriCount; t = t + stride) {
+            float nx = bvh.Fnx[t];
+            float ny = bvh.Fny[t];
+            float nz = bvh.Fnz[t];
+            float ox = (bvh.Ax[t] + bvh.Bx[t] + bvh.Cx[t]) * 0.33333334f - nx * epsOffset;
+            float oy = (bvh.Ay[t] + bvh.By[t] + bvh.Cy[t]) * 0.33333334f - ny * epsOffset;
+            float oz = (bvh.Az[t] + bvh.Bz[t] + bvh.Cz[t]) * 0.33333334f - nz * epsOffset;
+            float hitT = bvh.RaycastMinDist(ox, oy, oz, -nx, -ny, -nz, minRayT, maxRayT, true);
+            if (hitT > 0.0f) {
+                samples.Add(hitT + epsOffset);
+            }
+        }
+    }
+
+    private static void SortFloats(List<float> list) {
+        for (int i = 1; i < list.Count; i = i + 1) {
+            float key = list[i];
+            int j = i - 1;
+            while (j >= 0 && list[j] > key) {
+                list[j + 1] = list[j];
+                j = j - 1;
+            }
+            list[j + 1] = key;
+        }
+    }
+
+    private static void AccumulateHalfEdge(Dictionary<long, int> edgeValence, Dictionary<long, int> edgeFirstTri,
+                                           int[] ufParent, int wa, int wb, int triIdx) {
+        if (wa == wb) {
+            // Collapsed welded edge inside non-zero float triangle counts as non-manifold pinch.
+            long selfKey = ((long)wa << 32) | (long)(uint)wb;
+            edgeValence[selfKey] = 0x00030003;
+            return;
+        }
+        bool forward = wa < wb;
+        int lo = forward ? wa : wb;
+        int hi = forward ? wb : wa;
+        long key = ((long)lo << 32) | (long)(uint)hi;
+
+        int packed = 0;
+        if (edgeValence.TryGetValue(key, out packed)) {
+            int otherTri = 0;
+            if (edgeFirstTri.TryGetValue(key, out otherTri)) {
+                MeshInspector.UfUnion(ufParent, otherTri, triIdx);
+            }
+        } else {
+            edgeFirstTri[key] = triIdx;
+        }
+
+        if (forward) {
+            int fwd = Math.Min(0x7FFF, (packed & 0xFFFF) + 1);
+            packed = (packed & 0x7FFF0000) | fwd;
+        } else {
+            int rev = Math.Min(0x7FFF, ((packed >> 16) & 0xFFFF) + 1);
+            packed = (rev << 16) | (packed & 0xFFFF);
+        }
+        edgeValence[key] = packed;
+    }
+
+    private static int UfFind(int[] parent, int x) {
+        int r = x;
+        while (parent[r] != r) { r = parent[r]; }
+        int cur = x;
+        while (cur != r) {
+            int nxt = parent[cur];
+            parent[cur] = r;
+            cur = nxt;
+        }
+        return r;
+    }
+
+    private static void UfUnion(int[] parent, int a, int b) {
+        int ra = MeshInspector.UfFind(parent, a);
+        int rb = MeshInspector.UfFind(parent, b);
+        if (ra != rb) {
+            parent[rb] = ra;
+        }
+    }
+
+    private static int NextPow2(int n) {
+        int p = 1;
+        while (p < n) { p = p << 1; }
+        return p;
+    }
+
+    private static long PackGridKey(int gx, int gy, int gz) {
+        long ux = (long)(gx + 1048576) & 0x1FFFFFL;
+        long uy = (long)(gy + 1048576) & 0x1FFFFFL;
+        long uz = (long)(gz + 1048576) & 0x1FFFFFL;
+        return 1L + ((ux << 42) | (uy << 21) | uz);
+    }
+
+    private static int HashGridKey(long key, int mask) {
+        ulong h = (ulong)key;
+        h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9UL;
+        h = (h ^ (h >> 27)) * 0x94D049BB133111EBUL;
+        h = h ^ (h >> 31);
+        return (int)(h & (ulong)mask);
+    }
+
+    private static int FindBucket(long[] keys, int[] heads, int mask, long key) {
+        int idx = MeshInspector.HashGridKey(key, mask);
+        while (heads[idx] >= 0) {
+            if (keys[idx] == key) { return idx; }
+            idx = (idx + 1) & mask;
+        }
+        return -1;
+    }
+
+    private static int FindOrCreateBucket(long[] keys, int[] heads, int mask, long key) {
+        int idx = MeshInspector.HashGridKey(key, mask);
+        while (heads[idx] >= 0) {
+            if (keys[idx] == key) { return idx; }
+            idx = (idx + 1) & mask;
+        }
+        keys[idx] = key;
+        return idx;
     }
 }

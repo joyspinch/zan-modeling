@@ -1,0 +1,187 @@
+using System;
+using System.Collections.Generic;
+using Zan.Game.Render3D;
+using Zan.Modeling.Inspection;
+using Zan.Modeling.Pipe;
+
+class ModelingPhase2SelectorsPlacementTest {
+    public static int Main() {
+        try {
+            return ModelingPhase2SelectorsPlacementTest.Run();
+        } catch (Exception ex) {
+            Console.WriteLine("FAIL: " + ex.Message);
+            return 99;
+        }
+    }
+
+    private static int Run() {
+        // 1. Parametric macros (`def` with optional default params), `for(...)` comprehensions,
+        //    leading-`|` multiline pipelines, and zero-math relational assembly (`on` / `align`)
+        string asmScript =
+            "units(\"mm\")\n" +
+            "let plate_w = 120\n" +
+            "let plate_d = 80\n" +
+            "def standoff(h, r = 6, bore = 2.5) = cylinder(r, h, 24) | cut_at(@m_pin, 0, 0) | chamfer(\"top_rim & outer_rim\", 0.8)\n" +
+            "def foot_pad(sz = 14, h = 4) = box(sz, h, sz) | chamfer(bottom_rim, 1.0)\n" +
+            "@m_pin = cylinder(2.5, 40, 20)\n" +
+            "plate = box(plate_w, 10, plate_d)\n" +
+            "  | fillet(vertical, 10, 4)\n" +
+            "  | align(y, min, 0)\n" +
+            "housing = box(44, 24, 34)\n" +
+            "  | chamfer(top_rim, 2.0)\n" +
+            "  | on(@plate)\n" +
+            "sensor = box(12, 14, 18)\n" +
+            "  | on(@housing, right)\n" +
+            "post_fl = standoff(18) | on(@plate) | align(x, min, @plate, 14) | align(z, min, @plate, 14)\n" +
+            "post_fr = standoff(18) | on(@plate) | align(x, max, @plate, -14) | align(z, min, @plate, 14)\n" +
+            "feet = for(ix, -1, 2, 2, foot_pad(16, 4) | on(@plate, bottom) | align(x, center, @plate, ix * 38))\n";
+
+        List<PartRecord> asmParts = ModelingScript.EvaluateParts(asmScript);
+        if (asmParts.Count != 7) {
+            Console.WriteLine("ASM_COUNT_MISMATCH: " + asmParts.Count.ToString());
+            return 1;
+        }
+        // Verify exact IEEE-754 snapped contact planes without manual half-height math
+        PartRecord plate = asmParts[0];
+        PartRecord housing = asmParts[1];
+        PartRecord sensor = asmParts[2];
+        PartRecord postFl = asmParts[3];
+        PartRecord foot0 = asmParts[5];
+        if (Math.Abs(plate.Min[1] - 0.0f) > 1.0e-5f
+            || Math.Abs(plate.Max[1] - 10.0f) > 1.0e-5f
+            || Math.Abs(housing.Min[1] - 10.0f) > 1.0e-5f
+            || Math.Abs(sensor.Min[0] - housing.Max[0]) > 1.0e-5f
+            || Math.Abs(postFl.Min[1] - 10.0f) > 1.0e-5f
+            || Math.Abs(postFl.Min[0] - (plate.Min[0] + 14.0f)) > 1.0e-4f
+            || Math.Abs(foot0.Max[1] - 0.0f) > 1.0e-5f) {
+            Console.WriteLine("EXACT_SNAP_MISMATCH");
+            return 2;
+        }
+
+        AssemblyReport asmRep = AssemblyInspector.InspectParts(asmParts, 0.05f, 2.0f, true);
+        if (!asmRep.Mesh.IsWatertightManifold()
+            || !asmRep.CleanCraftsmanship()
+            || asmRep.NearGapCount != 0
+            || asmRep.IntersectingCount != 0
+            || asmRep.FloatingParts.Count != 0
+            || asmRep.ContactCount != 6) {
+            Console.WriteLine("ASM_CRAFT_MISMATCH: " + asmRep.ToJson());
+            return 3;
+        }
+
+        // 2. Multi-stage CAD machining pipeline:
+        //    box -> fillet(vertical) -> cut_at(4 holes) -> chamfer(top_rim & inner_rim) -> fillet(top_rim & outer_rim)
+        string machinedPlateScript =
+            "units(\"mm\")\n" +
+            "@bolt = cylinder(5, 30, 24)\n" +
+            "bracket = box(120, 10, 80)\n" +
+            "  | fillet(vertical, 12, 6)\n" +
+            "  | cut_at(@bolt, -42, -24, -42, 24, 42, -24, 42, 24)\n" +
+            "  | chamfer(\"top_rim & inner_rim\", 1.2)\n" +
+            "  | fillet(\"top_rim & outer_rim\", 1.5, 3)\n";
+        List<PartRecord> machParts = ModelingScript.EvaluateParts(machinedPlateScript);
+        if (machParts.Count != 1) { return 4; }
+        PartRecord bracket = machParts[0];
+        MeshReport bracketRep = MeshInspector.CheckStrict(new List<Mesh3D>() { bracket.Mesh });
+        if (!bracketRep.IsWatertightManifold()
+            || bracketRep.BoundaryEdges != 0
+            || bracketRep.NonManifoldEdges != 0
+            || bracketRep.ReversedFaces != 0
+            || bracketRep.DisconnectedShells != 1
+            || bracketRep.EulerGenus != 4) {
+            Console.WriteLine("BRACKET_MANIFOLD_MISMATCH: " + bracketRep.ToJson());
+            return 5;
+        }
+        // Check preserved & newly synthesized analytic surface tags:
+        // 6 outer Planes + 12 Cylinders (4 vertical corner fillets + 4 bolt bores + 4 top outer straight fillets)
+        // + 4 Cones (countersunk bolt-hole chamfers) + 4 Tori (rounded-corner top-rim blends) = 26 exact CAD faces!
+        if (!bracket.HasAnalyticTags()
+            || bracket.CountDistinctGroupsOfKind(CadSurfaceKind.Cone) != 4
+            || bracket.CountDistinctGroupsOfKind(CadSurfaceKind.Torus) != 4
+            || bracket.CountDistinctGroupsOfKind(CadSurfaceKind.Cylinder) != 12
+            || bracket.CountDistinctGroupsOfKind(CadSurfaceKind.Plane) != 6) {
+            Console.WriteLine("BRACKET_TAGS_MISMATCH: cone=" + bracket.CountDistinctGroupsOfKind(CadSurfaceKind.Cone).ToString()
+                + " torus=" + bracket.CountDistinctGroupsOfKind(CadSurfaceKind.Torus).ToString()
+                + " cyl=" + bracket.CountDistinctGroupsOfKind(CadSurfaceKind.Cylinder).ToString()
+                + " plane=" + bracket.CountDistinctGroupsOfKind(CadSurfaceKind.Plane).ToString());
+            return 6;
+        }
+
+        // 3. Trihedral corner bevels (`selDeg == 3`): `chamfer(all)` (26 planes, 44 tris) & `fillet(all)` (6 planes + 12 cylinders + 8 spheres)
+        List<PartRecord> chamAllParts = ModelingScript.EvaluateParts("box(40, 30, 50) | chamfer(all, 2.5)");
+        MeshReport chamAllRep = MeshInspector.CheckStrict(new List<Mesh3D>() { chamAllParts[0].Mesh });
+        if (!chamAllRep.IsWatertightManifold()
+            || chamAllRep.EulerGenus != 0
+            || chamAllRep.WeldedVertices != 24
+            || chamAllRep.Triangles != 44
+            || chamAllParts[0].CountDistinctGroupsOfKind(CadSurfaceKind.Plane) != 26) {
+            Console.WriteLine("CHAMFER_ALL_MISMATCH: " + chamAllRep.ToJson());
+            return 7;
+        }
+
+        List<PartRecord> filAllParts = ModelingScript.EvaluateParts("box(40, 30, 50) | fillet(all, 3.0, 4)");
+        MeshReport filAllRep = MeshInspector.CheckStrict(new List<Mesh3D>() { filAllParts[0].Mesh });
+        if (!filAllRep.IsWatertightManifold()
+            || filAllRep.EulerGenus != 0
+            || filAllRep.ReversedFaces != 0
+            || filAllParts[0].CountDistinctGroupsOfKind(CadSurfaceKind.Plane) != 6
+            || filAllParts[0].CountDistinctGroupsOfKind(CadSurfaceKind.Cylinder) != 12
+            || filAllParts[0].CountDistinctGroupsOfKind(CadSurfaceKind.Sphere) != 8) {
+            Console.WriteLine("FILLET_ALL_MISMATCH: " + filAllRep.ToJson()
+                + " P=" + filAllParts[0].CountDistinctGroupsOfKind(CadSurfaceKind.Plane).ToString()
+                + " C=" + filAllParts[0].CountDistinctGroupsOfKind(CadSurfaceKind.Cylinder).ToString()
+                + " S=" + filAllParts[0].CountDistinctGroupsOfKind(CadSurfaceKind.Sphere).ToString());
+            return 8;
+        }
+
+        // 4. Concave vs Convex edge discrimination + Circular rim Torus/Cone synthesis
+        string lRawScript = "extrude(30, -25,-25, 25,-25, 25,-13, -13,-13, -13,25, -25,25)";
+        List<PartRecord> lRaw = ModelingScript.EvaluateParts(lRawScript);
+        MeshReport lRawRep = MeshInspector.CheckStrict(new List<Mesh3D>() { lRaw[0].Mesh });
+
+        List<PartRecord> lConcave = ModelingScript.EvaluateParts(lRawScript + " | fillet(\"vertical & concave\", 4.0, 5)");
+        MeshReport lConcaveRep = MeshInspector.CheckStrict(new List<Mesh3D>() { lConcave[0].Mesh });
+        // A concave interior fillet adds material to the inner corner, so volume increases!
+        if (!lConcaveRep.IsWatertightManifold()
+            || lConcaveRep.EulerGenus != 0
+            || lConcave[0].CountDistinctGroupsOfKind(CadSurfaceKind.Cylinder) != 1
+            || lConcaveRep.Volume <= lRawRep.Volume + 50.0) {
+            Console.WriteLine("CONCAVE_FILLET_MISMATCH: rawVol=" + lRawRep.Volume.ToString()
+                + " filVol=" + lConcaveRep.Volume.ToString() + " rep=" + lConcaveRep.ToJson());
+            return 9;
+        }
+
+        List<PartRecord> cylRim = ModelingScript.EvaluateParts(
+            "cylinder(18, 30, 24) | fillet(top_rim, 2.5, 4) | chamfer(bottom_rim, 2.0)");
+        MeshReport cylRimRep = MeshInspector.CheckStrict(new List<Mesh3D>() { cylRim[0].Mesh });
+        if (!cylRimRep.IsWatertightManifold()
+            || cylRimRep.EulerGenus != 0
+            || cylRim[0].CountDistinctGroupsOfKind(CadSurfaceKind.Torus) != 1
+            || cylRim[0].CountDistinctGroupsOfKind(CadSurfaceKind.Cone) != 1
+            || cylRim[0].CountDistinctGroupsOfKind(CadSurfaceKind.Cylinder) != 1
+            || cylRim[0].CountDistinctGroupsOfKind(CadSurfaceKind.Plane) != 2) {
+            Console.WriteLine("CYL_RIM_MISMATCH: " + cylRimRep.ToJson());
+            return 10;
+        }
+
+        // 5. Fail-Loud guardrails: empty selector match & excessive bevel width exceeding clearance
+        bool caughtEmptySel = false;
+        try {
+            ModelingScript.EvaluateParts("box(20, 20, 20) | chamfer(concave, 1.0)");
+        } catch (ArgumentException) {
+            caughtEmptySel = true;
+        }
+        if (!caughtEmptySel) { return 11; }
+
+        bool caughtOverflow = false;
+        try {
+            ModelingScript.EvaluateParts("box(20, 10, 20) | chamfer(all, 6.0)");
+        } catch (ArgumentException) {
+            caughtOverflow = true;
+        }
+        if (!caughtOverflow) { return 12; }
+
+        Console.WriteLine("PASS Phase 2 relational placement (on/align/cut_at), macros (def/for), semantic edge selectors, and watertight chamfer/fillet");
+        return 0;
+    }
+}
