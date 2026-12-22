@@ -12,6 +12,7 @@ namespace Zan.Modeling.Factory;
 // Instanced straight & 90-degree curved roller conveyor lines, EUR-1 wooden/composite pallets,
 // industrial ESD workpiece totes, and Laser-SLAM autonomous lift AGV/AMR mobile robots.
 public static class ConveyorAndAgv {
+    private static string templateLock = "Zan.Modeling.Factory.ConveyorAndAgv.templateLock";
     private static Mesh3D sharedRollerUnit;
     private static Mesh3D sharedPalletMesh;
     private static Mesh3D sharedToteMesh;
@@ -109,24 +110,39 @@ public static class ConveyorAndAgv {
     }
 
     public static Mesh3D GetSharedPalletMesh() {
-        if (sharedPalletMesh == null) {
-            sharedPalletMesh = ConveyorAndAgv.BuildEuroPalletMesh();
+        Mesh3D cur = ConveyorAndAgv.sharedPalletMesh;
+        if (cur != null) { return cur; }
+        Mesh3D built = ConveyorAndAgv.BuildEuroPalletMesh();
+        lock (ConveyorAndAgv.templateLock) {
+            if (ConveyorAndAgv.sharedPalletMesh == null) {
+                ConveyorAndAgv.sharedPalletMesh = built;
+            }
+            return ConveyorAndAgv.sharedPalletMesh;
         }
-        return sharedPalletMesh;
     }
 
     public static Mesh3D GetSharedToteMesh() {
-        if (sharedToteMesh == null) {
-            sharedToteMesh = ConveyorAndAgv.BuildWorkpieceToteMesh();
+        Mesh3D cur = ConveyorAndAgv.sharedToteMesh;
+        if (cur != null) { return cur; }
+        Mesh3D built = ConveyorAndAgv.BuildWorkpieceToteMesh();
+        lock (ConveyorAndAgv.templateLock) {
+            if (ConveyorAndAgv.sharedToteMesh == null) {
+                ConveyorAndAgv.sharedToteMesh = built;
+            }
+            return ConveyorAndAgv.sharedToteMesh;
         }
-        return sharedToteMesh;
     }
 
     private static Mesh3D GetSharedUnitRoller() {
-        if (sharedRollerUnit == null) {
-            sharedRollerUnit = ConveyorAndAgv.BuildRollerMesh(1.0f, 0.030f);
+        Mesh3D cur = ConveyorAndAgv.sharedRollerUnit;
+        if (cur != null) { return cur; }
+        Mesh3D built = ConveyorAndAgv.BuildRollerMesh(1.0f, 0.030f);
+        lock (ConveyorAndAgv.templateLock) {
+            if (ConveyorAndAgv.sharedRollerUnit == null) {
+                ConveyorAndAgv.sharedRollerUnit = built;
+            }
+            return ConveyorAndAgv.sharedRollerUnit;
         }
-        return sharedRollerUnit;
     }
 
     // Adds a straight motorized roller conveyor from `startPos` to `endPos` using shared-mesh roller & tote instancing.

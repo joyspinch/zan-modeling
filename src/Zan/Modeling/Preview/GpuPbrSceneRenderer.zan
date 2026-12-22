@@ -58,6 +58,7 @@ public static partial class GpuPbrSceneRenderer {
         public int MaxY;
     }
 
+    private static string envCacheLock = "Zan.Modeling.Preview.GpuPbrSceneRenderer.envCacheLock";
     private static bool persistentCacheEnabled = false;
     private static string cachedHdrPath = "";
     private static float[] cachedHdrData = null;
@@ -66,18 +67,22 @@ public static partial class GpuPbrSceneRenderer {
     private static List<byte[]> cachedFastEnvMips = null;
 
     public static void SetPersistentCache(bool enable) {
-        persistentCacheEnabled = enable;
+        lock (GpuPbrSceneRenderer.envCacheLock) {
+            persistentCacheEnabled = enable;
+        }
         if (!enable) {
             GpuPbrSceneRenderer.DisposePersistentCache();
         }
     }
 
     public static void DisposePersistentCache() {
-        cachedHdrPath = "";
-        cachedHdrData = null;
-        cachedHdrW = 0;
-        cachedHdrH = 0;
-        cachedFastEnvMips = null;
+        lock (GpuPbrSceneRenderer.envCacheLock) {
+            cachedHdrPath = "";
+            cachedHdrData = null;
+            cachedHdrW = 0;
+            cachedHdrH = 0;
+            cachedFastEnvMips = null;
+        }
 #if (MACOS || IOS) && ARM64
         if (mtlOk) {
             if (mtlCachedSkyDss != (nint)0) { NativeMemory.InvokeVoid(fnSend, mtlCachedSkyDss, selRelease); mtlCachedSkyDss = (nint)0; }
@@ -2488,12 +2493,28 @@ public static partial class GpuPbrSceneRenderer {
         if (opt != null && opt.DarkStudioBackdrop) {
             return GpuPbrSceneRenderer.BuildDarkShowroomHdriMips(sunDir, rimDir, camForward);
         }
-        if (opt != null && opt.InteractiveFast && persistentCacheEnabled) {
-            if (cachedFastEnvMips != null && cachedFastEnvMips.Count == EnvMipLevels) {
-                return cachedFastEnvMips;
+        bool cacheOn = false;
+        List<byte[]> fastCached = null;
+        lock (GpuPbrSceneRenderer.envCacheLock) {
+            cacheOn = persistentCacheEnabled;
+            if (opt != null && opt.InteractiveFast && cacheOn && cachedFastEnvMips != null && cachedFastEnvMips.Count == EnvMipLevels) {
+                fastCached = cachedFastEnvMips;
             }
-            cachedFastEnvMips = GpuPbrSceneRenderer.BuildPrefilteredHdriMips(sunDir, rimDir, camForward);
-            return cachedFastEnvMips;
+        }
+        if (fastCached != null) {
+            return fastCached;
+        }
+        if (opt != null && opt.InteractiveFast && cacheOn) {
+            List<byte[]> builtFast = GpuPbrSceneRenderer.BuildPrefilteredHdriMips(sunDir, rimDir, camForward);
+            lock (GpuPbrSceneRenderer.envCacheLock) {
+                if (persistentCacheEnabled) {
+                    if (cachedFastEnvMips != null && cachedFastEnvMips.Count == EnvMipLevels) {
+                        return cachedFastEnvMips;
+                    }
+                    cachedFastEnvMips = builtFast;
+                }
+            }
+            return builtFast;
         }
         string hdrPath = (opt != null && opt.EnvironmentHdrPath != null && opt.EnvironmentHdrPath != "")
             ? opt.EnvironmentHdrPath
@@ -2502,17 +2523,24 @@ public static partial class GpuPbrSceneRenderer {
             float[] hdrData = null;
             int hw = 0;
             int hh = 0;
-            if (persistentCacheEnabled && cachedHdrData != null && cachedHdrPath == hdrPath) {
-                hdrData = cachedHdrData;
-                hw = cachedHdrW;
-                hh = cachedHdrH;
-            } else {
+            lock (GpuPbrSceneRenderer.envCacheLock) {
+                if (persistentCacheEnabled && cachedHdrData != null && cachedHdrPath == hdrPath) {
+                    hdrData = cachedHdrData;
+                    hw = cachedHdrW;
+                    hh = cachedHdrH;
+                }
+            }
+            if (hdrData == null) {
                 hdrData = RadianceHdr.DecodeFile(hdrPath, out hw, out hh);
-                if (persistentCacheEnabled && hdrData != null) {
-                    cachedHdrPath = hdrPath;
-                    cachedHdrData = hdrData;
-                    cachedHdrW = hw;
-                    cachedHdrH = hh;
+                if (hdrData != null) {
+                    lock (GpuPbrSceneRenderer.envCacheLock) {
+                        if (persistentCacheEnabled) {
+                            cachedHdrPath = hdrPath;
+                            cachedHdrData = hdrData;
+                            cachedHdrW = hw;
+                            cachedHdrH = hh;
+                        }
+                    }
                 }
             }
             if (hdrData != null && hw >= 8 && hh >= 4) {
