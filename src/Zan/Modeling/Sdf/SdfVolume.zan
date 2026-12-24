@@ -6,7 +6,8 @@ using Zan.Game.Render3D;
 namespace Zan.Modeling.Sdf;
 
 // High-precision signed-distance volume with AABB-pruned evaluation, narrow-band sparse 8x8x8 brick extraction,
-// Hermite QEF sharp-feature dual projection, zero-shrinkage Taubin smoothing, and 32-bit multi-chunk partitioning.
+// Hermite QEF sharp-feature dual projection, zero-shrinkage Taubin smoothing, optional narrow-band organic
+// anatomical micro-relief, raw 32-bit surface extraction for skeletal skinning, and 32-bit multi-chunk partitioning.
 // Coordinates are meters (+Y up, +Z forward). RGB colors are 0xRRGGBB sRGB converted to linear vertex colors.
 public sealed class SdfVolume {
     private const int MaxVertices = 65535;
@@ -19,11 +20,40 @@ public sealed class SdfVolume {
     private float maxLipschitz = 1.05f;
     private bool hasAdditive;
 
+    private bool hasOrganicRelief;
+    private float reliefRearZ;
+    private float reliefFrontZ;
+    private float reliefBellyY;
+    private float reliefSpineY;
+    private float reliefFurAmp;
+    private float reliefRibAmp;
+    private float reliefSpineAmp;
+
     public int NodeCount() { return this.nodes.Count; }
 
     public Vector3 BoundsMin() { return this.boundsMin; }
 
     public Vector3 BoundsMax() { return this.boundsMax; }
+
+    // Configures narrow-band anatomical ribcage intercostal striations, dorsal spine ridge, and fur/muscle fiber micro-relief.
+    public void SetOrganicRelief(float rearZ, float frontZ, float bellyY, float spineY,
+                                 float furAmp, float ribAmp, float spineAmp = 0.0065f) {
+        this.hasOrganicRelief = true;
+        this.reliefRearZ = rearZ;
+        this.reliefFrontZ = frontZ;
+        this.reliefBellyY = bellyY;
+        this.reliefSpineY = spineY;
+        this.reliefFurAmp = Math.Max(0.0f, furAmp);
+        this.reliefRibAmp = Math.Max(0.0f, ribAmp);
+        this.reliefSpineAmp = Math.Max(0.0f, spineAmp);
+        if (this.maxLipschitz < 1.45f) {
+            this.maxLipschitz = 1.45f;
+        }
+    }
+
+    public void ClearOrganicRelief() {
+        this.hasOrganicRelief = false;
+    }
 
     public void AddSphere(Vector3 center, float radius, float smoothness, int rgb) {
         SdfVolume.RequirePositive(radius, "radius");
@@ -224,6 +254,30 @@ public sealed class SdfVolume {
         this.nodes.Add(n);
     }
 
+    public void SubtractEllipsoid(Vector3 center, Vector3 radii, Quaternion rotation, float smoothness) {
+        SdfVolume.RequireFinite(center, "center");
+        SdfVolume.RequireFinite(radii, "radii");
+        if (radii.X <= 0.0f || radii.Y <= 0.0f || radii.Z <= 0.0f) {
+            throw new ArgumentException("Ellipsoid radii must be positive.");
+        }
+        SdfVolume.RequireNonNegative(smoothness, "smoothness");
+        SdfNode n = new SdfNode();
+        n.Op = SdfOp.SubtractEllipsoid;
+        n.A = center;
+        n.B = radii;
+        SdfVolume.SetRotation(ref n, rotation);
+        n.Smoothness = smoothness;
+        float maxR = Math.Max(radii.X, Math.Max(radii.Y, radii.Z));
+        float minR = Math.Min(radii.X, Math.Min(radii.Y, radii.Z));
+        n.LowerBoundScale = Math.Clamp(0.92f * (minR / maxR), 0.10f, 0.98f);
+        float lip = Math.Min(6.0f, 1.15f * (maxR / Math.Max(minR, 1.0e-5f)));
+        if (lip > this.maxLipschitz) { this.maxLipschitz = lip; }
+        Vector3 ext = new Vector3(maxR, maxR, maxR);
+        n.PrimMin = Vector3.Subtract(center, ext);
+        n.PrimMax = Vector3.Add(center, ext);
+        this.nodes.Add(n);
+    }
+
     public void SubtractCapsule(Vector3 a, Vector3 b, float radiusA, float radiusB, float smoothness) {
         SdfVolume.RequireFinite(a, "a");
         SdfVolume.RequireFinite(b, "b");
@@ -395,6 +449,26 @@ public sealed class SdfVolume {
                 }
             }
         }
+
+        if (initialized && this.hasOrganicRelief && Math.Abs(dist) < 0.065f) {
+            float fade = 1.0f - Math.Abs(dist) / 0.065f;
+            fade = fade * fade * (3.0f - 2.0f * fade);
+            float ax = Math.Abs(p.X);
+            float disp = 0.0f;
+            if (this.reliefRibAmp > 0.0f && p.Z > this.reliefRearZ * 0.25f && p.Z < this.reliefFrontZ * 0.85f
+                && p.Y > this.reliefBellyY && p.Y < this.reliefSpineY && ax > 0.05f) {
+                disp = disp + this.reliefRibAmp * MathF.Sin(p.Z * 52.0f - p.Y * 14.0f);
+            }
+            if (this.reliefSpineAmp > 0.0f && p.Y > this.reliefSpineY - 0.08f
+                && p.Z > this.reliefRearZ && p.Z < this.reliefFrontZ + 0.12f && ax < 0.036f) {
+                float sp = 1.0f - ax / 0.036f;
+                disp = disp - this.reliefSpineAmp * sp * sp;
+            }
+            if (this.reliefFurAmp > 0.0f && p.Y > 0.08f) {
+                disp = disp + this.reliefFurAmp * MathF.Sin(p.Z * 38.0f + p.Y * 22.0f) * MathF.Cos(ax * 46.0f - p.Z * 19.0f);
+            }
+            dist = dist + disp * fade;
+        }
         return dist;
     }
 
@@ -412,6 +486,19 @@ public sealed class SdfVolume {
         return new Vector3(dx * inv, dy * inv, dz * inv);
     }
 
+    // Extracts raw 32-bit positions & outward-oriented triangle indices (e.g., for skeletal skinning & custom AO baking).
+    public void BuildRawSurface(float voxelSize, float featureSharpness, int taubinPasses,
+                                out Vector3[] outVerts, out int[] outTris) {
+        List<Vector3> vertPos = null;
+        List<Vector3> vertNorm = null;
+        List<Vector3> vertCol = null;
+        int[] cleanIdx = null;
+        this.ExtractUnifiedSurface32(voxelSize, featureSharpness, taubinPasses, false,
+                                     out vertPos, out vertNorm, out vertCol, out cleanIdx);
+        outVerts = vertPos.ToArray();
+        outTris = cleanIdx;
+    }
+
     // Single-mesh extractor (<= 65535 vertices) with backward compatibility and optional sharp-feature projection.
     public Mesh3D BuildMesh(float voxelSize, bool colored = true, float uvScale = 1.0f) {
         List<Mesh3D> parts = this.BuildHighResParts(voxelSize, 0.35f, 0, colored, uvScale, MaxVertices);
@@ -423,12 +510,57 @@ public sealed class SdfVolume {
     // and automatic 32-bit multi-chunk partitioning (no 2M dense cell ceiling and no 65535 total vertex cap).
     public List<Mesh3D> BuildHighResParts(float voxelSize, float featureSharpness = 0.55f, int taubinPasses = 2,
                                           bool colored = true, float uvScale = 1.0f, int maxVertsPerChunk = 60000) {
+        if (!float.IsFinite(uvScale) || uvScale <= 0.0f) {
+            throw new ArgumentException("uvScale must be positive and finite.");
+        }
+        List<Vector3> vertPos = null;
+        List<Vector3> vertNorm = null;
+        List<Vector3> vertCol = null;
+        int[] cleanIdx = null;
+        this.ExtractUnifiedSurface32(voxelSize, featureSharpness, taubinPasses, colored,
+                                     out vertPos, out vertNorm, out vertCol, out cleanIdx);
+
+        int vCount = vertPos.Count;
+        int stride = colored ? 12 : 8;
+        float[] interleaved = new float[vCount * stride];
+        for (int v = 0; v < vCount; v = v + 1) {
+            Vector3 p = vertPos[v];
+            Vector3 n = vertNorm[v];
+            Vector2 uv = SdfVolume.TriplanarUv(p, n, uvScale);
+            int o = v * stride;
+            interleaved[o + 0] = p.X;
+            interleaved[o + 1] = p.Y;
+            interleaved[o + 2] = p.Z;
+            interleaved[o + 3] = n.X;
+            interleaved[o + 4] = n.Y;
+            interleaved[o + 5] = n.Z;
+            interleaved[o + 6] = uv.X;
+            interleaved[o + 7] = uv.Y;
+            if (colored) {
+                Vector3 c = vertCol[v];
+                interleaved[o + 8] = c.X;
+                interleaved[o + 9] = c.Y;
+                interleaved[o + 10] = c.Z;
+                interleaved[o + 11] = 1.0f;
+            }
+        }
+
+        int limit = Math.Clamp(maxVertsPerChunk, 1024, MaxVertices);
+        List<StaticMeshChunk3D> chunks = LargeMeshPartitioner3D.PartitionStaticMesh32(
+            interleaved, vCount, colored, cleanIdx, limit);
+        List<Mesh3D> result = new List<Mesh3D>(chunks.Count);
+        for (int i = 0; i < chunks.Count; i = i + 1) {
+            result.Add(chunks[i].Mesh);
+        }
+        return result;
+    }
+
+    private void ExtractUnifiedSurface32(float voxelSize, float featureSharpness, int taubinPasses, bool colored,
+                                         out List<Vector3> vertPos, out List<Vector3> vertNorm,
+                                         out List<Vector3> vertCol, out int[] cleanIdx) {
         if (!this.hasAdditive) { throw new InvalidOperationException("SDF volume has no additive primitives."); }
         if (!float.IsFinite(voxelSize) || voxelSize <= 0.00025f) {
             throw new ArgumentException("voxelSize must be finite and > 0.00025.");
-        }
-        if (!float.IsFinite(uvScale) || uvScale <= 0.0f) {
-            throw new ArgumentException("uvScale must be positive and finite.");
         }
 
         float sharp = Math.Clamp(featureSharpness, 0.0f, 1.0f);
@@ -466,9 +598,9 @@ public sealed class SdfVolume {
         List<int> cellVertPool = new List<int>(32768);
         List<int> signBitPool = new List<int>(16384);
 
-        List<Vector3> vertPos = new List<Vector3>(16384);
-        List<Vector3> vertNorm = new List<Vector3>(16384);
-        List<Vector3> vertCol = new List<Vector3>(colored ? 16384 : 1);
+        vertPos = new List<Vector3>(16384);
+        vertNorm = new List<Vector3>(16384);
+        vertCol = new List<Vector3>(colored ? 16384 : 1);
 
         float[] brickField = new float[9 * 9 * 9];
         int[] edgeA = new int[] { 0, 2, 4, 6, 0, 1, 4, 5, 0, 1, 2, 3 };
@@ -478,7 +610,6 @@ public sealed class SdfVolume {
         Vector3[] crossPts = new Vector3[12];
         Vector3[] crossNrms = new Vector3[12];
 
-        // 9-corner span covers [0..8] * voxelSize on each axis; half-diagonal = 4 * sqrt(3) * voxelSize = 6.9282 * voxelSize.
         float brickRadius = 7.25f * voxelSize;
         float pruneThreshold = this.maxLipschitz * brickRadius + voxelSize * 0.75f;
         float gradEps = voxelSize * 0.32f;
@@ -530,7 +661,6 @@ public sealed class SdfVolume {
                     int poolBase = cellVertPool.Count;
                     for (int c = 0; c < 512; c = c + 1) { cellVertPool.Add(-1); }
 
-                    // Pack 9x9x9 = 729 sign bits into 23 int32 words per active brick.
                     int signBase = signBitPool.Count;
                     for (int w = 0; w < 23; w = w + 1) { signBitPool.Add(0); }
                     for (int lz = 0; lz <= kSpan; lz = lz + 1) {
@@ -587,7 +717,6 @@ public sealed class SdfVolume {
                                 Vector3 avgPos = Vector3.Multiply(sum, 1.0f / (float)crossings);
                                 Vector3 pos = avgPos;
                                 if (sharp > 0.02f) {
-                                    // Iterative tangent-plane QEF projection toward sharp edge/corner feature intersection
                                     Vector3 qef = avgPos;
                                     float invC = 1.0f / (float)crossings;
                                     for (int it = 0; it < 3; it = it + 1) {
@@ -629,7 +758,6 @@ public sealed class SdfVolume {
             throw new InvalidOperationException("SDF volume produced an empty mesh at voxelSize=" + voxelSize.ToString());
         }
 
-        // Second pass over active bricks only: emit 32-bit indexed quads around sign-changing interior grid edges.
         List<int> indices32 = new List<int>(vertPos.Count * 6);
         int activeCount = activeBrickCoords.Count / 3;
         for (int s = 0; s < activeCount; s = s + 1) {
@@ -652,7 +780,6 @@ public sealed class SdfVolume {
                         int gi = i0 + lx;
                         bool neg0 = SdfVolume.SignBit(signBitPool, signBase, lx, ly, lz);
 
-                        // X-edge (gi, gj, gk) -> (gi+1, gj, gk)
                         if (gj >= 1 && gk >= 1) {
                             bool negX = SdfVolume.SignBit(signBitPool, signBase, lx + 1, ly, lz);
                             if (neg0 != negX) {
@@ -668,7 +795,6 @@ public sealed class SdfVolume {
                             }
                         }
 
-                        // Y-edge (gi, gj, gk) -> (gi, gj+1, gk)
                         if (gi >= 1 && gk >= 1) {
                             bool negY = SdfVolume.SignBit(signBitPool, signBase, lx, ly + 1, lz);
                             if (neg0 != negY) {
@@ -684,7 +810,6 @@ public sealed class SdfVolume {
                             }
                         }
 
-                        // Z-edge (gi, gj, gk) -> (gi, gj, gk+1)
                         if (gi >= 1 && gj >= 1) {
                             bool negZ = SdfVolume.SignBit(signBitPool, signBase, lx, ly, lz + 1);
                             if (neg0 != negZ) {
@@ -708,50 +833,14 @@ public sealed class SdfVolume {
             throw new InvalidOperationException("SDF volume produced zero triangles at voxelSize=" + voxelSize.ToString());
         }
 
-        // Optional zero-shrinkage Taubin smoothing on the unified 32-bit mesh prior to chunking (zero chunk seams).
         if (taubinPasses > 0) {
-            SdfVolume.TaubinSmooth32(vertPos, vertNorm, indices32, taubinPasses, 0.48f, -0.51f);
+            SdfVolume.TaubinSmooth32(vertPos, vertNorm, indices32, taubinPasses, 0.36f, -0.38f);
         }
 
-        // Clean degenerate triangles and orient winding strictly to vertex normals so ReversedFaces == 0.
-        int[] cleanIdx = SdfVolume.CleanAndOrientTriangles32(vertPos, vertNorm, indices32);
+        cleanIdx = SdfVolume.CleanAndOrientTriangles32(vertPos, vertNorm, indices32);
         if (cleanIdx.Length < 3) {
             throw new InvalidOperationException("SDF volume produced no non-degenerate triangles.");
         }
-
-        int vCount = vertPos.Count;
-        int stride = colored ? 12 : 8;
-        float[] interleaved = new float[vCount * stride];
-        for (int v = 0; v < vCount; v = v + 1) {
-            Vector3 p = vertPos[v];
-            Vector3 n = vertNorm[v];
-            Vector2 uv = SdfVolume.TriplanarUv(p, n, uvScale);
-            int o = v * stride;
-            interleaved[o + 0] = p.X;
-            interleaved[o + 1] = p.Y;
-            interleaved[o + 2] = p.Z;
-            interleaved[o + 3] = n.X;
-            interleaved[o + 4] = n.Y;
-            interleaved[o + 5] = n.Z;
-            interleaved[o + 6] = uv.X;
-            interleaved[o + 7] = uv.Y;
-            if (colored) {
-                Vector3 c = vertCol[v];
-                interleaved[o + 8] = c.X;
-                interleaved[o + 9] = c.Y;
-                interleaved[o + 10] = c.Z;
-                interleaved[o + 11] = 1.0f;
-            }
-        }
-
-        int limit = Math.Clamp(maxVertsPerChunk, 1024, MaxVertices);
-        List<StaticMeshChunk3D> chunks = LargeMeshPartitioner3D.PartitionStaticMesh32(
-            interleaved, vCount, colored, cleanIdx, limit);
-        List<Mesh3D> result = new List<Mesh3D>(chunks.Count);
-        for (int i = 0; i < chunks.Count; i = i + 1) {
-            result.Add(chunks[i].Mesh);
-        }
-        return result;
     }
 
     private static bool SignBit(List<int> signPool, int signBase, int lx, int ly, int lz) {
@@ -846,7 +935,6 @@ public sealed class SdfVolume {
             }
         }
 
-        // Recompute area-weighted vertex normals blended with original SDF orientation so normals remain crisp & unit.
         for (int v = 0; v < vCount; v = v + 1) { sum[v] = Vector3.Zero; }
         for (int t = 0; t < triCount; t = t + 1) {
             int b = t * 3;
@@ -902,7 +990,7 @@ public sealed class SdfVolume {
     }
 
     private static int NodeKind(SdfOp op) {
-        if (op == SdfOp.SubtractSphere || op == SdfOp.SubtractCapsule
+        if (op == SdfOp.SubtractSphere || op == SdfOp.SubtractEllipsoid || op == SdfOp.SubtractCapsule
             || op == SdfOp.SubtractRoundedBox || op == SdfOp.SubtractCylinder) {
             return 1;
         }
@@ -944,7 +1032,7 @@ public sealed class SdfVolume {
             float qy = local.Y;
             return (float)Math.Sqrt((double)(qx * qx + qy * qy)) - n.RadiusB;
         }
-        if (n.Op == SdfOp.Ellipsoid) {
+        if (n.Op == SdfOp.Ellipsoid || n.Op == SdfOp.SubtractEllipsoid) {
             Vector3 q0 = new Vector3(local.X / n.B.X, local.Y / n.B.Y, local.Z / n.B.Z);
             float k0 = q0.Length();
             if (k0 < 1.0e-7f) {
@@ -955,7 +1043,6 @@ public sealed class SdfVolume {
             return k0 * (k0 - 1.0f) / Math.Max(k1, 1.0e-7f);
         }
 
-        // RoundedBox / SubtractRoundedBox / IntersectRoundedBox
         float bx = Math.Abs(local.X) - n.B.X;
         float by = Math.Abs(local.Y) - n.B.Y;
         float bz = Math.Abs(local.Z) - n.B.Z;

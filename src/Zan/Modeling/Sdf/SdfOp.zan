@@ -13,5 +13,6 @@ public enum SdfOp {
     SubtractRoundedBox = 9,
     SubtractCylinder = 10,
     IntersectSphere = 11,
-    IntersectRoundedBox = 12
+    IntersectRoundedBox = 12,
+    SubtractEllipsoid = 13
 }
