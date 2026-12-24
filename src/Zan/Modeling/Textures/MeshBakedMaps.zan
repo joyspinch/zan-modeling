@@ -1,16 +1,21 @@
 using System;
+using Zan.Game.Render3D;
 
 namespace Zan.Modeling.Textures;
 
 // UV-space baked mesh geometry maps: BVH raytraced Ambient Occlusion [0..1],
 // signed discrete mean Curvature [-1..1] (+1 concave cavity, -1 convex sharp edge),
-// and UV triangle raster coverage mask (1=covered, 0=dilated gutter).
+// UV triangle raster coverage mask (1=covered, 0=dilated gutter), and optional
+// high-poly -> low-poly transferred Normal/Albedo/ORM RGBA8 textures.
 public sealed class MeshBakedMaps {
     public int Width;
     public int Height;
     public float[] AoMap;
     public float[] CurvatureMap;
     public byte[] CoverageMask;
+    public byte[] NormalRgba;
+    public byte[] AlbedoRgba;
+    public byte[] OrmRgba;
 
     public MeshBakedMaps(int width, int height, float[] aoMap, float[] curvatureMap, byte[] coverageMask) {
         this.Width = width;
@@ -18,6 +23,56 @@ public sealed class MeshBakedMaps {
         this.AoMap = aoMap;
         this.CurvatureMap = curvatureMap;
         this.CoverageMask = coverageMask;
+        this.NormalRgba = null;
+        this.AlbedoRgba = null;
+        this.OrmRgba = null;
+    }
+
+    public MeshBakedMaps(int width, int height, float[] aoMap, float[] curvatureMap, byte[] coverageMask,
+                         byte[] normalRgba, byte[] albedoRgba, byte[] ormRgba) {
+        this.Width = width;
+        this.Height = height;
+        this.AoMap = aoMap;
+        this.CurvatureMap = curvatureMap;
+        this.CoverageMask = coverageMask;
+        this.NormalRgba = normalRgba;
+        this.AlbedoRgba = albedoRgba;
+        this.OrmRgba = ormRgba;
+    }
+
+    // Packages baked maps into a complete PbrTextureSet ready for GPU upload or GLB export.
+    public PbrTextureSet ToPbrTextureSet(string name = "BakedPbr",
+                                         float defaultRoughness = 0.65f,
+                                         float defaultMetallic = 0.0f) {
+        int n = this.Width * this.Height;
+        byte[] alb = this.AlbedoRgba;
+        if (alb == null) {
+            alb = new byte[n * 4];
+            for (int i = 0; i < n * 4; i = i + 1) { alb[i] = 255; }
+        }
+        byte[] nrm = this.NormalRgba;
+        if (nrm == null) {
+            nrm = new byte[n * 4];
+            for (int i = 0; i < n; i = i + 1) {
+                int p = i * 4;
+                nrm[p + 0] = 128; nrm[p + 1] = 128; nrm[p + 2] = 255; nrm[p + 3] = 255;
+            }
+        }
+        byte[] orm = this.OrmRgba;
+        if (orm == null) {
+            orm = new byte[n * 4];
+            byte rByte = (byte)Math.Clamp((int)(Math.Clamp(defaultRoughness, 0.04f, 0.98f) * 255.0f + 0.5f), 0, 255);
+            byte mByte = (byte)Math.Clamp((int)(Math.Clamp(defaultMetallic, 0.0f, 1.0f) * 255.0f + 0.5f), 0, 255);
+            for (int i = 0; i < n; i = i + 1) {
+                int p = i * 4;
+                float ao = (this.AoMap != null && i < this.AoMap.Length) ? this.AoMap[i] : 1.0f;
+                orm[p + 0] = (byte)Math.Clamp((int)(Math.Clamp(ao, 0.0f, 1.0f) * 255.0f + 0.5f), 0, 255);
+                orm[p + 1] = rByte;
+                orm[p + 2] = mByte;
+                orm[p + 3] = 255;
+            }
+        }
+        return new PbrTextureSet(name, this.Width, this.Height, alb, nrm, orm);
     }
 
     public int CoveredTexelCount() {
