@@ -1,0 +1,52 @@
+using System;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.Textures;
+
+namespace ModelingSculptorPbrTest;
+
+public static class Program {
+    public static void Main() {
+        Mesh3D box = Shapes.BeveledBox(2.0f, 2.0f, 2.0f, 0.0f);
+        Mesh3D sub = MeshSculptor.SubdivideByMaxEdge(box, 0.85f, 2, 42.0f);
+        if (sub.VertexCount() <= box.VertexCount() || sub.IndexCount() <= box.IndexCount()) {
+            Console.WriteLine("FAIL_SUBDIV");
+            return;
+        }
+
+        Mesh3D rock = MeshSculptor.DisplaceStone(sub, 0.12f, 2.2f, 0.4f, 101);
+        Mesh3D rockAo = MeshSculptor.BakeVertexCurvatureAo(rock, 0.45f, 0.20f);
+        if (!rockAo.Colored() || rockAo.VertexCount() != rock.VertexCount()) {
+            Console.WriteLine("FAIL_STONE_AO");
+            return;
+        }
+
+        Vector2[] prof = new Vector2[] { new Vector2(0.45f, 0.0f), new Vector2(0.38f, 2.6f) };
+        Mesh3D cyl = Shapes.Revolve(prof, 16);
+        Mesh3D bark = MeshSculptor.DisplaceBark(MeshSculptor.SubdivideByMaxEdge(cyl, 0.5f, 2), 0.045f, 9.0f, 1.6f, 202);
+        if (bark.VertexCount() <= cyl.VertexCount()) {
+            Console.WriteLine("FAIL_BARK");
+            return;
+        }
+
+        PbrTextureSet timber = PbrTextureBaker.BakeWeatheredTimber(128, 128);
+        PbrTextureSet relief = PbrTextureBaker.BakeCarvedStoneRelief(128, 128);
+        PbrTextureSet bronze = PbrTextureBaker.BakePatinatedBronze(128, 128);
+        PbrTextureSet hexi = PbrTextureBaker.BakeHexiPolychromeTrim(128, 64);
+
+        bool pbrOk = timber.AlbedoRgba != null && timber.NormalRgba != null && timber.OrmRgba != null
+                  && relief.AlbedoRgba != null && relief.NormalRgba != null && relief.OrmRgba != null
+                  && bronze.AlbedoRgba != null && bronze.NormalRgba != null && bronze.OrmRgba != null
+                  && hexi.AlbedoRgba != null && hexi.NormalRgba != null && hexi.OrmRgba != null
+                  && timber.AlbedoRgba.Length == 128 * 128 * 4
+                  && hexi.OrmRgba.Length == 128 * 64 * 4;
+        if (!pbrOk) {
+            Console.WriteLine("FAIL_PBR");
+            return;
+        }
+
+        Console.WriteLine("SCULPTOR_PBR_OK");
+    }
+}

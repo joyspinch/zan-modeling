@@ -24,6 +24,11 @@
     "out": "tests/conformance/modeling_phase3_exporters_roundtrip.out",
     "src": "tests/conformance/modeling_phase3_exporters_roundtrip.zan"
   },
+  "modeling_sculptor_pbr": {
+    "arc": true,
+    "out": "tests/conformance/modeling_sculptor_pbr.out",
+    "src": "tests/conformance/modeling_sculptor_pbr.zan"
+  },
   "modeling_shapes": {
     "arc": true,
     "out": "tests/conformance/modeling_shapes.out",
