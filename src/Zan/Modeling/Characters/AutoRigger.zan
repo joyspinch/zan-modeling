@@ -1,0 +1,304 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Animation;
+using Zan.Game.Render3D;
+using Zan.Modeling.Inspection;
+using Zan.Modeling.MeshOps;
+
+namespace Zan.Modeling.Characters;
+
+// Pure-Zan automatic 4-bone skinning weight solver (Heat-Diffusion + BVH Occlusion Visibility).
+// Binds any arbitrary static Mesh3D (sculpted, SDF, AI-generated, or CAD) to a Skeleton and emits
+// a seam-consistent, smoothly blended SkinnedMesh3D ready for animation, QEM skinned LODs, or GLB export.
+public static class AutoRigger {
+    // Automatically computes 4-bone skinning weights for `mesh` bound to `rig`'s bind pose.
+    // - falloffPower: inverse-distance exponent (higher = tighter per-bone influence; default 2.2)
+    // - smoothIterations: manifold Laplacian heat-diffusion passes across welded surface graph (default 8)
+    // - useVisibilityCheck: uses FlatTriBvh ray occlusion to prevent weights bleeding across limbs/gaps (default true)
+    public static SkinnedMesh3D BindSkeleton(Mesh3D mesh, Skeleton rig,
+                                             float falloffPower = 2.2f,
+                                             int smoothIterations = 8,
+                                             bool useVisibilityCheck = true) {
+        if (mesh == null) { throw new ArgumentNullException("mesh"); }
+        if (rig == null) { throw new ArgumentNullException("rig"); }
+
+        SkinnedMesh3D dst = new SkinnedMesh3D();
+        if (mesh.VertexCount() <= 0 || mesh.IndexCount() < 3) { return dst; }
+
+        int boneCount = rig.Count();
+        if (boneCount <= 0) {
+            throw new ArgumentException("Skeleton must contain at least one bone.");
+        }
+
+        rig.PrepareSkinning();
+
+        // 1. Extract bind-world bone segments [headPos[b], tailPos[b]].
+        Vector3[] headPos = new Vector3[boneCount];
+        Vector3[] tailPos = new Vector3[boneCount];
+        Vector3[] childSum = new Vector3[boneCount];
+        int[] childCnt = new int[boneCount];
+
+        for (int b = 0; b < boneCount; b = b + 1) {
+            headPos[b] = rig.BindWorldPose(b).Position;
+        }
+        for (int b = 0; b < boneCount; b = b + 1) {
+            Bone bone = rig.At(b);
+            if (bone != null && bone.ParentIndex >= 0 && bone.ParentIndex < boneCount) {
+                int p = bone.ParentIndex;
+                childSum[p] = Vector3.Add(childSum[p], headPos[b]);
+                childCnt[p] = childCnt[p] + 1;
+            }
+        }
+        for (int b = 0; b < boneCount; b = b + 1) {
+            if (childCnt[b] > 0) {
+                tailPos[b] = Vector3.Multiply(childSum[b], 1.0f / (float)childCnt[b]);
+            } else {
+                Bone bone = rig.At(b);
+                if (bone != null && bone.ParentIndex >= 0 && bone.ParentIndex < boneCount) {
+                    Vector3 dir = Vector3.Subtract(headPos[b], headPos[bone.ParentIndex]);
+                    tailPos[b] = Vector3.Add(headPos[b], Vector3.Multiply(dir, 0.35f));
+                } else {
+                    tailPos[b] = headPos[b];
+                }
+            }
+        }
+
+        // 2. Weld positions so UV/hard-edge seam duplicates share identical bone weights (zero tearing).
+        float[] v = mesh.VertexArray();
+        ushort[] ix = mesh.IndexArray();
+        int step = mesh.StrideFloats();
+        int vCount = mesh.VertexCount();
+        int triCount = ix.Length / 3;
+
+        int[] vToW;
+        List<Vector3> wPos = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
+        int wCount = wPos.Count;
+
+        // Build welded vertex adjacency graph for Laplacian heat diffusion.
+        List<int>[] adj = new List<int>[wCount];
+        for (int w = 0; w < wCount; w = w + 1) { adj[w] = new List<int>(6); }
+        for (int t = 0; t < triCount; t = t + 1) {
+            int a = vToW[(int)ix[t * 3 + 0]];
+            int b = vToW[(int)ix[t * 3 + 1]];
+            int c = vToW[(int)ix[t * 3 + 2]];
+            if (a != b) { AutoRigger.AddUniqueNeighbor(adj[a], b); AutoRigger.AddUniqueNeighbor(adj[b], a); }
+            if (b != c) { AutoRigger.AddUniqueNeighbor(adj[b], c); AutoRigger.AddUniqueNeighbor(adj[c], b); }
+            if (c != a) { AutoRigger.AddUniqueNeighbor(adj[c], a); AutoRigger.AddUniqueNeighbor(adj[a], c); }
+        }
+
+        // Optional BVH for limb-gap visibility occlusion testing.
+        FlatTriBvh bvh = useVisibilityCheck ? new FlatTriBvh(mesh) : null;
+        float meshDiag = 1.0f;
+        if (bvh != null && bvh.NodeCount > 0) {
+            float dx = bvh.NMaxX[0] - bvh.NMinX[0];
+            float dy = bvh.NMaxY[0] - bvh.NMinY[0];
+            float dz = bvh.NMaxZ[0] - bvh.NMinZ[0];
+            meshDiag = Math.Max(1.0e-3f, (float)Math.Sqrt((double)(dx * dx + dy * dy + dz * dz)));
+        } else {
+            Vector3 bMin = wPos[0];
+            Vector3 bMax = wPos[0];
+            for (int w = 1; w < wCount; w = w + 1) {
+                Vector3 p = wPos[w];
+                if (p.X < bMin.X) { bMin.X = p.X; } if (p.X > bMax.X) { bMax.X = p.X; }
+                if (p.Y < bMin.Y) { bMin.Y = p.Y; } if (p.Y > bMax.Y) { bMax.Y = p.Y; }
+                if (p.Z < bMin.Z) { bMin.Z = p.Z; } if (p.Z > bMax.Z) { bMax.Z = p.Z; }
+            }
+            meshDiag = Math.Max(1.0e-3f, Vector3.Subtract(bMax, bMin).Length());
+        }
+
+        float epsDist = Math.Max(1.0e-4f, meshDiag * 0.008f);
+        float rayBias = Math.Max(1.0e-4f, meshDiag * 0.003f);
+        double power = (double)Math.Clamp(falloffPower, 1.0f, 6.0f);
+
+        // 3. Initial bone affinity weights [wCount * boneCount].
+        float[] weights = new float[wCount * boneCount];
+        float[] anchorConf = new float[wCount];
+
+        for (int w = 0; w < wCount; w = w + 1) {
+            Vector3 p = wPos[w];
+            float sum = 0.0f;
+            float minDist = float.MaxValue;
+            int row = w * boneCount;
+
+            for (int b = 0; b < boneCount; b = b + 1) {
+                Vector3 q = AutoRigger.ClosestPointOnSegment(p, headPos[b], tailPos[b]);
+                Vector3 diff = Vector3.Subtract(q, p);
+                float dist = diff.Length();
+                if (dist < minDist) { minDist = dist; }
+
+                float vis = 1.0f;
+                if (bvh != null && dist > rayBias * 4.0f) {
+                    float invD = 1.0f / dist;
+                    float dx = diff.X * invD;
+                    float dy = diff.Y * invD;
+                    float dz = diff.Z * invD;
+                    // Cast from slightly inside the ray toward the bone; if it hits another surface
+                    // well before reaching the bone interior, the bone is across an exterior gap (e.g. other leg).
+                    float hit = bvh.RaycastMinDist(
+                        p.X + dx * rayBias, p.Y + dy * rayBias, p.Z + dz * rayBias,
+                        dx, dy, dz, rayBias, dist - rayBias * 2.0f, false);
+                    if (hit > 0.0f) {
+                        vis = 0.03f;
+                    }
+                }
+
+                double denom = Math.Pow((double)(dist + epsDist), power);
+                float aff = denom > 1.0e-12 ? (float)((double)vis / denom) : vis;
+                weights[row + b] = aff;
+                sum = sum + aff;
+            }
+
+            if (sum > 1.0e-12f) {
+                float invSum = 1.0f / sum;
+                for (int b = 0; b < boneCount; b = b + 1) {
+                    weights[row + b] = weights[row + b] * invSum;
+                }
+            } else {
+                weights[row + 0] = 1.0f;
+            }
+            // Vertices very close to a bone keep slightly stronger anchor retention during heat smoothing.
+            anchorConf[w] = Math.Clamp(1.0f / (1.0f + (minDist / Math.Max(1.0e-4f, meshDiag * 0.06f))), 0.08f, 0.45f);
+        }
+
+        // 4. Manifold Laplacian heat-diffusion smoothing for organic joint blending.
+        int iters = Math.Clamp(smoothIterations, 0, 32);
+        if (iters > 0) {
+            float[] origWeights = new float[weights.Length];
+            for (int i = 0; i < weights.Length; i = i + 1) { origWeights[i] = weights[i]; }
+            float[] nextWeights = new float[weights.Length];
+
+            for (int it = 0; it < iters; it = it + 1) {
+                for (int w = 0; w < wCount; w = w + 1) {
+                    int row = w * boneCount;
+                    List<int> nbs = adj[w];
+                    int deg = nbs.Count;
+                    if (deg <= 0) {
+                        for (int b = 0; b < boneCount; b = b + 1) { nextWeights[row + b] = weights[row + b]; }
+                        continue;
+                    }
+                    float invDeg = 1.0f / (float)deg;
+                    float keepOrig = anchorConf[w] * 0.25f;
+                    float diffuse = 0.50f;
+                    float keepCur = 1.0f - diffuse - keepOrig;
+                    float sum = 0.0f;
+
+                    for (int b = 0; b < boneCount; b = b + 1) {
+                        float nbAvg = 0.0f;
+                        for (int k = 0; k < deg; k = k + 1) {
+                            nbAvg = nbAvg + weights[nbs[k] * boneCount + b];
+                        }
+                        nbAvg = nbAvg * invDeg;
+                        float val = keepCur * weights[row + b] + diffuse * nbAvg + keepOrig * origWeights[row + b];
+                        if (val < 0.0f) { val = 0.0f; }
+                        nextWeights[row + b] = val;
+                        sum = sum + val;
+                    }
+                    if (sum > 1.0e-12f) {
+                        float invSum = 1.0f / sum;
+                        for (int b = 0; b < boneCount; b = b + 1) {
+                            nextWeights[row + b] = nextWeights[row + b] * invSum;
+                        }
+                    }
+                }
+                float[] swap = weights;
+                weights = nextWeights;
+                nextWeights = swap;
+            }
+        }
+
+        // 5. Prune to top-4 bones per welded vertex and re-normalize strictly to 1.0.
+        int[] topB = new int[wCount * 4];
+        float[] topW = new float[wCount * 4];
+
+        for (int w = 0; w < wCount; w = w + 1) {
+            int row = w * boneCount;
+            int b0 = 0; int b1 = 0; int b2 = 0; int b3 = 0;
+            float w0 = -1.0f; float w1 = -1.0f; float w2 = -1.0f; float w3 = -1.0f;
+
+            for (int b = 0; b < boneCount; b = b + 1) {
+                float val = weights[row + b];
+                if (val > w0) {
+                    w3 = w2; b3 = b2;
+                    w2 = w1; b2 = b1;
+                    w1 = w0; b1 = b0;
+                    w0 = val; b0 = b;
+                } else if (val > w1) {
+                    w3 = w2; b3 = b2;
+                    w2 = w1; b2 = b1;
+                    w1 = val; b1 = b;
+                } else if (val > w2) {
+                    w3 = w2; b3 = b2;
+                    w2 = val; b2 = b;
+                } else if (val > w3) {
+                    w3 = val; b3 = b;
+                }
+            }
+
+            if (w0 < 0.0f) { w0 = 1.0f; b0 = 0; }
+            if (w1 < 1.0e-4f) { w1 = 0.0f; b1 = 0; }
+            if (w2 < 1.0e-4f) { w2 = 0.0f; b2 = 0; }
+            if (w3 < 1.0e-4f) { w3 = 0.0f; b3 = 0; }
+            float wSum = w0 + w1 + w2 + w3;
+            if (wSum > 1.0e-8f) {
+                float invS = 1.0f / wSum;
+                w0 = w0 * invS; w1 = w1 * invS; w2 = w2 * invS; w3 = w3 * invS;
+            } else {
+                w0 = 1.0f; w1 = 0.0f; w2 = 0.0f; w3 = 0.0f;
+            }
+
+            int o4 = w * 4;
+            topB[o4 + 0] = b0; topB[o4 + 1] = b1; topB[o4 + 2] = b2; topB[o4 + 3] = b3;
+            topW[o4 + 0] = w0; topW[o4 + 1] = w1; topW[o4 + 2] = w2; topW[o4 + 3] = w3;
+        }
+
+        // 6. Emit SkinnedMesh3D preserving all original vertices, normals, UVs, and triangles.
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            int o4 = vToW[i] * 4;
+            dst.Vertex(
+                v[o + 0], v[o + 1], v[o + 2],
+                v[o + 3], v[o + 4], v[o + 5],
+                v[o + 6], v[o + 7],
+                topB[o4 + 0], topB[o4 + 1], topB[o4 + 2], topB[o4 + 3],
+                topW[o4 + 0], topW[o4 + 1], topW[o4 + 2], topW[o4 + 3]);
+        }
+        for (int t = 0; t < triCount; t = t + 1) {
+            dst.Triangle((int)ix[t * 3 + 0], (int)ix[t * 3 + 1], (int)ix[t * 3 + 2]);
+        }
+        return dst;
+    }
+
+    // Extracts a static bind-pose Mesh3D (position, normal, UV, indices) from a SkinnedMesh3D.
+    public static Mesh3D ExtractStaticBindMesh(SkinnedMesh3D skinned) {
+        if (skinned == null) { throw new ArgumentNullException("skinned"); }
+        Mesh3D dst = new Mesh3D();
+        float[] v = skinned.VertexArray();
+        ushort[] ix = skinned.IndexArray();
+        int vCount = skinned.VertexCount();
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * 16;
+            dst.Vertex(v[o + 0], v[o + 1], v[o + 2], v[o + 3], v[o + 4], v[o + 5], v[o + 6], v[o + 7]);
+        }
+        int triCount = ix.Length / 3;
+        for (int t = 0; t < triCount; t = t + 1) {
+            dst.Triangle((int)ix[t * 3 + 0], (int)ix[t * 3 + 1], (int)ix[t * 3 + 2]);
+        }
+        return dst;
+    }
+
+    private static Vector3 ClosestPointOnSegment(Vector3 p, Vector3 a, Vector3 b) {
+        Vector3 ab = Vector3.Subtract(b, a);
+        float lenSq = ab.LengthSquared();
+        if (lenSq <= 1.0e-10f) { return a; }
+        float t = Math.Clamp(Vector3.Dot(Vector3.Subtract(p, a), ab) / lenSq, 0.0f, 1.0f);
+        return Vector3.Add(a, Vector3.Multiply(ab, t));
+    }
+
+    private static void AddUniqueNeighbor(List<int> list, int v) {
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i] == v) { return; }
+        }
+        list.Add(v);
+    }
+}

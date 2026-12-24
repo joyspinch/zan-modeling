@@ -1103,6 +1103,55 @@ public static class MeshTextureBaker {
         return maps.ToPbrTextureSet(name, defaultRoughness, defaultMetallic);
     }
 
+    // Skinned low-poly -> High-poly multi-map baker: extracts the bind-pose geometry from `lowPolySkinned`
+    // and bakes Tangent-Space Normal, Albedo, High-Poly AO, Curvature, and packed ORM into its UV atlas.
+    public static MeshBakedMaps BakeFromHighPoly(SkinnedMesh3D lowPolySkinned, Mesh3D highPoly,
+                                                 int width = 512, int height = 512,
+                                                 float cageDistance = 0.0f,
+                                                 int aoRays = 16, float aoRadius = 0.0f,
+                                                 int dilationPixels = 4,
+                                                 PbrTextureSet highPolyTextures = null,
+                                                 float defaultRoughness = 0.65f,
+                                                 float defaultMetallic = 0.0f) {
+        if (lowPolySkinned == null) { throw new ArgumentNullException("lowPolySkinned"); }
+        Mesh3D bindMesh = MeshTextureBaker.ExtractSkinnedBindMesh(lowPolySkinned);
+        return MeshTextureBaker.BakeFromHighPoly(
+            bindMesh, highPoly, width, height, cageDistance, aoRays, aoRadius, dilationPixels,
+            highPolyTextures, defaultRoughness, defaultMetallic);
+    }
+
+    // One-shot Skinned low-poly -> High-poly PBR texture set baker (Albedo + Normal + ORM).
+    public static PbrTextureSet BakePbrTextureSetFromHighPoly(SkinnedMesh3D lowPolySkinned, Mesh3D highPoly,
+                                                              string name = "BakedSkinnedHighPoly",
+                                                              int width = 512, int height = 512,
+                                                              float cageDistance = 0.0f,
+                                                              int aoRays = 16, float aoRadius = 0.0f,
+                                                              int dilationPixels = 4,
+                                                              PbrTextureSet highPolyTextures = null,
+                                                              float defaultRoughness = 0.65f,
+                                                              float defaultMetallic = 0.0f) {
+        MeshBakedMaps maps = MeshTextureBaker.BakeFromHighPoly(
+            lowPolySkinned, highPoly, width, height, cageDistance, aoRays, aoRadius, dilationPixels,
+            highPolyTextures, defaultRoughness, defaultMetallic);
+        return maps.ToPbrTextureSet(name, defaultRoughness, defaultMetallic);
+    }
+
+    private static Mesh3D ExtractSkinnedBindMesh(SkinnedMesh3D skinned) {
+        Mesh3D dst = new Mesh3D();
+        float[] v = skinned.VertexArray();
+        ushort[] ix = skinned.IndexArray();
+        int vCount = skinned.VertexCount();
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * 16;
+            dst.Vertex(v[o + 0], v[o + 1], v[o + 2], v[o + 3], v[o + 4], v[o + 5], v[o + 6], v[o + 7]);
+        }
+        int triCount = ix.Length / 3;
+        for (int t = 0; t < triCount; t = t + 1) {
+            dst.Triangle((int)ix[t * 3 + 0], (int)ix[t * 3 + 1], (int)ix[t * 3 + 2]);
+        }
+        return dst;
+    }
+
     private static void SampleRgbaBilinear(byte[] rgba, int w, int h, float u, float v,
                                            out float r, out float g, out float b, out float a) {
         float fu = u - (float)Math.Floor((double)u);
