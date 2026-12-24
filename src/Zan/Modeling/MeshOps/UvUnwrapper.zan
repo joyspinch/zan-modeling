@@ -1,0 +1,624 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+
+namespace Zan.Modeling.MeshOps;
+
+// Pure-Zan automatic UV island unwrapper & MaxRects atlas packer for Mesh3D and SkinnedMesh3D.
+// Pipeline:
+//   1. Position-welded manifold adjacency (prevents faceted/hard-edge meshes from shattering into per-tri islands)
+//   2. Area-seeded normal-cone chart growing (keeps each chart developable without back-face self-overlap)
+//   3. Per-chart 2D tangent-plane PCA orientation (aligns each island to its tightest oriented bounding box)
+//   4. Binary-searched MaxRects (Best-Short-Side-Fit + 90-deg rotation) packing with uniform texel density & pixel gutter
+//   5. Seam-clean vertex emission preserving normals, vertex colors, and 4-bone skin weights.
+public static class UvUnwrapper {
+    private sealed class FreeRect {
+        public float X;
+        public float Y;
+        public float W;
+        public float H;
+
+        public FreeRect(float x, float y, float w, float h) {
+            this.X = x;
+            this.Y = y;
+            this.W = w;
+            this.H = h;
+        }
+    }
+
+    private sealed class ChartPlan {
+        public int ChartCount;
+        public List<List<int>> Charts;
+        public Vector3[] AxisU;
+        public Vector3[] AxisV;
+        public float[] MinU;
+        public float[] MinV;
+        public float[] Width;
+        public float[] Height;
+        public float[] PlacedX;
+        public float[] PlacedY;
+        public bool[] Rotated;
+        public float WorldToUv;
+    }
+
+    // Automatically unwraps a static Mesh3D into a non-overlapping, uniform-texel-density [0..1] UV atlas.
+    public static Mesh3D AutoUnwrap(Mesh3D src, float angleThresholdDeg = 62.0f,
+                                    int targetTexSize = 512, int gutterPixels = 4) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        if (src.VertexCount() < 3 || src.IndexCount() < 3) { return src; }
+
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        bool colored = src.Colored();
+
+        ChartPlan plan = UvUnwrapper.BuildChartPlan(v, step, vCount, ix, angleThresholdDeg, targetTexSize, gutterPixels);
+        if (plan == null || plan.ChartCount <= 0) { return src; }
+
+        Mesh3D dst = new Mesh3D();
+        Dictionary<long, int> chartVertMap = new Dictionary<long, int>();
+        float padClamp = 0.5f / (float)Math.Clamp(targetTexSize, 32, 4096);
+
+        for (int c = 0; c < plan.ChartCount; c = c + 1) {
+            Vector3 uDir = plan.AxisU[c];
+            Vector3 vDir = plan.AxisV[c];
+            float minU = plan.MinU[c];
+            float minV = plan.MinV[c];
+            float px = plan.PlacedX[c];
+            float py = plan.PlacedY[c];
+            bool rot = plan.Rotated[c];
+            float scale = plan.WorldToUv;
+            List<int> mem = plan.Charts[c];
+
+            for (int k = 0; k < mem.Count; k = k + 1) {
+                int t = mem[k];
+                int[] outTri = new int[3];
+                for (int ci = 0; ci < 3; ci = ci + 1) {
+                    int origVi = (int)ix[t * 3 + ci];
+                    long key = ((long)c << 24) | (long)origVi;
+                    int newVi = -1;
+                    if (!chartVertMap.TryGetValue(key, out newVi)) {
+                        if (dst.VertexCount() >= 65530) { return src; }
+                        int o = origVi * step;
+                        Vector3 p = new Vector3(v[o], v[o + 1], v[o + 2]);
+                        float lu = (Vector3.Dot(p, uDir) - minU) * scale;
+                        float lv = (Vector3.Dot(p, vDir) - minV) * scale;
+                        float u = rot ? (px + lv) : (px + lu);
+                        float vv = rot ? (py + lu) : (py + lv);
+                        u = Math.Clamp(u, padClamp, 1.0f - padClamp);
+                        vv = Math.Clamp(vv, padClamp, 1.0f - padClamp);
+                        if (colored) {
+                            newVi = dst.VertexC(p.X, p.Y, p.Z, v[o + 3], v[o + 4], v[o + 5],
+                                                u, vv, v[o + 8], v[o + 9], v[o + 10], v[o + 11]);
+                        } else {
+                            newVi = dst.Vertex(p.X, p.Y, p.Z, v[o + 3], v[o + 4], v[o + 5], u, vv);
+                        }
+                        chartVertMap[key] = newVi;
+                    }
+                    outTri[ci] = newVi;
+                }
+                dst.Triangle(outTri[0], outTri[1], outTri[2]);
+            }
+        }
+        return dst;
+    }
+
+    // Automatically unwraps a 4-bone SkinnedMesh3D into a non-overlapping [0..1] UV atlas while preserving
+    // all bone indices and skin weights cleanly across UV seam splits.
+    public static SkinnedMesh3D AutoUnwrapSkinned(SkinnedMesh3D src, float angleThresholdDeg = 62.0f,
+                                                  int targetTexSize = 512, int gutterPixels = 4) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        if (src.VertexCount() < 3 || src.IndexCount() < 3) { return src; }
+
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = 16;
+        int vCount = src.VertexCount();
+
+        ChartPlan plan = UvUnwrapper.BuildChartPlan(v, step, vCount, ix, angleThresholdDeg, targetTexSize, gutterPixels);
+        if (plan == null || plan.ChartCount <= 0) { return src; }
+
+        SkinnedMesh3D dst = new SkinnedMesh3D();
+        Dictionary<long, int> chartVertMap = new Dictionary<long, int>();
+        float padClamp = 0.5f / (float)Math.Clamp(targetTexSize, 32, 4096);
+
+        for (int c = 0; c < plan.ChartCount; c = c + 1) {
+            Vector3 uDir = plan.AxisU[c];
+            Vector3 vDir = plan.AxisV[c];
+            float minU = plan.MinU[c];
+            float minV = plan.MinV[c];
+            float px = plan.PlacedX[c];
+            float py = plan.PlacedY[c];
+            bool rot = plan.Rotated[c];
+            float scale = plan.WorldToUv;
+            List<int> mem = plan.Charts[c];
+
+            for (int k = 0; k < mem.Count; k = k + 1) {
+                int t = mem[k];
+                int[] outTri = new int[3];
+                for (int ci = 0; ci < 3; ci = ci + 1) {
+                    int origVi = (int)ix[t * 3 + ci];
+                    long key = ((long)c << 24) | (long)origVi;
+                    int newVi = -1;
+                    if (!chartVertMap.TryGetValue(key, out newVi)) {
+                        if (dst.VertexCount() >= 65530) { return src; }
+                        int o = origVi * step;
+                        Vector3 p = new Vector3(v[o], v[o + 1], v[o + 2]);
+                        float lu = (Vector3.Dot(p, uDir) - minU) * scale;
+                        float lv = (Vector3.Dot(p, vDir) - minV) * scale;
+                        float u = rot ? (px + lv) : (px + lu);
+                        float vv = rot ? (py + lu) : (py + lv);
+                        u = Math.Clamp(u, padClamp, 1.0f - padClamp);
+                        vv = Math.Clamp(vv, padClamp, 1.0f - padClamp);
+                        newVi = dst.Vertex(
+                            p.X, p.Y, p.Z,
+                            v[o + 3], v[o + 4], v[o + 5],
+                            u, vv,
+                            (int)(v[o + 8] + 0.5f), (int)(v[o + 9] + 0.5f),
+                            (int)(v[o + 10] + 0.5f), (int)(v[o + 11] + 0.5f),
+                            v[o + 12], v[o + 13], v[o + 14], v[o + 15]);
+                        chartVertMap[key] = newVi;
+                    }
+                    outTri[ci] = newVi;
+                }
+                dst.Triangle(outTri[0], outTri[1], outTri[2]);
+            }
+        }
+        return dst;
+    }
+
+    // Computes total triangle UV area inside [0..1]^2 (atlas packing utilization metric).
+    public static float ComputeAtlasCoverage(Mesh3D mesh) {
+        if (mesh == null || mesh.IndexCount() < 3) { return 0.0f; }
+        float[] v = mesh.VertexArray();
+        ushort[] ix = mesh.IndexArray();
+        int step = mesh.StrideFloats();
+        int triCount = ix.Length / 3;
+        double sum = 0.0;
+        for (int t = 0; t < triCount; t = t + 1) {
+            int o0 = (int)ix[t * 3 + 0] * step;
+            int o1 = (int)ix[t * 3 + 1] * step;
+            int o2 = (int)ix[t * 3 + 2] * step;
+            double u0 = (double)v[o0 + 6]; double v0 = (double)v[o0 + 7];
+            double u1 = (double)v[o1 + 6]; double v1 = (double)v[o1 + 7];
+            double u2 = (double)v[o2 + 6]; double v2 = (double)v[o2 + 7];
+            sum = sum + Math.Abs((u1 - u0) * (v2 - v0) - (u2 - u0) * (v1 - v0)) * 0.5;
+        }
+        return (float)sum;
+    }
+
+    private static ChartPlan BuildChartPlan(float[] v, int step, int vCount, ushort[] ix,
+                                            float angleThresholdDeg, int targetTexSize, int gutterPixels) {
+        int triCount = ix.Length / 3;
+        if (triCount <= 0) { return null; }
+
+        // 1. Weld positions so hard-edge split vertices still form connected manifold charts.
+        int[] vToW;
+        List<Vector3> wPos = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
+
+        Vector3[] triNrm = new Vector3[triCount];
+        float[] triArea = new float[triCount];
+        Dictionary<long, List<int>> edgeToTris = new Dictionary<long, List<int>>();
+
+        for (int t = 0; t < triCount; t = t + 1) {
+            int w0 = vToW[(int)ix[t * 3 + 0]];
+            int w1 = vToW[(int)ix[t * 3 + 1]];
+            int w2 = vToW[(int)ix[t * 3 + 2]];
+            Vector3 p0 = wPos[w0];
+            Vector3 p1 = wPos[w1];
+            Vector3 p2 = wPos[w2];
+            Vector3 cr = Vector3.Cross(Vector3.Subtract(p1, p0), Vector3.Subtract(p2, p0));
+            float len = cr.Length();
+            triArea[t] = len * 0.5f;
+            triNrm[t] = len > 1.0e-10f ? Vector3.Multiply(cr, 1.0f / len) : Vector3.UnitY;
+
+            UvUnwrapper.AddEdgeTri(edgeToTris, w0, w1, t);
+            UvUnwrapper.AddEdgeTri(edgeToTris, w1, w2, t);
+            UvUnwrapper.AddEdgeTri(edgeToTris, w2, w0, t);
+        }
+
+        // Sort triangle seed order by descending area so dominant faces anchor charts cleanly.
+        int[] triOrder = new int[triCount];
+        for (int t = 0; t < triCount; t = t + 1) { triOrder[t] = t; }
+        UvUnwrapper.SortIndicesDescByFloat(triOrder, triArea, 0, triCount - 1);
+
+        // 2. Greedy normal-cone BFS chart growing.
+        float angleRad = Math.Clamp(angleThresholdDeg, 15.0f, 88.0f) * ((float)Math.PI / 180.0f);
+        float cosChart = (float)Math.Cos((double)angleRad);
+        float cosEdge = (float)Math.Cos((double)Math.Min(1.52f, angleRad * 1.15f));
+
+        int[] triChart = new int[triCount];
+        for (int t = 0; t < triCount; t = t + 1) { triChart[t] = -1; }
+        List<List<int>> charts = new List<List<int>>();
+        List<Vector3> chartNormals = new List<Vector3>();
+        Queue<int> q = new Queue<int>();
+
+        for (int oi = 0; oi < triCount; oi = oi + 1) {
+            int seed = triOrder[oi];
+            if (triChart[seed] >= 0) { continue; }
+            int cid = charts.Count;
+            List<int> mem = new List<int>();
+            Vector3 sumN = Vector3.Multiply(triNrm[seed], Math.Max(1.0e-6f, triArea[seed]));
+            Vector3 avgN = triNrm[seed];
+
+            triChart[seed] = cid;
+            q.Clear();
+            q.Enqueue(seed);
+
+            while (q.Count() > 0) {
+                int cur = q.Dequeue();
+                mem.Add(cur);
+                int w0 = vToW[(int)ix[cur * 3 + 0]];
+                int w1 = vToW[(int)ix[cur * 3 + 1]];
+                int w2 = vToW[(int)ix[cur * 3 + 2]];
+                int[] eu = new int[] { w0, w1, w2 };
+                int[] ev = new int[] { w1, w2, w0 };
+                for (int e = 0; e < 3; e = e + 1) {
+                    long ek = UvUnwrapper.UndirectedEdgeKey(eu[e], ev[e]);
+                    List<int> inc = null;
+                    if (!edgeToTris.TryGetValue(ek, out inc)) { continue; }
+                    for (int k = 0; k < inc.Count; k = k + 1) {
+                        int nb = inc[k];
+                        if (triChart[nb] >= 0) { continue; }
+                        if (Vector3.Dot(triNrm[nb], avgN) < cosChart) { continue; }
+                        if (Vector3.Dot(triNrm[nb], triNrm[cur]) < cosEdge) { continue; }
+                        triChart[nb] = cid;
+                        sumN = Vector3.Add(sumN, Vector3.Multiply(triNrm[nb], Math.Max(1.0e-6f, triArea[nb])));
+                        avgN = MeshRefiner.SafeUnit(sumN);
+                        q.Enqueue(nb);
+                    }
+                }
+            }
+            charts.Add(mem);
+            chartNormals.Add(avgN);
+        }
+
+        // 2b. Micro-chart absorption: merge tiny (<= 4 tri) organic crease slivers into their best-aligned
+        // neighbor chart without causing back-face fold-overs, reducing UV seams and boosting atlas density.
+        for (int c = 0; c < charts.Count; c = c + 1) {
+            List<int> mem = charts[c];
+            if (mem.Count == 0 || mem.Count > 4) { continue; }
+            int bestNb = -1;
+            float bestDot = 0.25f;
+            for (int k = 0; k < mem.Count; k = k + 1) {
+                int t = mem[k];
+                int w0 = vToW[(int)ix[t * 3 + 0]];
+                int w1 = vToW[(int)ix[t * 3 + 1]];
+                int w2 = vToW[(int)ix[t * 3 + 2]];
+                int[] eu = new int[] { w0, w1, w2 };
+                int[] ev = new int[] { w1, w2, w0 };
+                for (int e = 0; e < 3; e = e + 1) {
+                    long ek = UvUnwrapper.UndirectedEdgeKey(eu[e], ev[e]);
+                    List<int> inc = null;
+                    if (!edgeToTris.TryGetValue(ek, out inc)) { continue; }
+                    for (int j = 0; j < inc.Count; j = j + 1) {
+                        int nbTri = inc[j];
+                        int nbCid = triChart[nbTri];
+                        if (nbCid < 0 || nbCid == c || charts[nbCid].Count <= mem.Count) { continue; }
+                        float d = Vector3.Dot(chartNormals[c], chartNormals[nbCid]);
+                        if (d > bestDot) {
+                            bestDot = d;
+                            bestNb = nbCid;
+                        }
+                    }
+                }
+            }
+            if (bestNb >= 0) {
+                Vector3 nbN = chartNormals[bestNb];
+                bool safe = true;
+                for (int k = 0; k < mem.Count; k = k + 1) {
+                    if (Vector3.Dot(triNrm[mem[k]], nbN) <= 0.18f) { safe = false; break; }
+                }
+                if (safe) {
+                    List<int> dstMem = charts[bestNb];
+                    for (int k = 0; k < mem.Count; k = k + 1) {
+                        int mt = mem[k];
+                        triChart[mt] = bestNb;
+                        dstMem.Add(mt);
+                    }
+                    mem.Clear();
+                }
+            }
+        }
+
+        List<List<int>> compactCharts = new List<List<int>>();
+        List<Vector3> compactNormals = new List<Vector3>();
+        for (int c = 0; c < charts.Count; c = c + 1) {
+            if (charts[c].Count > 0) {
+                compactCharts.Add(charts[c]);
+                compactNormals.Add(chartNormals[c]);
+            }
+        }
+        charts = compactCharts;
+        chartNormals = compactNormals;
+
+        // 3. Per-chart tangent-plane 2D PCA orientation -> tight oriented bounding boxes.
+        int cCount = charts.Count;
+        Vector3[] axisU = new Vector3[cCount];
+        Vector3[] axisV = new Vector3[cCount];
+        float[] minU = new float[cCount];
+        float[] minV = new float[cCount];
+        float[] chartW = new float[cCount];
+        float[] chartH = new float[cCount];
+        float[] chartBoxArea = new float[cCount];
+        double totalBoxArea = 0.0;
+        float maxSide = 1.0e-4f;
+
+        for (int c = 0; c < cCount; c = c + 1) {
+            Vector3 n = chartNormals[c];
+            Vector3 up = Math.Abs(n.Y) < 0.9f ? Vector3.UnitY : Vector3.UnitX;
+            Vector3 bU = MeshRefiner.SafeUnit(Vector3.Cross(up, n));
+            Vector3 bV = Vector3.Cross(n, bU);
+
+            List<int> mem = charts[c];
+            double meanU = 0.0;
+            double meanV = 0.0;
+            int sampleCnt = 0;
+            for (int k = 0; k < mem.Count; k = k + 1) {
+                int t = mem[k];
+                for (int ci = 0; ci < 3; ci = ci + 1) {
+                    int o = (int)ix[t * 3 + ci] * step;
+                    Vector3 p = new Vector3(v[o], v[o + 1], v[o + 2]);
+                    meanU = meanU + (double)Vector3.Dot(p, bU);
+                    meanV = meanV + (double)Vector3.Dot(p, bV);
+                    sampleCnt = sampleCnt + 1;
+                }
+            }
+            double invS = 1.0 / (double)Math.Max(1, sampleCnt);
+            meanU = meanU * invS;
+            meanV = meanV * invS;
+
+            double cxx = 0.0;
+            double cxy = 0.0;
+            double cyy = 0.0;
+            for (int k = 0; k < mem.Count; k = k + 1) {
+                int t = mem[k];
+                for (int ci = 0; ci < 3; ci = ci + 1) {
+                    int o = (int)ix[t * 3 + ci] * step;
+                    Vector3 p = new Vector3(v[o], v[o + 1], v[o + 2]);
+                    double du = (double)Vector3.Dot(p, bU) - meanU;
+                    double dv = (double)Vector3.Dot(p, bV) - meanV;
+                    cxx = cxx + du * du;
+                    cxy = cxy + du * dv;
+                    cyy = cyy + dv * dv;
+                }
+            }
+            double theta = 0.5 * Math.Atan2(2.0 * cxy, cxx - cyy);
+            float ct = (float)Math.Cos(theta);
+            float st = (float)Math.Sin(theta);
+            Vector3 pU = Vector3.Add(Vector3.Multiply(bU, ct), Vector3.Multiply(bV, st));
+            Vector3 pV = Vector3.Add(Vector3.Multiply(bU, -st), Vector3.Multiply(bV, ct));
+            axisU[c] = pU;
+            axisV[c] = pV;
+
+            float loU = float.MaxValue; float hiU = -float.MaxValue;
+            float loV = float.MaxValue; float hiV = -float.MaxValue;
+            for (int k = 0; k < mem.Count; k = k + 1) {
+                int t = mem[k];
+                for (int ci = 0; ci < 3; ci = ci + 1) {
+                    int o = (int)ix[t * 3 + ci] * step;
+                    Vector3 p = new Vector3(v[o], v[o + 1], v[o + 2]);
+                    float pu = Vector3.Dot(p, pU);
+                    float pv = Vector3.Dot(p, pV);
+                    if (pu < loU) { loU = pu; } if (pu > hiU) { hiU = pu; }
+                    if (pv < loV) { loV = pv; } if (pv > hiV) { hiV = pv; }
+                }
+            }
+            minU[c] = loU;
+            minV[c] = loV;
+            float w = Math.Max(1.0e-5f, hiU - loU);
+            float h = Math.Max(1.0e-5f, hiV - loV);
+            chartW[c] = w;
+            chartH[c] = h;
+            chartBoxArea[c] = w * h;
+            totalBoxArea = totalBoxArea + (double)(w * h);
+            if (w > maxSide) { maxSide = w; }
+            if (h > maxSide) { maxSide = h; }
+        }
+
+        // Sort charts by descending bounding-box area for optimal MaxRects packing.
+        int[] order = new int[cCount];
+        for (int c = 0; c < cCount; c = c + 1) { order[c] = c; }
+        UvUnwrapper.SortIndicesDescByFloat(order, chartBoxArea, 0, cCount - 1);
+
+        // 4. Binary-search uniform worldToUv scale with MaxRects BSSF + 90-deg rotation.
+        int texSz = Math.Clamp(targetTexSize, 32, 4096);
+        int gPx = Math.Clamp(gutterPixels, 1, 32);
+        float pad = (float)gPx / (float)texSz;
+        float usable = Math.Max(0.1f, 1.0f - pad);
+
+        float hiScale = Math.Min(
+            usable / Math.Max(1.0e-5f, maxSide),
+            (float)(1.0 / Math.Sqrt(Math.Max(1.0e-10, totalBoxArea))));
+        float loScale = hiScale * 0.05f;
+
+        float[] bestX = new float[cCount];
+        float[] bestY = new float[cCount];
+        bool[] bestRot = new bool[cCount];
+        float[] tryX = new float[cCount];
+        float[] tryY = new float[cCount];
+        bool[] tryRot = new bool[cCount];
+        float bestScale = loScale;
+        bool anyFit = false;
+
+        // Ensure loScale always fits even for huge island counts.
+        for (int guard = 0; guard < 6; guard = guard + 1) {
+            if (UvUnwrapper.TryPackMaxRects(order, chartW, chartH, cCount, loScale, pad, tryX, tryY, tryRot)) {
+                anyFit = true;
+                bestScale = loScale;
+                for (int i = 0; i < cCount; i = i + 1) { bestX[i] = tryX[i]; bestY[i] = tryY[i]; bestRot[i] = tryRot[i]; }
+                break;
+            }
+            loScale = loScale * 0.5f;
+        }
+
+        if (anyFit) {
+            for (int iter = 0; iter < 10; iter = iter + 1) {
+                float mid = (loScale + hiScale) * 0.5f;
+                if (UvUnwrapper.TryPackMaxRects(order, chartW, chartH, cCount, mid, pad, tryX, tryY, tryRot)) {
+                    bestScale = mid;
+                    loScale = mid;
+                    for (int i = 0; i < cCount; i = i + 1) { bestX[i] = tryX[i]; bestY[i] = tryY[i]; bestRot[i] = tryRot[i]; }
+                } else {
+                    hiScale = mid;
+                }
+            }
+        }
+
+        ChartPlan plan = new ChartPlan();
+        plan.ChartCount = cCount;
+        plan.Charts = charts;
+        plan.AxisU = axisU;
+        plan.AxisV = axisV;
+        plan.MinU = minU;
+        plan.MinV = minV;
+        plan.Width = chartW;
+        plan.Height = chartH;
+        plan.PlacedX = bestX;
+        plan.PlacedY = bestY;
+        plan.Rotated = bestRot;
+        plan.WorldToUv = bestScale;
+        return plan;
+    }
+
+    private static bool TryPackMaxRects(int[] order, float[] chartW, float[] chartH, int count,
+                                        float scale, float pad,
+                                        float[] outX, float[] outY, bool[] outRot) {
+        List<FreeRect> free = new List<FreeRect>(64);
+        free.Add(new FreeRect(pad, pad, 1.0f - pad, 1.0f - pad));
+        List<FreeRect> added = new List<FreeRect>(16);
+
+        for (int k = 0; k < count; k = k + 1) {
+            int c = order[k];
+            float rw = Math.Max(pad * 0.5f, chartW[c] * scale) + pad;
+            float rh = Math.Max(pad * 0.5f, chartH[c] * scale) + pad;
+            if (rw > 1.0f - pad && rh > 1.0f - pad) { return false; }
+
+            int bestIdx = -1;
+            float bestShort = float.MaxValue;
+            float bestLong = float.MaxValue;
+            bool bestR = false;
+            float bestPx = 0.0f;
+            float bestPy = 0.0f;
+
+            for (int fi = 0; fi < free.Count; fi = fi + 1) {
+                FreeRect fr = free[fi];
+                if (rw <= fr.W + 1.0e-6f && rh <= fr.H + 1.0e-6f) {
+                    float remX = Math.Abs(fr.W - rw);
+                    float remY = Math.Abs(fr.H - rh);
+                    float sFit = remX < remY ? remX : remY;
+                    float lFit = remX > remY ? remX : remY;
+                    if (sFit < bestShort || (Math.Abs(sFit - bestShort) <= 1.0e-6f && lFit < bestLong)) {
+                        bestShort = sFit; bestLong = lFit;
+                        bestIdx = fi; bestR = false;
+                        bestPx = fr.X; bestPy = fr.Y;
+                    }
+                }
+                if (rh <= fr.W + 1.0e-6f && rw <= fr.H + 1.0e-6f) {
+                    float remX = Math.Abs(fr.W - rh);
+                    float remY = Math.Abs(fr.H - rw);
+                    float sFit = remX < remY ? remX : remY;
+                    float lFit = remX > remY ? remX : remY;
+                    if (sFit < bestShort || (Math.Abs(sFit - bestShort) <= 1.0e-6f && lFit < bestLong)) {
+                        bestShort = sFit; bestLong = lFit;
+                        bestIdx = fi; bestR = true;
+                        bestPx = fr.X; bestPy = fr.Y;
+                    }
+                }
+            }
+            if (bestIdx < 0) { return false; }
+
+            float pw = bestR ? rh : rw;
+            float ph = bestR ? rw : rh;
+            outX[c] = bestPx;
+            outY[c] = bestPy;
+            outRot[c] = bestR;
+
+            // Split every intersecting free rectangle around the placed rectangle.
+            added.Clear();
+            int i = 0;
+            while (i < free.Count) {
+                FreeRect fr = free[i];
+                if (bestPx >= fr.X + fr.W - 1.0e-6f || bestPx + pw <= fr.X + 1.0e-6f
+                    || bestPy >= fr.Y + fr.H - 1.0e-6f || bestPy + ph <= fr.Y + 1.0e-6f) {
+                    i = i + 1;
+                    continue;
+                }
+                if (bestPx > fr.X + 1.0e-6f && bestPx < fr.X + fr.W - 1.0e-6f) {
+                    added.Add(new FreeRect(fr.X, fr.Y, bestPx - fr.X, fr.H));
+                }
+                if (bestPx + pw < fr.X + fr.W - 1.0e-6f) {
+                    added.Add(new FreeRect(bestPx + pw, fr.Y, (fr.X + fr.W) - (bestPx + pw), fr.H));
+                }
+                if (bestPy > fr.Y + 1.0e-6f && bestPy < fr.Y + fr.H - 1.0e-6f) {
+                    added.Add(new FreeRect(fr.X, fr.Y, fr.W, bestPy - fr.Y));
+                }
+                if (bestPy + ph < fr.Y + fr.H - 1.0e-6f) {
+                    added.Add(new FreeRect(fr.X, bestPy + ph, fr.W, (fr.Y + fr.H) - (bestPy + ph)));
+                }
+                free.RemoveAt(i);
+            }
+            for (int ai = 0; ai < added.Count; ai = ai + 1) { free.Add(added[ai]); }
+
+            // Prune free rectangles fully contained inside another free rectangle (keeps list compact).
+            for (int a = 0; a < free.Count; a = a + 1) {
+                FreeRect ra = free[a];
+                for (int b = a + 1; b < free.Count; b = b + 1) {
+                    FreeRect rb = free[b];
+                    if (UvUnwrapper.RectContains(rb, ra)) {
+                        free.RemoveAt(a);
+                        a = a - 1;
+                        break;
+                    }
+                    if (UvUnwrapper.RectContains(ra, rb)) {
+                        free.RemoveAt(b);
+                        b = b - 1;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private static bool RectContains(FreeRect outer, FreeRect inner) {
+        return inner.X >= outer.X - 1.0e-6f
+            && inner.Y >= outer.Y - 1.0e-6f
+            && inner.X + inner.W <= outer.X + outer.W + 1.0e-6f
+            && inner.Y + inner.H <= outer.Y + outer.H + 1.0e-6f;
+    }
+
+    private static void SortIndicesDescByFloat(int[] idx, float[] keys, int lo, int hi) {
+        if (lo >= hi) { return; }
+        float pivot = keys[idx[(lo + hi) / 2]];
+        int i = lo;
+        int j = hi;
+        while (i <= j) {
+            while (keys[idx[i]] > pivot) { i = i + 1; }
+            while (keys[idx[j]] < pivot) { j = j - 1; }
+            if (i <= j) {
+                int tmp = idx[i]; idx[i] = idx[j]; idx[j] = tmp;
+                i = i + 1; j = j - 1;
+            }
+        }
+        if (lo < j) { UvUnwrapper.SortIndicesDescByFloat(idx, keys, lo, j); }
+        if (i < hi) { UvUnwrapper.SortIndicesDescByFloat(idx, keys, i, hi); }
+    }
+
+    private static long UndirectedEdgeKey(int a, int b) {
+        int lo = a < b ? a : b;
+        int hi = a < b ? b : a;
+        return ((long)lo << 32) | (long)(uint)hi;
+    }
+
+    private static void AddEdgeTri(Dictionary<long, List<int>> map, int a, int b, int triIdx) {
+        long key = UvUnwrapper.UndirectedEdgeKey(a, b);
+        List<int> list = null;
+        if (!map.TryGetValue(key, out list)) {
+            list = new List<int>(2);
+            map[key] = list;
+        }
+        list.Add(triIdx);
+    }
+}

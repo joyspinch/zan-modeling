@@ -1,0 +1,118 @@
+using System;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.Textures;
+
+namespace ModelingUvUnwrapTest;
+
+public static class Program {
+    public static void Main() {
+        // 1. Static beveled box auto-unwrap: check triangle preservation, [0..1] UV bounds, and high atlas coverage.
+        Mesh3D box = Shapes.BeveledBox(2.0f, 1.4f, 1.0f, 0.12f);
+        Mesh3D unwrappedBox = UvUnwrapper.AutoUnwrap(box, 62.0f, 512, 4);
+        if (unwrappedBox.IndexCount() != box.IndexCount() || unwrappedBox.VertexCount() < box.VertexCount()) {
+            Console.WriteLine("FAIL_BOX_COUNT");
+            return;
+        }
+        float[] bv = unwrappedBox.VertexArray();
+        int bStep = unwrappedBox.StrideFloats();
+        for (int i = 0; i < unwrappedBox.VertexCount(); i = i + 1) {
+            float u = bv[i * bStep + 6];
+            float v = bv[i * bStep + 7];
+            if (!float.IsFinite(u) || !float.IsFinite(v) || u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) {
+                Console.WriteLine("FAIL_BOX_UV_BOUNDS");
+                return;
+            }
+        }
+        float boxCov = UvUnwrapper.ComputeAtlasCoverage(unwrappedBox);
+        if (boxCov < 0.50f || boxCov > 1.02f) {
+            Console.WriteLine($"FAIL_BOX_COV:{boxCov}");
+            return;
+        }
+
+        // 2. End-to-end Sculpted High-Poly -> QEM Low-Poly -> AutoUnwrap -> Full High-to-Low PBR Bake!
+        Mesh3D sub = MeshSculptor.SubdivideByMaxEdge(Shapes.BeveledBox(2.0f, 2.0f, 2.0f, 0.0f), 0.85f, 2, 42.0f);
+        Mesh3D rockHigh = MeshSculptor.BakeVertexCurvatureAo(MeshSculptor.DisplaceStone(sub, 0.14f, 2.3f, 0.45f, 303), 0.45f, 0.20f);
+        Mesh3D rockLow = MeshSimplifier.SimplifyRatio(rockHigh, 0.30f, 45.0f);
+        Mesh3D rockUv = UvUnwrapper.AutoUnwrap(rockLow, 60.0f, 256, 3);
+        float rockCov = UvUnwrapper.ComputeAtlasCoverage(rockUv);
+        if (rockCov < 0.30f || rockCov > 1.02f) {
+            Console.WriteLine($"FAIL_ROCK_COV:{rockCov}");
+            return;
+        }
+
+        PbrTextureSet rockPbr = MeshTextureBaker.BakePbrTextureSetFromHighPoly(
+            rockUv, rockHigh, "RockAutoUv", 64, 64, 0.35f, 8, 0.0f, 3);
+        if (rockPbr == null || rockPbr.AlbedoRgba == null || rockPbr.NormalRgba == null || rockPbr.OrmRgba == null) {
+            Console.WriteLine("FAIL_ROCK_BAKE_NULL");
+            return;
+        }
+        int rockNonWhite = 0;
+        for (int i = 0; i < 64 * 64; i = i + 1) {
+            int p = i * 4;
+            if (rockPbr.NormalRgba[p + 2] < 130 || rockPbr.NormalRgba[p + 3] != 255) {
+                Console.WriteLine("FAIL_ROCK_BAKE_NRM");
+                return;
+            }
+            if (rockPbr.AlbedoRgba[p + 0] < 245 || rockPbr.AlbedoRgba[p + 1] < 245 || rockPbr.AlbedoRgba[p + 2] < 245) {
+                rockNonWhite = rockNonWhite + 1;
+            }
+        }
+        if (rockNonWhite < 128) {
+            Console.WriteLine($"FAIL_ROCK_BAKE_ALB:{rockNonWhite}");
+            return;
+        }
+
+        // 3. 4-bone SkinnedMesh3D auto-unwrap: preserve bone indices & normalized skin weights across seam splits.
+        SkinnedMesh3D skin = new SkinnedMesh3D();
+        int segs = 12;
+        int rings = 5;
+        for (int r = 0; r <= rings; r = r + 1) {
+            float y = (float)r * 0.4f;
+            float t = (float)r / (float)rings;
+            float w1 = Math.Clamp(t, 0.0f, 1.0f);
+            float w0 = 1.0f - w1;
+            for (int s = 0; s < segs; s = s + 1) {
+                float ang = (float)s * (6.2831853f / (float)segs);
+                float cx = (float)Math.Cos((double)ang);
+                float cz = (float)Math.Sin((double)ang);
+                skin.Vertex(cx * 0.4f, y, cz * 0.4f, cx, 0.0f, cz, 0.0f, 0.0f, 0, 1, 0, 0, w0, w1, 0.0f, 0.0f);
+            }
+        }
+        for (int r = 0; r < rings; r = r + 1) {
+            for (int s = 0; s < segs; s = s + 1) {
+                int s1 = (s + 1) % segs;
+                int a = r * segs + s;
+                int b = r * segs + s1;
+                int c = (r + 1) * segs + s1;
+                int d = (r + 1) * segs + s;
+                skin.Triangle(a, b, c);
+                skin.Triangle(a, c, d);
+            }
+        }
+
+        SkinnedMesh3D skinUv = UvUnwrapper.AutoUnwrapSkinned(skin, 62.0f, 512, 4);
+        if (skinUv.IndexCount() != skin.IndexCount() || skinUv.VertexCount() < skin.VertexCount()) {
+            Console.WriteLine("FAIL_SKIN_COUNT");
+            return;
+        }
+        float[] sv = skinUv.VertexArray();
+        for (int i = 0; i < skinUv.VertexCount(); i = i + 1) {
+            int o = i * 16;
+            float u = sv[o + 6]; float v = sv[o + 7];
+            float wSum = sv[o + 12] + sv[o + 13] + sv[o + 14] + sv[o + 15];
+            if (!float.IsFinite(u) || !float.IsFinite(v) || u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) {
+                Console.WriteLine("FAIL_SKIN_UV");
+                return;
+            }
+            if (Math.Abs(wSum - 1.0f) > 1.0e-3f) {
+                Console.WriteLine($"FAIL_SKIN_WEIGHT:{wSum}");
+                return;
+            }
+        }
+
+        Console.WriteLine("UV_UNWRAP_OK");
+    }
+}
