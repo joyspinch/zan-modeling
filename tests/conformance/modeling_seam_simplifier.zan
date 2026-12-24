@@ -1,0 +1,178 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling.MeshOps;
+
+namespace ModelingSeamSimplifierTest;
+
+public static class Program {
+    private static Mesh3D BuildUvSeamCylinder(int segs, int rings, float radius, float height) {
+        Mesh3D m = new Mesh3D();
+        int cols = segs + 1;
+        for (int r = 0; r <= rings; r = r + 1) {
+            float v = (float)r / (float)rings;
+            float y = v * height;
+            for (int s = 0; s <= segs; s = s + 1) {
+                float u = (float)s / (float)segs;
+                double ang = (double)u * Math.PI * 2.0;
+                float nx = (float)Math.Cos(ang);
+                float nz = (float)Math.Sin(ang);
+                m.Vertex(nx * radius, y, nz * radius, nx, 0.0f, nz, u, v);
+            }
+        }
+        for (int r = 0; r < rings; r = r + 1) {
+            for (int s = 0; s < segs; s = s + 1) {
+                int i0 = r * cols + s;
+                int i1 = i0 + 1;
+                int i2 = (r + 1) * cols + s;
+                int i3 = i2 + 1;
+                m.Triangle(i0, i1, i3);
+                m.Triangle(i0, i3, i2);
+            }
+        }
+        return m;
+    }
+
+    private static Mesh3D BuildTwoColorSeamGrid(int halfCols, int rows) {
+        Mesh3D m = new Mesh3D();
+        // Left half: x in [-2, 0], pure red (1, 0, 0, 1)
+        int cols = halfCols + 1;
+        for (int r = 0; r <= rows; r = r + 1) {
+            float v = (float)r / (float)rows;
+            float z = (v - 0.5f) * 4.0f;
+            for (int c = 0; c <= halfCols; c = c + 1) {
+                float t = (float)c / (float)halfCols;
+                float x = -2.0f + t * 2.0f;
+                float y = 0.08f * (float)Math.Sin((double)(x * 1.5f + z));
+                m.VertexC(x, y, z, 0.0f, 1.0f, 0.0f, t * 0.45f, v, 1.0f, 0.0f, 0.0f, 1.0f);
+            }
+        }
+        for (int r = 0; r < rows; r = r + 1) {
+            for (int c = 0; c < halfCols; c = c + 1) {
+                int i0 = r * cols + c;
+                int i1 = i0 + 1;
+                int i2 = (r + 1) * cols + c;
+                int i3 = i2 + 1;
+                m.Triangle(i0, i2, i3);
+                m.Triangle(i0, i3, i1);
+            }
+        }
+        // Right half: x in [0, 2], pure blue (0, 0, 1, 1) with split seam vertices at x == 0
+        int baseRight = m.VertexCount();
+        for (int r = 0; r <= rows; r = r + 1) {
+            float v = (float)r / (float)rows;
+            float z = (v - 0.5f) * 4.0f;
+            for (int c = 0; c <= halfCols; c = c + 1) {
+                float t = (float)c / (float)halfCols;
+                float x = t * 2.0f;
+                float y = 0.08f * (float)Math.Sin((double)(x * 1.5f + z));
+                m.VertexC(x, y, z, 0.0f, 1.0f, 0.0f, 0.55f + t * 0.45f, v, 0.0f, 0.0f, 1.0f, 1.0f);
+            }
+        }
+        for (int r = 0; r < rows; r = r + 1) {
+            for (int c = 0; c < halfCols; c = c + 1) {
+                int i0 = baseRight + r * cols + c;
+                int i1 = i0 + 1;
+                int i2 = baseRight + (r + 1) * cols + c;
+                int i3 = i2 + 1;
+                m.Triangle(i0, i2, i3);
+                m.Triangle(i0, i3, i1);
+            }
+        }
+        return m;
+    }
+
+    private static bool CheckNoUvWrap(Mesh3D mesh, float maxDeltaU) {
+        float[] v = mesh.VertexArray();
+        ushort[] ix = mesh.IndexArray();
+        int step = mesh.StrideFloats();
+        int tris = mesh.IndexCount() / 3;
+        float minU = 999.0f;
+        float maxU = -999.0f;
+        for (int t = 0; t < tris; t = t + 1) {
+            int ia = (int)ix[t * 3 + 0];
+            int ib = (int)ix[t * 3 + 1];
+            int ic = (int)ix[t * 3 + 2];
+            float ua = v[ia * step + 6];
+            float ub = v[ib * step + 6];
+            float uc = v[ic * step + 6];
+            if (!float.IsFinite(ua) || !float.IsFinite(ub) || !float.IsFinite(uc)) { return false; }
+            if (ua < minU) { minU = ua; }
+            if (ub < minU) { minU = ub; }
+            if (uc < minU) { minU = uc; }
+            if (ua > maxU) { maxU = ua; }
+            if (ub > maxU) { maxU = ub; }
+            if (uc > maxU) { maxU = uc; }
+            if (Math.Abs(ua - ub) > maxDeltaU || Math.Abs(ub - uc) > maxDeltaU || Math.Abs(uc - ua) > maxDeltaU) {
+                return false;
+            }
+        }
+        return minU <= 0.02f && maxU >= 0.98f;
+    }
+
+    private static bool CheckCrispTwoColorSeam(Mesh3D mesh) {
+        if (!mesh.Colored()) { return false; }
+        float[] v = mesh.VertexArray();
+        ushort[] ix = mesh.IndexArray();
+        int step = mesh.StrideFloats();
+        int tris = mesh.IndexCount() / 3;
+        int redTris = 0;
+        int blueTris = 0;
+        for (int t = 0; t < tris; t = t + 1) {
+            bool allRed = true;
+            bool allBlue = true;
+            for (int c = 0; c < 3; c = c + 1) {
+                int idx = (int)ix[t * 3 + c];
+                float r = v[idx * step + 8];
+                float b = v[idx * step + 10];
+                if (r < 0.95f || b > 0.05f) { allRed = false; }
+                if (b < 0.95f || r > 0.05f) { allBlue = false; }
+            }
+            if (allRed) {
+                redTris = redTris + 1;
+            } else if (allBlue) {
+                blueTris = blueTris + 1;
+            } else {
+                return false;
+            }
+        }
+        return redTris > 0 && blueTris > 0;
+    }
+
+    public static void Main() {
+        Mesh3D cyl = Program.BuildUvSeamCylinder(24, 8, 1.0f, 3.0f);
+        int origCylTris = cyl.IndexCount() / 3;
+        List<Mesh3D> lods = MeshSimplifier.BuildLodChain(cyl, new float[] { 1.0f, 0.50f, 0.25f });
+        if (lods.Count != 3) {
+            Console.WriteLine("FAIL_LOD_COUNT");
+            return;
+        }
+        int lod0Tris = lods[0].IndexCount() / 3;
+        int lod1Tris = lods[1].IndexCount() / 3;
+        int lod2Tris = lods[2].IndexCount() / 3;
+        if (lod0Tris != origCylTris || lod1Tris >= lod0Tris || lod2Tris >= lod1Tris || lod2Tris < 20) {
+            Console.WriteLine($"FAIL_LOD_TRIS:{lod0Tris}:{lod1Tris}:{lod2Tris}");
+            return;
+        }
+        if (!Program.CheckNoUvWrap(lods[1], 0.45f) || !Program.CheckNoUvWrap(lods[2], 0.45f)) {
+            Console.WriteLine("FAIL_UV_SEAM_WRAP");
+            return;
+        }
+
+        Mesh3D grid = Program.BuildTwoColorSeamGrid(6, 8);
+        int origGridTris = grid.IndexCount() / 3;
+        Mesh3D simpGrid = MeshSimplifier.SimplifyRatio(grid, 0.40f);
+        int simpGridTris = simpGrid.IndexCount() / 3;
+        if (simpGridTris >= origGridTris || simpGridTris < 12) {
+            Console.WriteLine($"FAIL_GRID_TRIS:{origGridTris}:{simpGridTris}");
+            return;
+        }
+        if (!Program.CheckCrispTwoColorSeam(simpGrid)) {
+            Console.WriteLine("FAIL_COLOR_SEAM");
+            return;
+        }
+
+        Console.WriteLine("SEAM_SIMPLIFIER_OK");
+    }
+}

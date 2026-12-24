@@ -6,7 +6,7 @@ using Zan.Game.Render3D;
 namespace Zan.Modeling.MeshOps;
 
 // Garland & Heckbert Quadric Error Metrics (QEM) edge-collapse mesh simplifier & multi-LOD generator.
-// Preserves boundary rims, UV/color attributes, and rejects triangle normal flips.
+// Preserves boundary rims, UV/vertex-color seams across islands, and rejects triangle normal flips.
 public static class MeshSimplifier {
     private struct HeapItem {
         public double Cost;
@@ -59,7 +59,8 @@ public static class MeshSimplifier {
         }
     }
 
-    public static List<Mesh3D> BuildLodChain(Mesh3D src, float[] ratios, float creaseAngleDeg = 42.0f) {
+    public static List<Mesh3D> BuildLodChain(Mesh3D src, float[] ratios, float creaseAngleDeg = 42.0f,
+                                             bool preserveSeams = true) {
         if (src == null) { throw new ArgumentNullException("src"); }
         if (ratios == null || ratios.Length == 0) {
             throw new ArgumentException("At least one LOD ratio is required.");
@@ -72,21 +73,22 @@ public static class MeshSimplifier {
                 chain.Add(src);
             } else {
                 int target = Math.Max(4, (int)Math.Round((double)baseTris * (double)r));
-                chain.Add(MeshSimplifier.Simplify(src, target, 1.0e9f, creaseAngleDeg));
+                chain.Add(MeshSimplifier.Simplify(src, target, 1.0e9f, creaseAngleDeg, preserveSeams));
             }
         }
         return chain;
     }
 
-    public static Mesh3D SimplifyRatio(Mesh3D src, float ratio, float creaseAngleDeg = 42.0f) {
+    public static Mesh3D SimplifyRatio(Mesh3D src, float ratio, float creaseAngleDeg = 42.0f,
+                                       bool preserveSeams = true) {
         if (src == null) { throw new ArgumentNullException("src"); }
         float r = Math.Clamp(ratio, 0.02f, 1.0f);
         int target = Math.Max(4, (int)Math.Round((double)(src.IndexCount() / 3) * (double)r));
-        return MeshSimplifier.Simplify(src, target, 1.0e9f, creaseAngleDeg);
+        return MeshSimplifier.Simplify(src, target, 1.0e9f, creaseAngleDeg, preserveSeams);
     }
 
     public static Mesh3D Simplify(Mesh3D src, int targetTriangles, float maxQuadricError = 1.0e9f,
-                                  float creaseAngleDeg = 42.0f) {
+                                  float creaseAngleDeg = 42.0f, bool preserveSeams = true) {
         if (src == null) { throw new ArgumentNullException("src"); }
         int origTris = src.IndexCount() / 3;
         if (targetTriangles >= origTris || origTris <= 4) { return src; }
@@ -102,25 +104,42 @@ public static class MeshSimplifier {
         int wCount = wPosList.Count;
         Vector3[] wPos = wPosList.ToArray();
 
-        //Representative attribute (UV + RGBA) per welded vertex
-        Vector2[] wUv = new Vector2[wCount];
-        Vector4[] wCol = new Vector4[wCount];
+        // Detect welded positions with split UV/color attributes (seam vertices)
+        Vector2[] wFirstUv = new Vector2[wCount];
+        Vector4[] wFirstCol = new Vector4[wCount];
         bool[] wAttrInit = new bool[wCount];
+        bool[] vertBoundary = new bool[wCount];
+        bool[] vertSeam = new bool[wCount];
+        bool[] vertCorner = new bool[wCount];
+        int[] bDeg = new int[wCount];
+        int[] sDeg = new int[wCount];
+
+        Vector4 defaultCol = new Vector4(0.8f, 0.8f, 0.8f, 1.0f);
         for (int vi = 0; vi < vCount; vi = vi + 1) {
             int w = vToW[vi];
+            int o = vi * step;
+            Vector2 uv = new Vector2(v[o + 6], v[o + 7]);
+            Vector4 col = colored
+                ? new Vector4(v[o + 8], v[o + 9], v[o + 10], v[o + 11])
+                : defaultCol;
             if (!wAttrInit[w]) {
-                int o = vi * step;
-                wUv[w] = new Vector2(v[o + 6], v[o + 7]);
-                wCol[w] = colored
-                    ? new Vector4(v[o + 8], v[o + 9], v[o + 10], v[o + 11])
-                    : new Vector4(0.8f, 0.8f, 0.8f, 1.0f);
+                wFirstUv[w] = uv;
+                wFirstCol[w] = col;
                 wAttrInit[w] = true;
+            } else if (preserveSeams && MeshSimplifier.AttrDistSq(wFirstUv[w], wFirstCol[w], uv, col) > 1.0e-5f) {
+                vertSeam[w] = true;
             }
         }
 
         int[] triA = new int[origTris];
         int[] triB = new int[origTris];
         int[] triC = new int[origTris];
+        Vector2[] triUvA = new Vector2[origTris];
+        Vector2[] triUvB = new Vector2[origTris];
+        Vector2[] triUvC = new Vector2[origTris];
+        Vector4[] triColA = new Vector4[origTris];
+        Vector4[] triColB = new Vector4[origTris];
+        Vector4[] triColC = new Vector4[origTris];
         bool[] triAlive = new bool[origTris];
         List<List<int>> vertTris = new List<List<int>>(wCount);
         for (int i = 0; i < wCount; i = i + 1) { vertTris.Add(new List<int>(6)); }
@@ -132,9 +151,12 @@ public static class MeshSimplifier {
 
         int aliveTris = 0;
         for (int t = 0; t < origTris; t = t + 1) {
-            int a = vToW[(int)ix[t * 3 + 0]];
-            int b = vToW[(int)ix[t * 3 + 1]];
-            int c = vToW[(int)ix[t * 3 + 2]];
+            int oa = (int)ix[t * 3 + 0];
+            int ob = (int)ix[t * 3 + 1];
+            int oc = (int)ix[t * 3 + 2];
+            int a = vToW[oa];
+            int b = vToW[ob];
+            int c = vToW[oc];
             if (a == b || b == c || c == a) { continue; }
             Vector3 pa = wPos[a]; Vector3 pb = wPos[b]; Vector3 pc = wPos[c];
             Vector3 cross = Vector3.Cross(Vector3.Subtract(pb, pa), Vector3.Subtract(pc, pa));
@@ -142,6 +164,19 @@ public static class MeshSimplifier {
             if (area2 <= 1.0e-14) { continue; }
 
             triA[t] = a; triB[t] = b; triC[t] = c;
+            int sa = oa * step; int sb = ob * step; int sc = oc * step;
+            triUvA[t] = new Vector2(v[sa + 6], v[sa + 7]);
+            triUvB[t] = new Vector2(v[sb + 6], v[sb + 7]);
+            triUvC[t] = new Vector2(v[sc + 6], v[sc + 7]);
+            if (colored) {
+                triColA[t] = new Vector4(v[sa + 8], v[sa + 9], v[sa + 10], v[sa + 11]);
+                triColB[t] = new Vector4(v[sb + 8], v[sb + 9], v[sb + 10], v[sb + 11]);
+                triColC[t] = new Vector4(v[sc + 8], v[sc + 9], v[sc + 10], v[sc + 11]);
+            } else {
+                triColA[t] = defaultCol;
+                triColB[t] = defaultCol;
+                triColC[t] = defaultCol;
+            }
             triAlive[t] = true;
             aliveTris = aliveTris + 1;
             vertTris[a].Add(t);
@@ -163,7 +198,9 @@ public static class MeshSimplifier {
             dirEdgeTri[((long)c << 32) | (long)(uint)a] = t + 1;
         }
 
-        // Add boundary preservation penalty planes on open edges
+        // Add boundary and UV/color seam preservation penalty planes
+        HashSet<long> seenBoundEdges = new HashSet<long>();
+        HashSet<long> seenSeamEdges = new HashSet<long>();
         for (int t = 0; t < origTris; t = t + 1) {
             if (!triAlive[t]) { continue; }
             int[] tv = new int[] { triA[t], triB[t], triC[t] };
@@ -173,19 +210,50 @@ public static class MeshSimplifier {
             for (int e = 0; e < 3; e = e + 1) {
                 int u = tv[e];
                 int w = tv[(e + 1) % 3];
-                if (!dirEdgeTri.ContainsKey(((long)w << 32) | (long)(uint)u)) {
-                    Vector3 edgeVec = Vector3.Subtract(wPos[w], wPos[u]);
-                    Vector3 bn = Vector3.Cross(edgeVec, fn);
-                    float bLen = bn.Length();
-                    if (bLen > 1.0e-9f) {
-                        double bnx = (double)(bn.X / bLen);
-                        double bny = (double)(bn.Y / bLen);
-                        double bnz = (double)(bn.Z / bLen);
-                        double bd = -(bnx * (double)wPos[u].X + bny * (double)wPos[u].Y + bnz * (double)wPos[u].Z);
-                        double pen = (double)edgeVec.LengthSquared() * 64.0;
-                        MeshSimplifier.AddPlaneQuadric(quadrics, u, bnx, bny, bnz, bd, pen);
-                        MeshSimplifier.AddPlaneQuadric(quadrics, w, bnx, bny, bnz, bd, pen);
+                long revKey = ((long)w << 32) | (long)(uint)u;
+                int lo = Math.Min(u, w);
+                int hi = Math.Max(u, w);
+                long undirKey = ((long)lo << 32) | (long)(uint)hi;
+                if (!dirEdgeTri.ContainsKey(revKey)) {
+                    vertBoundary[u] = true;
+                    vertBoundary[w] = true;
+                    if (seenBoundEdges.Add(undirKey)) {
+                        bDeg[u] = bDeg[u] + 1;
+                        bDeg[w] = bDeg[w] + 1;
                     }
+                    MeshSimplifier.AddEdgePenaltyPlane(quadrics, wPos, u, w, fn, 64.0);
+                } else if (preserveSeams) {
+                    int tOpp = dirEdgeTri[revKey] - 1;
+                    if (tOpp >= 0 && tOpp != t && triAlive[tOpp]) {
+                        Vector2 uUv1 = MeshSimplifier.GetCornerUv(t, u, triA, triB, triC, triUvA, triUvB, triUvC);
+                        Vector4 uCol1 = MeshSimplifier.GetCornerCol(t, u, triA, triB, triC, triColA, triColB, triColC);
+                        Vector2 uUv2 = MeshSimplifier.GetCornerUv(tOpp, u, triA, triB, triC, triUvA, triUvB, triUvC);
+                        Vector4 uCol2 = MeshSimplifier.GetCornerCol(tOpp, u, triA, triB, triC, triColA, triColB, triColC);
+
+                        Vector2 wUv1 = MeshSimplifier.GetCornerUv(t, w, triA, triB, triC, triUvA, triUvB, triUvC);
+                        Vector4 wCol1 = MeshSimplifier.GetCornerCol(t, w, triA, triB, triC, triColA, triColB, triColC);
+                        Vector2 wUv2 = MeshSimplifier.GetCornerUv(tOpp, w, triA, triB, triC, triUvA, triUvB, triUvC);
+                        Vector4 wCol2 = MeshSimplifier.GetCornerCol(tOpp, w, triA, triB, triC, triColA, triColB, triColC);
+
+                        if (MeshSimplifier.AttrDistSq(uUv1, uCol1, uUv2, uCol2) > 1.0e-5f
+                            || MeshSimplifier.AttrDistSq(wUv1, wCol1, wUv2, wCol2) > 1.0e-5f) {
+                            vertSeam[u] = true;
+                            vertSeam[w] = true;
+                            if (seenSeamEdges.Add(undirKey)) {
+                                sDeg[u] = sDeg[u] + 1;
+                                sDeg[w] = sDeg[w] + 1;
+                            }
+                            MeshSimplifier.AddEdgePenaltyPlane(quadrics, wPos, u, w, fn, 16.0);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (preserveSeams) {
+            for (int i = 0; i < wCount; i = i + 1) {
+                if ((bDeg[i] > 0 && sDeg[i] > 0) || bDeg[i] >= 3 || sDeg[i] >= 3) {
+                    vertCorner[i] = true;
                 }
             }
         }
@@ -198,10 +266,24 @@ public static class MeshSimplifier {
         HashSet<long> initEdges = new HashSet<long>();
         for (int t = 0; t < origTris; t = t + 1) {
             if (!triAlive[t]) { continue; }
-            MeshSimplifier.PushEdgeIfNew(heap, initEdges, triA[t], triB[t], wPos, quadrics, vertStamp);
-            MeshSimplifier.PushEdgeIfNew(heap, initEdges, triB[t], triC[t], wPos, quadrics, vertStamp);
-            MeshSimplifier.PushEdgeIfNew(heap, initEdges, triC[t], triA[t], wPos, quadrics, vertStamp);
+            MeshSimplifier.PushEdgeIfNew(heap, initEdges, triA[t], triB[t], wPos, quadrics, vertStamp,
+                vertBoundary, vertSeam, vertCorner, vertTris, triA, triB, triC, triAlive,
+                triUvA, triUvB, triUvC, triColA, triColB, triColC, preserveSeams);
+            MeshSimplifier.PushEdgeIfNew(heap, initEdges, triB[t], triC[t], wPos, quadrics, vertStamp,
+                vertBoundary, vertSeam, vertCorner, vertTris, triA, triB, triC, triAlive,
+                triUvA, triUvB, triUvC, triColA, triColB, triColC, preserveSeams);
+            MeshSimplifier.PushEdgeIfNew(heap, initEdges, triC[t], triA[t], wPos, quadrics, vertStamp,
+                vertBoundary, vertSeam, vertCorner, vertTris, triA, triB, triC, triAlive,
+                triUvA, triUvB, triUvC, triColA, triColB, triColC, preserveSeams);
         }
+
+        // Reusable scratch buffers for collapsed edge seam sides (up to 8 non-manifold sides)
+        Vector2[] sideUUv = new Vector2[8];
+        Vector2[] sideWUv = new Vector2[8];
+        Vector4[] sideUCol = new Vector4[8];
+        Vector4[] sideWCol = new Vector4[8];
+        Vector2[] sideNewUv = new Vector2[8];
+        Vector4[] sideNewCol = new Vector4[8];
 
         int goalTris = Math.Max(4, targetTriangles);
         while (aliveTris > goalTris && heap.Count() > 0) {
@@ -217,10 +299,35 @@ public static class MeshSimplifier {
                 continue;
             }
 
+            List<int> wInc = vertTris[w];
+            List<int> uInc = vertTris[u];
+
+            // Record per-side UV/color pairs on triangles collapsed by edge (u, w)
+            int sideCount = 0;
+            for (int k = 0; k < wInc.Count; k = k + 1) {
+                int ti = wInc[k];
+                if (!triAlive[ti]) { continue; }
+                int a = triA[ti]; int b = triB[ti]; int c = triC[ti];
+                if ((a == u || b == u || c == u) && sideCount < 8) {
+                    Vector2 uUv = MeshSimplifier.GetCornerUv(ti, u, triA, triB, triC, triUvA, triUvB, triUvC);
+                    Vector2 wUv = MeshSimplifier.GetCornerUv(ti, w, triA, triB, triC, triUvA, triUvB, triUvC);
+                    Vector4 uCol = MeshSimplifier.GetCornerCol(ti, u, triA, triB, triC, triColA, triColB, triColC);
+                    Vector4 wCol = MeshSimplifier.GetCornerCol(ti, w, triA, triB, triC, triColA, triColB, triColC);
+                    sideUUv[sideCount] = uUv;
+                    sideWUv[sideCount] = wUv;
+                    sideUCol[sideCount] = uCol;
+                    sideWCol[sideCount] = wCol;
+                    sideNewUv[sideCount] = Vector2.Lerp(uUv, wUv, item.TargetFactor);
+                    sideNewCol[sideCount] = Vector4.Lerp(uCol, wCol, item.TargetFactor);
+                    sideCount = sideCount + 1;
+                }
+            }
+
             // Commit edge contraction w -> u at TargetPos
             wPos[u] = item.TargetPos;
-            wUv[u] = Vector2.Lerp(wUv[u], wUv[w], item.TargetFactor);
-            wCol[u] = Vector4.Lerp(wCol[u], wCol[w], item.TargetFactor);
+            if (vertBoundary[w]) { vertBoundary[u] = true; }
+            if (vertSeam[w]) { vertSeam[u] = true; }
+            if (vertCorner[w]) { vertCorner[u] = true; }
             for (int q = 0; q < 10; q = q + 1) {
                 quadrics[u * 10 + q] = quadrics[u * 10 + q] + quadrics[w * 10 + q];
             }
@@ -228,8 +335,31 @@ public static class MeshSimplifier {
             vertStamp[u] = vertStamp[u] + 1;
             vertStamp[w] = vertStamp[w] + 1;
 
-            List<int> wInc = vertTris[w];
-            List<int> uInc = vertTris[u];
+            // Update corner attributes on surviving triangles incident to u (island-aware)
+            if (sideCount > 0) {
+                for (int k = 0; k < uInc.Count; k = k + 1) {
+                    int ti = uInc[k];
+                    if (!triAlive[ti]) { continue; }
+                    if (triA[ti] == w || triB[ti] == w || triC[ti] == w) { continue; }
+                    Vector2 curUv = MeshSimplifier.GetCornerUv(ti, u, triA, triB, triC, triUvA, triUvB, triUvC);
+                    Vector4 curCol = MeshSimplifier.GetCornerCol(ti, u, triA, triB, triC, triColA, triColB, triColC);
+                    int bestSide = -1;
+                    float bestDist = 2.5e-4f;
+                    for (int s = 0; s < sideCount; s = s + 1) {
+                        float dSq = MeshSimplifier.AttrDistSq(curUv, curCol, sideUUv[s], sideUCol[s]);
+                        if (dSq < bestDist) {
+                            bestDist = dSq;
+                            bestSide = s;
+                        }
+                    }
+                    if (bestSide >= 0) {
+                        MeshSimplifier.SetCornerAttr(ti, u, sideNewUv[bestSide], sideNewCol[bestSide],
+                            triA, triB, triC, triUvA, triUvB, triUvC, triColA, triColB, triColC);
+                    }
+                }
+            }
+
+            // Retarget surviving triangles incident to w -> u and update their corner attributes
             for (int k = 0; k < wInc.Count; k = k + 1) {
                 int ti = wInc[k];
                 if (!triAlive[ti]) { continue; }
@@ -238,6 +368,23 @@ public static class MeshSimplifier {
                     triAlive[ti] = false;
                     aliveTris = aliveTris - 1;
                 } else {
+                    if (sideCount > 0) {
+                        Vector2 curUv = MeshSimplifier.GetCornerUv(ti, w, triA, triB, triC, triUvA, triUvB, triUvC);
+                        Vector4 curCol = MeshSimplifier.GetCornerCol(ti, w, triA, triB, triC, triColA, triColB, triColC);
+                        int bestSide = -1;
+                        float bestDist = 2.5e-3f;
+                        for (int s = 0; s < sideCount; s = s + 1) {
+                            float dSq = MeshSimplifier.AttrDistSq(curUv, curCol, sideWUv[s], sideWCol[s]);
+                            if (dSq < bestDist) {
+                                bestDist = dSq;
+                                bestSide = s;
+                            }
+                        }
+                        if (bestSide >= 0) {
+                            MeshSimplifier.SetCornerAttr(ti, w, sideNewUv[bestSide], sideNewCol[bestSide],
+                                triA, triB, triC, triUvA, triUvB, triUvC, triColA, triColB, triColC);
+                        }
+                    }
                     if (a == w) { triA[ti] = u; }
                     if (b == w) { triB[ti] = u; }
                     if (c == w) { triC[ti] = u; }
@@ -262,15 +409,16 @@ public static class MeshSimplifier {
 
             foreach (int nb in nbrs) {
                 if (vertAlive[nb]) {
-                    heap.Push(MeshSimplifier.EvaluateEdge(u, nb, wPos, quadrics, vertStamp));
+                    heap.Push(MeshSimplifier.EvaluateEdge(u, nb, wPos, quadrics, vertStamp,
+                        vertBoundary, vertSeam, vertCorner, vertTris[u], triA, triB, triC, triAlive,
+                        triUvA, triUvB, triUvC, triColA, triColB, triColC, preserveSeams));
                 }
             }
         }
 
-        // Emit compacted simplified Mesh3D
+        // Emit compacted simplified Mesh3D, preserving split UV/color seam vertices
         Mesh3D dst = new Mesh3D();
-        int[] remap = new int[wCount];
-        for (int i = 0; i < wCount; i = i + 1) { remap[i] = -1; }
+        Dictionary<string, int> outVertMap = new Dictionary<string, int>();
 
         for (int t = 0; t < origTris; t = t + 1) {
             if (!triAlive[t]) { continue; }
@@ -285,9 +433,9 @@ public static class MeshSimplifier {
             double scale = (ux * ux + uy * uy + uz * uz) * (vx * vx + vy * vy + vz * vz);
             if (scale <= 0.0 || (cx * cx + cy * cy + cz * cz) <= scale * 1.0e-12) { continue; }
 
-            int ia = MeshSimplifier.EnsureOutVert(dst, remap, a, wPos, wUv, wCol, colored);
-            int ib = MeshSimplifier.EnsureOutVert(dst, remap, b, wPos, wUv, wCol, colored);
-            int ic = MeshSimplifier.EnsureOutVert(dst, remap, c, wPos, wUv, wCol, colored);
+            int ia = MeshSimplifier.EnsureOutCorner(dst, outVertMap, a, pa, triUvA[t], triColA[t], colored);
+            int ib = MeshSimplifier.EnsureOutCorner(dst, outVertMap, b, pb, triUvB[t], triColB[t], colored);
+            int ic = MeshSimplifier.EnsureOutCorner(dst, outVertMap, c, pc, triUvC[t], triColC[t], colored);
             dst.Triangle(ia, ib, ic);
         }
 
@@ -295,24 +443,114 @@ public static class MeshSimplifier {
         return MeshRefiner.RecomputeNormals(dst, creaseAngleDeg);
     }
 
-    private static int EnsureOutVert(Mesh3D dst, int[] remap, int w, Vector3[] pos,
-                                     Vector2[] uv, Vector4[] col, bool colored) {
-        if (remap[w] >= 0) { return remap[w]; }
-        Vector3 p = pos[w];
-        Vector2 t = uv[w];
+    private static int EnsureOutCorner(Mesh3D dst, Dictionary<string, int> outVertMap, int w, Vector3 p,
+                                       Vector2 uv, Vector4 col, bool colored) {
+        int qu = (int)Math.Round((double)uv.X * 10000.0);
+        int qv = (int)Math.Round((double)uv.Y * 10000.0);
+        string key;
+        if (colored) {
+            int cr = (int)Math.Round((double)Math.Clamp(col.X, 0.0f, 1.0f) * 255.0);
+            int cg = (int)Math.Round((double)Math.Clamp(col.Y, 0.0f, 1.0f) * 255.0);
+            int cb = (int)Math.Round((double)Math.Clamp(col.Z, 0.0f, 1.0f) * 255.0);
+            int ca = (int)Math.Round((double)Math.Clamp(col.W, 0.0f, 1.0f) * 255.0);
+            key = $"{w}:{qu}:{qv}:{cr}:{cg}:{cb}:{ca}";
+        } else {
+            key = $"{w}:{qu}:{qv}";
+        }
+        int existing;
+        if (outVertMap.TryGetValue(key, out existing)) { return existing; }
+
         int id;
         if (colored) {
-            Vector4 c = col[w];
-            id = dst.VertexC(p.X, p.Y, p.Z, 0.0f, 1.0f, 0.0f, t.X, t.Y,
-                             Math.Clamp(c.X, 0.0f, 1.0f),
-                             Math.Clamp(c.Y, 0.0f, 1.0f),
-                             Math.Clamp(c.Z, 0.0f, 1.0f),
-                             Math.Clamp(c.W, 0.0f, 1.0f));
+            id = dst.VertexC(p.X, p.Y, p.Z, 0.0f, 1.0f, 0.0f, uv.X, uv.Y,
+                             Math.Clamp(col.X, 0.0f, 1.0f),
+                             Math.Clamp(col.Y, 0.0f, 1.0f),
+                             Math.Clamp(col.Z, 0.0f, 1.0f),
+                             Math.Clamp(col.W, 0.0f, 1.0f));
         } else {
-            id = dst.Vertex(p.X, p.Y, p.Z, 0.0f, 1.0f, 0.0f, t.X, t.Y);
+            id = dst.Vertex(p.X, p.Y, p.Z, 0.0f, 1.0f, 0.0f, uv.X, uv.Y);
         }
-        remap[w] = id;
+        outVertMap[key] = id;
         return id;
+    }
+
+    private static void AddEdgePenaltyPlane(double[] quadrics, Vector3[] wPos, int u, int w, Vector3 fn, double mult) {
+        Vector3 edgeVec = Vector3.Subtract(wPos[w], wPos[u]);
+        Vector3 bn = Vector3.Cross(edgeVec, fn);
+        float bLen = bn.Length();
+        if (bLen > 1.0e-9f) {
+            double bnx = (double)(bn.X / bLen);
+            double bny = (double)(bn.Y / bLen);
+            double bnz = (double)(bn.Z / bLen);
+            double bd = -(bnx * (double)wPos[u].X + bny * (double)wPos[u].Y + bnz * (double)wPos[u].Z);
+            double pen = (double)edgeVec.LengthSquared() * mult;
+            MeshSimplifier.AddPlaneQuadric(quadrics, u, bnx, bny, bnz, bd, pen);
+            MeshSimplifier.AddPlaneQuadric(quadrics, w, bnx, bny, bnz, bd, pen);
+        }
+    }
+
+    private static float AttrDistSq(Vector2 uv1, Vector4 c1, Vector2 uv2, Vector4 c2) {
+        float du = uv1.X - uv2.X;
+        float dv = uv1.Y - uv2.Y;
+        float dr = c1.X - c2.X;
+        float dg = c1.Y - c2.Y;
+        float db = c1.Z - c2.Z;
+        float da = c1.W - c2.W;
+        return du * du + dv * dv + (dr * dr + dg * dg + db * db + da * da) * 0.25f;
+    }
+
+    private static Vector2 GetCornerUv(int t, int w, int[] triA, int[] triB, int[] triC,
+                                       Vector2[] triUvA, Vector2[] triUvB, Vector2[] triUvC) {
+        if (triA[t] == w) { return triUvA[t]; }
+        if (triB[t] == w) { return triUvB[t]; }
+        return triUvC[t];
+    }
+
+    private static Vector4 GetCornerCol(int t, int w, int[] triA, int[] triB, int[] triC,
+                                        Vector4[] triColA, Vector4[] triColB, Vector4[] triColC) {
+        if (triA[t] == w) { return triColA[t]; }
+        if (triB[t] == w) { return triColB[t]; }
+        return triColC[t];
+    }
+
+    private static void SetCornerAttr(int t, int w, Vector2 uv, Vector4 col,
+                                      int[] triA, int[] triB, int[] triC,
+                                      Vector2[] triUvA, Vector2[] triUvB, Vector2[] triUvC,
+                                      Vector4[] triColA, Vector4[] triColB, Vector4[] triColC) {
+        if (triA[t] == w) { triUvA[t] = uv; triColA[t] = col; return; }
+        if (triB[t] == w) { triUvB[t] = uv; triColB[t] = col; return; }
+        if (triC[t] == w) { triUvC[t] = uv; triColC[t] = col; }
+    }
+
+    private static bool IsBoundaryOrSeamEdge(int u, int v, List<int> uInc,
+                                             int[] triA, int[] triB, int[] triC, bool[] triAlive,
+                                             Vector2[] triUvA, Vector2[] triUvB, Vector2[] triUvC,
+                                             Vector4[] triColA, Vector4[] triColB, Vector4[] triColC) {
+        int t0 = -1;
+        int t1 = -1;
+        int shared = 0;
+        for (int k = 0; k < uInc.Count; k = k + 1) {
+            int ti = uInc[k];
+            if (!triAlive[ti]) { continue; }
+            if (triA[ti] == v || triB[ti] == v || triC[ti] == v) {
+                if (shared == 0) { t0 = ti; }
+                else if (shared == 1) { t1 = ti; }
+                shared = shared + 1;
+            }
+        }
+        if (shared <= 1) { return true; }
+        if (shared > 2) { return true; }
+        Vector2 uUv0 = MeshSimplifier.GetCornerUv(t0, u, triA, triB, triC, triUvA, triUvB, triUvC);
+        Vector4 uCol0 = MeshSimplifier.GetCornerCol(t0, u, triA, triB, triC, triColA, triColB, triColC);
+        Vector2 uUv1 = MeshSimplifier.GetCornerUv(t1, u, triA, triB, triC, triUvA, triUvB, triUvC);
+        Vector4 uCol1 = MeshSimplifier.GetCornerCol(t1, u, triA, triB, triC, triColA, triColB, triColC);
+        if (MeshSimplifier.AttrDistSq(uUv0, uCol0, uUv1, uCol1) > 1.0e-5f) { return true; }
+
+        Vector2 vUv0 = MeshSimplifier.GetCornerUv(t0, v, triA, triB, triC, triUvA, triUvB, triUvC);
+        Vector4 vCol0 = MeshSimplifier.GetCornerCol(t0, v, triA, triB, triC, triColA, triColB, triColC);
+        Vector2 vUv1 = MeshSimplifier.GetCornerUv(t1, v, triA, triB, triC, triUvA, triUvB, triUvC);
+        Vector4 vCol1 = MeshSimplifier.GetCornerCol(t1, v, triA, triB, triC, triColA, triColB, triColC);
+        return MeshSimplifier.AttrDistSq(vUv0, vCol0, vUv1, vCol1) > 1.0e-5f;
     }
 
     private static bool WouldFlipOrCollapse(int moving, int collapsedOther, Vector3 target, Vector3[] wPos,
@@ -350,16 +588,28 @@ public static class MeshSimplifier {
     }
 
     private static void PushEdgeIfNew(MinHeap heap, HashSet<long> seen, int a, int b,
-                                      Vector3[] wPos, double[] quadrics, int[] stamps) {
+                                      Vector3[] wPos, double[] quadrics, int[] stamps,
+                                      bool[] vertBoundary, bool[] vertSeam, bool[] vertCorner,
+                                      List<List<int>> vertTris, int[] triA, int[] triB, int[] triC, bool[] triAlive,
+                                      Vector2[] triUvA, Vector2[] triUvB, Vector2[] triUvC,
+                                      Vector4[] triColA, Vector4[] triColB, Vector4[] triColC,
+                                      bool preserveSeams) {
         int lo = Math.Min(a, b);
         int hi = Math.Max(a, b);
         long key = ((long)lo << 32) | (long)(uint)hi;
         if (seen.Add(key)) {
-            heap.Push(MeshSimplifier.EvaluateEdge(lo, hi, wPos, quadrics, stamps));
+            heap.Push(MeshSimplifier.EvaluateEdge(lo, hi, wPos, quadrics, stamps,
+                vertBoundary, vertSeam, vertCorner, vertTris[lo], triA, triB, triC, triAlive,
+                triUvA, triUvB, triUvC, triColA, triColB, triColC, preserveSeams));
         }
     }
 
-    private static HeapItem EvaluateEdge(int u, int v, Vector3[] wPos, double[] quadrics, int[] stamps) {
+    private static HeapItem EvaluateEdge(int u, int v, Vector3[] wPos, double[] quadrics, int[] stamps,
+                                         bool[] vertBoundary, bool[] vertSeam, bool[] vertCorner,
+                                         List<int> uInc, int[] triA, int[] triB, int[] triC, bool[] triAlive,
+                                         Vector2[] triUvA, Vector2[] triUvB, Vector2[] triUvC,
+                                         Vector4[] triColA, Vector4[] triColB, Vector4[] triColC,
+                                         bool preserveSeams) {
         int ou = u * 10;
         int ov = v * 10;
         double q00 = quadrics[ou + 0] + quadrics[ov + 0];
@@ -381,39 +631,56 @@ public static class MeshSimplifier {
         double cv = MeshSimplifier.QuadricCost(q00, q01, q02, q03, q11, q12, q13, q22, q23, q33, pv);
         double cm = MeshSimplifier.QuadricCost(q00, q01, q02, q03, q11, q12, q13, q22, q23, q33, pm);
 
+        bool uLocked = preserveSeams && (vertBoundary[u] || vertSeam[u]);
+        bool vLocked = preserveSeams && (vertBoundary[v] || vertSeam[v]);
+
         Vector3 bestPos = pm;
         double bestCost = cm;
         float bestFactor = 0.5f;
-        if (cu < bestCost) { bestCost = cu; bestPos = pu; bestFactor = 0.0f; }
-        if (cv < bestCost) { bestCost = cv; bestPos = pv; bestFactor = 1.0f; }
+        double extraPenalty = 0.0;
 
-        // Solve 3x3 symmetric linear system for analytic QEM minimum
-        double det = q00 * (q11 * q22 - q12 * q12)
-                   - q01 * (q01 * q22 - q12 * q02)
-                   + q02 * (q01 * q12 - q11 * q02);
-        if (Math.Abs(det) > 1.0e-11) {
-            double invDet = 1.0 / det;
-            double rx = -q03; double ry = -q13; double rz = -q23;
-            double sx = (rx * (q11 * q22 - q12 * q12) - q01 * (ry * q22 - q12 * rz) + q02 * (ry * q12 - q11 * rz)) * invDet;
-            double sy = (q00 * (ry * q22 - q12 * rz) - rx * (q01 * q22 - q12 * q02) + q02 * (q01 * rz - ry * q02)) * invDet;
-            double sz = (q00 * (q11 * rz - ry * q12) - q01 * (q01 * rz - ry * q02) + rx * (q01 * q12 - q11 * q02)) * invDet;
-            Vector3 cand = new Vector3((float)sx, (float)sy, (float)sz);
-            float segSq = Vector3.Subtract(pv, pu).LengthSquared();
-            if (float.IsFinite(cand.X) && float.IsFinite(cand.Y) && float.IsFinite(cand.Z)
-                && Vector3.Subtract(cand, pm).LengthSquared() <= segSq * 1.5f) {
-                double cs = MeshSimplifier.QuadricCost(q00, q01, q02, q03, q11, q12, q13, q22, q23, q33, cand);
-                if (cs < bestCost) {
-                    bestCost = cs;
-                    bestPos = cand;
-                    bestFactor = segSq > 1.0e-12f
-                        ? Math.Clamp(Vector3.Dot(Vector3.Subtract(cand, pu), Vector3.Subtract(pv, pu)) / segSq, 0.0f, 1.0f)
-                        : 0.5f;
-                }
+        if (uLocked && !vLocked) {
+            // Collapse interior vertex v onto seam/boundary vertex u without moving the seam
+            bestPos = pu;
+            bestCost = cu;
+            bestFactor = 0.0f;
+        } else if (!uLocked && vLocked) {
+            // Collapse interior vertex u onto seam/boundary vertex v without moving the seam
+            bestPos = pv;
+            bestCost = cv;
+            bestFactor = 1.0f;
+        } else if (uLocked && vLocked) {
+            bool onSeamOrBound = MeshSimplifier.IsBoundaryOrSeamEdge(u, v, uInc,
+                triA, triB, triC, triAlive, triUvA, triUvB, triUvC, triColA, triColB, triColC);
+            if (!onSeamOrBound) {
+                // Interior bridge between two distinct seams/boundaries: strongly discourage
+                extraPenalty = 1.0e5;
+                if (cu < bestCost) { bestCost = cu; bestPos = pu; bestFactor = 0.0f; }
+                if (cv < bestCost) { bestCost = cv; bestPos = pv; bestFactor = 1.0f; }
+            } else if (vertCorner[u] && !vertCorner[v]) {
+                bestPos = pu;
+                bestCost = cu;
+                bestFactor = 0.0f;
+            } else if (!vertCorner[u] && vertCorner[v]) {
+                bestPos = pv;
+                bestCost = cv;
+                bestFactor = 1.0f;
+            } else {
+                if (vertCorner[u] && vertCorner[v]) { extraPenalty = 1.0e3; }
+                if (cu < bestCost) { bestCost = cu; bestPos = pu; bestFactor = 0.0f; }
+                if (cv < bestCost) { bestCost = cv; bestPos = pv; bestFactor = 1.0f; }
+                MeshSimplifier.TryAnalyticMinimum(q00, q01, q02, q03, q11, q12, q13, q22, q23, q33,
+                    pu, pv, pm, ref bestPos, ref bestCost, ref bestFactor);
             }
+        } else {
+            if (cu < bestCost) { bestCost = cu; bestPos = pu; bestFactor = 0.0f; }
+            if (cv < bestCost) { bestCost = cv; bestPos = pv; bestFactor = 1.0f; }
+            MeshSimplifier.TryAnalyticMinimum(q00, q01, q02, q03, q11, q12, q13, q22, q23, q33,
+                pu, pv, pm, ref bestPos, ref bestCost, ref bestFactor);
         }
 
         HeapItem h = new HeapItem();
-        h.Cost = Math.Max(0.0, bestCost) + (double)Vector3.Subtract(pv, pu).LengthSquared() * 1.0e-7;
+        h.Cost = Math.Max(0.0, bestCost) + extraPenalty + (double)Vector3.Subtract(pv, pu).LengthSquared() * 1.0e-7;
         h.U = u;
         h.V = v;
         h.StampU = stamps[u];
@@ -421,6 +688,35 @@ public static class MeshSimplifier {
         h.TargetPos = bestPos;
         h.TargetFactor = bestFactor;
         return h;
+    }
+
+    private static void TryAnalyticMinimum(double q00, double q01, double q02, double q03,
+                                           double q11, double q12, double q13,
+                                           double q22, double q23, double q33,
+                                           Vector3 pu, Vector3 pv, Vector3 pm,
+                                           ref Vector3 bestPos, ref double bestCost, ref float bestFactor) {
+        double det = q00 * (q11 * q22 - q12 * q12)
+                   - q01 * (q01 * q22 - q12 * q02)
+                   + q02 * (q01 * q12 - q11 * q02);
+        if (Math.Abs(det) <= 1.0e-11) { return; }
+        double invDet = 1.0 / det;
+        double rx = -q03; double ry = -q13; double rz = -q23;
+        double sx = (rx * (q11 * q22 - q12 * q12) - q01 * (ry * q22 - q12 * rz) + q02 * (ry * q12 - q11 * rz)) * invDet;
+        double sy = (q00 * (ry * q22 - q12 * rz) - rx * (q01 * q22 - q12 * q02) + q02 * (q01 * rz - ry * q02)) * invDet;
+        double sz = (q00 * (q11 * rz - ry * q12) - q01 * (q01 * rz - ry * q02) + rx * (q01 * q12 - q11 * q02)) * invDet;
+        Vector3 cand = new Vector3((float)sx, (float)sy, (float)sz);
+        float segSq = Vector3.Subtract(pv, pu).LengthSquared();
+        if (float.IsFinite(cand.X) && float.IsFinite(cand.Y) && float.IsFinite(cand.Z)
+            && Vector3.Subtract(cand, pm).LengthSquared() <= segSq * 1.5f) {
+            double cs = MeshSimplifier.QuadricCost(q00, q01, q02, q03, q11, q12, q13, q22, q23, q33, cand);
+            if (cs < bestCost) {
+                bestCost = cs;
+                bestPos = cand;
+                bestFactor = segSq > 1.0e-12f
+                    ? Math.Clamp(Vector3.Dot(Vector3.Subtract(cand, pu), Vector3.Subtract(pv, pu)) / segSq, 0.0f, 1.0f)
+                    : 0.5f;
+            }
+        }
     }
 
     private static void AddPlaneQuadric(double[] q, int v, double a, double b, double c, double d, double w) {
