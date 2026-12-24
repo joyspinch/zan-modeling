@@ -377,6 +377,294 @@ public static class MeshTextureBaker {
         return new PbrTextureSet(baseTex.Name + "_BakedWear", w, h, dstAlb, dstNrm, dstOrm);
     }
 
+    // High-Poly -> Low-Poly Tangent-Space Normal Map Baker using parallel BVH cage raycasting.
+    // Returns an RGBA8 tangent-space normal map (width * height * 4) ready for PbrTextureSet.NormalRgba / GlbExporter.
+    public static byte[] BakeNormalMapFromHighPoly(Mesh3D lowPoly, Mesh3D highPoly,
+                                                   int width = 512, int height = 512,
+                                                   float cageDistance = 0.0f,
+                                                   int dilationPixels = 4) {
+        if (lowPoly == null) { throw new ArgumentNullException("lowPoly"); }
+        if (highPoly == null) { throw new ArgumentNullException("highPoly"); }
+        if (width < 16 || width > 2048 || height < 16 || height > 2048) {
+            throw new ArgumentOutOfRangeException("Bake dimensions must be within [16, 2048].");
+        }
+        int w = width;
+        int h = height;
+        int n = w * h;
+        int dilate = Math.Clamp(dilationPixels, 0, 16);
+
+        byte[] outNrm = new byte[n * 4];
+        for (int i = 0; i < n; i = i + 1) {
+            int p = i * 4;
+            outNrm[p + 0] = 128;
+            outNrm[p + 1] = 128;
+            outNrm[p + 2] = 255;
+            outNrm[p + 3] = 255;
+        }
+        if (lowPoly.VertexCount() < 3 || lowPoly.IndexCount() < 3
+            || highPoly.VertexCount() < 3 || highPoly.IndexCount() < 3) {
+            return outNrm;
+        }
+
+        FlatTriBvh hiBvh = new FlatTriBvh(highPoly);
+        if (hiBvh.TriCount <= 0) { return outNrm; }
+
+        float diag = 1.0f;
+        if (hiBvh.NodeCount > 0) {
+            float dx = hiBvh.NMaxX[0] - hiBvh.NMinX[0];
+            float dy = hiBvh.NMaxY[0] - hiBvh.NMinY[0];
+            float dz = hiBvh.NMaxZ[0] - hiBvh.NMinZ[0];
+            diag = Math.Max(1.0e-3f, (float)Math.Sqrt((double)(dx * dx + dy * dy + dz * dz)));
+        }
+        float cage = cageDistance > 1.0e-5f ? cageDistance : (diag * 0.06f);
+
+        float[] lv = lowPoly.VertexArray();
+        ushort[] lix = lowPoly.IndexArray();
+        int lStep = lowPoly.StrideFloats();
+        int lTris = lix.Length / 3;
+
+        float[] hv = highPoly.VertexArray();
+        ushort[] hix = highPoly.IndexArray();
+        int hStep = highPoly.StrideFloats();
+
+        // 1. Rasterize low-poly UV triangles into world-space G-buffer (P, N, T, B).
+        float[] posX = new float[n]; float[] posY = new float[n]; float[] posZ = new float[n];
+        float[] nrmX = new float[n]; float[] nrmY = new float[n]; float[] nrmZ = new float[n];
+        float[] tanX = new float[n]; float[] tanY = new float[n]; float[] tanZ = new float[n];
+        float[] bitX = new float[n]; float[] bitY = new float[n]; float[] bitZ = new float[n];
+        byte[] mask = new byte[n];
+
+        for (int t = 0; t < lTris; t = t + 1) {
+            int o0 = (int)lix[t * 3 + 0] * lStep;
+            int o1 = (int)lix[t * 3 + 1] * lStep;
+            int o2 = (int)lix[t * 3 + 2] * lStep;
+
+            float u0 = lv[o0 + 6]; float v0 = lv[o0 + 7];
+            float u1 = lv[o1 + 6]; float v1 = lv[o1 + 7];
+            float u2 = lv[o2 + 6]; float v2 = lv[o2 + 7];
+
+            float uShift = (float)Math.Floor((double)((u0 + u1 + u2) * 0.33333334f));
+            float vShift = (float)Math.Floor((double)((v0 + v1 + v2) * 0.33333334f));
+            float sx0 = (u0 - uShift) * (float)w; float sy0 = (v0 - vShift) * (float)h;
+            float sx1 = (u1 - uShift) * (float)w; float sy1 = (v1 - vShift) * (float)h;
+            float sx2 = (u2 - uShift) * (float)w; float sy2 = (v2 - vShift) * (float)h;
+
+            float area = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0);
+            if (Math.Abs(area) <= 1.0e-6f) { continue; }
+            float invArea = 1.0f / area;
+
+            float px0 = lv[o0]; float py0 = lv[o0 + 1]; float pz0 = lv[o0 + 2];
+            float px1 = lv[o1]; float py1 = lv[o1 + 1]; float pz1 = lv[o1 + 2];
+            float px2 = lv[o2]; float py2 = lv[o2 + 1]; float pz2 = lv[o2 + 2];
+
+            float nx0 = lv[o0 + 3]; float ny0 = lv[o0 + 4]; float nz0 = lv[o0 + 5];
+            float nx1 = lv[o1 + 3]; float ny1 = lv[o1 + 4]; float nz1 = lv[o1 + 5];
+            float nx2 = lv[o2 + 3]; float ny2 = lv[o2 + 4]; float nz2 = lv[o2 + 5];
+
+            // Compute triangle UV tangent/bitangent basis.
+            float e1x = px1 - px0; float e1y = py1 - py0; float e1z = pz1 - pz0;
+            float e2x = px2 - px0; float e2y = py2 - py0; float e2z = pz2 - pz0;
+            float du1 = u1 - u0; float dv1 = v1 - v0;
+            float du2 = u2 - u0; float dv2 = v2 - v0;
+            float uvDet = du1 * dv2 - dv1 * du2;
+            Vector3 triT;
+            Vector3 triB;
+            if (Math.Abs(uvDet) > 1.0e-10f) {
+                float invDet = 1.0f / uvDet;
+                triT = new Vector3((e1x * dv2 - e2x * dv1) * invDet,
+                                   (e1y * dv2 - e2y * dv1) * invDet,
+                                   (e1z * dv2 - e2z * dv1) * invDet);
+                triB = new Vector3((e2x * du1 - e1x * du2) * invDet,
+                                   (e2y * du1 - e1y * du2) * invDet,
+                                   (e2z * du1 - e1z * du2) * invDet);
+            } else {
+                Vector3 fn = MeshRefiner.SafeUnit(new Vector3(nx0 + nx1 + nx2, ny0 + ny1 + ny2, nz0 + nz1 + nz2));
+                Vector3 up = Math.Abs(fn.Y) < 0.9f ? Vector3.UnitY : Vector3.UnitX;
+                triT = MeshRefiner.SafeUnit(Vector3.Cross(up, fn));
+                triB = Vector3.Cross(fn, triT);
+            }
+
+            int minX = Math.Max(0, (int)Math.Floor((double)Math.Min(sx0, Math.Min(sx1, sx2))));
+            int maxX = Math.Min(w - 1, (int)Math.Ceiling((double)Math.Max(sx0, Math.Max(sx1, sx2))));
+            int minY = Math.Max(0, (int)Math.Floor((double)Math.Min(sy0, Math.Min(sy1, sy2))));
+            int maxY = Math.Min(h - 1, (int)Math.Ceiling((double)Math.Max(sy0, Math.Max(sy1, sy2))));
+
+            for (int y = minY; y <= maxY; y = y + 1) {
+                float py = (float)y + 0.5f;
+                int row = y * w;
+                for (int x = minX; x <= maxX; x = x + 1) {
+                    float px = (float)x + 0.5f;
+                    float w0 = ((sx1 - px) * (sy2 - py) - (sy1 - py) * (sx2 - px)) * invArea;
+                    float w1 = ((sx2 - px) * (sy0 - py) - (sy2 - py) * (sx0 - px)) * invArea;
+                    float w2 = 1.0f - w0 - w1;
+                    if (w0 < -1.0e-4f || w1 < -1.0e-4f || w2 < -1.0e-4f) { continue; }
+
+                    int idx = row + x;
+                    posX[idx] = w0 * px0 + w1 * px1 + w2 * px2;
+                    posY[idx] = w0 * py0 + w1 * py1 + w2 * py2;
+                    posZ[idx] = w0 * pz0 + w1 * pz1 + w2 * pz2;
+
+                    Vector3 nrm = MeshRefiner.SafeUnit(new Vector3(
+                        w0 * nx0 + w1 * nx1 + w2 * nx2,
+                        w0 * ny0 + w1 * ny1 + w2 * ny2,
+                        w0 * nz0 + w1 * nz1 + w2 * nz2));
+
+                    // Gram-Schmidt orthogonalize T and preserve UV handedness on B
+                    Vector3 tOrtho = Vector3.Subtract(triT, Vector3.Multiply(nrm, Vector3.Dot(triT, nrm)));
+                    if (tOrtho.LengthSquared() <= 1.0e-12f) {
+                        Vector3 up = Math.Abs(nrm.Y) < 0.9f ? Vector3.UnitY : Vector3.UnitX;
+                        tOrtho = Vector3.Cross(up, nrm);
+                    }
+                    Vector3 tan = MeshRefiner.SafeUnit(tOrtho);
+                    Vector3 bit = Vector3.Cross(nrm, tan);
+                    if (Vector3.Dot(bit, triB) < 0.0f) { bit = Vector3.Negate(bit); }
+
+                    nrmX[idx] = nrm.X; nrmY[idx] = nrm.Y; nrmZ[idx] = nrm.Z;
+                    tanX[idx] = tan.X; tanY[idx] = tan.Y; tanZ[idx] = tan.Z;
+                    bitX[idx] = bit.X; bitY[idx] = bit.Y; bitZ[idx] = bit.Z;
+                    mask[idx] = 1;
+                }
+            }
+        }
+
+        // 2. Parallel BVH cage raycast from low-poly surface against high-poly mesh.
+        float maxRay = cage * 2.0f;
+        Action<int, int> bakeRows = (int y0, int y1) => {
+            for (int y = y0; y < y1; y = y + 1) {
+                int row = y * w;
+                for (int x = 0; x < w; x = x + 1) {
+                    int idx = row + x;
+                    if (mask[idx] == 0) { continue; }
+
+                    float nx = nrmX[idx]; float ny = nrmY[idx]; float nz = nrmZ[idx];
+                    float ox = posX[idx] + nx * cage;
+                    float oy = posY[idx] + ny * cage;
+                    float oz = posZ[idx] + nz * cage;
+
+                    float hitT; int hitTri; float hitU; float hitV;
+                    bool hit = hiBvh.RaycastClosestToTarget(ox, oy, oz, -nx, -ny, -nz,
+                        0.0f, maxRay, cage, nx, ny, nz, true,
+                        out hitT, out hitTri, out hitU, out hitV);
+                    if (!hit) {
+                        hit = hiBvh.RaycastClosestToTarget(ox, oy, oz, -nx, -ny, -nz,
+                            0.0f, maxRay, cage, nx, ny, nz, false,
+                            out hitT, out hitTri, out hitU, out hitV);
+                    }
+                    if (!hit || hitTri < 0) { continue; }
+
+                    int h0 = (int)hix[hitTri * 3 + 0] * hStep;
+                    int h1 = (int)hix[hitTri * 3 + 1] * hStep;
+                    int h2 = (int)hix[hitTri * 3 + 2] * hStep;
+                    float hw0 = 1.0f - hitU - hitV;
+                    Vector3 hiN = MeshRefiner.SafeUnit(new Vector3(
+                        hw0 * hv[h0 + 3] + hitU * hv[h1 + 3] + hitV * hv[h2 + 3],
+                        hw0 * hv[h0 + 4] + hitU * hv[h1 + 4] + hitV * hv[h2 + 4],
+                        hw0 * hv[h0 + 5] + hitU * hv[h1 + 5] + hitV * hv[h2 + 5]));
+
+                    float tx = hiN.X * tanX[idx] + hiN.Y * tanY[idx] + hiN.Z * tanZ[idx];
+                    float ty = hiN.X * bitX[idx] + hiN.Y * bitY[idx] + hiN.Z * bitZ[idx];
+                    float tz = hiN.X * nx + hiN.Y * ny + hiN.Z * nz;
+                    if (tz < 0.05f) { tz = 0.05f; }
+                    float tl = (float)Math.Sqrt((double)(tx * tx + ty * ty + tz * tz));
+                    if (tl > 1.0e-7f) {
+                        float invTl = 1.0f / tl;
+                        tx = tx * invTl; ty = ty * invTl; tz = tz * invTl;
+                    } else {
+                        tx = 0.0f; ty = 0.0f; tz = 1.0f;
+                    }
+
+                    int p = idx * 4;
+                    outNrm[p + 0] = MeshTextureBaker.ToByte(tx * 0.5f + 0.5f);
+                    outNrm[p + 1] = MeshTextureBaker.ToByte(ty * 0.5f + 0.5f);
+                    outNrm[p + 2] = MeshTextureBaker.ToByte(tz * 0.5f + 0.5f);
+                    outNrm[p + 3] = 255;
+                }
+            }
+        };
+
+        if (h >= 16 && Parallel.ProcessorCount > 1) {
+            Parallel.ForRange(0, h, bakeRows);
+        } else {
+            bakeRows(0, h);
+        }
+
+        // 3. Dilate UV island gutters so bilinear/mipmap filtering never bleeds flat seams.
+        if (dilate > 0) {
+            byte[] workMask = new byte[n];
+            for (int i = 0; i < n; i = i + 1) { workMask[i] = mask[i]; }
+            byte[] nextNrm = new byte[n * 4];
+            byte[] nextMask = new byte[n];
+            for (int pass = 0; pass < dilate; pass = pass + 1) {
+                bool anyFilled = false;
+                for (int y = 0; y < h; y = y + 1) {
+                    int row = y * w;
+                    for (int x = 0; x < w; x = x + 1) {
+                        int idx = row + x;
+                        int p = idx * 4;
+                        nextNrm[p + 0] = outNrm[p + 0];
+                        nextNrm[p + 1] = outNrm[p + 1];
+                        nextNrm[p + 2] = outNrm[p + 2];
+                        nextNrm[p + 3] = 255;
+                        nextMask[idx] = workMask[idx];
+                        if (workMask[idx] != 0) { continue; }
+
+                        int sr = 0; int sg = 0; int sb = 0; int cnt = 0;
+                        for (int dy = -1; dy <= 1; dy = dy + 1) {
+                            int ny = y + dy;
+                            if (ny < 0 || ny >= h) { continue; }
+                            int nRow = ny * w;
+                            for (int dx = -1; dx <= 1; dx = dx + 1) {
+                                int nx = x + dx;
+                                if (nx < 0 || nx >= w) { continue; }
+                                int nIdx = nRow + nx;
+                                if (workMask[nIdx] != 0) {
+                                    int np = nIdx * 4;
+                                    sr = sr + (int)outNrm[np + 0];
+                                    sg = sg + (int)outNrm[np + 1];
+                                    sb = sb + (int)outNrm[np + 2];
+                                    cnt = cnt + 1;
+                                }
+                            }
+                        }
+                        if (cnt > 0) {
+                            nextNrm[p + 0] = (byte)(sr / cnt);
+                            nextNrm[p + 1] = (byte)(sg / cnt);
+                            nextNrm[p + 2] = (byte)(sb / cnt);
+                            nextMask[idx] = 1;
+                            anyFilled = true;
+                        }
+                    }
+                }
+                for (int i = 0; i < n; i = i + 1) { workMask[i] = nextMask[i]; }
+                for (int i = 0; i < n * 4; i = i + 1) { outNrm[i] = nextNrm[i]; }
+                if (!anyFilled) { break; }
+            }
+        }
+
+        return outNrm;
+    }
+
+    // Convenience overload returning a new PbrTextureSet with the baked high-poly normal map
+    // paired with baseTex's Albedo and ORM channels (baseTex is never mutated).
+    public static PbrTextureSet BakeNormalMapFromHighPoly(Mesh3D lowPoly, Mesh3D highPoly,
+                                                          PbrTextureSet baseTex,
+                                                          float cageDistance = 0.0f,
+                                                          int dilationPixels = 4) {
+        if (baseTex == null) { throw new ArgumentNullException("baseTex"); }
+        baseTex.EnsurePixelsDecoded();
+        byte[] bakedNrm = MeshTextureBaker.BakeNormalMapFromHighPoly(
+            lowPoly, highPoly, baseTex.Width, baseTex.Height, cageDistance, dilationPixels);
+        byte[] albCopy = baseTex.AlbedoRgba != null ? new byte[baseTex.AlbedoRgba.Length] : null;
+        if (albCopy != null) {
+            for (int i = 0; i < albCopy.Length; i = i + 1) { albCopy[i] = baseTex.AlbedoRgba[i]; }
+        }
+        byte[] ormCopy = baseTex.OrmRgba != null ? new byte[baseTex.OrmRgba.Length] : null;
+        if (ormCopy != null) {
+            for (int i = 0; i < ormCopy.Length; i = i + 1) { ormCopy[i] = baseTex.OrmRgba[i]; }
+        }
+        return new PbrTextureSet(baseTex.Name + "_BakedNrm", baseTex.Width, baseTex.Height, albCopy, bakedNrm, ormCopy);
+    }
+
     private static Vector3[] ComputeWeldedNormals(List<Vector3> wPos, int[] vToW, ushort[] ix) {
         int wCount = wPos.Count;
         Vector3[] acc = new Vector3[wCount];

@@ -21,6 +21,7 @@ internal sealed class FlatTriBvh {
     public float[] Fny;
     public float[] Fnz;
     public float[] Area;
+    public int[] OrigTriIndex;
 
     public int NodeCount;
     public float[] NMinX;
@@ -46,6 +47,7 @@ internal sealed class FlatTriBvh {
         this.Cx = new float[rawTris]; this.Cy = new float[rawTris]; this.Cz = new float[rawTris];
         this.Fnx = new float[rawTris]; this.Fny = new float[rawTris]; this.Fnz = new float[rawTris];
         this.Area = new float[rawTris];
+        this.OrigTriIndex = new int[rawTris];
         float[] cenX = new float[rawTris];
         float[] cenY = new float[rawTris];
         float[] cenZ = new float[rawTris];
@@ -76,6 +78,7 @@ internal sealed class FlatTriBvh {
             this.Fny[valid] = ny * inv;
             this.Fnz[valid] = nz * inv;
             this.Area[valid] = 0.5f * len;
+            this.OrigTriIndex[valid] = t;
             cenX[valid] = (ax + bx + cx) * 0.33333334f;
             cenY[valid] = (ay + by + cy) * 0.33333334f;
             cenZ[valid] = (az + bz + cz) * 0.33333334f;
@@ -219,6 +222,102 @@ internal sealed class FlatTriBvh {
             }
         }
         return hit ? bestT : -1.0f;
+    }
+
+    // Closest raycast hit returning distance, original triangle index, and Möller-Trumbore barycentrics (u, v).
+    // If requireFrontHemisphere is true, prefers hits whose face normal has dot(faceN, refN) > 0.
+    public bool RaycastClosestToTarget(float ox, float oy, float oz, float dx, float dy, float dz,
+                                       float minT, float maxT, float targetT,
+                                       float refNx, float refNy, float refNz, bool requireFrontHemisphere,
+                                       out float hitT, out int hitOrigTri, out float hitU, out float hitV) {
+        hitT = -1.0f;
+        hitOrigTri = -1;
+        hitU = 0.0f;
+        hitV = 0.0f;
+        if (this.TriCount <= 0) { return false; }
+        float invDx = Math.Abs(dx) > 1.0e-12f ? (1.0f / dx) : (dx >= 0.0f ? 1.0e12f : -1.0e12f);
+        float invDy = Math.Abs(dy) > 1.0e-12f ? (1.0f / dy) : (dy >= 0.0f ? 1.0e12f : -1.0e12f);
+        float invDz = Math.Abs(dz) > 1.0e-12f ? (1.0f / dz) : (dz >= 0.0f ? 1.0e12f : -1.0e12f);
+
+        int[] stack = new int[64];
+        int sp = 0;
+        stack[sp] = 0;
+        sp = sp + 1;
+        float bestErr = 1.0e30f;
+        bool found = false;
+
+        while (sp > 0) {
+            sp = sp - 1;
+            int node = stack[sp];
+            if (!FlatTriBvh.RayHitsBox(ox, oy, oz, invDx, invDy, invDz,
+                                       this.NMinX[node], this.NMinY[node], this.NMinZ[node],
+                                       this.NMaxX[node], this.NMaxY[node], this.NMaxZ[node],
+                                       minT, maxT)) {
+                continue;
+            }
+
+            int rc = this.RightOrCount[node];
+            if (rc <= 0) {
+                int first = this.LeftOrFirst[node];
+                int cnt = -rc;
+                for (int i = first; i < first + cnt; i = i + 1) {
+                    int t = this.TriOrder[i];
+                    if (requireFrontHemisphere) {
+                        float nd = this.Fnx[t] * refNx + this.Fny[t] * refNy + this.Fnz[t] * refNz;
+                        if (nd <= 0.0f) { continue; }
+                    }
+                    float bu;
+                    float bv;
+                    float dist = this.RayTriIntersectBary(t, ox, oy, oz, dx, dy, dz, out bu, out bv);
+                    if (dist >= minT && dist <= maxT) {
+                        float err = Math.Abs(dist - targetT);
+                        if (err < bestErr) {
+                            bestErr = err;
+                            hitT = dist;
+                            hitOrigTri = this.OrigTriIndex[t];
+                            hitU = bu;
+                            hitV = bv;
+                            found = true;
+                        }
+                    }
+                }
+            } else {
+                stack[sp] = rc;
+                stack[sp + 1] = this.LeftOrFirst[node];
+                sp = sp + 2;
+            }
+        }
+        return found;
+    }
+
+    private float RayTriIntersectBary(int t, float ox, float oy, float oz, float dx, float dy, float dz,
+                                      out float outU, out float outV) {
+        outU = 0.0f;
+        outV = 0.0f;
+        float ax = this.Ax[t]; float ay = this.Ay[t]; float az = this.Az[t];
+        float e1x = this.Bx[t] - ax; float e1y = this.By[t] - ay; float e1z = this.Bz[t] - az;
+        float e2x = this.Cx[t] - ax; float e2y = this.Cy[t] - ay; float e2z = this.Cz[t] - az;
+
+        float px = dy * e2z - dz * e2y;
+        float py = dz * e2x - dx * e2z;
+        float pz = dx * e2y - dy * e2x;
+        float det = e1x * px + e1y * py + e1z * pz;
+        if (Math.Abs(det) <= 1.0e-12f) { return -1.0f; }
+        float invDet = 1.0f / det;
+
+        float tx = ox - ax; float ty = oy - ay; float tz = oz - az;
+        float u = (tx * px + ty * py + tz * pz) * invDet;
+        if (u < 0.0f || u > 1.0f) { return -1.0f; }
+
+        float qx = ty * e1z - tz * e1y;
+        float qy = tz * e1x - tx * e1z;
+        float qz = tx * e1y - ty * e1x;
+        float v = (dx * qx + dy * qy + dz * qz) * invDet;
+        if (v < 0.0f || u + v > 1.0f) { return -1.0f; }
+
+        outU = u;
+        outV = v;
+        return (e2x * qx + e2y * qy + e2z * qz) * invDet;
     }
 
     public int CountRayCrossings(float ox, float oy, float oz, float dx, float dy, float dz) {

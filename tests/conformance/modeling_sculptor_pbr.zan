@@ -113,6 +113,47 @@ public static class Program {
             }
         }
 
+        // Verify high-poly -> low-poly tangent-space normal map baker.
+        byte[] flatNrm = MeshTextureBaker.BakeNormalMapFromHighPoly(box, box, 64, 64, 0.15f, 3);
+        if (flatNrm == null || flatNrm.Length != 64 * 64 * 4) {
+            Console.WriteLine("FAIL_NRM_LEN");
+            return;
+        }
+        for (int i = 0; i < 64 * 64; i = i + 1) {
+            int p = i * 4;
+            if (Math.Abs((int)flatNrm[p + 0] - 128) > 4 || Math.Abs((int)flatNrm[p + 1] - 128) > 4
+                || flatNrm[p + 2] < 248 || flatNrm[p + 3] != 255) {
+                Console.WriteLine("FAIL_NRM_FLAT");
+                return;
+            }
+        }
+
+        byte[] bakedNrm = MeshTextureBaker.BakeNormalMapFromHighPoly(cyl, bark, 64, 64, 0.25f, 4);
+        int perturbed = 0;
+        for (int i = 0; i < 64 * 64; i = i + 1) {
+            int p = i * 4;
+            if (bakedNrm[p + 2] < 130 || bakedNrm[p + 3] != 255) {
+                Console.WriteLine("FAIL_NRM_Z");
+                return;
+            }
+            if (Math.Abs((int)bakedNrm[p + 0] - 128) > 10 || Math.Abs((int)bakedNrm[p + 1] - 128) > 10) {
+                perturbed = perturbed + 1;
+            }
+        }
+        if (perturbed < 64) {
+            Console.WriteLine($"FAIL_NRM_DETAIL:{perturbed}");
+            return;
+        }
+
+        byte origTimber0 = timber.AlbedoRgba[0];
+        PbrTextureSet bakedSet = MeshTextureBaker.BakeNormalMapFromHighPoly(cyl, bark, timber, 0.25f, 4);
+        if (bakedSet == null || bakedSet.Width != 128 || bakedSet.Height != 128
+            || bakedSet.NormalRgba == null || bakedSet.NormalRgba.Length != 128 * 128 * 4
+            || timber.AlbedoRgba[0] != origTimber0) {
+            Console.WriteLine("FAIL_NRM_SET");
+            return;
+        }
+
         Console.WriteLine("SCULPTOR_PBR_OK");
     }
 }

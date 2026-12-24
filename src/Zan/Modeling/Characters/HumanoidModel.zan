@@ -58,7 +58,9 @@ public sealed class HumanoidModel {
         HumanoidModel lod = new HumanoidModel();
         lod.Name = this.Name + "_LOD";
         lod.Rig = this.Rig;
-        lod.SkinnedBody = this.SkinnedBody;
+        lod.SkinnedBody = (this.SkinnedBody == null || r >= 0.999f)
+            ? this.SkinnedBody
+            : SkinnedMeshSimplifier.SimplifyRatio(this.SkinnedBody, r, 45.0f);
         for (int i = 0; i < this.Parts.Count; i = i + 1) {
             Mesh3D simplified = r >= 0.999f ? this.Parts[i] : MeshSimplifier.SimplifyRatio(this.Parts[i], r, 45.0f);
             lod.Parts.Add(simplified);
