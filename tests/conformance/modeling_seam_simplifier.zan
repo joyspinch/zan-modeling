@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Text;
+using Zan.Game.Animation;
 using Zan.Game.Render3D;
 using Zan.Modeling.MeshOps;
+using Zan.Modeling.Scene;
 
 namespace ModelingSeamSimplifierTest;
 
@@ -34,9 +37,40 @@ public static class Program {
         return m;
     }
 
+    private static SkinnedMesh3D BuildSkinnedUvSeamCylinder(int segs, int rings, float radius, float height) {
+        SkinnedMesh3D m = new SkinnedMesh3D();
+        int cols = segs + 1;
+        for (int r = 0; r <= rings; r = r + 1) {
+            float v = (float)r / (float)rings;
+            float y = v * height;
+            float bonePos = v * 3.0f;
+            int j0 = Math.Clamp((int)Math.Floor((double)bonePos), 0, 2);
+            int j1 = j0 + 1;
+            float w1 = Math.Clamp(bonePos - (float)j0, 0.0f, 1.0f);
+            float w0 = 1.0f - w1;
+            for (int s = 0; s <= segs; s = s + 1) {
+                float u = (float)s / (float)segs;
+                double ang = (double)u * Math.PI * 2.0;
+                float nx = (float)Math.Cos(ang);
+                float nz = (float)Math.Sin(ang);
+                m.Vertex(nx * radius, y, nz * radius, nx, 0.0f, nz, u, v, j0, j1, 0, 0, w0, w1, 0.0f, 0.0f);
+            }
+        }
+        for (int r = 0; r < rings; r = r + 1) {
+            for (int s = 0; s < segs; s = s + 1) {
+                int i0 = r * cols + s;
+                int i1 = i0 + 1;
+                int i2 = (r + 1) * cols + s;
+                int i3 = i2 + 1;
+                m.Triangle(i0, i1, i3);
+                m.Triangle(i0, i3, i2);
+            }
+        }
+        return m;
+    }
+
     private static Mesh3D BuildTwoColorSeamGrid(int halfCols, int rows) {
         Mesh3D m = new Mesh3D();
-        // Left half: x in [-2, 0], pure red (1, 0, 0, 1)
         int cols = halfCols + 1;
         for (int r = 0; r <= rows; r = r + 1) {
             float v = (float)r / (float)rows;
@@ -58,7 +92,6 @@ public static class Program {
                 m.Triangle(i0, i3, i1);
             }
         }
-        // Right half: x in [0, 2], pure blue (0, 0, 1, 1) with split seam vertices at x == 0
         int baseRight = m.VertexCount();
         for (int r = 0; r <= rows; r = r + 1) {
             float v = (float)r / (float)rows;
@@ -83,11 +116,8 @@ public static class Program {
         return m;
     }
 
-    private static bool CheckNoUvWrap(Mesh3D mesh, float maxDeltaU) {
-        float[] v = mesh.VertexArray();
-        ushort[] ix = mesh.IndexArray();
-        int step = mesh.StrideFloats();
-        int tris = mesh.IndexCount() / 3;
+    private static bool CheckNoUvWrap(float[] v, ushort[] ix, int step, int indexCount, float maxDeltaU) {
+        int tris = indexCount / 3;
         float minU = 999.0f;
         float maxU = -999.0f;
         for (int t = 0; t < tris; t = t + 1) {
@@ -109,6 +139,32 @@ public static class Program {
             }
         }
         return minU <= 0.02f && maxU >= 0.98f;
+    }
+
+    private static bool CheckSkinnedIntegrity(SkinnedMesh3D mesh, int boneCount) {
+        float[] v = mesh.VertexArray();
+        int step = mesh.StrideFloats();
+        int vc = mesh.VertexCount();
+        if (vc == 0 || mesh.IndexCount() < 3) { return false; }
+        bool[] seenBone = new bool[boneCount];
+        for (int i = 0; i < vc; i = i + 1) {
+            int o = i * step;
+            float nLen = new Vector3(v[o + 3], v[o + 4], v[o + 5]).Length();
+            if (!float.IsFinite(nLen) || Math.Abs(nLen - 1.0f) > 0.02f) { return false; }
+            float wSum = 0.0f;
+            for (int k = 0; k < 4; k = k + 1) {
+                int j = (int)Math.Round((double)v[o + 8 + k]);
+                float w = v[o + 12 + k];
+                if (!float.IsFinite(w) || w < -1.0e-5f || j < 0 || j >= boneCount) { return false; }
+                wSum = wSum + w;
+                if (w > 0.05f) { seenBone[j] = true; }
+            }
+            if (Math.Abs(wSum - 1.0f) > 1.0e-3f) { return false; }
+        }
+        for (int b = 0; b < boneCount; b = b + 1) {
+            if (!seenBone[b]) { return false; }
+        }
+        return true;
     }
 
     private static bool CheckCrispTwoColorSeam(Mesh3D mesh) {
@@ -141,6 +197,7 @@ public static class Program {
     }
 
     public static void Main() {
+        // 1. Static UV-seamed cylinder LOD chain
         Mesh3D cyl = Program.BuildUvSeamCylinder(24, 8, 1.0f, 3.0f);
         int origCylTris = cyl.IndexCount() / 3;
         List<Mesh3D> lods = MeshSimplifier.BuildLodChain(cyl, new float[] { 1.0f, 0.50f, 0.25f });
@@ -155,11 +212,13 @@ public static class Program {
             Console.WriteLine($"FAIL_LOD_TRIS:{lod0Tris}:{lod1Tris}:{lod2Tris}");
             return;
         }
-        if (!Program.CheckNoUvWrap(lods[1], 0.45f) || !Program.CheckNoUvWrap(lods[2], 0.45f)) {
+        if (!Program.CheckNoUvWrap(lods[1].VertexArray(), lods[1].IndexArray(), lods[1].StrideFloats(), lods[1].IndexCount(), 0.45f)
+            || !Program.CheckNoUvWrap(lods[2].VertexArray(), lods[2].IndexArray(), lods[2].StrideFloats(), lods[2].IndexCount(), 0.45f)) {
             Console.WriteLine("FAIL_UV_SEAM_WRAP");
             return;
         }
 
+        // 2. Two-color seam grid simplification
         Mesh3D grid = Program.BuildTwoColorSeamGrid(6, 8);
         int origGridTris = grid.IndexCount() / 3;
         Mesh3D simpGrid = MeshSimplifier.SimplifyRatio(grid, 0.40f);
@@ -170,6 +229,53 @@ public static class Program {
         }
         if (!Program.CheckCrispTwoColorSeam(simpGrid)) {
             Console.WriteLine("FAIL_COLOR_SEAM");
+            return;
+        }
+
+        // 3. Rigged 4-bone SkinnedMesh3D UV-seam & weight-preserving LOD chain
+        SkinnedMesh3D skinCyl = Program.BuildSkinnedUvSeamCylinder(24, 12, 1.0f, 4.0f);
+        int origSkinTris = skinCyl.IndexCount() / 3;
+        List<SkinnedMesh3D> skinLods = SkinnedMeshSimplifier.BuildLodChain(skinCyl, new float[] { 1.0f, 0.50f, 0.25f });
+        int s0 = skinLods[0].IndexCount() / 3;
+        int s1 = skinLods[1].IndexCount() / 3;
+        int s2 = skinLods[2].IndexCount() / 3;
+        if (s0 != origSkinTris || s1 >= s0 || s2 >= s1 || s2 < 24) {
+            Console.WriteLine($"FAIL_SKIN_LOD_TRIS:{s0}:{s1}:{s2}");
+            return;
+        }
+        if (!Program.CheckNoUvWrap(skinLods[1].VertexArray(), skinLods[1].IndexArray(), skinLods[1].StrideFloats(), skinLods[1].IndexCount(), 0.45f)
+            || !Program.CheckNoUvWrap(skinLods[2].VertexArray(), skinLods[2].IndexArray(), skinLods[2].StrideFloats(), skinLods[2].IndexCount(), 0.45f)) {
+            Console.WriteLine("FAIL_SKIN_UV_WRAP");
+            return;
+        }
+        if (!Program.CheckSkinnedIntegrity(skinLods[1], 4) || !Program.CheckSkinnedIntegrity(skinLods[2], 4)) {
+            Console.WriteLine("FAIL_SKIN_WEIGHTS");
+            return;
+        }
+
+        // 4. End-to-end SkeletonSculptor -> SkinnedMeshSimplifier -> GLB export
+        BoneProfileNode[] spine = new BoneProfileNode[4];
+        spine[0] = new BoneProfileNode(new Vector3(0.0f, 0.0f, 0.0f), 0.22f, 0.22f, 0);
+        spine[1] = new BoneProfileNode(new Vector3(0.0f, 0.8f, 0.0f), 0.26f, 0.26f, 1);
+        spine[2] = new BoneProfileNode(new Vector3(0.0f, 1.6f, 0.0f), 0.24f, 0.24f, 2);
+        spine[3] = new BoneProfileNode(new Vector3(0.0f, 2.4f, 0.0f), 0.16f, 0.16f, 3);
+        Skeleton rig = SkeletonSculptor.BuildSkeletonFromNodes(spine, new string[] { "Root", "Spine", "Chest", "Head" });
+        SkinnedLoftResult loft = SkeletonSculptor.LoftBoneChain(spine, 16, 6, true, true, 0.25f);
+        SkinnedMesh3D rigHigh = SkeletonSculptor.ToSkinnedMesh3D(loft);
+        SkinnedMesh3D rigLod = SkinnedMeshSimplifier.SimplifyRatio(rigHigh, 0.40f);
+        if (rigLod.IndexCount() >= rigHigh.IndexCount() || !Program.CheckSkinnedIntegrity(rigLod, 4)) {
+            Console.WriteLine("FAIL_RIG_LOD");
+            return;
+        }
+        SceneBuilder scene = new SceneBuilder("RiggedLodTest");
+        ScenePbrMaterial mat = ScenePbrMaterial.FromSrgb("Hide", 0x8A7866, 0.6f, 0.0f, false);
+        int matIdx = scene.AddMaterial(mat);
+        scene.AddSkinnedCharacter("HeroLod", rigLod, rig, Transform3D.Identity, matIdx, -1);
+        byte[] glb = GlbExporter.Export(scene);
+        int jsonLen = (int)glb[12] | ((int)glb[13] << 8) | ((int)glb[14] << 16) | ((int)glb[15] << 24);
+        string jsonText = Encoding.UTF8.GetString(glb, 20, jsonLen);
+        if (!jsonText.Contains("\"JOINTS_0\"") || !jsonText.Contains("\"WEIGHTS_0\"") || !jsonText.Contains("\"skins\"")) {
+            Console.WriteLine("FAIL_SKIN_GLB");
             return;
         }
 
