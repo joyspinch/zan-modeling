@@ -224,7 +224,7 @@ public static class GlbExporter {
                 skins.Append(GlbExporter.EmitSkeletonSkin(e.Name, e.Rig, jointBaseNode, extraJointNodes, rootNodes,
                                                           bin, bufferViews, accessors));
                 int meshIdx = meshes.Count();
-                meshes.Append(GlbExporter.EmitSkinnedMesh(e.Name, e.SkinnedMesh, matIdx, bin, bufferViews, accessors));
+                meshes.Append(GlbExporter.EmitSkinnedMesh(e.Name, e.SkinnedMesh, matIdx, emitTan, bin, bufferViews, accessors));
                 nObj.PutInt("mesh", meshIdx);
                 nObj.PutInt("skin", skinIdx);
             }
@@ -605,7 +605,7 @@ public static class GlbExporter {
         return meshObj;
     }
 
-    private static JsonValue EmitSkinnedMesh(string name, SkinnedMesh3D mesh, int matIdx,
+    private static JsonValue EmitSkinnedMesh(string name, SkinnedMesh3D mesh, int matIdx, bool emitTangents,
                                              BinWriter bin, JsonValue bufferViews, JsonValue accessors) {
         float[] v = mesh.VertexArray();
         ushort[] ix = mesh.IndexArray();
@@ -649,6 +649,22 @@ public static class GlbExporter {
         int uvAcc = GlbExporter.AddAccessor(bufferViews, accessors, uvOff, vCount * 8, TargetArrayBuffer,
                                             CompFloat, vCount, "VEC2");
 
+        int tanAcc = -1;
+        if (emitTangents) {
+            Vector4[] tans = GlbExporter.ComputeMeshTangents(v, 16, vCount, ix);
+            bin.Align4();
+            int tanOff = bin.Length;
+            for (int i = 0; i < vCount; i = i + 1) {
+                Vector4 tg = tans[i];
+                bin.WriteF32(tg.X);
+                bin.WriteF32(tg.Y);
+                bin.WriteF32(tg.Z);
+                bin.WriteF32(tg.W);
+            }
+            tanAcc = GlbExporter.AddAccessor(bufferViews, accessors, tanOff, vCount * 16, TargetArrayBuffer,
+                                             CompFloat, vCount, "VEC4");
+        }
+
         bin.Align4();
         int jntOff = bin.Length;
         for (int i = 0; i < vCount; i = i + 1) {
@@ -685,6 +701,7 @@ public static class GlbExporter {
         attrs.PutInt("POSITION", posAcc);
         attrs.PutInt("NORMAL", nrmAcc);
         attrs.PutInt("TEXCOORD_0", uvAcc);
+        if (tanAcc >= 0) { attrs.PutInt("TANGENT", tanAcc); }
         attrs.PutInt("JOINTS_0", jntAcc);
         attrs.PutInt("WEIGHTS_0", wgtAcc);
 

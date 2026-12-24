@@ -1,5 +1,7 @@
 sil_ok=true
+rig_extract_ok=true
 cal_ok=true
 verts_ok=true
 weights_ok=true
 ao_ok=true
+glb_skin_ok=true

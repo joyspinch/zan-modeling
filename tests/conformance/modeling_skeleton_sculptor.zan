@@ -1,7 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Text;
+using Zan.Game.Animation;
+using Zan.Game.Render3D;
 using Zan.Modeling.MeshOps;
+using Zan.Modeling.Scene;
+using Zan.Modeling.Textures;
 
 public class Program {
     public static int Main() {
@@ -26,7 +31,7 @@ public class Program {
         float[] sil = SkeletonSculptor.ExtractSilhouetteProfileFromAlpha(rgba, w, h, 8, false, 32);
         bool silOk = sil.Length == 8 && sil[3] > sil[0] && sil[4] > sil[7];
 
-        // 2. Define a 4-joint curved quadruped spine + neck chain and calibrate it to the silhouette.
+        // 2. Define a 4-joint curved quadruped spine + neck chain, build a Skeleton, and re-extract from it.
         BoneProfileNode[] spine = new BoneProfileNode[4];
         spine[0] = new BoneProfileNode(new Vector3(0.0f, 0.9f, -0.8f), 0.20f, 0.24f, 0);
         spine[0].BulgeAmplitude = 0.05f;
@@ -38,6 +43,15 @@ public class Program {
         spine[2].RidgeStrength = 0.30f;
         spine[3] = new BoneProfileNode(new Vector3(0.0f, 1.45f, 0.95f), 0.14f, 0.16f, 3);
 
+        Skeleton rig = SkeletonSculptor.BuildSkeletonFromNodes(spine, new string[] { "Pelvis", "Spine", "Chest", "Neck" });
+        BoneProfileNode[] extracted = SkeletonSculptor.ExtractBoneChainFromSkeleton(
+            rig,
+            new int[] { 0, 1, 2, 3 },
+            new float[] { 0.20f, 0.22f, 0.25f, 0.14f },
+            new float[] { 0.24f, 0.28f, 0.30f, 0.16f });
+        bool rigExtractOk = rig.Count() == 4
+            && Vector3.Subtract(extracted[3].Position, spine[3].Position).Length() < 1.0e-4f;
+
         SkeletonSculptor.CalibrateRadiiToSilhouette(spine, sil, 0.32f, 0.85f);
         bool calOk = spine[1].RadiusX > spine[0].RadiusX && spine[1].RadiusY > spine[1].RadiusX;
 
@@ -45,10 +59,10 @@ public class Program {
 
         // 3. Loft a front limb and combine into a single skinned creature mesh.
         BoneProfileNode[] leg = new BoneProfileNode[3];
-        leg[0] = new BoneProfileNode(new Vector3(0.22f, 0.95f, 0.42f), 0.11f, 0.12f, 4);
+        leg[0] = new BoneProfileNode(new Vector3(0.22f, 0.95f, 0.42f), 0.11f, 0.12f, 2);
         leg[0].BulgeAmplitude = 0.025f;
-        leg[1] = new BoneProfileNode(new Vector3(0.24f, 0.48f, 0.46f), 0.075f, 0.08f, 5);
-        leg[2] = new BoneProfileNode(new Vector3(0.24f, 0.02f, 0.50f), 0.055f, 0.06f, 6);
+        leg[1] = new BoneProfileNode(new Vector3(0.24f, 0.48f, 0.46f), 0.075f, 0.08f, 2);
+        leg[2] = new BoneProfileNode(new Vector3(0.24f, 0.02f, 0.50f), 0.055f, 0.06f, 3);
         SkinnedLoftResult limb = SkeletonSculptor.LoftBoneChain(leg, 10, 4, true, true, 0.25f);
 
         List<SkinnedLoftResult> parts = new List<SkinnedLoftResult>();
@@ -69,11 +83,30 @@ public class Program {
         var aoMesh = MeshSculptor.BakeVertexCurvatureAo(combined.Mesh, 0.40f, 0.14f);
         bool aoOk = aoMesh.VertexCount() == combined.VertexCount && aoMesh.IndexCount() == combined.Mesh.IndexCount();
 
+        // 5. Convert to GPU SkinnedMesh3D and export rigged PBR GLB with embedded normal map & TANGENT.
+        SkinnedMesh3D gpuSkinned = SkeletonSculptor.ToSkinnedMesh3D(combined);
+        SceneBuilder scene = new SceneBuilder("RiggedCreature");
+        ScenePbrMaterial mat = ScenePbrMaterial.FromSrgb("CreatureHide", 0x9A8268, 0.65f, 0.0f, false);
+        mat.Textures = PbrTextureBaker.BakeWeatheredTimber(32, 32, 0x8C6B4A);
+        int matIdx = scene.AddMaterial(mat);
+        scene.AddSkinnedCharacter("Beast", gpuSkinned, rig, Transform3D.Identity, matIdx, -1);
+        byte[] glb = GlbExporter.Export(scene);
+        int jsonLen = (int)glb[12] | ((int)glb[13] << 8) | ((int)glb[14] << 16) | ((int)glb[15] << 24);
+        string jsonText = Encoding.UTF8.GetString(glb, 20, jsonLen);
+        bool glbSkinOk = glb.Length > 256
+            && gpuSkinned.VertexCount() == combined.VertexCount
+            && jsonText.Contains("\"JOINTS_0\"")
+            && jsonText.Contains("\"WEIGHTS_0\"")
+            && jsonText.Contains("\"TANGENT\"")
+            && jsonText.Contains("\"skins\"");
+
         Console.WriteLine("sil_ok=" + (silOk ? "true" : "false"));
+        Console.WriteLine("rig_extract_ok=" + (rigExtractOk ? "true" : "false"));
         Console.WriteLine("cal_ok=" + (calOk ? "true" : "false"));
         Console.WriteLine("verts_ok=" + (combined.VertexCount == 343 ? "true" : "false"));
         Console.WriteLine("weights_ok=" + (weightsOk ? "true" : "false"));
         Console.WriteLine("ao_ok=" + (aoOk ? "true" : "false"));
+        Console.WriteLine("glb_skin_ok=" + (glbSkinOk ? "true" : "false"));
         return 0;
     }
 }

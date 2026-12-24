@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using Zan.Game.Animation;
 using Zan.Game.Render3D;
 
 namespace Zan.Modeling.MeshOps;
@@ -491,6 +492,91 @@ public static class SkeletonSculptor {
             vOff = vOff + vc;
         }
         return new SkinnedLoftResult(combined, bIdx, bWgt, totalVerts);
+    }
+
+    // Extracts a BoneProfileNode chain directly from an existing Skeleton's world bind poses.
+    // Allows sculpting high-precision organic meshes directly from any existing rig or imported glTF skeleton.
+    public static BoneProfileNode[] ExtractBoneChainFromSkeleton(Skeleton rig, int[] boneIndices,
+                                                                 float[] radiiX, float[] radiiY = null) {
+        if (rig == null || boneIndices == null || boneIndices.Length < 2) {
+            throw new ArgumentException("ExtractBoneChainFromSkeleton requires a Skeleton and >= 2 bone indices");
+        }
+        rig.RefreshBind();
+        int n = boneIndices.Length;
+        BoneProfileNode[] nodes = new BoneProfileNode[n];
+        for (int i = 0; i < n; i = i + 1) {
+            int bi = boneIndices[i];
+            if (bi < 0 || bi >= rig.Count()) {
+                throw new ArgumentOutOfRangeException("boneIndices");
+            }
+            Vector3 worldPos = rig.BindWorldPose(bi).Position;
+            float rx = (radiiX != null && i < radiiX.Length) ? radiiX[i] : 0.12f;
+            float ry = (radiiY != null && i < radiiY.Length) ? radiiY[i] : rx;
+            nodes[i] = new BoneProfileNode(worldPos, rx, ry, bi);
+        }
+        return nodes;
+    }
+
+    // Builds a hierarchical Zan.Game.Animation.Skeleton directly from a BoneProfileNode chain
+    // (computing local parent-relative BindPose translations and refreshing inverse bind matrices).
+    public static Skeleton BuildSkeletonFromNodes(BoneProfileNode[] nodes, string[] boneNames = null) {
+        if (nodes == null || nodes.Length == 0) {
+            throw new ArgumentException("BuildSkeletonFromNodes requires at least 1 BoneProfileNode");
+        }
+        Skeleton rig = new Skeleton();
+        for (int i = 0; i < nodes.Length; i = i + 1) {
+            string name = (boneNames != null && i < boneNames.Length && boneNames[i] != null && boneNames[i] != "")
+                ? boneNames[i]
+                : ("Bone_" + i.ToString());
+            Vector3 localPos = i == 0
+                ? nodes[0].Position
+                : Vector3.Subtract(nodes[i].Position, nodes[i - 1].Position);
+            rig.AddBone(name, i - 1, new Transform3D(localPos, Quaternion.Identity, Vector3.One));
+            nodes[i].BoneIndex = i;
+        }
+        rig.RefreshBind();
+        return rig;
+    }
+
+    // Converts a SkinnedLoftResult into a 16-float-stride GPU-ready SkinnedMesh3D
+    // directly compatible with SceneBuilder.AddSkinnedCharacter and GlbExporter.Export.
+    public static SkinnedMesh3D ToSkinnedMesh3D(SkinnedLoftResult result) {
+        SkinnedMesh3D skinned = new SkinnedMesh3D();
+        if (result == null || result.Mesh == null || result.VertexCount <= 0) {
+            return skinned;
+        }
+        float[] v = result.Mesh.VertexArray();
+        ushort[] ix = result.Mesh.IndexArray();
+        int step = result.Mesh.StrideFloats();
+        int vc = Math.Min(result.Mesh.VertexCount(), result.VertexCount);
+        skinned.EnsureCapacity(vc, ix.Length);
+
+        for (int i = 0; i < vc; i = i + 1) {
+            int o = i * step;
+            int bo = i * 4;
+            int j0 = bo + 0 < result.BoneIndices4.Length ? result.BoneIndices4[bo + 0] : 0;
+            int j1 = bo + 1 < result.BoneIndices4.Length ? result.BoneIndices4[bo + 1] : 0;
+            int j2 = bo + 2 < result.BoneIndices4.Length ? result.BoneIndices4[bo + 2] : 0;
+            int j3 = bo + 3 < result.BoneIndices4.Length ? result.BoneIndices4[bo + 3] : 0;
+            float w0 = bo + 0 < result.BoneWeights4.Length ? result.BoneWeights4[bo + 0] : 1.0f;
+            float w1 = bo + 1 < result.BoneWeights4.Length ? result.BoneWeights4[bo + 1] : 0.0f;
+            float w2 = bo + 2 < result.BoneWeights4.Length ? result.BoneWeights4[bo + 2] : 0.0f;
+            float w3 = bo + 3 < result.BoneWeights4.Length ? result.BoneWeights4[bo + 3] : 0.0f;
+            float wSum = w0 + w1 + w2 + w3;
+            if (wSum > 1.0e-6f) {
+                float inv = 1.0f / wSum;
+                w0 = w0 * inv; w1 = w1 * inv; w2 = w2 * inv; w3 = w3 * inv;
+            } else {
+                w0 = 1.0f; w1 = 0.0f; w2 = 0.0f; w3 = 0.0f;
+            }
+            skinned.Vertex(v[o], v[o + 1], v[o + 2], v[o + 3], v[o + 4], v[o + 5], v[o + 6], v[o + 7],
+                           j0, j1, j2, j3, w0, w1, w2, w3);
+        }
+        int triCount = ix.Length / 3;
+        for (int t = 0; t < triCount; t = t + 1) {
+            skinned.Triangle((int)ix[t * 3 + 0], (int)ix[t * 3 + 1], (int)ix[t * 3 + 2]);
+        }
+        return skinned;
     }
 
     private static Vector3 CatmullRom(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3, float t) {
