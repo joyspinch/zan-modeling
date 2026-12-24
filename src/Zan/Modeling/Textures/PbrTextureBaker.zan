@@ -1366,6 +1366,233 @@ public static class PbrTextureBaker {
         return new PbrTextureSet("Hexi_Polychrome_Trim_1K", w, h, albedo, normal, orm);
     }
 
+    // 18. Botanical Alpha-Cutout Foliage Branchlet Card (Tapered Woody Stem + Layered Serrated Leaf Blades + Midrib/Veins)
+    //     Ready for Wave 5/6A AlphaCutoff (0.5) & GPU Wind Sway across Metal / D3D12 / Vulkan.
+    public static PbrTextureSet BakeFoliageClusterCard(int width = 512, int height = 512,
+                                                       int leafSrgb = 0x3A6B2C, int tipSrgb = 0x6C9A3B,
+                                                       int twigSrgb = 0x4A3728, int leafCount = 9, int seed = 73) {
+        int w = width;
+        int h = height;
+        PbrTextureBaker.ValidateSize(w, h);
+        int n = w * h;
+        int leaves = Math.Clamp(leafCount, 3, 21);
+        byte[] albedo = new byte[n * 4];
+        byte[] orm = new byte[n * 4];
+        float[] hField = new float[n];
+
+        float lr = ((leafSrgb >> 16) & 255) / 255.0f;
+        float lg = ((leafSrgb >> 8) & 255) / 255.0f;
+        float lb = (leafSrgb & 255) / 255.0f;
+        float tr = ((tipSrgb >> 16) & 255) / 255.0f;
+        float tg = ((tipSrgb >> 8) & 255) / 255.0f;
+        float tb = (tipSrgb & 255) / 255.0f;
+        float wr = ((twigSrgb >> 16) & 255) / 255.0f;
+        float wg = ((twigSrgb >> 8) & 255) / 255.0f;
+        float wb = (twigSrgb & 255) / 255.0f;
+
+        float[] lAx = new float[leaves];
+        float[] lAy = new float[leaves];
+        float[] lCos = new float[leaves];
+        float[] lSin = new float[leaves];
+        float[] lLen = new float[leaves];
+        float[] lWid = new float[leaves];
+        float[] lTone = new float[leaves];
+        for (int i = 0; i < leaves; i = i + 1) {
+            float t = (float)i / (float)Math.Max(1, leaves - 1);
+            float side = (i == leaves - 1) ? 0.0f : (((i & 1) == 0) ? -1.0f : 1.0f);
+            float jitterA = (PbrTextureBaker.HashNoise(i * 19 + seed, 11) - 0.5f) * 0.16f;
+            float jitterL = 0.88f + 0.24f * PbrTextureBaker.HashNoise(i * 31 + seed, 29);
+            float stemY = 0.14f + t * 0.72f;
+            float stemX = 0.50f + (float)Math.Sin((double)(stemY * 4.2f + (float)seed * 0.1f)) * 0.032f;
+            lAx[i] = stemX;
+            lAy[i] = stemY;
+            // Point upward (+V) and outward from central twig
+            float ang = (side == 0.0f) ? (1.5707963f + jitterA * 0.5f) : (1.5707963f - side * (0.62f + 0.30f * (1.0f - t)) + jitterA);
+            lCos[i] = (float)Math.Cos((double)ang);
+            lSin[i] = (float)Math.Sin((double)ang);
+            lLen[i] = (0.24f + 0.11f * (1.0f - Math.Abs(t - 0.45f))) * jitterL;
+            lWid[i] = lLen[i] * (0.34f + 0.08f * PbrTextureBaker.HashNoise(i * 43 + seed, 53));
+            lTone[i] = 0.86f + 0.26f * PbrTextureBaker.HashNoise(i * 17 + seed, 71);
+        }
+
+        float invW = 1.0f / (float)w;
+        float invH = 1.0f / (float)h;
+        PbrTextureBaker.ForRows(h, w, (int y0, int y1) => {
+            for (int y = y0; y < y1; y = y + 1) {
+                float v = 1.0f - ((float)y + 0.5f) * invH; // V=0 root bottom, V=1 canopy top
+                int row = y * w;
+                float stemCx = 0.50f + (float)Math.Sin((double)(v * 4.2f + (float)seed * 0.1f)) * 0.032f;
+                float stemHalfW = PbrTextureBaker.Lerp(0.019f, 0.0045f, Math.Clamp(v, 0.0f, 1.0f));
+
+                for (int x = 0; x < w; x = x + 1) {
+                    float u = ((float)x + 0.5f) * invW;
+                    int idx = row + x;
+                    int p = idx * 4;
+
+                    float outR = lr; float outG = lg; float outB = lb;
+                    float outA = 0.0f;
+                    float outAo = 1.0f;
+                    float outRough = 0.48f;
+                    float outH = 0.0f;
+
+                    // Woody central stem
+                    if (v >= 0.02f && v <= 0.88f) {
+                        float sd = Math.Abs(u - stemCx);
+                        float stemMask = PbrTextureBaker.SmoothStep(stemHalfW + 0.003f, stemHalfW - 0.002f, sd);
+                        if (stemMask > 0.001f) {
+                            float cyl = (float)Math.Sqrt((double)Math.Max(0.0f, 1.0f - Math.Min(1.0f, (sd / Math.Max(stemHalfW, 1e-4f)) * (sd / Math.Max(stemHalfW, 1e-4f)))));
+                            float bark = (PbrTextureBaker.SmoothNoise(u * 60.0f, v * 28.0f) - 0.5f) * 0.16f;
+                            outR = wr * (0.85f + 0.25f * cyl + bark);
+                            outG = wg * (0.85f + 0.25f * cyl + bark);
+                            outB = wb * (0.85f + 0.25f * cyl + bark);
+                            outA = stemMask;
+                            outAo = 0.72f + 0.24f * cyl;
+                            outRough = 0.82f;
+                            outH = cyl * 0.45f + bark * 0.25f;
+                        }
+                    }
+
+                    // Layered botanical leaves (painter's order bottom-to-top)
+                    for (int i = 0; i < leaves; i = i + 1) {
+                        float du = u - lAx[i];
+                        float dv = v - lAy[i];
+                        float along = du * lCos[i] + dv * lSin[i];
+                        float across = -du * lSin[i] + dv * lCos[i];
+                        float len = lLen[i];
+                        if (along < -0.02f || along > len + 0.02f) { continue; }
+                        float tL = Math.Clamp(along / len, 0.0f, 1.0f);
+                        // Lanceolate blade profile with subtle botanical serration
+                        float serr = 1.0f + 0.075f * (float)Math.Sin((double)(tL * 31.4159f)) * PbrTextureBaker.SmoothStep(0.12f, 0.30f, tL) * PbrTextureBaker.SmoothStep(0.96f, 0.72f, tL);
+                        float halfW = lWid[i] * (float)Math.Sin((double)(Math.Pow((double)tL, 0.78) * Math.PI)) * serr;
+                        float distEdge = Math.Abs(across) - halfW;
+                        float leafMask = PbrTextureBaker.SmoothStep(0.005f, -0.004f, distEdge)
+                                       * PbrTextureBaker.SmoothStep(-0.005f, 0.015f, along)
+                                       * PbrTextureBaker.SmoothStep(len + 0.005f, len - 0.012f, along);
+                        if (leafMask <= 0.001f) { continue; }
+
+                        float normAcross = Math.Abs(across) / Math.Max(halfW, 1.0e-4f);
+                        float midrib = PbrTextureBaker.SmoothStep(0.12f, 0.0f, normAcross) * (1.0f - tL * 0.55f);
+                        float veinPhase = (tL * 8.5f - normAcross * 2.1f) * 6.2831853f;
+                        float latVein = PbrTextureBaker.SmoothStep(0.68f, 0.98f, (float)Math.Cos((double)veinPhase))
+                                      * (1.0f - normAcross * 0.75f) * (1.0f - tL * 0.35f);
+                        float arch = (1.0f - normAcross * normAcross) * 0.28f;
+                        float leafH = 0.55f + arch + midrib * 0.32f + latVein * 0.14f;
+
+                        float tipGrad = PbrTextureBaker.SmoothStep(0.22f, 0.95f, tL);
+                        float microVar = (PbrTextureBaker.SmoothNoise(u * 42.0f + (float)i * 3.1f, v * 42.0f) - 0.5f) * 0.10f;
+                        float tone = lTone[i] + microVar;
+                        float cr = PbrTextureBaker.Lerp(lr, tr, tipGrad) * tone + (midrib * 0.09f + latVein * 0.04f);
+                        float cg = PbrTextureBaker.Lerp(lg, tg, tipGrad) * tone + (midrib * 0.12f + latVein * 0.05f);
+                        float cb = PbrTextureBaker.Lerp(lb, tb, tipGrad) * tone + (midrib * 0.04f);
+
+                        outR = PbrTextureBaker.Lerp(outR, cr, leafMask);
+                        outG = PbrTextureBaker.Lerp(outG, cg, leafMask);
+                        outB = PbrTextureBaker.Lerp(outB, cb, leafMask);
+                        outA = Math.Max(outA, leafMask);
+                        outAo = PbrTextureBaker.Lerp(outAo, Math.Clamp(0.84f + arch * 0.45f - latVein * 0.08f, 0.55f, 1.0f), leafMask);
+                        outRough = PbrTextureBaker.Lerp(outRough, Math.Clamp(0.36f + latVein * 0.14f + (1.0f - tipGrad) * 0.08f, 0.24f, 0.68f), leafMask);
+                        outH = PbrTextureBaker.Lerp(outH, leafH, leafMask);
+                    }
+
+                    hField[idx] = outH;
+                    albedo[p + 0] = PbrTextureBaker.ToByte(outR);
+                    albedo[p + 1] = PbrTextureBaker.ToByte(outG);
+                    albedo[p + 2] = PbrTextureBaker.ToByte(outB);
+                    albedo[p + 3] = PbrTextureBaker.ToByte(outA);
+
+                    orm[p + 0] = PbrTextureBaker.ToByte(outAo);
+                    orm[p + 1] = PbrTextureBaker.ToByte(outRough);
+                    orm[p + 2] = 0;
+                    orm[p + 3] = 255;
+                }
+            }
+        });
+        byte[] normal = PbrTextureBaker.BakeNormalFromHeight(hField, w, h, 2.25f);
+        return new PbrTextureSet("Foliage_Cluster_Card", w, h, albedo, normal, orm);
+    }
+
+    // 19. Classical East Asian Glazed Barrel & Pan Roof Tiles (琉璃筒瓦/青黛瓦: Glossy Ceramic Glaze, Crazing & Overlap Crevice AO)
+    public static PbrTextureSet BakeGlazedRoofTile(int width = 1024, int height = 1024,
+                                                   int glazeSrgb = 0x2A5B4E, int columns = 8, int rows = 6, int seed = 89) {
+        int w = width;
+        int h = height;
+        PbrTextureBaker.ValidateSize(w, h);
+        int cols = Math.Clamp(columns, 2, 32);
+        int rws = Math.Clamp(rows, 2, 32);
+        int n = w * h;
+        byte[] albedo = new byte[n * 4];
+        byte[] orm = new byte[n * 4];
+        float[] hField = new float[n];
+
+        float br = ((glazeSrgb >> 16) & 255) / 255.0f;
+        float bg = ((glazeSrgb >> 8) & 255) / 255.0f;
+        float bb = (glazeSrgb & 255) / 255.0f;
+        float invW = 1.0f / (float)w;
+        float invH = 1.0f / (float)h;
+        float sOff = (float)(seed & 255) * 0.31f;
+
+        PbrTextureBaker.ForRows(h, w, (int y0, int y1) => {
+            for (int y = y0; y < y1; y = y + 1) {
+                float v = ((float)y + 0.5f) * invH;
+                float rPos = v * (float)rws;
+                int rowIdx = (int)Math.Floor((double)rPos);
+                float fv = rPos - (float)rowIdx;
+                int row = y * w;
+
+                for (int x = 0; x < w; x = x + 1) {
+                    float u = ((float)x + 0.5f) * invW;
+                    float cPos = u * (float)cols;
+                    int colIdx = (int)Math.Floor((double)cPos);
+                    float fu = cPos - (float)colIdx;
+
+                    // Semicircular barrel ridge (imbrex) at fu in [0.0..0.34] and concave pan trough (tegula) in [0.34..1.0]
+                    float barrelH;
+                    float troughMask = 0.0f;
+                    if (fu < 0.36f) {
+                        float tB = (fu / 0.36f) * 2.0f - 1.0f;
+                        barrelH = 0.42f + 0.58f * (float)Math.Sqrt((double)Math.Max(0.0f, 1.0f - tB * tB));
+                    } else {
+                        float tT = ((fu - 0.36f) / 0.64f) * 2.0f - 1.0f;
+                        barrelH = 0.22f + 0.24f * (tT * tT);
+                        troughMask = 1.0f - tT * tT;
+                    }
+
+                    // Horizontal tile overlap step & shadow lip at bottom of each course
+                    float lapLip = PbrTextureBaker.SmoothStep(0.08f, 0.0f, fv);
+                    float lapShadow = PbrTextureBaker.SmoothStep(0.16f, 0.02f, fv) * (1.0f - lapLip * 0.5f);
+                    float tileSlope = (1.0f - fv) * 0.18f;
+
+                    float tileVar = 0.90f + 0.20f * PbrTextureBaker.HashNoise(colIdx * 23 + seed, rowIdx * 41 + 7);
+                    float glazePool = PbrTextureBaker.SmoothNoise(u * 20.0f + sOff, v * 20.0f) * 0.12f - 0.06f;
+                    float crackle = PbrTextureBaker.SmoothStep(0.10f, 0.02f, PbrTextureBaker.CellularPore(u * 64.0f + sOff, v * 64.0f)) * 0.18f;
+                    float moss = troughMask * lapShadow * PbrTextureBaker.SmoothStep(0.45f, 0.78f, PbrTextureBaker.SmoothNoise(u * 14.0f, v * 14.0f + sOff)) * 0.65f;
+
+                    int idx = row + x;
+                    int p = idx * 4;
+                    hField[idx] = barrelH + tileSlope - lapLip * 0.48f - crackle * 0.12f;
+
+                    float shade = (tileVar + glazePool - crackle * 0.22f) * (1.0f - lapShadow * 0.34f);
+                    float r = PbrTextureBaker.Lerp(br * shade, 0.22f, moss);
+                    float g = PbrTextureBaker.Lerp(bg * shade, 0.30f, moss);
+                    float b = PbrTextureBaker.Lerp(bb * shade, 0.18f, moss);
+                    albedo[p + 0] = PbrTextureBaker.ToByte(r);
+                    albedo[p + 1] = PbrTextureBaker.ToByte(g);
+                    albedo[p + 2] = PbrTextureBaker.ToByte(b);
+                    albedo[p + 3] = 255;
+
+                    float ao = Math.Clamp(0.96f - lapShadow * 0.44f - troughMask * 0.14f, 0.32f, 1.0f);
+                    float rough = Math.Clamp(0.20f + crackle * 0.35f + lapShadow * 0.22f + moss * 0.58f, 0.14f, 0.94f);
+                    orm[p + 0] = PbrTextureBaker.ToByte(ao);
+                    orm[p + 1] = PbrTextureBaker.ToByte(rough);
+                    orm[p + 2] = PbrTextureBaker.ToByte(0.04f * (1.0f - moss));
+                    orm[p + 3] = 255;
+                }
+            }
+        });
+        byte[] normal = PbrTextureBaker.BakeNormalFromHeight(hField, w, h, 2.85f);
+        return new PbrTextureSet("Glazed_Roof_Tile_1K", w, h, albedo, normal, orm);
+    }
+
     // Sobel 3x3 height-field gradient -> wrapped tangent-space RGBA8 normal map
     public static byte[] BakeNormalFromHeight(float[] hField, int width, int height, float strength = 2.0f) {
         if (hField == null || hField.Length != width * height) {

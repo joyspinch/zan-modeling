@@ -190,6 +190,91 @@ public static class MeshSculptor {
         return dst;
     }
 
+    // Builds a subdivided double-sided arched multi-card foliage cluster with outward-tilted canopy normals,
+    // vertical AO vertex-color gradient, and bottom-anchored y >= 0 for GPU wind sway (max(inPos.y, 0.0)).
+    // UV v=1 at base (stem) and v=0 at crown (tip) matches PbrTextureBaker.BakeFoliageClusterCard.
+    public static Mesh3D BuildCurvedFoliageCrossCard(float width = 1.4f, float height = 1.6f, int cards = 3,
+                                                     float archBend = 0.18f, float twistDeg = 12.0f) {
+        float w = float.IsFinite(width) ? Math.Max(0.05f, width) : 1.4f;
+        float h = float.IsFinite(height) ? Math.Max(0.05f, height) : 1.6f;
+        int nCards = Math.Clamp(cards, 1, 6);
+        float bend = float.IsFinite(archBend) ? Math.Clamp(archBend, -0.6f, 0.6f) : 0.18f;
+        float twistRadMax = (float.IsFinite(twistDeg) ? twistDeg : 12.0f) * ((float)Math.PI / 180.0f);
+
+        int segsX = 3;
+        int segsY = 4;
+        int cols = segsX + 1;
+        int rows = segsY + 1;
+        Mesh3D mesh = new Mesh3D();
+
+        for (int c = 0; c < nCards; c = c + 1) {
+            float baseAng = (float)c * ((float)Math.PI / (float)nCards);
+            int frontBase = mesh.VertexCount();
+            for (int iy = 0; iy < rows; iy = iy + 1) {
+                float v = (float)iy / (float)segsY;
+                float uvV = 1.0f - v;
+                float ao = 0.62f + 0.38f * v;
+                float ang = baseAng + twistRadMax * v;
+                float ca = (float)Math.Cos((double)ang);
+                float sa = (float)Math.Sin((double)ang);
+                for (int ix = 0; ix < cols; ix = ix + 1) {
+                    float u = (float)ix / (float)segsX;
+                    float lx = (u - 0.5f) * w;
+                    float ly = Math.Max(0.0f, v * h);
+                    float cup = ((u - 0.5f) * (u - 0.5f) * 4.0f - 0.5f) * 0.22f * w * v;
+                    float lz = bend * h * (v * v) + bend * cup;
+
+                    float wx = lx * ca - lz * sa;
+                    float wz = lx * sa + lz * ca;
+                    Vector3 nrm = MeshRefiner.SafeUnit(new Vector3(wx, ly * 0.80f + h * 0.42f, wz));
+                    mesh.VertexC(wx, ly, wz, nrm.X, nrm.Y, nrm.Z, u, uvV, ao, ao, ao, 1.0f);
+                }
+            }
+
+            int backBase = mesh.VertexCount();
+            for (int iy = 0; iy < rows; iy = iy + 1) {
+                float v = (float)iy / (float)segsY;
+                float uvV = 1.0f - v;
+                float ao = 0.62f + 0.38f * v;
+                float ang = baseAng + twistRadMax * v;
+                float ca = (float)Math.Cos((double)ang);
+                float sa = (float)Math.Sin((double)ang);
+                for (int ix = 0; ix < cols; ix = ix + 1) {
+                    float u = (float)ix / (float)segsX;
+                    float lx = (u - 0.5f) * w;
+                    float ly = Math.Max(0.0f, v * h);
+                    float cup = ((u - 0.5f) * (u - 0.5f) * 4.0f - 0.5f) * 0.22f * w * v;
+                    float lz = bend * h * (v * v) + bend * cup;
+
+                    float wx = lx * ca - lz * sa;
+                    float wz = lx * sa + lz * ca;
+                    // Upward-biased canopy normal on back side avoids pitch-black backlit card artifacts.
+                    Vector3 nrm = MeshRefiner.SafeUnit(new Vector3(wx * 0.65f, ly * 0.85f + h * 0.50f, wz * 0.65f));
+                    mesh.VertexC(wx, ly, wz, nrm.X, nrm.Y, nrm.Z, u, uvV, ao, ao, ao, 1.0f);
+                }
+            }
+
+            for (int iy = 0; iy < segsY; iy = iy + 1) {
+                for (int ix = 0; ix < segsX; ix = ix + 1) {
+                    int f00 = frontBase + iy * cols + ix;
+                    int f10 = f00 + 1;
+                    int f01 = f00 + cols;
+                    int f11 = f01 + 1;
+                    mesh.Triangle(f00, f10, f11);
+                    mesh.Triangle(f00, f11, f01);
+
+                    int b00 = backBase + iy * cols + ix;
+                    int b10 = b00 + 1;
+                    int b01 = b00 + cols;
+                    int b11 = b01 + 1;
+                    mesh.Triangle(b00, b11, b10);
+                    mesh.Triangle(b00, b01, b11);
+                }
+            }
+        }
+        return mesh;
+    }
+
     private static Mesh3D SubdivideEdgeOnce(Mesh3D src, float maxLenSq, out bool didSplit) {
         didSplit = false;
         float[] v = src.VertexArray();

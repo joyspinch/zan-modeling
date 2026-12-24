@@ -1,0 +1,441 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using System.Threading;
+using Zan.Game.Render3D;
+using Zan.Modeling.Inspection;
+using Zan.Modeling.MeshOps;
+
+namespace Zan.Modeling.Textures;
+
+// Pure-Zan UV-space mesh map baker: rasterizes Mesh3D triangles into UV space, traces cosine-weighted
+// Fibonacci-hemisphere Ambient Occlusion rays against FlatTriBvh in parallel, bakes discrete signed
+// curvature for crevice grime & convex edge-wear, dilates UV island gutters, and composites onto any PbrTextureSet.
+public static class MeshTextureBaker {
+    public static MeshBakedMaps BakeMeshAoAndCurvature(Mesh3D mesh, int width = 512, int height = 512,
+                                                       int aoRays = 16, float aoRadius = 0.0f,
+                                                       int dilationPixels = 4) {
+        if (mesh == null) { throw new ArgumentNullException("mesh"); }
+        if (width < 16 || width > 2048 || height < 16 || height > 2048) {
+            throw new ArgumentOutOfRangeException("Bake dimensions must be within [16, 2048].");
+        }
+        int w = width;
+        int h = height;
+        int n = w * h;
+        int rays = Math.Clamp(aoRays, 4, 64);
+        int dilate = Math.Clamp(dilationPixels, 0, 16);
+
+        float[] aoMap = new float[n];
+        float[] curvMap = new float[n];
+        byte[] mask = new byte[n];
+        for (int i = 0; i < n; i = i + 1) {
+            aoMap[i] = 1.0f;
+            curvMap[i] = 0.0f;
+        }
+
+        if (mesh.VertexCount() < 3 || mesh.IndexCount() < 3) {
+            return new MeshBakedMaps(w, h, aoMap, curvMap, mask);
+        }
+
+        float[] v = mesh.VertexArray();
+        ushort[] ix = mesh.IndexArray();
+        int step = mesh.StrideFloats();
+        int vCount = mesh.VertexCount();
+        int triCount = ix.Length / 3;
+
+        // 1. Compute welded discrete mean curvature per vertex (+1 concave cavity, -1 convex sharp edge).
+        int[] vToW;
+        List<Vector3> wPos = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
+        int wCount = wPos.Count;
+        Vector3[] wNrm = MeshTextureBaker.ComputeWeldedNormals(wPos, vToW, ix);
+        float[] curvVert = MeshTextureBaker.ComputeWeldedCurvature(wPos, wNrm, vToW, ix);
+
+        // 2. Build flat BVH and resolve AO ray radius from mesh bounding diagonal if not specified.
+        FlatTriBvh bvh = new FlatTriBvh(mesh);
+        float diag = 1.0f;
+        if (bvh.NodeCount > 0) {
+            float dx = bvh.NMaxX[0] - bvh.NMinX[0];
+            float dy = bvh.NMaxY[0] - bvh.NMinY[0];
+            float dz = bvh.NMaxZ[0] - bvh.NMinZ[0];
+            diag = Math.Max(1.0e-3f, (float)Math.Sqrt((double)(dx * dx + dy * dy + dz * dz)));
+        }
+        float maxRayDist = aoRadius > 1.0e-4f ? aoRadius : (diag * 0.28f);
+        float rayBias = Math.Max(1.0e-4f, diag * 0.0012f);
+
+        // 3. Rasterize UV triangles into world-space G-buffer arrays (pos, normal, curvature).
+        float[] posX = new float[n];
+        float[] posY = new float[n];
+        float[] posZ = new float[n];
+        float[] nrmX = new float[n];
+        float[] nrmY = new float[n];
+        float[] nrmZ = new float[n];
+
+        for (int t = 0; t < triCount; t = t + 1) {
+            int i0 = (int)ix[t * 3 + 0];
+            int i1 = (int)ix[t * 3 + 1];
+            int i2 = (int)ix[t * 3 + 2];
+            int o0 = i0 * step;
+            int o1 = i1 * step;
+            int o2 = i2 * step;
+
+            float u0 = v[o0 + 6]; float v0 = v[o0 + 7];
+            float u1 = v[o1 + 6]; float v1 = v[o1 + 7];
+            float u2 = v[o2 + 6]; float v2 = v[o2 + 7];
+
+            // Shift tile-wrapped triangles into [0..1] based on triangle centroid UV.
+            float uShift = (float)Math.Floor((double)((u0 + u1 + u2) * 0.33333334f));
+            float vShift = (float)Math.Floor((double)((v0 + v1 + v2) * 0.33333334f));
+            float sx0 = (u0 - uShift) * (float)w;
+            float sy0 = (v0 - vShift) * (float)h;
+            float sx1 = (u1 - uShift) * (float)w;
+            float sy1 = (v1 - vShift) * (float)h;
+            float sx2 = (u2 - uShift) * (float)w;
+            float sy2 = (v2 - vShift) * (float)h;
+
+            float area = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0);
+            if (Math.Abs(area) <= 1.0e-6f) { continue; }
+            float invArea = 1.0f / area;
+
+            int minX = Math.Max(0, (int)Math.Floor((double)Math.Min(sx0, Math.Min(sx1, sx2))));
+            int maxX = Math.Min(w - 1, (int)Math.Ceiling((double)Math.Max(sx0, Math.Max(sx1, sx2))));
+            int minY = Math.Max(0, (int)Math.Floor((double)Math.Min(sy0, Math.Min(sy1, sy2))));
+            int maxY = Math.Min(h - 1, (int)Math.Ceiling((double)Math.Max(sy0, Math.Max(sy1, sy2))));
+
+            float px0 = v[o0]; float py0 = v[o0 + 1]; float pz0 = v[o0 + 2];
+            float px1 = v[o1]; float py1 = v[o1 + 1]; float pz1 = v[o1 + 2];
+            float px2 = v[o2]; float py2 = v[o2 + 1]; float pz2 = v[o2 + 2];
+
+            float nx0 = v[o0 + 3]; float ny0 = v[o0 + 4]; float nz0 = v[o0 + 5];
+            float nx1 = v[o1 + 3]; float ny1 = v[o1 + 4]; float nz1 = v[o1 + 5];
+            float nx2 = v[o2 + 3]; float ny2 = v[o2 + 4]; float nz2 = v[o2 + 5];
+
+            float c0 = curvVert[vToW[i0]];
+            float c1 = curvVert[vToW[i1]];
+            float c2 = curvVert[vToW[i2]];
+
+            for (int y = minY; y <= maxY; y = y + 1) {
+                float py = (float)y + 0.5f;
+                int row = y * w;
+                for (int x = minX; x <= maxX; x = x + 1) {
+                    float px = (float)x + 0.5f;
+                    float w0 = ((sx1 - px) * (sy2 - py) - (sy1 - py) * (sx2 - px)) * invArea;
+                    float w1 = ((sx2 - px) * (sy0 - py) - (sy2 - py) * (sx0 - px)) * invArea;
+                    float w2 = 1.0f - w0 - w1;
+                    if (w0 < -1.0e-4f || w1 < -1.0e-4f || w2 < -1.0e-4f) { continue; }
+
+                    int idx = row + x;
+                    posX[idx] = w0 * px0 + w1 * px1 + w2 * px2;
+                    posY[idx] = w0 * py0 + w1 * py1 + w2 * py2;
+                    posZ[idx] = w0 * pz0 + w1 * pz1 + w2 * pz2;
+
+                    float nx = w0 * nx0 + w1 * nx1 + w2 * nx2;
+                    float ny = w0 * ny0 + w1 * ny1 + w2 * ny2;
+                    float nz = w0 * nz0 + w1 * nz1 + w2 * nz2;
+                    float nl = (float)Math.Sqrt((double)(nx * nx + ny * ny + nz * nz));
+                    if (nl > 1.0e-7f) {
+                        float invNl = 1.0f / nl;
+                        nx = nx * invNl; ny = ny * invNl; nz = nz * invNl;
+                    } else {
+                        nx = 0.0f; ny = 1.0f; nz = 0.0f;
+                    }
+                    nrmX[idx] = nx; nrmY[idx] = ny; nrmZ[idx] = nz;
+                    curvMap[idx] = Math.Clamp(w0 * c0 + w1 * c1 + w2 * c2, -1.0f, 1.0f);
+                    mask[idx] = 1;
+                }
+            }
+        }
+
+        // 4. Precompute cosine-weighted Fibonacci hemisphere directions in local tangent space (Z = up).
+        float[] hemiX = new float[rays];
+        float[] hemiY = new float[rays];
+        float[] hemiZ = new float[rays];
+        float goldenAngle = 2.39996323f;
+        for (int r = 0; r < rays; r = r + 1) {
+            float u = ((float)r + 0.5f) / (float)rays;
+            float rad = (float)Math.Sqrt((double)Math.Clamp(u, 0.0f, 0.995f));
+            float theta = (float)r * goldenAngle;
+            hemiX[r] = rad * (float)Math.Cos((double)theta);
+            hemiY[r] = rad * (float)Math.Sin((double)theta);
+            hemiZ[r] = (float)Math.Sqrt((double)Math.Max(0.005f, 1.0f - rad * rad));
+        }
+
+        // 5. Parallel BVH raytraced Ambient Occlusion for all covered texels.
+        Action<int, int> traceRows = (int y0, int y1) => {
+            for (int y = y0; y < y1; y = y + 1) {
+                int row = y * w;
+                for (int x = 0; x < w; x = x + 1) {
+                    int idx = row + x;
+                    if (mask[idx] == 0) { continue; }
+
+                    float nx = nrmX[idx]; float ny = nrmY[idx]; float nz = nrmZ[idx];
+                    float ox = posX[idx] + nx * rayBias;
+                    float oy = posY[idx] + ny * rayBias;
+                    float oz = posZ[idx] + nz * rayBias;
+
+                    // Build orthonormal basis (T, B, N) with deterministic per-texel azimuth jitter.
+                    float upX = Math.Abs(ny) < 0.9f ? 0.0f : 1.0f;
+                    float upY = Math.Abs(ny) < 0.9f ? 1.0f : 0.0f;
+                    float upZ = 0.0f;
+                    float tx = upY * nz - upZ * ny;
+                    float ty = upZ * nx - upX * nz;
+                    float tz = upX * ny - upY * nx;
+                    float tl = (float)Math.Sqrt((double)(tx * tx + ty * ty + tz * tz));
+                    if (tl > 1.0e-7f) { float invTl = 1.0f / tl; tx = tx * invTl; ty = ty * invTl; tz = tz * invTl; }
+                    float bx = ny * tz - nz * ty;
+                    float by = nz * tx - nx * tz;
+                    float bz = nx * ty - ny * tx;
+
+                    float spin = MeshTextureBaker.Hash01(x, y) * 6.2831853f;
+                    float cs = (float)Math.Cos((double)spin);
+                    float sn = (float)Math.Sin((double)spin);
+
+                    float occSum = 0.0f;
+                    for (int r = 0; r < rays; r = r + 1) {
+                        float lx = hemiX[r] * cs - hemiY[r] * sn;
+                        float ly = hemiX[r] * sn + hemiY[r] * cs;
+                        float lz = hemiZ[r];
+                        float dx = tx * lx + bx * ly + nx * lz;
+                        float dy = ty * lx + by * ly + ny * lz;
+                        float dz = tz * lx + bz * ly + nz * lz;
+                        float hit = bvh.RaycastMinDist(ox, oy, oz, dx, dy, dz, rayBias * 0.5f, maxRayDist, false);
+                        if (hit > 0.0f) {
+                            float falloff = 1.0f - Math.Clamp(hit / maxRayDist, 0.0f, 1.0f);
+                            occSum = occSum + falloff * falloff;
+                        }
+                    }
+                    aoMap[idx] = Math.Clamp(1.0f - (occSum / (float)rays), 0.0f, 1.0f);
+                }
+            }
+        };
+
+        if (h >= 16 && Parallel.ProcessorCount > 1) {
+            Parallel.ForRange(0, h, traceRows);
+        } else {
+            traceRows(0, h);
+        }
+
+        // 6. Dilate UV island gutters so bilinear/mipmap sampling across UV seams never bleeds.
+        if (dilate > 0) {
+            byte[] workMask = new byte[n];
+            for (int i = 0; i < n; i = i + 1) { workMask[i] = mask[i]; }
+            float[] nextAo = new float[n];
+            float[] nextCurv = new float[n];
+            byte[] nextMask = new byte[n];
+
+            for (int pass = 0; pass < dilate; pass = pass + 1) {
+                bool anyFilled = false;
+                for (int y = 0; y < h; y = y + 1) {
+                    int row = y * w;
+                    for (int x = 0; x < w; x = x + 1) {
+                        int idx = row + x;
+                        nextAo[idx] = aoMap[idx];
+                        nextCurv[idx] = curvMap[idx];
+                        nextMask[idx] = workMask[idx];
+                        if (workMask[idx] != 0) { continue; }
+
+                        float sumAo = 0.0f;
+                        float sumCurv = 0.0f;
+                        int cnt = 0;
+                        for (int dy = -1; dy <= 1; dy = dy + 1) {
+                            int ny = y + dy;
+                            if (ny < 0 || ny >= h) { continue; }
+                            int nRow = ny * w;
+                            for (int dx = -1; dx <= 1; dx = dx + 1) {
+                                int nx = x + dx;
+                                if (nx < 0 || nx >= w) { continue; }
+                                int nIdx = nRow + nx;
+                                if (workMask[nIdx] != 0) {
+                                    sumAo = sumAo + aoMap[nIdx];
+                                    sumCurv = sumCurv + curvMap[nIdx];
+                                    cnt = cnt + 1;
+                                }
+                            }
+                        }
+                        if (cnt > 0) {
+                            float invC = 1.0f / (float)cnt;
+                            nextAo[idx] = sumAo * invC;
+                            nextCurv[idx] = sumCurv * invC;
+                            nextMask[idx] = 1;
+                            anyFilled = true;
+                        }
+                    }
+                }
+                for (int i = 0; i < n; i = i + 1) {
+                    aoMap[i] = nextAo[i];
+                    curvMap[i] = nextCurv[i];
+                    workMask[i] = nextMask[i];
+                }
+                if (!anyFilled) { break; }
+            }
+        }
+
+        return new MeshBakedMaps(w, h, aoMap, curvMap, mask);
+    }
+
+    // Composites baked raytraced AO + crevice grime + convex edge-wear onto any procedural PbrTextureSet
+    // (returns a new PbrTextureSet; baseTex is never mutated).
+    public static PbrTextureSet CompositeMeshWeathering(PbrTextureSet baseTex, MeshBakedMaps maps,
+                                                        float aoStrength = 0.68f,
+                                                        float grimeStrength = 0.30f,
+                                                        float edgeWearStrength = 0.36f,
+                                                        int grimeSrgb = 0x1E1A15,
+                                                        int wearSrgb = 0xD8D4CC,
+                                                        float wearRoughness = 0.28f,
+                                                        float wearMetallicBoost = 0.25f) {
+        if (baseTex == null) { throw new ArgumentNullException("baseTex"); }
+        if (maps == null) { throw new ArgumentNullException("maps"); }
+        baseTex.EnsurePixelsDecoded();
+
+        int w = baseTex.Width;
+        int h = baseTex.Height;
+        int n = w * h;
+        byte[] dstAlb = baseTex.AlbedoRgba != null ? new byte[n * 4] : null;
+        byte[] dstNrm = baseTex.NormalRgba != null ? new byte[n * 4] : null;
+        byte[] dstOrm = new byte[n * 4];
+        if (dstNrm != null) {
+            for (int i = 0; i < dstNrm.Length; i = i + 1) { dstNrm[i] = baseTex.NormalRgba[i]; }
+        }
+
+        float aoStr = Math.Clamp(aoStrength, 0.0f, 1.0f);
+        float grimeStr = Math.Clamp(grimeStrength, 0.0f, 1.0f);
+        float wearStr = Math.Clamp(edgeWearStrength, 0.0f, 1.0f);
+        float grR = ((grimeSrgb >> 16) & 255) / 255.0f;
+        float grG = ((grimeSrgb >> 8) & 255) / 255.0f;
+        float grB = (grimeSrgb & 255) / 255.0f;
+        float wrR = ((wearSrgb >> 16) & 255) / 255.0f;
+        float wrG = ((wearSrgb >> 8) & 255) / 255.0f;
+        float wrB = (wearSrgb & 255) / 255.0f;
+        float wRough = Math.Clamp(wearRoughness, 0.05f, 0.95f);
+        float wMetal = Math.Clamp(wearMetallicBoost, 0.0f, 0.95f);
+        bool sameDim = (maps.Width == w && maps.Height == h);
+        float invW = 1.0f / (float)w;
+        float invH = 1.0f / (float)h;
+        byte[] srcAlb = baseTex.AlbedoRgba;
+        byte[] srcOrm = baseTex.OrmRgba;
+
+        Action<int, int> compRows = (int y0, int y1) => {
+            for (int y = y0; y < y1; y = y + 1) {
+                float v = ((float)y + 0.5f) * invH;
+                int row = y * w;
+                for (int x = 0; x < w; x = x + 1) {
+                    int idx = row + x;
+                    int p = idx * 4;
+                    float ao;
+                    float curv;
+                    if (sameDim) {
+                        ao = maps.AoMap[idx];
+                        curv = maps.CurvatureMap[idx];
+                    } else {
+                        float u = ((float)x + 0.5f) * invW;
+                        ao = maps.SampleAoBilinear(u, v);
+                        curv = maps.SampleCurvatureBilinear(u, v);
+                    }
+
+                    float cavity = Math.Clamp((1.0f - ao) * 0.75f + Math.Max(0.0f, curv) * 0.45f, 0.0f, 1.0f);
+                    float edgeWear = Math.Clamp(Math.Max(0.0f, -curv) * (0.45f + 0.55f * ao), 0.0f, 1.0f);
+                    float grimeMix = cavity * grimeStr;
+                    float wearMix = edgeWear * wearStr;
+
+                    if (dstAlb != null && srcAlb != null) {
+                        float r = (float)srcAlb[p + 0] / 255.0f;
+                        float g = (float)srcAlb[p + 1] / 255.0f;
+                        float b = (float)srcAlb[p + 2] / 255.0f;
+                        r = r + (grR - r) * grimeMix;
+                        g = g + (grG - g) * grimeMix;
+                        b = b + (grB - b) * grimeMix;
+                        r = r + (wrR - r) * wearMix;
+                        g = g + (wrG - g) * wearMix;
+                        b = b + (wrB - b) * wearMix;
+                        dstAlb[p + 0] = MeshTextureBaker.ToByte(r);
+                        dstAlb[p + 1] = MeshTextureBaker.ToByte(g);
+                        dstAlb[p + 2] = MeshTextureBaker.ToByte(b);
+                        dstAlb[p + 3] = srcAlb[p + 3];
+                    }
+
+                    float baseAo = srcOrm != null ? ((float)srcOrm[p + 0] / 255.0f) : 1.0f;
+                    float baseRough = srcOrm != null ? ((float)srcOrm[p + 1] / 255.0f) : 0.5f;
+                    float baseMetal = srcOrm != null ? ((float)srcOrm[p + 2] / 255.0f) : 0.0f;
+
+                    float outAo = baseAo * (1.0f - aoStr + aoStr * ao);
+                    float outRough = Math.Clamp(baseRough + grimeMix * 0.35f, 0.04f, 0.98f);
+                    outRough = outRough + (wRough - outRough) * wearMix;
+                    float outMetal = Math.Clamp(baseMetal * (1.0f - grimeMix * 0.65f) + wMetal * wearMix, 0.0f, 1.0f);
+
+                    dstOrm[p + 0] = MeshTextureBaker.ToByte(outAo);
+                    dstOrm[p + 1] = MeshTextureBaker.ToByte(outRough);
+                    dstOrm[p + 2] = MeshTextureBaker.ToByte(outMetal);
+                    dstOrm[p + 3] = 255;
+                }
+            }
+        };
+
+        if (h >= 32 && (long)w * (long)h >= 65536L && Parallel.ProcessorCount > 1) {
+            Parallel.ForRange(0, h, compRows);
+        } else {
+            compRows(0, h);
+        }
+        return new PbrTextureSet(baseTex.Name + "_BakedWear", w, h, dstAlb, dstNrm, dstOrm);
+    }
+
+    private static Vector3[] ComputeWeldedNormals(List<Vector3> wPos, int[] vToW, ushort[] ix) {
+        int wCount = wPos.Count;
+        Vector3[] acc = new Vector3[wCount];
+        int triCount = ix.Length / 3;
+        for (int t = 0; t < triCount; t = t + 1) {
+            int w0 = vToW[(int)ix[t * 3 + 0]];
+            int w1 = vToW[(int)ix[t * 3 + 1]];
+            int w2 = vToW[(int)ix[t * 3 + 2]];
+            if (w0 == w1 || w1 == w2 || w2 == w0) { continue; }
+            Vector3 cross = Vector3.Cross(
+                Vector3.Subtract(wPos[w1], wPos[w0]),
+                Vector3.Subtract(wPos[w2], wPos[w0]));
+            acc[w0] = Vector3.Add(acc[w0], cross);
+            acc[w1] = Vector3.Add(acc[w1], cross);
+            acc[w2] = Vector3.Add(acc[w2], cross);
+        }
+        for (int w = 0; w < wCount; w = w + 1) {
+            acc[w] = MeshRefiner.SafeUnit(acc[w]);
+        }
+        return acc;
+    }
+
+    private static float[] ComputeWeldedCurvature(List<Vector3> wPos, Vector3[] wNrm, int[] vToW, ushort[] ix) {
+        int wCount = wPos.Count;
+        Vector3[] nbrSum = new Vector3[wCount];
+        int[] nbrDeg = new int[wCount];
+        float[] edgeLenSum = new float[wCount];
+        int triCount = ix.Length / 3;
+        for (int t = 0; t < triCount; t = t + 1) {
+            int w0 = vToW[(int)ix[t * 3 + 0]];
+            int w1 = vToW[(int)ix[t * 3 + 1]];
+            int w2 = vToW[(int)ix[t * 3 + 2]];
+            if (w0 == w1 || w1 == w2 || w2 == w0) { continue; }
+            Vector3 p0 = wPos[w0]; Vector3 p1 = wPos[w1]; Vector3 p2 = wPos[w2];
+            float l01 = Vector3.Subtract(p1, p0).Length();
+            float l12 = Vector3.Subtract(p2, p1).Length();
+            float l20 = Vector3.Subtract(p0, p2).Length();
+            nbrSum[w0] = Vector3.Add(nbrSum[w0], Vector3.Add(p1, p2)); nbrDeg[w0] = nbrDeg[w0] + 2; edgeLenSum[w0] = edgeLenSum[w0] + l01 + l20;
+            nbrSum[w1] = Vector3.Add(nbrSum[w1], Vector3.Add(p2, p0)); nbrDeg[w1] = nbrDeg[w1] + 2; edgeLenSum[w1] = edgeLenSum[w1] + l01 + l12;
+            nbrSum[w2] = Vector3.Add(nbrSum[w2], Vector3.Add(p0, p1)); nbrDeg[w2] = nbrDeg[w2] + 2; edgeLenSum[w2] = edgeLenSum[w2] + l12 + l20;
+        }
+        float[] curv = new float[wCount];
+        for (int w = 0; w < wCount; w = w + 1) {
+            if (nbrDeg[w] <= 0 || edgeLenSum[w] <= 1.0e-7f) { continue; }
+            float avgLen = edgeLenSum[w] / (float)nbrDeg[w];
+            Vector3 lap = Vector3.Subtract(Vector3.Multiply(nbrSum[w], 1.0f / (float)nbrDeg[w]), wPos[w]);
+            curv[w] = Math.Clamp(Vector3.Dot(lap, wNrm[w]) / Math.Max(avgLen, 1.0e-5f) * 2.2f, -1.0f, 1.0f);
+        }
+        return curv;
+    }
+
+    private static float Hash01(int x, int y) {
+        uint h = (uint)(x * 374761393 + y * 668265263);
+        h = (h ^ (h >> 13)) * 1274126177u;
+        h = h ^ (h >> 16);
+        return (float)(h & 0xFFFFu) / 65535.0f;
+    }
+
+    private static byte ToByte(float v) {
+        return (byte)Math.Clamp((int)(v * 255.0f + 0.5f), 0, 255);
+    }
+}

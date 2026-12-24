@@ -36,15 +36,81 @@ public static class Program {
         PbrTextureSet bronze = PbrTextureBaker.BakePatinatedBronze(128, 128);
         PbrTextureSet hexi = PbrTextureBaker.BakeHexiPolychromeTrim(128, 64);
 
+        PbrTextureSet foliage = PbrTextureBaker.BakeFoliageClusterCard(128, 128);
+        PbrTextureSet roofTile = PbrTextureBaker.BakeGlazedRoofTile(128, 128);
+
         bool pbrOk = timber.AlbedoRgba != null && timber.NormalRgba != null && timber.OrmRgba != null
                   && relief.AlbedoRgba != null && relief.NormalRgba != null && relief.OrmRgba != null
                   && bronze.AlbedoRgba != null && bronze.NormalRgba != null && bronze.OrmRgba != null
                   && hexi.AlbedoRgba != null && hexi.NormalRgba != null && hexi.OrmRgba != null
+                  && foliage.AlbedoRgba != null && foliage.NormalRgba != null && foliage.OrmRgba != null
+                  && roofTile.AlbedoRgba != null && roofTile.NormalRgba != null && roofTile.OrmRgba != null
                   && timber.AlbedoRgba.Length == 128 * 128 * 4
-                  && hexi.OrmRgba.Length == 128 * 64 * 4;
+                  && hexi.OrmRgba.Length == 128 * 64 * 4
+                  && foliage.AlbedoRgba.Length == 128 * 128 * 4
+                  && roofTile.OrmRgba.Length == 128 * 128 * 4;
         if (!pbrOk) {
             Console.WriteLine("FAIL_PBR");
             return;
+        }
+
+        // Verify foliage alpha-cutout has both transparent background and opaque leaves.
+        int transparentPx = 0;
+        int opaquePx = 0;
+        for (int i = 0; i < 128 * 128; i = i + 1) {
+            byte a = foliage.AlbedoRgba[i * 4 + 3];
+            if (a == 0) { transparentPx = transparentPx + 1; }
+            if (a >= 200) { opaquePx = opaquePx + 1; }
+        }
+        if (transparentPx == 0 || opaquePx == 0) {
+            Console.WriteLine("FAIL_FOLIAGE_ALPHA");
+            return;
+        }
+
+        // Verify UV-space mesh AO + curvature baker and weathering compositor.
+        MeshBakedMaps maps = MeshTextureBaker.BakeMeshAoAndCurvature(rock, 64, 64, 8, 0.0f, 3);
+        if (maps.Width != 64 || maps.Height != 64 || maps.CoveredTexelCount() <= 0) {
+            Console.WriteLine("FAIL_BAKE_MAPS");
+            return;
+        }
+        for (int i = 0; i < maps.AoMap.Length; i = i + 1) {
+            float ao = maps.AoMap[i];
+            float cv = maps.CurvatureMap[i];
+            if (!float.IsFinite(ao) || ao < 0.0f || ao > 1.0f
+                || !float.IsFinite(cv) || cv < -1.0f || cv > 1.0f) {
+                Console.WriteLine("FAIL_BAKE_RANGE");
+                return;
+            }
+        }
+        float sampleAo = maps.SampleAoBilinear(0.5f, 0.5f);
+        float sampleCv = maps.SampleCurvatureBilinear(0.5f, 0.5f);
+        if (!float.IsFinite(sampleAo) || !float.IsFinite(sampleCv)) {
+            Console.WriteLine("FAIL_BAKE_SAMPLE");
+            return;
+        }
+
+        byte origBronze0 = bronze.AlbedoRgba[0];
+        PbrTextureSet weathered = MeshTextureBaker.CompositeMeshWeathering(bronze, maps);
+        if (weathered == null || weathered.Width != 128 || weathered.Height != 128
+            || weathered.AlbedoRgba == null || weathered.OrmRgba == null
+            || bronze.AlbedoRgba[0] != origBronze0) {
+            Console.WriteLine("FAIL_COMPOSITE");
+            return;
+        }
+
+        // Verify curved foliage cross-card geometry and bottom-anchored y >= 0 for wind sway.
+        Mesh3D card = MeshSculptor.BuildCurvedFoliageCrossCard(1.4f, 1.6f, 3, 0.18f, 12.0f);
+        if (card.VertexCount() <= 0 || card.IndexCount() <= 0 || !card.Colored()) {
+            Console.WriteLine("FAIL_FOLIAGE_CARD");
+            return;
+        }
+        float[] cvArr = card.VertexArray();
+        int cStep = card.StrideFloats();
+        for (int vi = 0; vi < card.VertexCount(); vi = vi + 1) {
+            if (cvArr[vi * cStep + 1] < -1.0e-5f) {
+                Console.WriteLine("FAIL_FOLIAGE_Y");
+                return;
+            }
         }
 
         Console.WriteLine("SCULPTOR_PBR_OK");

@@ -1,0 +1,62 @@
+using System;
+
+namespace Zan.Modeling.Textures;
+
+// UV-space baked mesh geometry maps: BVH raytraced Ambient Occlusion [0..1],
+// signed discrete mean Curvature [-1..1] (+1 concave cavity, -1 convex sharp edge),
+// and UV triangle raster coverage mask (1=covered, 0=dilated gutter).
+public sealed class MeshBakedMaps {
+    public int Width;
+    public int Height;
+    public float[] AoMap;
+    public float[] CurvatureMap;
+    public byte[] CoverageMask;
+
+    public MeshBakedMaps(int width, int height, float[] aoMap, float[] curvatureMap, byte[] coverageMask) {
+        this.Width = width;
+        this.Height = height;
+        this.AoMap = aoMap;
+        this.CurvatureMap = curvatureMap;
+        this.CoverageMask = coverageMask;
+    }
+
+    public int CoveredTexelCount() {
+        if (this.CoverageMask == null) { return 0; }
+        int cnt = 0;
+        for (int i = 0; i < this.CoverageMask.Length; i = i + 1) {
+            if (this.CoverageMask[i] != 0) { cnt = cnt + 1; }
+        }
+        return cnt;
+    }
+
+    public float SampleAoBilinear(float u, float v) {
+        return MeshBakedMaps.SampleFieldBilinear(this.AoMap, this.Width, this.Height, u, v, 1.0f);
+    }
+
+    public float SampleCurvatureBilinear(float u, float v) {
+        return MeshBakedMaps.SampleFieldBilinear(this.CurvatureMap, this.Width, this.Height, u, v, 0.0f);
+    }
+
+    private static float SampleFieldBilinear(float[] field, int w, int h, float u, float v, float fallback) {
+        if (field == null || w <= 0 || h <= 0 || field.Length != w * h) { return fallback; }
+        float fu = u - (float)Math.Floor((double)u);
+        float fv = v - (float)Math.Floor((double)v);
+        float fx = fu * (float)w - 0.5f;
+        float fy = fv * (float)h - 0.5f;
+        int x0 = (int)Math.Floor((double)fx);
+        int y0 = (int)Math.Floor((double)fy);
+        float tx = fx - (float)x0;
+        float ty = fy - (float)y0;
+        int xa = ((x0 % w) + w) % w;
+        int xb = (xa + 1) % w;
+        int ya = ((y0 % h) + h) % h;
+        int yb = (ya + 1) % h;
+        float c00 = field[ya * w + xa];
+        float c10 = field[ya * w + xb];
+        float c01 = field[yb * w + xa];
+        float c11 = field[yb * w + xb];
+        float top = c00 + (c10 - c00) * tx;
+        float bot = c01 + (c11 - c01) * tx;
+        return top + (bot - top) * ty;
+    }
+}
