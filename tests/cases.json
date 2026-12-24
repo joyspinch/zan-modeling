@@ -33,5 +33,10 @@
     "arc": true,
     "out": "tests/conformance/modeling_shapes.out",
     "src": "tests/conformance/modeling_shapes.zan"
+  },
+  "modeling_skeleton_sculptor": {
+    "arc": true,
+    "out": "tests/conformance/modeling_skeleton_sculptor.out",
+    "src": "tests/conformance/modeling_skeleton_sculptor.zan"
   }
 }

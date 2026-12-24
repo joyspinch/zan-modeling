@@ -1,0 +1,79 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Modeling.MeshOps;
+
+public class Program {
+    public static int Main() {
+        // 1. Build a synthetic 64x64 creature/limb silhouette RGBA image (wider in the middle, tapered at ends).
+        int w = 64;
+        int h = 64;
+        byte[] rgba = new byte[w * h * 4];
+        for (int y = 4; y < 60; y = y + 1) {
+            float u = (float)(y - 4) / 55.0f;
+            float halfW = 6.0f + 16.0f * (float)Math.Sin((double)(u * (float)Math.PI));
+            int cx = 32;
+            int lo = cx - (int)halfW;
+            int hi = cx + (int)halfW;
+            for (int x = lo; x <= hi; x = x + 1) {
+                int idx = (y * w + x) * 4;
+                rgba[idx + 0] = 200;
+                rgba[idx + 1] = 180;
+                rgba[idx + 2] = 160;
+                rgba[idx + 3] = 255;
+            }
+        }
+        float[] sil = SkeletonSculptor.ExtractSilhouetteProfileFromAlpha(rgba, w, h, 8, false, 32);
+        bool silOk = sil.Length == 8 && sil[3] > sil[0] && sil[4] > sil[7];
+
+        // 2. Define a 4-joint curved quadruped spine + neck chain and calibrate it to the silhouette.
+        BoneProfileNode[] spine = new BoneProfileNode[4];
+        spine[0] = new BoneProfileNode(new Vector3(0.0f, 0.9f, -0.8f), 0.20f, 0.24f, 0);
+        spine[0].BulgeAmplitude = 0.05f;
+        spine[0].RidgeStrength = 0.35f;
+        spine[1] = new BoneProfileNode(new Vector3(0.0f, 1.0f, -0.1f), 0.22f, 0.28f, 1);
+        spine[1].BulgeAmplitude = 0.06f;
+        spine[1].RidgeStrength = 0.45f;
+        spine[2] = new BoneProfileNode(new Vector3(0.0f, 1.1f, 0.55f), 0.25f, 0.30f, 2);
+        spine[2].RidgeStrength = 0.30f;
+        spine[3] = new BoneProfileNode(new Vector3(0.0f, 1.45f, 0.95f), 0.14f, 0.16f, 3);
+
+        SkeletonSculptor.CalibrateRadiiToSilhouette(spine, sil, 0.32f, 0.85f);
+        bool calOk = spine[1].RadiusX > spine[0].RadiusX && spine[1].RadiusY > spine[1].RadiusX;
+
+        SkinnedLoftResult torso = SkeletonSculptor.LoftBoneChain(spine, 14, 5, true, true, 0.28f);
+
+        // 3. Loft a front limb and combine into a single skinned creature mesh.
+        BoneProfileNode[] leg = new BoneProfileNode[3];
+        leg[0] = new BoneProfileNode(new Vector3(0.22f, 0.95f, 0.42f), 0.11f, 0.12f, 4);
+        leg[0].BulgeAmplitude = 0.025f;
+        leg[1] = new BoneProfileNode(new Vector3(0.24f, 0.48f, 0.46f), 0.075f, 0.08f, 5);
+        leg[2] = new BoneProfileNode(new Vector3(0.24f, 0.02f, 0.50f), 0.055f, 0.06f, 6);
+        SkinnedLoftResult limb = SkeletonSculptor.LoftBoneChain(leg, 10, 4, true, true, 0.25f);
+
+        List<SkinnedLoftResult> parts = new List<SkinnedLoftResult>();
+        parts.Add(torso);
+        parts.Add(limb);
+        SkinnedLoftResult combined = SkeletonSculptor.CombineSkinnedParts(parts);
+
+        // 4. Verify watertight vertex count, 1-to-1 skinning weight normalization, and curvature AO compatibility.
+        bool weightsOk = combined.VertexCount == combined.Mesh.VertexCount()
+            && combined.BoneIndices4.Length == combined.VertexCount * 4
+            && combined.BoneWeights4.Length == combined.VertexCount * 4;
+        for (int vi = 0; vi < combined.VertexCount; vi = vi + 1) {
+            float sum = combined.BoneWeights4[vi * 4 + 0] + combined.BoneWeights4[vi * 4 + 1]
+                      + combined.BoneWeights4[vi * 4 + 2] + combined.BoneWeights4[vi * 4 + 3];
+            if (Math.Abs(sum - 1.0f) > 0.002f) { weightsOk = false; break; }
+        }
+
+        var aoMesh = MeshSculptor.BakeVertexCurvatureAo(combined.Mesh, 0.40f, 0.14f);
+        bool aoOk = aoMesh.VertexCount() == combined.VertexCount && aoMesh.IndexCount() == combined.Mesh.IndexCount();
+
+        Console.WriteLine("sil_ok=" + (silOk ? "true" : "false"));
+        Console.WriteLine("cal_ok=" + (calOk ? "true" : "false"));
+        Console.WriteLine("verts_ok=" + (combined.VertexCount == 343 ? "true" : "false"));
+        Console.WriteLine("weights_ok=" + (weightsOk ? "true" : "false"));
+        Console.WriteLine("ao_ok=" + (aoOk ? "true" : "false"));
+        return 0;
+    }
+}

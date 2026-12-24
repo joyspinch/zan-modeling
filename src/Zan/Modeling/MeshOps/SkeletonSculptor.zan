@@ -1,0 +1,513 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+
+namespace Zan.Modeling.MeshOps;
+
+// Defines a single skeletal joint cross-section along an organic bone chain (spine, limb, neck, tail, horn, branch).
+public sealed class BoneProfileNode {
+    public Vector3 Position;
+    public float RadiusX;
+    public float RadiusY;
+    public float RidgeStrength;
+    public float BulgeAmplitude;
+    public float BulgeCenterT;
+    public float BulgeWidth;
+    public int BoneIndex;
+    public float ColorR;
+    public float ColorG;
+    public float ColorB;
+
+    public BoneProfileNode(Vector3 position, float radiusX, float radiusY = 0.0f, int boneIndex = 0) {
+        this.Position = position;
+        this.RadiusX = Math.Max(0.002f, radiusX);
+        this.RadiusY = radiusY > 0.002f ? radiusY : this.RadiusX;
+        this.RidgeStrength = 0.0f;
+        this.BulgeAmplitude = 0.0f;
+        this.BulgeCenterT = 0.45f;
+        this.BulgeWidth = 0.22f;
+        this.BoneIndex = Math.Max(0, boneIndex);
+        this.ColorR = 1.0f;
+        this.ColorG = 1.0f;
+        this.ColorB = 1.0f;
+    }
+}
+
+// Output of bone-driven organic lofting: watertight Mesh3D + 1-to-1 4-bone smooth skinning weights.
+public sealed class SkinnedLoftResult {
+    public Mesh3D Mesh;
+    public int[] BoneIndices4;
+    public float[] BoneWeights4;
+    public int VertexCount;
+
+    public SkinnedLoftResult(Mesh3D mesh, int[] boneIndices4, float[] boneWeights4, int vertexCount) {
+        this.Mesh = mesh;
+        this.BoneIndices4 = boneIndices4;
+        this.BoneWeights4 = boneWeights4;
+        this.VertexCount = vertexCount;
+    }
+}
+
+// Pure-Zan bone-driven organic/anatomical mesh sculptor:
+// - Catmull-Rom centerline interpolation with Rotation-Minimizing Frames (zero gimbal twist);
+// - Elliptical cross-sections, dorsal ridge/keel shaping, and Gaussian muscle-bulge envelopes;
+// - Automatic 4-bone cosine-blended skinning weights aligned 1-to-1 with mesh vertices;
+// - Reference image silhouette extraction & automatic bone-profile calibration.
+public static class SkeletonSculptor {
+    // Extracts a normalized [0..1] half-width silhouette profile from an RGBA cutout image.
+    // horizontalAxis=false scans top-to-bottom (standing character/weapon/column);
+    // horizontalAxis=true scans left-to-right (quadruped/creature side profile/bridge).
+    public static float[] ExtractSilhouetteProfileFromAlpha(byte[] rgba, int width, int height,
+                                                            int sampleCount, bool horizontalAxis = false,
+                                                            byte alphaThreshold = 32) {
+        int count = Math.Max(2, sampleCount);
+        float[] profile = new float[count];
+        if (rgba == null || width <= 0 || height <= 0 || rgba.Length < width * height * 4) {
+            for (int i = 0; i < count; i = i + 1) { profile[i] = 0.5f; }
+            return profile;
+        }
+
+        // First locate the tight foreground bounding box along the primary axis.
+        int minMajor = horizontalAxis ? width : height;
+        int maxMajor = -1;
+        int maxSpan = 0;
+        if (!horizontalAxis) {
+            for (int y = 0; y < height; y = y + 1) {
+                int lo = width;
+                int hi = -1;
+                for (int x = 0; x < width; x = x + 1) {
+                    if (rgba[(y * width + x) * 4 + 3] >= alphaThreshold) {
+                        if (x < lo) { lo = x; }
+                        if (x > hi) { hi = x; }
+                    }
+                }
+                if (hi >= lo) {
+                    if (y < minMajor) { minMajor = y; }
+                    if (y > maxMajor) { maxMajor = y; }
+                    int span = hi - lo + 1;
+                    if (span > maxSpan) { maxSpan = span; }
+                }
+            }
+        } else {
+            for (int x = 0; x < width; x = x + 1) {
+                int lo = height;
+                int hi = -1;
+                for (int y = 0; y < height; y = y + 1) {
+                    if (rgba[(y * width + x) * 4 + 3] >= alphaThreshold) {
+                        if (y < lo) { lo = y; }
+                        if (y > hi) { hi = y; }
+                    }
+                }
+                if (hi >= lo) {
+                    if (x < minMajor) { minMajor = x; }
+                    if (x > maxMajor) { maxMajor = x; }
+                    int span = hi - lo + 1;
+                    if (span > maxSpan) { maxSpan = span; }
+                }
+            }
+        }
+
+        if (maxMajor < minMajor || maxSpan <= 0) {
+            for (int i = 0; i < count; i = i + 1) { profile[i] = 0.0f; }
+            return profile;
+        }
+
+        float invMaxSpan = 1.0f / (float)maxSpan;
+        for (int s = 0; s < count; s = s + 1) {
+            float t = (float)s / (float)(count - 1);
+            int major = minMajor + (int)Math.Round((double)(t * (float)(maxMajor - minMajor)));
+            int span = 0;
+            if (!horizontalAxis) {
+                int lo = width; int hi = -1;
+                for (int x = 0; x < width; x = x + 1) {
+                    if (rgba[(major * width + x) * 4 + 3] >= alphaThreshold) {
+                        if (x < lo) { lo = x; }
+                        if (x > hi) { hi = x; }
+                    }
+                }
+                if (hi >= lo) { span = hi - lo + 1; }
+            } else {
+                int lo = height; int hi = -1;
+                for (int y = 0; y < height; y = y + 1) {
+                    if (rgba[(y * width + major) * 4 + 3] >= alphaThreshold) {
+                        if (y < lo) { lo = y; }
+                        if (y > hi) { hi = y; }
+                    }
+                }
+                if (hi >= lo) { span = hi - lo + 1; }
+            }
+            profile[s] = Math.Clamp((float)span * invMaxSpan, 0.0f, 1.0f);
+        }
+        return profile;
+    }
+
+    // Calibrates bone cross-section radii along a skeleton chain toward a target silhouette half-width curve
+    // (preserving each node's elliptical aspect ratio RadiusY / RadiusX).
+    public static void CalibrateRadiiToSilhouette(BoneProfileNode[] nodes, float[] targetHalfWidths,
+                                                  float maxTargetRadius, float blendFactor = 1.0f) {
+        if (nodes == null || nodes.Length < 2 || targetHalfWidths == null || targetHalfWidths.Length < 2) { return; }
+        float blend = Math.Clamp(blendFactor, 0.0f, 1.0f);
+        if (blend <= 1.0e-5f || !float.IsFinite(maxTargetRadius) || maxTargetRadius <= 1.0e-4f) { return; }
+
+        int n = nodes.Length;
+        float[] cumLen = new float[n];
+        cumLen[0] = 0.0f;
+        for (int i = 1; i < n; i = i + 1) {
+            cumLen[i] = cumLen[i - 1] + Vector3.Subtract(nodes[i].Position, nodes[i - 1].Position).Length();
+        }
+        float totalLen = Math.Max(cumLen[n - 1], 1.0e-5f);
+
+        int m = targetHalfWidths.Length;
+        for (int i = 0; i < n; i = i + 1) {
+            float u = Math.Clamp(cumLen[i] / totalLen, 0.0f, 1.0f);
+            float fIdx = u * (float)(m - 1);
+            int i0 = Math.Clamp((int)Math.Floor((double)fIdx), 0, m - 1);
+            int i1 = Math.Min(i0 + 1, m - 1);
+            float frac = fIdx - (float)i0;
+            float normW = targetHalfWidths[i0] * (1.0f - frac) + targetHalfWidths[i1] * frac;
+            float targetRx = Math.Max(0.004f, Math.Clamp(normW, 0.02f, 1.0f) * maxTargetRadius);
+
+            float oldRx = Math.Max(0.002f, nodes[i].RadiusX);
+            float aspect = Math.Max(0.25f, nodes[i].RadiusY / oldRx);
+            float newRx = oldRx + (targetRx - oldRx) * blend;
+            nodes[i].RadiusX = newRx;
+            nodes[i].RadiusY = Math.Max(0.002f, newRx * aspect);
+        }
+    }
+
+    // Generates a smooth, watertight, UV-mapped, vertex-colored organic mesh along a skeletal bone chain,
+    // together with 1-to-1 4-bone smooth skinning weights.
+    public static SkinnedLoftResult LoftBoneChain(BoneProfileNode[] nodes, int radialSegments = 16,
+                                                  int ringsPerSegment = 6, bool capStart = true,
+                                                  bool capEnd = true, float jointBlendWidth = 0.28f) {
+        if (nodes == null || nodes.Length < 2) {
+            throw new ArgumentException("LoftBoneChain requires at least 2 BoneProfileNode entries");
+        }
+        int radSegs = Math.Max(6, radialSegments);
+        int subRings = Math.Max(2, ringsPerSegment);
+        float blendW = Math.Clamp(jointBlendWidth, 0.02f, 0.49f);
+
+        int segCount = nodes.Length - 1;
+        int ringCount = segCount * subRings + 1;
+
+        Vector3[] centers = new Vector3[ringCount];
+        float[] radX = new float[ringCount];
+        float[] radY = new float[ringCount];
+        float[] ridgeArr = new float[ringCount];
+        float[] colR = new float[ringCount];
+        float[] colG = new float[ringCount];
+        float[] colB = new float[ringCount];
+        int[] boneA = new int[ringCount];
+        int[] boneB = new int[ringCount];
+        float[] weightA = new float[ringCount];
+        float[] weightB = new float[ringCount];
+        float[] arcV = new float[ringCount];
+
+        // 1. Sample smooth Catmull-Rom centerline, radii, muscle bulges, colors, and bone blend weights.
+        for (int s = 0; s < segCount; s = s + 1) {
+            BoneProfileNode p0 = nodes[Math.Max(0, s - 1)];
+            BoneProfileNode p1 = nodes[s];
+            BoneProfileNode p2 = nodes[s + 1];
+            BoneProfileNode p3 = nodes[Math.Min(nodes.Length - 1, s + 2)];
+
+            int steps = (s == segCount - 1) ? (subRings + 1) : subRings;
+            for (int r = 0; r < steps; r = r + 1) {
+                int idx = s * subRings + r;
+                float t = (float)r / (float)subRings;
+                centers[idx] = SkeletonSculptor.CatmullRom(p0.Position, p1.Position, p2.Position, p3.Position, t);
+
+                float smoothT = t * t * (3.0f - 2.0f * t);
+                float rx = p1.RadiusX + (p2.RadiusX - p1.RadiusX) * smoothT;
+                float ry = p1.RadiusY + (p2.RadiusY - p1.RadiusY) * smoothT;
+
+                // Apply anatomical muscle bulge envelope along the segment.
+                if (Math.Abs(p1.BulgeAmplitude) > 1.0e-5f) {
+                    float sigma = Math.Max(0.05f, p1.BulgeWidth);
+                    float d = (t - p1.BulgeCenterT) / sigma;
+                    float bulge = p1.BulgeAmplitude * (float)Math.Exp((double)(-d * d));
+                    rx = Math.Max(0.002f, rx + bulge);
+                    ry = Math.Max(0.002f, ry + bulge * 0.92f);
+                }
+
+                radX[idx] = rx;
+                radY[idx] = ry;
+                ridgeArr[idx] = p1.RidgeStrength + (p2.RidgeStrength - p1.RidgeStrength) * smoothT;
+                colR[idx] = p1.ColorR + (p2.ColorR - p1.ColorR) * smoothT;
+                colG[idx] = p1.ColorG + (p2.ColorG - p1.ColorG) * smoothT;
+                colB[idx] = p1.ColorB + (p2.ColorB - p1.ColorB) * smoothT;
+
+                // Smooth cosine joint weight transition near the end of each bone segment.
+                boneA[idx] = p1.BoneIndex;
+                boneB[idx] = p2.BoneIndex;
+                if (p1.BoneIndex == p2.BoneIndex) {
+                    weightA[idx] = 1.0f;
+                    weightB[idx] = 0.0f;
+                } else {
+                    float wStart = 1.0f - blendW;
+                    if (t <= wStart) {
+                        weightA[idx] = 1.0f;
+                        weightB[idx] = 0.0f;
+                    } else {
+                        float u = Math.Clamp((t - wStart) / blendW, 0.0f, 1.0f);
+                        float wb = 0.5f - 0.5f * (float)Math.Cos((double)(u * (float)Math.PI));
+                        weightB[idx] = wb;
+                        weightA[idx] = 1.0f - wb;
+                    }
+                }
+            }
+        }
+
+        arcV[0] = 0.0f;
+        for (int i = 1; i < ringCount; i = i + 1) {
+            arcV[i] = arcV[i - 1] + Vector3.Subtract(centers[i], centers[i - 1]).Length();
+        }
+        float totalArc = Math.Max(arcV[ringCount - 1], 1.0e-5f);
+
+        // 2. Compute Rotation-Minimizing Frames (RMF) along the centerline to prevent torsion twists.
+        Vector3[] tangents = new Vector3[ringCount];
+        Vector3[] frameRight = new Vector3[ringCount];
+        Vector3[] frameUp = new Vector3[ringCount];
+
+        for (int i = 0; i < ringCount; i = i + 1) {
+            Vector3 d;
+            if (i == 0) { d = Vector3.Subtract(centers[1], centers[0]); }
+            else if (i == ringCount - 1) { d = Vector3.Subtract(centers[i], centers[i - 1]); }
+            else { d = Vector3.Subtract(centers[i + 1], centers[i - 1]); }
+            tangents[i] = MeshRefiner.SafeUnit(d);
+        }
+
+        Vector3 initRef = Math.Abs(tangents[0].Y) < 0.92f ? new Vector3(0.0f, 1.0f, 0.0f) : new Vector3(1.0f, 0.0f, 0.0f);
+        frameRight[0] = MeshRefiner.SafeUnit(Vector3.Cross(initRef, tangents[0]));
+        frameUp[0] = MeshRefiner.SafeUnit(Vector3.Cross(tangents[0], frameRight[0]));
+
+        for (int i = 0; i < ringCount - 1; i = i + 1) {
+            Vector3 v1 = Vector3.Subtract(centers[i + 1], centers[i]);
+            float c1 = Vector3.Dot(v1, v1);
+            if (c1 < 1.0e-10f) {
+                frameRight[i + 1] = frameRight[i];
+                frameUp[i + 1] = frameUp[i];
+                continue;
+            }
+            Vector3 rL = Vector3.Subtract(frameRight[i], Vector3.Multiply(v1, (2.0f / c1) * Vector3.Dot(v1, frameRight[i])));
+            Vector3 tL = Vector3.Subtract(tangents[i], Vector3.Multiply(v1, (2.0f / c1) * Vector3.Dot(v1, tangents[i])));
+            Vector3 v2 = Vector3.Subtract(tangents[i + 1], tL);
+            float c2 = Vector3.Dot(v2, v2);
+            Vector3 rNext = c2 > 1.0e-10f
+                ? Vector3.Subtract(rL, Vector3.Multiply(v2, (2.0f / c2) * Vector3.Dot(v2, rL)))
+                : rL;
+            frameRight[i + 1] = MeshRefiner.SafeUnit(rNext);
+            frameUp[i + 1] = MeshRefiner.SafeUnit(Vector3.Cross(tangents[i + 1], frameRight[i + 1]));
+        }
+
+        // 3. Emit ring vertices (radSegs + 1 for clean UV seam) + optional rounded endcaps.
+        int ringStride = radSegs + 1;
+        int extraCapVerts = (capStart ? 1 : 0) + (capEnd ? 1 : 0);
+        int totalVerts = ringCount * ringStride + extraCapVerts;
+
+        Vector3[] positions = new Vector3[totalVerts];
+        Vector2[] uvs = new Vector2[totalVerts];
+        Vector3[] colors = new Vector3[totalVerts];
+        int[] bIdx4 = new int[totalVerts * 4];
+        float[] bWgt4 = new float[totalVerts * 4];
+
+        for (int r = 0; r < ringCount; r = r + 1) {
+            float vCoord = arcV[r] / totalArc;
+            Vector3 c = centers[r];
+            Vector3 rAxis = frameRight[r];
+            Vector3 uAxis = frameUp[r];
+            float rx = radX[r];
+            float ry = radY[r];
+            float ridge = ridgeArr[r];
+
+            for (int j = 0; j <= radSegs; j = j + 1) {
+                int vi = r * ringStride + j;
+                float uCoord = (float)j / (float)radSegs;
+                float ang = uCoord * (float)(Math.PI * 2.0);
+                float ca = (float)Math.Cos((double)ang);
+                float sa = (float)Math.Sin((double)ang);
+
+                // Optional dorsal crest/ridge shaping on the +Up side (sa > 0).
+                float crest = 1.0f;
+                if (ridge > 1.0e-4f && sa > 0.0f) {
+                    crest = 1.0f + ridge * sa * sa * sa * 0.38f;
+                }
+
+                Vector3 offset = Vector3.Add(
+                    Vector3.Multiply(rAxis, ca * rx),
+                    Vector3.Multiply(uAxis, sa * ry * crest));
+                positions[vi] = Vector3.Add(c, offset);
+                uvs[vi] = new Vector2(uCoord, vCoord);
+                colors[vi] = new Vector3(colR[r], colG[r], colB[r]);
+
+                bIdx4[vi * 4 + 0] = boneA[r];
+                bIdx4[vi * 4 + 1] = boneB[r];
+                bIdx4[vi * 4 + 2] = 0;
+                bIdx4[vi * 4 + 3] = 0;
+                bWgt4[vi * 4 + 0] = weightA[r];
+                bWgt4[vi * 4 + 1] = weightB[r];
+                bWgt4[vi * 4 + 2] = 0.0f;
+                bWgt4[vi * 4 + 3] = 0.0f;
+            }
+        }
+
+        int nextVert = ringCount * ringStride;
+        int startCapIdx = -1;
+        int endCapIdx = -1;
+        if (capStart) {
+            startCapIdx = nextVert;
+            nextVert = nextVert + 1;
+            float tipOffset = Math.Min(radX[0], radY[0]) * 0.55f;
+            positions[startCapIdx] = Vector3.Subtract(centers[0], Vector3.Multiply(tangents[0], tipOffset));
+            uvs[startCapIdx] = new Vector2(0.5f, 0.0f);
+            colors[startCapIdx] = new Vector3(colR[0], colG[0], colB[0]);
+            bIdx4[startCapIdx * 4 + 0] = boneA[0];
+            bWgt4[startCapIdx * 4 + 0] = 1.0f;
+        }
+        if (capEnd) {
+            endCapIdx = nextVert;
+            nextVert = nextVert + 1;
+            int last = ringCount - 1;
+            float tipOffset = Math.Min(radX[last], radY[last]) * 0.55f;
+            positions[endCapIdx] = Vector3.Add(centers[last], Vector3.Multiply(tangents[last], tipOffset));
+            uvs[endCapIdx] = new Vector2(0.5f, 1.0f);
+            colors[endCapIdx] = new Vector3(colR[last], colG[last], colB[last]);
+            bIdx4[endCapIdx * 4 + 0] = boneB[last];
+            bWgt4[endCapIdx * 4 + 0] = 1.0f;
+        }
+
+        // 4. Build triangle index list and accumulate smooth normals (keeping exact 1-to-1 vertex count).
+        List<int> tris = new List<int>((ringCount - 1) * radSegs * 6 + radSegs * 6);
+        for (int r = 0; r < ringCount - 1; r = r + 1) {
+            int rowA = r * ringStride;
+            int rowB = (r + 1) * ringStride;
+            for (int j = 0; j < radSegs; j = j + 1) {
+                int a = rowA + j;
+                int b = rowA + j + 1;
+                int c = rowB + j;
+                int d = rowB + j + 1;
+                tris.Add(a); tris.Add(c); tris.Add(b);
+                tris.Add(b); tris.Add(c); tris.Add(d);
+            }
+        }
+        if (startCapIdx >= 0) {
+            for (int j = 0; j < radSegs; j = j + 1) {
+                tris.Add(startCapIdx);
+                tris.Add(j);
+                tris.Add(j + 1);
+            }
+        }
+        if (endCapIdx >= 0) {
+            int lastRow = (ringCount - 1) * ringStride;
+            for (int j = 0; j < radSegs; j = j + 1) {
+                tris.Add(endCapIdx);
+                tris.Add(lastRow + j + 1);
+                tris.Add(lastRow + j);
+            }
+        }
+
+        Vector3[] normals = new Vector3[totalVerts];
+        int triCount = tris.Count / 3;
+        for (int t = 0; t < triCount; t = t + 1) {
+            int i0 = tris[t * 3 + 0];
+            int i1 = tris[t * 3 + 1];
+            int i2 = tris[t * 3 + 2];
+            Vector3 cross = Vector3.Cross(
+                Vector3.Subtract(positions[i1], positions[i0]),
+                Vector3.Subtract(positions[i2], positions[i0]));
+            normals[i0] = Vector3.Add(normals[i0], cross);
+            normals[i1] = Vector3.Add(normals[i1], cross);
+            normals[i2] = Vector3.Add(normals[i2], cross);
+        }
+        // Weld seam normals across j=0 and j=radSegs on every ring for seamless shading.
+        for (int r = 0; r < ringCount; r = r + 1) {
+            int a = r * ringStride;
+            int b = r * ringStride + radSegs;
+            Vector3 merged = Vector3.Add(normals[a], normals[b]);
+            normals[a] = merged;
+            normals[b] = merged;
+        }
+        for (int vi = 0; vi < totalVerts; vi = vi + 1) {
+            normals[vi] = MeshRefiner.SafeUnit(normals[vi]);
+        }
+
+        Mesh3D mesh = new Mesh3D();
+        for (int vi = 0; vi < totalVerts; vi = vi + 1) {
+            Vector3 p = positions[vi];
+            Vector3 n = normals[vi];
+            Vector2 uv = uvs[vi];
+            Vector3 col = colors[vi];
+            mesh.VertexC(p.X, p.Y, p.Z, n.X, n.Y, n.Z, uv.X, uv.Y, col.X, col.Y, col.Z, 1.0f);
+        }
+        for (int t = 0; t < triCount; t = t + 1) {
+            mesh.Triangle(tris[t * 3 + 0], tris[t * 3 + 1], tris[t * 3 + 2]);
+        }
+
+        return new SkinnedLoftResult(mesh, bIdx4, bWgt4, totalVerts);
+    }
+
+    // Combines multiple bone-sculpted parts (torso + limbs + neck/head + tail) into one unified Mesh3D + skinning arrays.
+    public static SkinnedLoftResult CombineSkinnedParts(List<SkinnedLoftResult> parts) {
+        if (parts == null || parts.Count == 0) {
+            return new SkinnedLoftResult(new Mesh3D(), new int[0], new float[0], 0);
+        }
+        int totalVerts = 0;
+        for (int p = 0; p < parts.Count; p = p + 1) {
+            if (parts[p] != null && parts[p].Mesh != null) {
+                totalVerts = totalVerts + parts[p].VertexCount;
+            }
+        }
+        Mesh3D combined = new Mesh3D();
+        int[] bIdx = new int[totalVerts * 4];
+        float[] bWgt = new float[totalVerts * 4];
+        int vOff = 0;
+
+        for (int p = 0; p < parts.Count; p = p + 1) {
+            SkinnedLoftResult part = parts[p];
+            if (part == null || part.Mesh == null || part.VertexCount <= 0) { continue; }
+            float[] v = part.Mesh.VertexArray();
+            ushort[] ix = part.Mesh.IndexArray();
+            int step = part.Mesh.StrideFloats();
+            bool colored = part.Mesh.Colored();
+            int vc = part.Mesh.VertexCount();
+            for (int vi = 0; vi < vc; vi = vi + 1) {
+                int o = vi * step;
+                if (colored) {
+                    combined.VertexC(v[o], v[o + 1], v[o + 2], v[o + 3], v[o + 4], v[o + 5],
+                                     v[o + 6], v[o + 7], v[o + 8], v[o + 9], v[o + 10], v[o + 11]);
+                } else {
+                    combined.VertexC(v[o], v[o + 1], v[o + 2], v[o + 3], v[o + 4], v[o + 5],
+                                     v[o + 6], v[o + 7], 1.0f, 1.0f, 1.0f, 1.0f);
+                }
+                for (int k = 0; k < 4; k = k + 1) {
+                    bIdx[(vOff + vi) * 4 + k] = part.BoneIndices4[vi * 4 + k];
+                    bWgt[(vOff + vi) * 4 + k] = part.BoneWeights4[vi * 4 + k];
+                }
+            }
+            int triCount = ix.Length / 3;
+            for (int t = 0; t < triCount; t = t + 1) {
+                combined.Triangle(vOff + (int)ix[t * 3 + 0], vOff + (int)ix[t * 3 + 1], vOff + (int)ix[t * 3 + 2]);
+            }
+            vOff = vOff + vc;
+        }
+        return new SkinnedLoftResult(combined, bIdx, bWgt, totalVerts);
+    }
+
+    private static Vector3 CatmullRom(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3, float t) {
+        float t2 = t * t;
+        float t3 = t2 * t;
+        float x = 0.5f * ((2.0f * p1.X)
+                        + (-p0.X + p2.X) * t
+                        + (2.0f * p0.X - 5.0f * p1.X + 4.0f * p2.X - p3.X) * t2
+                        + (-p0.X + 3.0f * p1.X - 3.0f * p2.X + p3.X) * t3);
+        float y = 0.5f * ((2.0f * p1.Y)
+                        + (-p0.Y + p2.Y) * t
+                        + (2.0f * p0.Y - 5.0f * p1.Y + 4.0f * p2.Y - p3.Y) * t2
+                        + (-p0.Y + 3.0f * p1.Y - 3.0f * p2.Y + p3.Y) * t3);
+        float z = 0.5f * ((2.0f * p1.Z)
+                        + (-p0.Z + p2.Z) * t
+                        + (2.0f * p0.Z - 5.0f * p1.Z + 4.0f * p2.Z - p3.Z) * t2
+                        + (-p0.Z + 3.0f * p1.Z - 3.0f * p2.Z + p3.Z) * t3);
+        return new Vector3(x, y, z);
+    }
+}
