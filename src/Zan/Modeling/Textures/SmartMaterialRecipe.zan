@@ -58,6 +58,13 @@ public sealed class SmartMaterialRecipe {
     public float StreakG = 0.17f;
     public float StreakB = 0.12f;
 
+    // Phase 4: High-craft forged metal micro-structure (anisotropic brushed/grind lines & folded Damascus steel).
+    public float BrushedStrength = 0.0f;
+    public float BrushedFrequency = 180.0f;
+    public float BrushedAngleDeg = 0.0f;
+    public float DamascusStrength = 0.0f;
+    public float DamascusScale = 22.0f;
+
     public SmartMaterialRecipe(string name, string baseMaterial, string cavityMaterial) {
         this.Name = (name != null && name != "") ? name : "SmartMaterial";
         this.BaseMaterial = (baseMaterial != null && baseMaterial != "") ? baseMaterial : "forged_iron";
@@ -229,6 +236,62 @@ public sealed class SmartMaterialRecipe {
         return r;
     }
 
+    // Hand-forged pattern-welded Damascus steel with directional whetstone grind marks and sharp specular edge wear.
+    public static SmartMaterialRecipe DamascusForgedSteel() {
+        SmartMaterialRecipe r = new SmartMaterialRecipe("DamascusForgedSteel", "forged_iron", "rusted_iron");
+        r.TileScale = 1.6f;
+        r.NormalStrength = 0.56f;
+        r.TintR = 1.26f; r.TintG = 1.30f; r.TintB = 1.38f;
+        r.CavityStrength = 0.72f;
+        r.EdgeWearStrength = 0.92f;
+        r.EdgeWearThreshold = 0.05f;
+        r.EdgeWearR = 0.98f; r.EdgeWearG = 0.99f; r.EdgeWearB = 1.00f;
+        r.EdgeWearRoughness = 0.14f;
+        r.EdgeWearMetallic = 1.00f;
+        r.RoughnessScale = 0.58f;
+        r.MetallicOverride = 0.95f;
+        r.MicroDetailScale = 3.2f;
+        r.MicroDetailStrength = 0.25f;
+        r.EdgeWearBreakup = 0.42f;
+        r.ScratchStrength = 0.48f;
+        r.AoContrast = 1.65f;
+        r.WorldTileMeters = 1.85f;
+        r.BrushedStrength = 0.62f;
+        r.BrushedFrequency = 210.0f;
+        r.BrushedAngleDeg = 72.0f;
+        r.DamascusStrength = 0.88f;
+        r.DamascusScale = 24.0f;
+        return r;
+    }
+
+    // Lost-wax cast imperial gilded bronze with deep oxidized relief crevices and satin hand-burnished ridges.
+    public static SmartMaterialRecipe ImperialCarvedBronze() {
+        SmartMaterialRecipe r = new SmartMaterialRecipe("ImperialCarvedBronze", "forged_iron", "rusted_iron");
+        r.TileScale = 1.8f;
+        r.NormalStrength = 0.58f;
+        r.TintR = 1.38f; r.TintG = 1.04f; r.TintB = 0.46f;
+        r.CavityStrength = 0.86f;
+        r.CavityAoBias = 0.72f;
+        r.CavityCurvatureBias = 0.52f;
+        r.EdgeWearStrength = 0.94f;
+        r.EdgeWearThreshold = 0.05f;
+        r.EdgeWearR = 1.00f; r.EdgeWearG = 0.90f; r.EdgeWearB = 0.56f;
+        r.EdgeWearRoughness = 0.22f;
+        r.EdgeWearMetallic = 0.98f;
+        r.RoughnessScale = 0.62f;
+        r.MetallicOverride = 0.92f;
+        r.MicroDetailScale = 3.0f;
+        r.MicroDetailStrength = 0.28f;
+        r.EdgeWearBreakup = 0.38f;
+        r.ScratchStrength = 0.28f;
+        r.AoContrast = 1.80f;
+        r.WorldTileMeters = 1.60f;
+        r.BrushedStrength = 0.36f;
+        r.BrushedFrequency = 160.0f;
+        r.BrushedAngleDeg = 18.0f;
+        return r;
+    }
+
     public static SmartMaterialRecipe FromPreset(string name) {
         if (name == null) { return null; }
         string raw = name.Trim();
@@ -240,6 +303,8 @@ public sealed class SmartMaterialRecipe {
         if (key == "mossydungeonstone" || key == "mossystone" || key == "dungeonstone") { return SmartMaterialRecipe.MossyDungeonStone(); }
         if (key == "agedsiegewood" || key == "siegewood" || key == "agedwood") { return SmartMaterialRecipe.AgedSiegeWood(); }
         if (key == "wornwarleather" || key == "warleather" || key == "wornleather") { return SmartMaterialRecipe.WornWarLeather(); }
+        if (key == "damascusforgedsteel" || key == "damascussteel" || key == "damascus") { return SmartMaterialRecipe.DamascusForgedSteel(); }
+        if (key == "imperialcarvedbronze" || key == "carvedbronze" || key == "gildedbronze") { return SmartMaterialRecipe.ImperialCarvedBronze(); }
         // Fallback: treat the name as a direct CC0 scan material name (e.g. "forged_iron", "woven_fabric").
         SmartMaterialRecipe custom = new SmartMaterialRecipe(raw, raw, null);
         custom.CavityStrength = 0.35f;

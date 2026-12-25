@@ -1,0 +1,657 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+
+namespace Zan.Modeling.MeshOps;
+
+// Pure-Zan ZBrush-style Vector Displacement (VDM) & Alpha Relief Brush engine.
+// Generates razor-sharp overlapping roof-tile dragon scales, carved bronze cloud-scroll/meander
+// relief plates, chiseled hair/mane locks, and general Alpha-stamped surface displacement
+// without coarse voxel rounding.
+public static class SurfaceReliefSculptor {
+    public const int PatternRoofTileScales = 0;
+    public const int PatternCloudScroll = 1;
+    public const int PatternChiseledFur = 2;
+    public const int PatternReptileHex = 3;
+
+    private static float Clamp01(float x) {
+        if (x < 0.0f) { return 0.0f; }
+        if (x > 1.0f) { return 1.0f; }
+        return x;
+    }
+
+    private static float SmoothStep(float e0, float e1, float x) {
+        float t = SurfaceReliefSculptor.Clamp01((x - e0) / (e1 - e0));
+        return t * t * (3.0f - 2.0f * t);
+    }
+
+    private static Vector3 EvalQuadBezier(Vector3 p0, Vector3 p1, Vector3 p2, float t) {
+        float u = 1.0f - t;
+        return new Vector3(
+            u * u * p0.X + 2.0f * u * t * p1.X + t * t * p2.X,
+            u * u * p0.Y + 2.0f * u * t * p1.Y + t * t * p2.Y,
+            u * u * p0.Z + 2.0f * u * t * p1.Z + t * t * p2.Z);
+    }
+
+    private static Vector3 EvalQuadBezierTan(Vector3 p0, Vector3 p1, Vector3 p2, float t) {
+        float u = 1.0f - t;
+        Vector3 d = new Vector3(
+            2.0f * u * (p1.X - p0.X) + 2.0f * t * (p2.X - p1.X),
+            2.0f * u * (p1.Y - p0.Y) + 2.0f * t * (p2.Y - p1.Y),
+            2.0f * u * (p1.Z - p0.Z) + 2.0f * t * (p2.Z - p1.Z));
+        return MeshRefiner.SafeUnit(d);
+    }
+
+    // Analytical ZBrush-style overlapping roof-tile Chinese dragon scale VDM evaluator.
+    // Returns normal height in [0..1] and outputs tangent overhang in [0..1] so each thin scale
+    // physically overlaps the row behind it with a crisp stepped lip and subtle central keel ridge.
+    public static float EvalRoofTileScaleVdm(float uCell, float vCell, out float overhang) {
+        // Check current staggered row and the overlapping row right in front of it so scales
+        // interlock seamlessly like ceramic roof tiles.
+        float bestH = 0.0f;
+        float bestOver = 0.0f;
+
+        for (int rowOff = 0; rowOff <= 1; rowOff = rowOff + 1) {
+            int row = (int)Math.Floor((double)vCell) - rowOff;
+            float lv = vCell - (float)row; // [0..2], scale occupies [0..1.32] (32% physical overlap!)
+            if (lv < 0.0f || lv > 1.32f) { continue; }
+
+            float stagger = ((row & 1) == 0) ? 0.0f : 0.5f;
+            float uShifted = uCell + stagger;
+            int col = (int)Math.Floor((double)uShifted);
+            float lu = (uShifted - (float)col) - 0.5f; // [-0.5..0.5]
+
+            // Shield-shaped scale boundary: full width near tucked base, smoothly rounded/pointed lip at rear
+            float vNorm = lv / 1.32f; // 0 = tucked base, 1 = sharp overlapping trailing tip
+            float halfW = 0.50f * (float)Math.Sqrt((double)Math.Max(0.0f, 1.0f - Math.Pow((double)Math.Max(0.0f, (vNorm - 0.28f) / 0.72f), 1.85)));
+            float ax = Math.Abs(lu);
+            if (ax > halfW) { continue; }
+
+            // Distance inward from the crisp scale rim
+            float edgeDist = halfW - ax;
+            float tipDist = 1.0f - vNorm;
+            float border = Math.Min(edgeDist * 3.4f, tipDist * 4.5f);
+            float bevelMask = SurfaceReliefSculptor.SmoothStep(0.0f, 0.22f, border);
+
+            // Roof-tile ramp: rises smoothly from tucked root (0.12) to proud lip (0.92),
+            // plus a sculpted central keel spine and subtle raised rim lip!
+            float ramp = 0.14f + 0.78f * (float)Math.Pow((double)vNorm, 0.72);
+            float keel = (1.0f - SurfaceReliefSculptor.SmoothStep(0.0f, 0.26f, ax)) * 0.14f * SurfaceReliefSculptor.SmoothStep(0.15f, 0.85f, vNorm);
+            float rimLip = SurfaceReliefSculptor.SmoothStep(0.02f, 0.14f, border) * (1.0f - SurfaceReliefSculptor.SmoothStep(0.14f, 0.34f, border)) * 0.10f;
+            float h = (ramp + keel + rimLip) * bevelMask;
+
+            if (h > bestH) {
+                bestH = h;
+                // Push trailing tip backward along spine tangent for genuine VDM roof-tile overhang
+                bestOver = vNorm * vNorm * bevelMask;
+            }
+        }
+
+        overhang = bestOver;
+        return SurfaceReliefSculptor.Clamp01(bestH);
+    }
+
+    // Builds a high-density VDM-displaced Chinese Dragon Body / Forearm / Tail tube along a quadratic Bezier curve.
+    // Produces razor-sharp, flat overlapping roof-tile dragon scales (瓦片叠压龙鳞) with optional segmented
+    // ventral belly plates (腹甲) and scalloped dorsal crest.
+    public static Mesh3D BuildVdmScaledBezierTube(
+        Vector3 p0, Vector3 p1, Vector3 p2,
+        float r0, float r1,
+        int lengthRings, int radialSegs,
+        int scaleRows, int scalesAround,
+        float scaleHeight, float overhangAmount,
+        bool addBellyPlates = false,
+        float creaseAngleDeg = 34.0f) {
+        int rings = Math.Clamp(lengthRings, 12, 220);
+        int segs = Math.Clamp(radialSegs, 12, 96);
+        int rows = Math.Max(2, scaleRows);
+        int around = Math.Max(4, scalesAround);
+
+        Mesh3D raw = new Mesh3D();
+        int stride = segs + 1;
+
+        for (int i = 0; i <= rings; i = i + 1) {
+            float t = (float)i / (float)rings;
+            Vector3 c = SurfaceReliefSculptor.EvalQuadBezier(p0, p1, p2, t);
+            Vector3 tan = SurfaceReliefSculptor.EvalQuadBezierTan(p0, p1, p2, t);
+            float baseR = r0 + (r1 - r0) * t;
+
+            // Smooth fade-in/out of scale displacement right at the tube ends so joins stay clean
+            float endFade = SurfaceReliefSculptor.SmoothStep(0.0f, 0.05f, t) * (1.0f - SurfaceReliefSculptor.SmoothStep(0.95f, 1.0f, t));
+
+            // Stable Bishop/XY frame: n1 lies in XY plane (outer curve normal), n2 is +Z
+            Vector3 n1 = new Vector3(-tan.Y, tan.X, 0.0f);
+            float n1Len = n1.Length();
+            if (n1Len > 1.0e-5f) {
+                n1 = Vector3.Multiply(n1, 1.0f / n1Len);
+            } else {
+                n1 = new Vector3(1.0f, 0.0f, 0.0f);
+            }
+            Vector3 n2 = Vector3.Cross(tan, n1);
+            n2 = MeshRefiner.SafeUnit(n2);
+
+            for (int j = 0; j <= segs; j = j + 1) {
+                float u = (float)j / (float)segs;
+                float ang = u * 6.2831853f;
+                float ca = (float)Math.Cos((double)ang);
+                float sa = (float)Math.Sin((double)ang);
+
+                Vector3 radDir = Vector3.Add(Vector3.Multiply(n1, ca), Vector3.Multiply(n2, sa));
+
+                float over;
+                float hScale = SurfaceReliefSculptor.EvalRoofTileScaleVdm(u * (float)around, t * (float)rows, out over);
+
+                float dispN = hScale * scaleHeight * endFade;
+                float dispT = over * overhangAmount * endFade;
+
+                if (addBellyPlates) {
+                    // Inner belly strip around ca < -0.55 gets crisp horizontal segmented dragon belly ribs
+                    float bellyMask = SurfaceReliefSculptor.SmoothStep(-0.42f, -0.78f, ca);
+                    if (bellyMask > 0.001f) {
+                        float ribPhase = t * (float)rows * 1.15f;
+                        float ribF = ribPhase - (float)Math.Floor((double)ribPhase);
+                        float ribH = SurfaceReliefSculptor.SmoothStep(0.0f, 0.18f, ribF) * (1.0f - SurfaceReliefSculptor.SmoothStep(0.76f, 0.96f, ribF));
+                        float bellyDisp = ribH * scaleHeight * 0.85f * endFade;
+                        dispN = dispN * (1.0f - bellyMask) + bellyDisp * bellyMask;
+                        dispT = dispT * (1.0f - bellyMask);
+                    }
+                }
+
+                float rFinal = baseR + dispN;
+                Vector3 pos = Vector3.Add(
+                    Vector3.Add(c, Vector3.Multiply(radDir, rFinal)),
+                    Vector3.Multiply(tan, dispT));
+
+                raw.Vertex(pos.X, pos.Y, pos.Z, radDir.X, radDir.Y, radDir.Z, u * 3.0f, t * 6.0f);
+            }
+        }
+
+        // End caps so the mesh is watertight for baking & GLB export
+        int startCenter = raw.Vertex(p0.X, p0.Y, p0.Z, 0.0f, -1.0f, 0.0f, 0.5f, 0.0f);
+        int endCenter = raw.Vertex(p2.X, p2.Y, p2.Z, 0.0f, 1.0f, 0.0f, 0.5f, 6.0f);
+
+        for (int i = 0; i < rings; i = i + 1) {
+            int rowA = i * stride;
+            int rowB = (i + 1) * stride;
+            for (int j = 0; j < segs; j = j + 1) {
+                int a0 = rowA + j;
+                int a1 = rowA + j + 1;
+                int b0 = rowB + j;
+                int b1 = rowB + j + 1;
+                raw.Triangle(a0, a1, b1);
+                raw.Triangle(a0, b1, b0);
+            }
+        }
+        int lastRow = rings * stride;
+        for (int j = 0; j < segs; j = j + 1) {
+            raw.Triangle(startCenter, j + 1, j);
+            raw.Triangle(endCenter, lastRow + j, lastRow + j + 1);
+        }
+
+        return MeshRefiner.RecomputeNormals(raw, creaseAngleDeg);
+    }
+
+    private static Vector3 EvalCubicBezier(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3, float t) {
+        float u = 1.0f - t;
+        float u2 = u * u;
+        float t2 = t * t;
+        return new Vector3(
+            u2 * u * p0.X + 3.0f * u2 * t * p1.X + 3.0f * u * t2 * p2.X + t2 * t * p3.X,
+            u2 * u * p0.Y + 3.0f * u2 * t * p1.Y + 3.0f * u * t2 * p2.Y + t2 * t * p3.Y,
+            u2 * u * p0.Z + 3.0f * u2 * t * p1.Z + 3.0f * u * t2 * p2.Z + t2 * t * p3.Z);
+    }
+
+    private static Vector3 EvalCubicBezierTan(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3, float t) {
+        float u = 1.0f - t;
+        Vector3 d = new Vector3(
+            3.0f * u * u * (p1.X - p0.X) + 6.0f * u * t * (p2.X - p1.X) + 3.0f * t * t * (p3.X - p2.X),
+            3.0f * u * u * (p1.Y - p0.Y) + 6.0f * u * t * (p2.Y - p1.Y) + 3.0f * t * t * (p3.Y - p2.Y),
+            3.0f * u * u * (p1.Z - p0.Z) + 6.0f * u * t * (p2.Z - p1.Z) + 3.0f * t * t * (p3.Z - p2.Z));
+        return MeshRefiner.SafeUnit(d);
+    }
+
+    // Builds a single seamless continuous VDM roof-tile scaled dragon body along a cubic Bezier spline
+    // with zero mid-body joints!
+    public static Mesh3D BuildVdmScaledCubicTube(
+        Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3,
+        float r0, float r1,
+        int lengthRings, int radialSegs,
+        int scaleRows, int scalesAround,
+        float scaleHeight, float overhangAmount,
+        bool addBellyPlates = false,
+        float creaseAngleDeg = 34.0f) {
+        int rings = Math.Clamp(lengthRings, 16, 260);
+        int segs = Math.Clamp(radialSegs, 12, 96);
+        int rows = Math.Max(2, scaleRows);
+        int around = Math.Max(4, scalesAround);
+
+        Mesh3D raw = new Mesh3D();
+        int stride = segs + 1;
+
+        for (int i = 0; i <= rings; i = i + 1) {
+            float t = (float)i / (float)rings;
+            Vector3 c = SurfaceReliefSculptor.EvalCubicBezier(p0, p1, p2, p3, t);
+            Vector3 tan = SurfaceReliefSculptor.EvalCubicBezierTan(p0, p1, p2, p3, t);
+            float baseR = r0 + (r1 - r0) * t;
+            float endFade = SurfaceReliefSculptor.SmoothStep(0.0f, 0.04f, t) * (1.0f - SurfaceReliefSculptor.SmoothStep(0.96f, 1.0f, t));
+
+            Vector3 n1 = new Vector3(-tan.Y, tan.X, 0.0f);
+            float n1Len = n1.Length();
+            if (n1Len > 1.0e-5f) {
+                n1 = Vector3.Multiply(n1, 1.0f / n1Len);
+            } else {
+                n1 = new Vector3(1.0f, 0.0f, 0.0f);
+            }
+            Vector3 n2 = MeshRefiner.SafeUnit(Vector3.Cross(tan, n1));
+
+            for (int j = 0; j <= segs; j = j + 1) {
+                float u = (float)j / (float)segs;
+                float ang = u * 6.2831853f;
+                float ca = (float)Math.Cos((double)ang);
+                float sa = (float)Math.Sin((double)ang);
+                Vector3 radDir = Vector3.Add(Vector3.Multiply(n1, ca), Vector3.Multiply(n2, sa));
+
+                float over;
+                float hScale = SurfaceReliefSculptor.EvalRoofTileScaleVdm(u * (float)around, t * (float)rows, out over);
+                float dispN = hScale * scaleHeight * endFade;
+                float dispT = over * overhangAmount * endFade;
+
+                if (addBellyPlates) {
+                    float bellyMask = SurfaceReliefSculptor.SmoothStep(-0.42f, -0.78f, ca);
+                    if (bellyMask > 0.001f) {
+                        float ribPhase = t * (float)rows * 1.15f;
+                        float ribF = ribPhase - (float)Math.Floor((double)ribPhase);
+                        float ribH = SurfaceReliefSculptor.SmoothStep(0.0f, 0.18f, ribF) * (1.0f - SurfaceReliefSculptor.SmoothStep(0.76f, 0.96f, ribF));
+                        float bellyDisp = ribH * scaleHeight * 0.85f * endFade;
+                        dispN = dispN * (1.0f - bellyMask) + bellyDisp * bellyMask;
+                        dispT = dispT * (1.0f - bellyMask);
+                    }
+                }
+
+                float rFinal = baseR + dispN;
+                Vector3 pos = Vector3.Add(
+                    Vector3.Add(c, Vector3.Multiply(radDir, rFinal)),
+                    Vector3.Multiply(tan, dispT));
+                raw.Vertex(pos.X, pos.Y, pos.Z, radDir.X, radDir.Y, radDir.Z, u * 3.0f, t * 10.0f);
+            }
+        }
+
+        int startCenter = raw.Vertex(p0.X, p0.Y, p0.Z, 0.0f, -1.0f, 0.0f, 0.5f, 0.0f);
+        int endCenter = raw.Vertex(p3.X, p3.Y, p3.Z, 0.0f, 1.0f, 0.0f, 0.5f, 10.0f);
+        for (int i = 0; i < rings; i = i + 1) {
+            int rowA = i * stride; int rowB = (i + 1) * stride;
+            for (int j = 0; j < segs; j = j + 1) {
+                int a0 = rowA + j; int a1 = rowA + j + 1;
+                int b0 = rowB + j; int b1 = rowB + j + 1;
+                raw.Triangle(a0, a1, b1); raw.Triangle(a0, b1, b0);
+            }
+        }
+        int lastRow = rings * stride;
+        for (int j = 0; j < segs; j = j + 1) {
+            raw.Triangle(startCenter, j + 1, j);
+            raw.Triangle(endCenter, lastRow + j, lastRow + j + 1);
+        }
+        return MeshRefiner.RecomputeNormals(raw, creaseAngleDeg);
+    }
+
+    // Builds a finely subdivided chiseled flame-mane / hair lock with crisp longitudinal carving grooves
+    // along a quadratic Bezier path — eliminates smooth sausage-tube mane strands!
+    public static Mesh3D BuildChiseledManeLock(
+        Vector3 p0, Vector3 p1, Vector3 p2,
+        float width0, float width1,
+        float thick0, float thick1,
+        int lengthSegs = 22, int radialSegs = 14,
+        int grooveCount = 5, float grooveDepth = 0.0012f) {
+        int rings = Math.Clamp(lengthSegs, 8, 64);
+        int segs = Math.Clamp(radialSegs, 8, 32);
+        int stride = segs + 1;
+
+        Mesh3D raw = new Mesh3D();
+        for (int i = 0; i <= rings; i = i + 1) {
+            float t = (float)i / (float)rings;
+            Vector3 c = SurfaceReliefSculptor.EvalQuadBezier(p0, p1, p2, t);
+            Vector3 tan = SurfaceReliefSculptor.EvalQuadBezierTan(p0, p1, p2, t);
+
+            // Taper cleanly to a razor point at t=1
+            float tipTaper = 1.0f - (float)Math.Pow((double)t, 1.65);
+            float w = (width0 + (width1 - width0) * t) * Math.Max(0.05f, tipTaper);
+            float th = (thick0 + (thick1 - thick0) * t) * Math.Max(0.05f, tipTaper);
+
+            Vector3 n1 = new Vector3(-tan.Y, tan.X, 0.0f);
+            float n1Len = n1.Length();
+            if (n1Len > 1.0e-5f) {
+                n1 = Vector3.Multiply(n1, 1.0f / n1Len);
+            } else {
+                n1 = new Vector3(1.0f, 0.0f, 0.0f);
+            }
+            Vector3 n2 = MeshRefiner.SafeUnit(Vector3.Cross(tan, n1));
+
+            for (int j = 0; j <= segs; j = j + 1) {
+                float u = (float)j / (float)segs;
+                float ang = u * 6.2831853f;
+                float ca = (float)Math.Cos((double)ang);
+                float sa = (float)Math.Sin((double)ang);
+
+                // Sharp chiseled hair-strand flutes running along the lock length
+                float flute = (float)Math.Abs(Math.Sin((double)(u * (float)grooveCount * 3.14159265f)));
+                float ridge = (flute - 0.5f) * 2.0f * grooveDepth * tipTaper;
+
+                float rx = w + ridge;
+                float rz = th + ridge;
+                Vector3 offset = Vector3.Add(Vector3.Multiply(n1, ca * rx), Vector3.Multiply(n2, sa * rz));
+                Vector3 pos = Vector3.Add(c, offset);
+                Vector3 nrm = MeshRefiner.SafeUnit(offset);
+                raw.Vertex(pos.X, pos.Y, pos.Z, nrm.X, nrm.Y, nrm.Z, u, t * 2.0f);
+            }
+        }
+
+        int startC = raw.Vertex(p0.X, p0.Y, p0.Z, -1.0f, 0.0f, 0.0f, 0.5f, 0.0f);
+        int endC = raw.Vertex(p2.X, p2.Y, p2.Z, 1.0f, 0.0f, 0.0f, 0.5f, 2.0f);
+        for (int i = 0; i < rings; i = i + 1) {
+            int rowA = i * stride;
+            int rowB = (i + 1) * stride;
+            for (int j = 0; j < segs; j = j + 1) {
+                int a0 = rowA + j; int a1 = rowA + j + 1;
+                int b0 = rowB + j; int b1 = rowB + j + 1;
+                raw.Triangle(a0, a1, b1);
+                raw.Triangle(a0, b1, b0);
+            }
+        }
+        int lastRow = rings * stride;
+        for (int j = 0; j < segs; j = j + 1) {
+            raw.Triangle(startC, j + 1, j);
+            raw.Triangle(endC, lastRow + j, lastRow + j + 1);
+        }
+
+        return MeshRefiner.RecomputeNormals(raw, 36.0f);
+    }
+
+    // Evaluates a crisp raised Chinese cloud-scroll / bronze meander relief height in [0..1]
+    // for decorative ricasso collar plates, guard frames, and armor panels.
+    private static float EvalBronzeCloudScrollHeight(float u, float v) {
+        // Raised double frame border around the plate edges
+        float borderDist = Math.Min(Math.Min(u, 1.0f - u), Math.Min(v, 1.0f - v));
+        float outerFrame = SurfaceReliefSculptor.SmoothStep(0.01f, 0.05f, borderDist) * (1.0f - SurfaceReliefSculptor.SmoothStep(0.09f, 0.13f, borderDist));
+        if (borderDist < 0.13f) {
+            return outerFrame * 0.95f;
+        }
+
+        // Interior recessed field with crisp raised S-scroll / cloud-key spiral motif
+        float ix = (u - 0.14f) / 0.72f;
+        float iy = (v - 0.14f) / 0.72f;
+        float sx = (ix * 2.0f - 1.0f) * 3.14159265f;
+        float sy = (iy * 3.0f - 1.5f) * 3.14159265f;
+
+        // Interlocking Chinese cloud-scroll wave (云雷纹/卷云纹)
+        float wave1 = (float)Math.Sin((double)(sx + 0.65f * (float)Math.Sin((double)sy)));
+        float wave2 = (float)Math.Cos((double)(sy - 0.65f * (float)Math.Cos((double)sx)));
+        float scroll = Math.Abs(wave1 * wave2);
+        float raised = SurfaceReliefSculptor.SmoothStep(0.28f, 0.42f, scroll) * (1.0f - SurfaceReliefSculptor.SmoothStep(0.68f, 0.80f, scroll));
+        return 0.10f + raised * 0.72f;
+    }
+
+    // Builds a watertight beveled bronze ricasso collar plate with physically carved cloud-scroll relief
+    // on both front (+Z) and back (-Z) faces!
+    public static Mesh3D BuildCarvedBronzeCollarPlate(
+        Vector3 center, float halfW, float halfH, float halfThick,
+        float reliefDepth = 0.0028f, int gridX = 36, int gridY = 44) {
+        int nx = Math.Clamp(gridX, 12, 80);
+        int ny = Math.Clamp(gridY, 12, 80);
+        Mesh3D raw = new Mesh3D();
+
+        // Build front (+Z) and back (-Z) carved relief faces
+        for (int side = -1; side <= 1; side = side + 2) {
+            float sz = (float)side;
+            int baseV = raw.VertexCount();
+            int stride = nx + 1;
+            for (int j = 0; j <= ny; j = j + 1) {
+                float v = (float)j / (float)ny;
+                float py = center.Y + (v * 2.0f - 1.0f) * halfH;
+                for (int i = 0; i <= nx; i = i + 1) {
+                    float u = (float)i / (float)nx;
+                    float px = center.X + (u * 2.0f - 1.0f) * halfW;
+                    float h = SurfaceReliefSculptor.EvalBronzeCloudScrollHeight(u, v);
+                    float pz = center.Z + sz * (halfThick + h * reliefDepth);
+                    raw.Vertex(px, py, pz, 0.0f, 0.0f, sz, u, v);
+                }
+            }
+            for (int j = 0; j < ny; j = j + 1) {
+                for (int i = 0; i < nx; i = i + 1) {
+                    int a0 = baseV + j * stride + i;
+                    int a1 = a0 + 1;
+                    int b0 = a0 + stride;
+                    int b1 = b0 + 1;
+                    if (side > 0) {
+                        raw.Triangle(a0, a1, b1);
+                        raw.Triangle(a0, b1, b0);
+                    } else {
+                        raw.Triangle(a0, b1, a1);
+                        raw.Triangle(a0, b0, b1);
+                    }
+                }
+            }
+        }
+
+        // Stitch the 4 perimeter walls cleanly between back (-Z) and front (+Z)
+        int strideX = nx + 1;
+        int backBase = 0;
+        int frontBase = (nx + 1) * (ny + 1);
+        // Bottom wall (j=0) & Top wall (j=ny)
+        for (int i = 0; i < nx; i = i + 1) {
+            int b0 = backBase + i; int b1 = b0 + 1;
+            int f0 = frontBase + i; int f1 = f0 + 1;
+            raw.Triangle(b0, b1, f1); raw.Triangle(b0, f1, f0);
+
+            int tb0 = backBase + ny * strideX + i; int tb1 = tb0 + 1;
+            int tf0 = frontBase + ny * strideX + i; int tf1 = tf0 + 1;
+            raw.Triangle(tb0, tf1, tb1); raw.Triangle(tb0, tf0, tf1);
+        }
+        // Left wall (i=0) & Right wall (i=nx)
+        for (int j = 0; j < ny; j = j + 1) {
+            int lb0 = backBase + j * strideX; int lb1 = lb0 + strideX;
+            int lf0 = frontBase + j * strideX; int lf1 = lf0 + strideX;
+            raw.Triangle(lb0, lf1, lb1); raw.Triangle(lb0, lf0, lf1);
+
+            int rb0 = backBase + j * strideX + nx; int rb1 = rb0 + strideX;
+            int rf0 = frontBase + j * strideX + nx; int rf1 = rf0 + strideX;
+            raw.Triangle(rb0, rb1, rf1); raw.Triangle(rb0, rf1, rf0);
+        }
+
+        return MeshRefiner.RecomputeNormals(raw, 34.0f);
+    }
+
+    // Evaluates any built-in ZBrush-style procedural Alpha relief height in [0..1] for seamless
+    // triplanar projection or localized brush stamping onto arbitrary meshes.
+    public static float EvalAlphaPattern(int patternId, float u, float v) {
+        if (patternId == SurfaceReliefSculptor.PatternRoofTileScales) {
+            float over;
+            return SurfaceReliefSculptor.EvalRoofTileScaleVdm(u, v, out over);
+        }
+        if (patternId == SurfaceReliefSculptor.PatternCloudScroll) {
+            float sx = u * 6.2831853f;
+            float sy = v * 6.2831853f;
+            float w1 = (float)Math.Sin((double)(sx + 0.65f * (float)Math.Sin((double)sy)));
+            float w2 = (float)Math.Cos((double)(sy - 0.65f * (float)Math.Cos((double)sx)));
+            float scroll = Math.Abs(w1 * w2);
+            return SurfaceReliefSculptor.SmoothStep(0.24f, 0.42f, scroll) * (1.0f - SurfaceReliefSculptor.SmoothStep(0.68f, 0.84f, scroll));
+        }
+        if (patternId == SurfaceReliefSculptor.PatternChiseledFur) {
+            float warp = 0.25f * (float)Math.Sin((double)(v * 4.5f + u * 1.2f));
+            float flute = (float)Math.Abs(Math.Sin((double)((u + warp) * 9.424778f)));
+            float breakWave = 0.65f + 0.35f * (float)Math.Sin((double)(v * 6.2831853f + Math.Floor((double)(u * 3.0f)) * 1.7f));
+            return SurfaceReliefSculptor.Clamp01(flute * breakWave);
+        }
+        // PatternReptileHex: staggered hexagonal/diamond armored reptile scales with crisp grout crevices
+        float rowF = (float)Math.Floor((double)v);
+        float stagger = (((int)rowF & 1) == 0) ? 0.0f : 0.5f;
+        float fu = (u + stagger) - (float)Math.Floor((double)(u + stagger)) - 0.5f;
+        float fv = (v - rowF) - 0.5f;
+        float dist = Math.Max(Math.Abs(fu) * 1.15f + Math.Abs(fv) * 0.65f, Math.Abs(fv) * 1.25f);
+        float dome = 1.0f - SurfaceReliefSculptor.SmoothStep(0.22f, 0.52f, dist);
+        return SurfaceReliefSculptor.Clamp01(dome * dome * 0.35f + dome * 0.65f);
+    }
+
+    private static Vector3[] ComputeWeldedNormals(List<Vector3> wPos, int[] vToW, ushort[] ix) {
+        int wCount = wPos.Count;
+        Vector3[] acc = new Vector3[wCount];
+        int triCount = ix.Length / 3;
+        for (int t = 0; t < triCount; t = t + 1) {
+            int w0 = vToW[(int)ix[t * 3 + 0]];
+            int w1 = vToW[(int)ix[t * 3 + 1]];
+            int w2 = vToW[(int)ix[t * 3 + 2]];
+            if (w0 == w1 || w1 == w2 || w2 == w0) { continue; }
+            Vector3 cross = Vector3.Cross(
+                Vector3.Subtract(wPos[w1], wPos[w0]),
+                Vector3.Subtract(wPos[w2], wPos[w0]));
+            acc[w0] = Vector3.Add(acc[w0], cross);
+            acc[w1] = Vector3.Add(acc[w1], cross);
+            acc[w2] = Vector3.Add(acc[w2], cross);
+        }
+        for (int w = 0; w < wCount; w = w + 1) {
+            acc[w] = MeshRefiner.SafeUnit(acc[w]);
+        }
+        return acc;
+    }
+
+    private static Mesh3D RebuildWithWeldedPositions(float[] v, int step, int vCount, bool colored,
+                                                     ushort[] ix, int[] vToW, Vector3[] dispPos) {
+        Mesh3D dst = new Mesh3D();
+        for (int vi = 0; vi < vCount; vi = vi + 1) {
+            int o = vi * step;
+            Vector3 p = dispPos[vToW[vi]];
+            if (colored) {
+                dst.VertexC(p.X, p.Y, p.Z, v[o + 3], v[o + 4], v[o + 5],
+                            v[o + 6], v[o + 7], v[o + 8], v[o + 9], v[o + 10], v[o + 11]);
+            } else {
+                dst.Vertex(p.X, p.Y, p.Z, v[o + 3], v[o + 4], v[o + 5],
+                           v[o + 6], v[o + 7]);
+            }
+        }
+        int triCount = ix.Length / 3;
+        for (int t = 0; t < triCount; t = t + 1) {
+            dst.Triangle((int)ix[t * 3 + 0], (int)ix[t * 3 + 1], (int)ix[t * 3 + 2]);
+        }
+        return dst;
+    }
+
+    // Projects a seamless procedural ZBrush Alpha relief pattern across ANY arbitrary mesh (SDF, organic,
+    // or hard-surface) via welded-normal triplanar mapping without UV seams or vertex cracking.
+    public static Mesh3D ApplyTriplanarAlphaRelief(
+        Mesh3D src,
+        int patternId,
+        float amplitude,
+        float worldTileMeters = 0.04f,
+        float creaseAngleDeg = 38.0f) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        if (!float.IsFinite(amplitude) || Math.Abs(amplitude) <= 1.0e-6f || src.VertexCount() < 3) { return src; }
+
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        bool colored = src.Colored();
+
+        int[] vToW;
+        List<Vector3> wPos = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
+        int wCount = wPos.Count;
+        Vector3[] wNrm = SurfaceReliefSculptor.ComputeWeldedNormals(wPos, vToW, ix);
+
+        float invTile = 1.0f / Math.Max(0.002f, worldTileMeters);
+        Vector3[] dispPos = new Vector3[wCount];
+        for (int w = 0; w < wCount; w = w + 1) {
+            Vector3 p = wPos[w];
+            Vector3 n = wNrm[w];
+            float ax = Math.Abs(n.X);
+            float ay = Math.Abs(n.Y);
+            float az = Math.Abs(n.Z);
+            float wx = ax * ax * ax * ax;
+            float wy = ay * ay * ay * ay;
+            float wz = az * az * az * az;
+            float wSum = wx + wy + wz;
+            if (wSum > 1.0e-7f) {
+                float invW = 1.0f / wSum;
+                wx = wx * invW; wy = wy * invW; wz = wz * invW;
+            } else {
+                wx = 0.0f; wy = 1.0f; wz = 0.0f;
+            }
+
+            float hX = SurfaceReliefSculptor.EvalAlphaPattern(patternId, p.Z * invTile, -p.Y * invTile);
+            float hY = SurfaceReliefSculptor.EvalAlphaPattern(patternId, p.X * invTile, p.Z * invTile);
+            float hZ = SurfaceReliefSculptor.EvalAlphaPattern(patternId, p.X * invTile, -p.Y * invTile);
+            float hVal = hX * wx + hY * wy + hZ * wz;
+            dispPos[w] = Vector3.Add(p, Vector3.Multiply(n, hVal * amplitude));
+        }
+
+        Mesh3D dst = SurfaceReliefSculptor.RebuildWithWeldedPositions(v, step, vCount, colored, ix, vToW, dispPos);
+        return MeshRefiner.RecomputeNormals(dst, creaseAngleDeg);
+    }
+
+    // ZBrush-style localized tangent-space Alpha Stamp Brush: projects a relief pattern onto a circular
+    // region of ANY mesh with smooth radial falloff and front-facing normal attenuation.
+    public static Mesh3D StampAlphaBrush(
+        Mesh3D src,
+        Vector3 center,
+        Vector3 axisRight,
+        Vector3 axisUp,
+        float radius,
+        float amplitude,
+        float tileScale,
+        int patternId,
+        float falloffPower = 1.6f,
+        float creaseAngleDeg = 38.0f) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        if (!float.IsFinite(radius) || radius <= 1.0e-5f || !float.IsFinite(amplitude) || Math.Abs(amplitude) <= 1.0e-6f || src.VertexCount() < 3) {
+            return src;
+        }
+
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        bool colored = src.Colored();
+
+        int[] vToW;
+        List<Vector3> wPos = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
+        int wCount = wPos.Count;
+        Vector3[] wNrm = SurfaceReliefSculptor.ComputeWeldedNormals(wPos, vToW, ix);
+
+        Vector3 right = MeshRefiner.SafeUnit(axisRight);
+        Vector3 up = MeshRefiner.SafeUnit(axisUp);
+        Vector3 fwd = MeshRefiner.SafeUnit(Vector3.Cross(right, up));
+        up = MeshRefiner.SafeUnit(Vector3.Cross(fwd, right));
+
+        float invR = 1.0f / radius;
+        float scale = Math.Max(0.25f, tileScale);
+        float pwr = Math.Clamp(falloffPower, 0.5f, 4.0f);
+
+        Vector3[] dispPos = new Vector3[wCount];
+        for (int w = 0; w < wCount; w = w + 1) {
+            Vector3 p = wPos[w];
+            Vector3 n = wNrm[w];
+            Vector3 rel = Vector3.Subtract(p, center);
+            float dist = rel.Length();
+            if (dist >= radius) {
+                dispPos[w] = p;
+                continue;
+            }
+            float radial = 1.0f - dist * invR;
+            float falloff = (float)Math.Pow((double)radial, (double)pwr);
+            // Attenuate cleanly on back-facing surfaces so brush never bleeds through thin geometry
+            float facing = SurfaceReliefSculptor.SmoothStep(-0.15f, 0.35f, Vector3.Dot(n, fwd));
+            float mask = falloff * facing;
+            if (mask <= 1.0e-5f) {
+                dispPos[w] = p;
+                continue;
+            }
+
+            float u = Vector3.Dot(rel, right) * invR * scale;
+            float vv = Vector3.Dot(rel, up) * invR * scale;
+            float h = SurfaceReliefSculptor.EvalAlphaPattern(patternId, u, vv);
+            dispPos[w] = Vector3.Add(p, Vector3.Multiply(n, h * amplitude * mask));
+        }
+
+        Mesh3D dst = SurfaceReliefSculptor.RebuildWithWeldedPositions(v, step, vCount, colored, ix, vToW, dispPos);
+        return MeshRefiner.RecomputeNormals(dst, creaseAngleDeg);
+    }
+}

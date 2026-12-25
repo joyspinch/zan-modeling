@@ -2584,34 +2584,57 @@ public static partial class GpuPbrSceneRenderer {
                 float r; float g; float b;
                 if (dir.Y >= 0.0f) {
                     float elev = dir.Y;
-                    r = 0.155f * (1.0f - elev) + 0.075f * elev;
-                    g = 0.235f * (1.0f - elev) + 0.115f * elev;
-                    b = 0.355f * (1.0f - elev) + 0.185f * elev;
+                    // Balanced dark-studio dome with smooth midtone cyclorama rolloff so metals show rich steel/bronze gradients
+                    r = 0.145f * (1.0f - elev) + 0.055f * elev;
+                    g = 0.178f * (1.0f - elev) + 0.072f * elev;
+                    b = 0.232f * (1.0f - elev) + 0.105f * elev;
 
-                    float hz = (float)Math.Exp((double)(-elev * 12.0f));
-                    r = r + hz * 0.115f;
-                    g = g + hz * 0.185f;
-                    b = b + hz * 0.285f;
+                    float hz = (float)Math.Exp((double)(-elev * 10.0f));
+                    r = r + hz * 0.165f;
+                    g = g + hz * 0.195f;
+                    b = b + hz * 0.245f;
 
-                    float keyBox = GpuPbrSceneRenderer.EvalStudioWindowPanel(dir, sunDir, keyU, keyV, 0.21f, 0.15f, 0.042f, true);
-                    r = r + keyBox * 11.2f;
-                    g = g + keyBox * 10.9f;
-                    b = b + keyBox * 10.4f;
+                    // Broad front-camera cyclorama soft bounce card so flat blade faces & sculpted bronze reliefs never crush to pure black
+                    Vector3 frontCardDir = Vector3.Normalize(Vector3.Add(camForward, new Vector3(0.0f, 0.22f, 0.0f)));
+                    Vector3 fcU = Vector3.Normalize(Vector3.Cross(Vector3.UnitY, frontCardDir));
+                    Vector3 fcV = Vector3.Cross(frontCardDir, fcU);
+                    float frontCard = GpuPbrSceneRenderer.EvalStudioWindowPanel(dir, frontCardDir, fcU, fcV, 0.72f, 0.42f, 0.28f, false);
+                    r = r + frontCard * 0.82f;
+                    g = g + frontCard * 0.88f;
+                    b = b + frontCard * 0.98f;
 
-                    float fillBox = GpuPbrSceneRenderer.EvalStudioWindowPanel(dir, fillDir, fillU, fillV, 0.30f, 0.22f, 0.075f, false);
-                    r = r + fillBox * 3.60f;
-                    g = g + fillBox * 4.10f;
-                    b = b + fillBox * 4.85f;
+                    // Crisp high-energy main overhead studio softbox for razor metallic specular bands
+                    float keyBox = GpuPbrSceneRenderer.EvalStudioWindowPanel(dir, sunDir, keyU, keyV, 0.28f, 0.20f, 0.055f, true);
+                    r = r + keyBox * 14.5f;
+                    g = g + keyBox * 14.0f;
+                    b = b + keyBox * 13.2f;
 
-                    float rimStrip = GpuPbrSceneRenderer.EvalStudioWindowPanel(dir, rimDir, rimU, rimV, 0.11f, 0.32f, 0.050f, false);
-                    r = r + rimStrip * 3.10f;
-                    g = g + rimStrip * 4.15f;
-                    b = b + rimStrip * 5.40f;
+                    // Cool steel side fill strip-light
+                    float fillBox = GpuPbrSceneRenderer.EvalStudioWindowPanel(dir, fillDir, fillU, fillV, 0.24f, 0.42f, 0.095f, false);
+                    r = r + fillBox * 3.80f;
+                    g = g + fillBox * 4.40f;
+                    b = b + fillBox * 5.30f;
+
+                    // Warm-gold secondary grazing highlight strip for sculpted bronze & blade bevel edge pop
+                    Vector3 goldDir = Vector3.Normalize(Vector3.Add(
+                        Vector3.Multiply(keyU, 0.82f), new Vector3(0.0f, 0.28f, -0.45f)));
+                    Vector3 goldU = Vector3.Normalize(Vector3.Cross(Vector3.UnitY, goldDir));
+                    Vector3 goldV = Vector3.Cross(goldDir, goldU);
+                    float goldStrip = GpuPbrSceneRenderer.EvalStudioWindowPanel(dir, goldDir, goldU, goldV, 0.15f, 0.42f, 0.065f, false);
+                    r = r + goldStrip * 6.40f;
+                    g = g + goldStrip * 5.20f;
+                    b = b + goldStrip * 3.60f;
+
+                    // Tall crisp back-rim silver contour strip
+                    float rimStrip = GpuPbrSceneRenderer.EvalStudioWindowPanel(dir, rimDir, rimU, rimV, 0.14f, 0.44f, 0.060f, false);
+                    r = r + rimStrip * 5.20f;
+                    g = g + rimStrip * 6.00f;
+                    b = b + rimStrip * 7.40f;
                 } else {
                     float down = -dir.Y;
-                    r = 0.065f * (1.0f - down) + 0.028f * down;
-                    g = 0.098f * (1.0f - down) + 0.042f * down;
-                    b = 0.148f * (1.0f - down) + 0.066f * down;
+                    r = 0.082f * (1.0f - down) + 0.032f * down;
+                    g = 0.098f * (1.0f - down) + 0.038f * down;
+                    b = 0.128f * (1.0f - down) + 0.052f * down;
                 }
                 int o = (y * w0 + x) * 3;
                 hdr[o + 0] = Math.Max(0.0f, r);
@@ -2641,7 +2664,8 @@ public static partial class GpuPbrSceneRenderer {
                     float[] softSrc = new float[curHdr.Length];
                     for (int s = 0; s < curHdr.Length; s = s + 1) {
                         float val = curHdr[s];
-                        softSrc[s] = val > 2.2f ? (2.2f + (val - 2.2f) * 0.22f) : val;
+                        // Preserve high-dynamic-range specular energy into rough mip 1-2 for authentic forged metal reflections
+                        softSrc[s] = val > 6.5f ? (6.5f + (val - 6.5f) * 0.35f) : val;
                     }
                     curHdr = softSrc;
                 }

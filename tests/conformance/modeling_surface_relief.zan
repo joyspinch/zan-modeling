@@ -1,0 +1,96 @@
+using System;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.MeshOps;
+
+namespace ModelingSurfaceReliefTest;
+
+public static class Program {
+    private static void Assert(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Environment.Exit(1);
+        }
+    }
+
+    private static float MaxVertexRadius(Mesh3D mesh) {
+        float[] v = mesh.VertexArray();
+        int step = mesh.StrideFloats();
+        float maxR = 0.0f;
+        for (int i = 0; i < mesh.VertexCount(); i = i + 1) {
+            int o = i * step;
+            float r = (float)Math.Sqrt((double)(v[o] * v[o] + v[o + 1] * v[o + 1] + v[o + 2] * v[o + 2]));
+            Assert(float.IsFinite(r), "non-finite vertex position");
+            if (r > maxR) { maxR = r; }
+        }
+        return maxR;
+    }
+
+    public static void Main() {
+        // 1. VDM quadratic & cubic roof-tile scaled tubes
+        Mesh3D quadTube = SurfaceReliefSculptor.BuildVdmScaledBezierTube(
+            new Vector3(0.0f, 0.0f, 0.0f),
+            new Vector3(0.10f, 0.05f, 0.0f),
+            new Vector3(0.08f, 0.14f, 0.0f),
+            0.025f, 0.022f, 36, 24, 8, 8, 0.0035f, 0.0022f, true, 32.0f);
+        Assert(quadTube.VertexCount() > 800, "quadTube vertex count");
+        Assert(quadTube.IndexCount() > 4000, "quadTube triangle count");
+        Assert(MaxVertexRadius(quadTube) > 0.05f, "quadTube finite bounds");
+
+        Mesh3D cubicTube = SurfaceReliefSculptor.BuildVdmScaledCubicTube(
+            new Vector3(0.0f, 0.0f, 0.0f),
+            new Vector3(0.16f, 0.01f, 0.0f),
+            new Vector3(0.15f, 0.18f, 0.0f),
+            new Vector3(0.0f, 0.11f, 0.0f),
+            0.024f, 0.026f, 48, 24, 12, 8, 0.0035f, 0.0025f, true, 32.0f);
+        Assert(cubicTube.VertexCount() > 1100, "cubicTube vertex count");
+        Assert(MaxVertexRadius(cubicTube) > 0.10f, "cubicTube finite bounds");
+
+        // 2. Chiseled mane lock & carved bronze cloud-scroll collar plate
+        Mesh3D mane = SurfaceReliefSculptor.BuildChiseledManeLock(
+            new Vector3(0.0f, 0.0f, 0.0f),
+            new Vector3(0.04f, 0.02f, 0.01f),
+            new Vector3(0.08f, 0.05f, 0.0f),
+            0.012f, 0.003f, 0.007f, 0.002f, 16, 12, 5, 0.0012f);
+        Assert(mane.VertexCount() > 200, "mane lock vertex count");
+        Assert(MaxVertexRadius(mane) > 0.05f, "mane lock finite bounds");
+
+        Mesh3D plate = SurfaceReliefSculptor.BuildCarvedBronzeCollarPlate(
+            Vector3.Zero, 0.05f, 0.07f, 0.014f, 0.003f, 20, 24);
+        Assert(plate.VertexCount() > 900, "collar plate vertex count");
+        Assert(MaxVertexRadius(plate) > 0.07f, "collar plate finite bounds");
+
+        // 3. Arbitrary-mesh triplanar Alpha relief & localized StampAlphaBrush
+        Vector2[] prof = new Vector2[17];
+        for (int i = 0; i <= 16; i = i + 1) {
+            double ang = -Math.PI * 0.5 + Math.PI * (double)i / 16.0;
+            float r = (i == 0 || i == 16) ? 0.0f : (float)(Math.Cos(ang) * 0.08);
+            float y = (float)(Math.Sin(ang) * 0.08);
+            prof[i] = new Vector2(r, y);
+        }
+        Mesh3D sphere = Shapes.Revolve(prof, 24, false);
+        float baseMaxR = MaxVertexRadius(sphere);
+
+        Mesh3D triplanar = SurfaceReliefSculptor.ApplyTriplanarAlphaRelief(
+            sphere, SurfaceReliefSculptor.PatternReptileHex, 0.0045f, 0.035f, 38.0f);
+        Assert(triplanar.IndexCount() == sphere.IndexCount(), "triplanar preserves triangle count");
+        Assert(triplanar.VertexCount() >= sphere.VertexCount(), "triplanar valid vertex count");
+        float triMaxR = MaxVertexRadius(triplanar);
+        Assert(triMaxR > baseMaxR + 0.0015f, "triplanar displaced outward");
+
+        Mesh3D stamped = SurfaceReliefSculptor.StampAlphaBrush(
+            sphere,
+            new Vector3(0.0f, 0.0f, 0.08f),
+            new Vector3(1.0f, 0.0f, 0.0f),
+            new Vector3(0.0f, 1.0f, 0.0f),
+            0.055f, 0.005f, 2.5f,
+            SurfaceReliefSculptor.PatternCloudScroll, 1.5f, 38.0f);
+        Assert(stamped.IndexCount() == sphere.IndexCount(), "stamp preserves triangle count");
+        Assert(stamped.VertexCount() >= sphere.VertexCount(), "stamp valid vertex count");
+        float stampMaxR = MaxVertexRadius(stamped);
+        Assert(stampMaxR > baseMaxR + 0.0010f, "stamp displaced locally");
+
+        Console.WriteLine("SURFACE_RELIEF_OK");
+    }
+}

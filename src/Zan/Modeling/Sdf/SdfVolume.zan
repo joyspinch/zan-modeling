@@ -29,6 +29,12 @@ public sealed class SdfVolume {
     private float reliefRibAmp;
     private float reliefSpineAmp;
 
+    private bool hasCarvedRelief;
+    private float carvedScaleFreq;
+    private float carvedScaleAmp;
+    private float carvedHammerFreq;
+    private float carvedHammerAmp;
+
     public int NodeCount() { return this.nodes.Count; }
 
     public Vector3 BoundsMin() { return this.boundsMin; }
@@ -53,6 +59,22 @@ public sealed class SdfVolume {
 
     public void ClearOrganicRelief() {
         this.hasOrganicRelief = false;
+    }
+
+    // Configures narrow-band sculpted scale-mail / dragon-scale relief and hand-forged hammer dimples.
+    public void SetCarvedRelief(float scaleFreq, float scaleAmp, float hammerFreq = 0.0f, float hammerAmp = 0.0f) {
+        this.hasCarvedRelief = (scaleAmp > 0.0f || hammerAmp > 0.0f);
+        this.carvedScaleFreq = Math.Max(1.0f, scaleFreq);
+        this.carvedScaleAmp = Math.Max(0.0f, scaleAmp);
+        this.carvedHammerFreq = Math.Max(1.0f, hammerFreq);
+        this.carvedHammerAmp = Math.Max(0.0f, hammerAmp);
+        if (this.hasCarvedRelief && this.maxLipschitz < 1.55f) {
+            this.maxLipschitz = 1.55f;
+        }
+    }
+
+    public void ClearCarvedRelief() {
+        this.hasCarvedRelief = false;
     }
 
     public void AddSphere(Vector3 center, float radius, float smoothness, int rgb) {
@@ -236,6 +258,66 @@ public sealed class SdfVolume {
         float maxR = Math.Max(radiusBase, radiusTop) + smoothness;
         this.ExpandBounds(baseCenter, new Vector3(maxR, maxR, maxR));
         this.ExpandBounds(topCenter, new Vector3(maxR, maxR, maxR));
+    }
+
+    // Smoothly fuses a tapered quadratic Bezier tube (dragon horns, whiskers, claws, swept wing guards).
+    public void AddBezierTube(Vector3 p0, Vector3 p1, Vector3 p2, float r0, float r1,
+                              int segments, float smoothness, int rgb) {
+        int segs = Math.Clamp(segments, 2, 32);
+        Vector3 prev = p0;
+        float prevR = r0;
+        for (int s = 1; s <= segs; s = s + 1) {
+            float t = (float)s / (float)segs;
+            float omt = 1.0f - t;
+            Vector3 cur = Vector3.Add(
+                Vector3.Add(Vector3.Multiply(p0, omt * omt), Vector3.Multiply(p1, 2.0f * omt * t)),
+                Vector3.Multiply(p2, t * t));
+            float curR = Math.Max(0.001f, r0 + (r1 - r0) * t);
+            this.AddCapsule(prev, cur, prevR, curR, smoothness, rgb);
+            prev = cur;
+            prevR = curR;
+        }
+    }
+
+    // Smoothly fuses an organic ridged dragon horn with periodic annular growth rings along a Bezier curve.
+    public void AddSegmentedHorn(Vector3 p0, Vector3 p1, Vector3 p2, float r0, float r1,
+                                 int segments, float ridgeAmp, float smoothness, int rgb) {
+        int segs = Math.Clamp(segments, 3, 32);
+        Vector3 prev = p0;
+        float prevR = r0;
+        for (int s = 1; s <= segs; s = s + 1) {
+            float t = (float)s / (float)segs;
+            float omt = 1.0f - t;
+            Vector3 cur = Vector3.Add(
+                Vector3.Add(Vector3.Multiply(p0, omt * omt), Vector3.Multiply(p1, 2.0f * omt * t)),
+                Vector3.Multiply(p2, t * t));
+            float baseR = Math.Max(0.001f, r0 + (r1 - r0) * t);
+            float env = (1.0f - t * 0.72f);
+            float ringWave = (s % 2 == 1 && s < segs) ? (1.0f + ridgeAmp * env) : (1.0f - ridgeAmp * 0.35f * env);
+            float curR = Math.Max(0.001f, baseR * ringWave);
+            this.AddCapsule(prev, cur, prevR, curR, smoothness, rgb);
+            prev = cur;
+            prevR = curR;
+        }
+    }
+
+    // Smoothly carves a curved tapered groove/cavity along a quadratic Bezier curve (eye sockets, nostrils, fullers).
+    public void SubtractBezierTube(Vector3 p0, Vector3 p1, Vector3 p2, float r0, float r1,
+                                   int segments, float smoothness) {
+        int segs = Math.Clamp(segments, 2, 32);
+        Vector3 prev = p0;
+        float prevR = r0;
+        for (int s = 1; s <= segs; s = s + 1) {
+            float t = (float)s / (float)segs;
+            float omt = 1.0f - t;
+            Vector3 cur = Vector3.Add(
+                Vector3.Add(Vector3.Multiply(p0, omt * omt), Vector3.Multiply(p1, 2.0f * omt * t)),
+                Vector3.Multiply(p2, t * t));
+            float curR = Math.Max(0.001f, r0 + (r1 - r0) * t);
+            this.SubtractCapsule(prev, cur, prevR, curR, smoothness);
+            prev = cur;
+            prevR = curR;
+        }
     }
 
     public void SubtractSphere(Vector3 center, float radius, float smoothness) {
@@ -466,6 +548,25 @@ public sealed class SdfVolume {
             }
             if (this.reliefFurAmp > 0.0f && p.Y > 0.08f) {
                 disp = disp + this.reliefFurAmp * MathF.Sin(p.Z * 38.0f + p.Y * 22.0f) * MathF.Cos(ax * 46.0f - p.Z * 19.0f);
+            }
+            dist = dist + disp * fade;
+        }
+        if (initialized && this.hasCarvedRelief && Math.Abs(dist) < 0.045f) {
+            float fade = 1.0f - Math.Abs(dist) / 0.045f;
+            fade = fade * fade * (3.0f - 2.0f * fade);
+            float disp = 0.0f;
+            if (this.carvedScaleAmp > 0.0f) {
+                float sf = this.carvedScaleFreq;
+                float u1 = MathF.Sin(p.X * sf + p.Y * sf * 0.55f + p.Z * sf * 0.35f);
+                float u2 = MathF.Sin(-p.X * sf + p.Y * sf * 0.55f + p.Z * sf * 0.35f);
+                float imbric = Math.Max(0.0f, u1 * u2);
+                disp = disp - this.carvedScaleAmp * (imbric * imbric - 0.25f);
+            }
+            if (this.carvedHammerAmp > 0.0f) {
+                float hf = this.carvedHammerFreq;
+                float h1 = MathF.Sin(p.X * hf + MathF.Cos(p.Y * hf * 0.73f)) * MathF.Cos(p.Y * hf * 0.91f + MathF.Sin(p.Z * hf * 0.67f));
+                float h2 = MathF.Sin(p.Z * hf * 1.37f - p.X * hf * 0.83f) * MathF.Cos(p.Y * hf * 1.19f);
+                disp = disp + this.carvedHammerAmp * (h1 * 0.65f + h2 * 0.35f);
             }
             dist = dist + disp * fade;
         }

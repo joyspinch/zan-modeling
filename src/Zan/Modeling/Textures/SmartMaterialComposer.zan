@@ -72,6 +72,13 @@ public static class SmartMaterialComposer {
         float gndHeight = Math.Clamp(recipe.GroundGrimeHeight, 0.02f, 0.95f);
         float gndDamp = Math.Clamp(recipe.GroundDampness, 0.0f, 1.0f);
         float streakStr = Math.Clamp(recipe.StreakStrength, 0.0f, 1.0f);
+        float brushStr = Math.Clamp(recipe.BrushedStrength, 0.0f, 1.0f);
+        float brushFreq = Math.Clamp(recipe.BrushedFrequency, 10.0f, 800.0f);
+        float brushRad = recipe.BrushedAngleDeg * 0.0174532925f;
+        float brushCos = (float)Math.Cos((double)brushRad);
+        float brushSin = (float)Math.Sin((double)brushRad);
+        float damascusStr = Math.Clamp(recipe.DamascusStrength, 0.0f, 1.0f);
+        float damascusScale = Math.Clamp(recipe.DamascusScale, 2.0f, 120.0f);
 
         float boundsMinY = baked.BoundsMinY;
         float ySpan = Math.Max(1.0e-4f, baked.BoundsMaxY - baked.BoundsMinY);
@@ -221,6 +228,45 @@ public static class SmartMaterialComposer {
                         r = Math.Clamp(r * microVar, 0.0f, 1.0f);
                         g = Math.Clamp(g * microVar, 0.0f, 1.0f);
                         b = Math.Clamp(b * microVar, 0.0f, 1.0f);
+                    }
+
+                    // Layer 1c: 3D world-space folded Damascus steel bands (etched dark layers vs bright high-carbon layers).
+                    if (damascusStr > 0.001f) {
+                        float dx = hasWorld ? wx : u;
+                        float dy = hasWorld ? wy : v;
+                        float dz = hasWorld ? wz : 0.0f;
+                        float warp1 = SmartMaterialComposer.Fbm3(dx * 5.2f + 1.3f, dy * 3.1f + 2.7f, dz * 5.2f - 0.9f, 701);
+                        float warp2 = SmartMaterialComposer.Fbm3(dx * 11.4f - 3.1f, dy * 6.8f + 4.2f, dz * 11.4f + 1.7f, 733);
+                        float phase = (dx * 0.85f + dy * 0.28f + dz * 0.65f) * damascusScale + warp1 * 14.5f + warp2 * 5.2f;
+                        float wave = (float)Math.Sin((double)phase) * 0.5f + 0.5f;
+                        float band = wave * wave * (3.0f - 2.0f * wave);
+                        float darkF = 0.56f + 0.58f * band;
+                        float blendD = damascusStr;
+                        r = Math.Clamp(r * (1.0f - blendD + blendD * darkF), 0.0f, 1.0f);
+                        g = Math.Clamp(g * (1.0f - blendD + blendD * darkF), 0.0f, 1.0f);
+                        b = Math.Clamp(b * (1.0f - blendD + blendD * (darkF * 1.03f)), 0.0f, 1.0f);
+                        rough = Math.Clamp(rough + (0.5f - band) * blendD * 0.18f, 0.05f, 0.96f);
+                        float dSlope = (float)Math.Cos((double)phase) * blendD * 0.14f;
+                        snx = snx + dSlope;
+                        sny = sny + dSlope * 0.45f;
+                    }
+
+                    // Layer 1d: Directional whetstone grind / brushed metal anisotropic micro-grain.
+                    if (brushStr > 0.001f) {
+                        float bu = hasWorld ? ((wx + wz) * 1.0f) : u;
+                        float bv = hasWorld ? wy : v;
+                        float rAcross = bu * brushCos - bv * brushSin;
+                        float rAlong = bu * brushSin + bv * brushCos;
+                        float g1 = SmartMaterialComposer.ValueNoise2(rAcross * brushFreq, rAlong * (brushFreq * 0.045f), 811);
+                        float g2 = SmartMaterialComposer.ValueNoise2(rAcross * (brushFreq * 1.85f) + 7.3f, rAlong * (brushFreq * 0.075f), 853);
+                        float grain = (g1 * 0.65f + g2 * 0.35f) - 0.5f;
+                        float sheenMod = 1.0f + grain * brushStr * 0.22f;
+                        r = Math.Clamp(r * sheenMod, 0.0f, 1.0f);
+                        g = Math.Clamp(g * sheenMod, 0.0f, 1.0f);
+                        b = Math.Clamp(b * sheenMod, 0.0f, 1.0f);
+                        rough = Math.Clamp(rough - grain * brushStr * 0.16f, 0.04f, 0.96f);
+                        snx = snx + (grain * brushCos) * brushStr * 0.36f;
+                        sny = sny - (grain * brushSin) * brushStr * 0.36f;
                     }
 
                     // Procedural multi-scale grunge & fine directional battle scratches (world-space when available).
