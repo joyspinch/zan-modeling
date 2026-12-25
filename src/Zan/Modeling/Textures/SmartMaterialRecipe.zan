@@ -1,0 +1,177 @@
+using System;
+
+namespace Zan.Modeling.Textures;
+
+// Declarative Smart Material recipe combining photoscanned CC0 base/cavity materials
+// with mesh-baked AO and curvature-driven edge wear and crevice weathering.
+public sealed class SmartMaterialRecipe {
+    public string Name = "SmartMaterial";
+    public string BaseMaterial = "forged_iron";
+    public string CavityMaterial = "rusted_iron";
+
+    public float TileScale = 2.0f;
+    public float NormalStrength = 1.0f;
+
+    // Albedo multiplicative tint applied to the base scan layer.
+    public float TintR = 1.0f;
+    public float TintG = 1.0f;
+    public float TintB = 1.0f;
+
+    // Crevice / cavity deposit driven by low AO and positive (concave) curvature.
+    public float CavityStrength = 0.65f;
+    public float CavityAoBias = 0.60f;
+    public float CavityCurvatureBias = 0.40f;
+
+    // Convex sharp-edge metallic / rubbed-highlight wear driven by negative curvature.
+    public float EdgeWearStrength = 0.55f;
+    public float EdgeWearThreshold = 0.12f;
+    public float EdgeWearR = 0.82f;
+    public float EdgeWearG = 0.84f;
+    public float EdgeWearB = 0.88f;
+    public float EdgeWearRoughness = 0.24f;
+    public float EdgeWearMetallic = 0.92f;
+
+    // Global ORM & multi-scale micro-detail modulation.
+    public float RoughnessScale = 1.0f;
+    public float MetallicOverride = -1.0f; // < 0 keeps scanned metallic channel
+    public float MicroDetailScale = 3.1f;
+    public float MicroDetailStrength = 0.45f;
+    public float EdgeWearBreakup = 0.55f;
+    public float ScratchStrength = 0.28f;
+    public float AoContrast = 1.45f;
+
+    public SmartMaterialRecipe(string name, string baseMaterial, string cavityMaterial) {
+        this.Name = (name != null && name != "") ? name : "SmartMaterial";
+        this.BaseMaterial = (baseMaterial != null && baseMaterial != "") ? baseMaterial : "forged_iron";
+        this.CavityMaterial = cavityMaterial;
+    }
+
+    public static SmartMaterialRecipe AncientIronArmor() {
+        SmartMaterialRecipe r = new SmartMaterialRecipe("AncientIronArmor", "forged_iron", "rusted_iron");
+        r.TileScale = 2.6f;
+        r.NormalStrength = 1.38f;
+        r.TintR = 0.90f; r.TintG = 0.92f; r.TintB = 0.96f;
+        r.CavityStrength = 0.78f;
+        r.EdgeWearStrength = 0.82f;
+        r.EdgeWearThreshold = 0.08f;
+        r.EdgeWearR = 0.92f; r.EdgeWearG = 0.94f; r.EdgeWearB = 0.98f;
+        r.EdgeWearRoughness = 0.16f;
+        r.EdgeWearMetallic = 0.98f;
+        r.MicroDetailScale = 3.4f;
+        r.MicroDetailStrength = 0.55f;
+        r.EdgeWearBreakup = 0.62f;
+        r.ScratchStrength = 0.42f;
+        r.AoContrast = 1.55f;
+        return r;
+    }
+
+    public static SmartMaterialRecipe BattleWornBronze() {
+        SmartMaterialRecipe r = new SmartMaterialRecipe("BattleWornBronze", "forged_iron", "mossy_stone");
+        r.TileScale = 2.4f;
+        r.NormalStrength = 1.30f;
+        r.TintR = 0.96f; r.TintG = 0.78f; r.TintB = 0.46f;
+        r.CavityStrength = 0.66f;
+        r.EdgeWearStrength = 0.78f;
+        r.EdgeWearThreshold = 0.09f;
+        r.EdgeWearR = 0.98f; r.EdgeWearG = 0.86f; r.EdgeWearB = 0.54f;
+        r.EdgeWearRoughness = 0.18f;
+        r.EdgeWearMetallic = 0.96f;
+        r.MicroDetailScale = 3.2f;
+        r.MicroDetailStrength = 0.48f;
+        r.EdgeWearBreakup = 0.58f;
+        r.ScratchStrength = 0.36f;
+        r.AoContrast = 1.50f;
+        return r;
+    }
+
+    public static SmartMaterialRecipe CastleStoneWall() {
+        SmartMaterialRecipe r = new SmartMaterialRecipe("CastleStoneWall", "castle_stone", "mossy_stone");
+        r.TileScale = 2.2f;
+        r.NormalStrength = 1.55f;
+        r.CavityStrength = 0.68f;
+        r.EdgeWearStrength = 0.44f;
+        r.EdgeWearThreshold = 0.13f;
+        r.EdgeWearR = 0.80f; r.EdgeWearG = 0.78f; r.EdgeWearB = 0.73f;
+        r.EdgeWearRoughness = 0.76f;
+        r.EdgeWearMetallic = 0.0f;
+        r.MicroDetailScale = 3.3f;
+        r.MicroDetailStrength = 0.52f;
+        r.EdgeWearBreakup = 0.68f;
+        r.ScratchStrength = 0.08f;
+        r.AoContrast = 1.60f;
+        return r;
+    }
+
+    public static SmartMaterialRecipe MossyDungeonStone() {
+        SmartMaterialRecipe r = new SmartMaterialRecipe("MossyDungeonStone", "mossy_stone", "battle_ground");
+        r.TileScale = 2.2f;
+        r.NormalStrength = 1.55f;
+        r.TintR = 0.84f; r.TintG = 0.88f; r.TintB = 0.86f;
+        r.CavityStrength = 0.78f;
+        r.EdgeWearStrength = 0.34f;
+        r.EdgeWearThreshold = 0.15f;
+        r.EdgeWearR = 0.72f; r.EdgeWearG = 0.74f; r.EdgeWearB = 0.71f;
+        r.EdgeWearRoughness = 0.58f;
+        r.EdgeWearMetallic = 0.0f;
+        r.MicroDetailScale = 3.2f;
+        r.MicroDetailStrength = 0.50f;
+        r.EdgeWearBreakup = 0.65f;
+        r.ScratchStrength = 0.05f;
+        r.AoContrast = 1.65f;
+        return r;
+    }
+
+    public static SmartMaterialRecipe AgedSiegeWood() {
+        SmartMaterialRecipe r = new SmartMaterialRecipe("AgedSiegeWood", "aged_wood", "battle_ground");
+        r.TileScale = 2.2f;
+        r.NormalStrength = 1.42f;
+        r.CavityStrength = 0.62f;
+        r.EdgeWearStrength = 0.48f;
+        r.EdgeWearThreshold = 0.12f;
+        r.EdgeWearR = 0.66f; r.EdgeWearG = 0.52f; r.EdgeWearB = 0.36f;
+        r.EdgeWearRoughness = 0.52f;
+        r.EdgeWearMetallic = 0.0f;
+        r.MicroDetailScale = 3.0f;
+        r.MicroDetailStrength = 0.45f;
+        r.EdgeWearBreakup = 0.60f;
+        r.ScratchStrength = 0.18f;
+        r.AoContrast = 1.50f;
+        return r;
+    }
+
+    public static SmartMaterialRecipe WornWarLeather() {
+        SmartMaterialRecipe r = new SmartMaterialRecipe("WornWarLeather", "worn_leather", "battle_ground");
+        r.TileScale = 2.6f;
+        r.NormalStrength = 1.35f;
+        r.CavityStrength = 0.56f;
+        r.EdgeWearStrength = 0.54f;
+        r.EdgeWearThreshold = 0.11f;
+        r.EdgeWearR = 0.70f; r.EdgeWearG = 0.52f; r.EdgeWearB = 0.34f;
+        r.EdgeWearRoughness = 0.40f;
+        r.EdgeWearMetallic = 0.0f;
+        r.MicroDetailScale = 3.4f;
+        r.MicroDetailStrength = 0.48f;
+        r.EdgeWearBreakup = 0.58f;
+        r.ScratchStrength = 0.24f;
+        r.AoContrast = 1.45f;
+        return r;
+    }
+
+    public static SmartMaterialRecipe FromPreset(string name) {
+        if (name == null) { return null; }
+        string raw = name.Trim();
+        if (raw == "") { return null; }
+        string key = raw.ToLower().Replace("_", "").Replace("-", "").Replace(" ", "");
+        if (key == "ancientironarmor" || key == "ironarmor") { return SmartMaterialRecipe.AncientIronArmor(); }
+        if (key == "battlewornbronze" || key == "bronze") { return SmartMaterialRecipe.BattleWornBronze(); }
+        if (key == "castlestonewall" || key == "castlestone") { return SmartMaterialRecipe.CastleStoneWall(); }
+        if (key == "mossydungeonstone" || key == "mossystone" || key == "dungeonstone") { return SmartMaterialRecipe.MossyDungeonStone(); }
+        if (key == "agedsiegewood" || key == "siegewood" || key == "agedwood") { return SmartMaterialRecipe.AgedSiegeWood(); }
+        if (key == "wornwarleather" || key == "warleather" || key == "wornleather") { return SmartMaterialRecipe.WornWarLeather(); }
+        // Fallback: treat the name as a direct CC0 scan material name (e.g. "forged_iron", "woven_fabric").
+        SmartMaterialRecipe custom = new SmartMaterialRecipe(raw, raw, null);
+        custom.CavityStrength = 0.35f;
+        custom.EdgeWearStrength = 0.25f;
+        return custom;
+    }
+}

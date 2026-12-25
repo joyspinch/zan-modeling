@@ -1,0 +1,4 @@
+All PBR scan textures in this directory originate from Poly Haven (https://polyhaven.com/textures)
+and are released under the Creative Commons CC0 1.0 Universal Public Domain Dedication.
+https://polyhaven.com/license
+See MANIFEST.json for exact asset IDs, source URLs, and SHA-256 digests.

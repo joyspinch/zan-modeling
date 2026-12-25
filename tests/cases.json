@@ -38,5 +38,10 @@
     "arc": true,
     "out": "tests/conformance/modeling_skeleton_sculptor.out",
     "src": "tests/conformance/modeling_skeleton_sculptor.zan"
+  },
+  "modeling_smart_material": {
+    "arc": true,
+    "out": "tests/conformance/modeling_smart_material.out",
+    "src": "tests/conformance/modeling_smart_material.zan"
   }
 }

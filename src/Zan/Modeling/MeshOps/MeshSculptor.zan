@@ -105,6 +105,49 @@ public static class MeshSculptor {
         return MeshRefiner.RecomputeNormals(dst, 60.0f);
     }
 
+    // Displaces forged metal / armor surfaces with subtle hand-hammered peen dimples and battle nicks
+    // so high-poly -> low-poly normal/AO/curvature bakes capture authentic forged-steel micro-topography.
+    public static Mesh3D DisplaceHammeredMetal(Mesh3D src, float amplitude, float cellFreq = 7.5f,
+                                               float dentStrength = 0.45f, int seed = 303,
+                                               float creaseAngleDeg = 46.0f) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        if (!float.IsFinite(amplitude) || Math.Abs(amplitude) <= 1.0e-6f || src.VertexCount() < 3) { return src; }
+
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        bool colored = src.Colored();
+
+        int[] vToW;
+        List<Vector3> wPos = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
+        int wCount = wPos.Count;
+        Vector3[] wNrm = MeshSculptor.ComputeWeldedNormals(wPos, vToW, ix);
+
+        float freq = Math.Max(0.5f, cellFreq);
+        float dent = Math.Clamp(dentStrength, 0.0f, 1.0f);
+        Vector3[] dispPos = new Vector3[wCount];
+        for (int w = 0; w < wCount; w = w + 1) {
+            Vector3 p = wPos[w];
+            Vector3 n = wNrm[w];
+            float sx = p.X * freq;
+            float sy = p.Y * freq;
+            float sz = p.Z * freq;
+
+            // Cellular hammered dimples via squared ridged noise + broad anvil warps.
+            float n1 = MeshSculptor.ValueNoise3(sx, sy, sz, seed) * 2.0f - 1.0f;
+            float dimple = (n1 * n1 - 0.35f) * 0.85f;
+            float n2 = MeshSculptor.ValueNoise3(sx * 1.85f + 4.3f, sy * 1.85f - 2.1f, sz * 1.85f + 7.7f, seed + 41) * 2.0f - 1.0f;
+            float nick = (1.0f - Math.Abs(n2)) > 0.82f ? -dent * 1.4f : 0.0f;
+            float warp = (MeshSculptor.Fbm3(sx * 0.38f, sy * 0.38f, sz * 0.38f, seed + 83) - 0.5f) * 0.65f;
+            float d = (dimple * 0.55f + warp * 0.45f + nick) * amplitude;
+            dispPos[w] = Vector3.Add(p, Vector3.Multiply(n, d));
+        }
+
+        Mesh3D dst = MeshSculptor.RebuildWithWeldedPositions(v, step, vCount, colored, ix, vToW, dispPos);
+        return MeshRefiner.RecomputeNormals(dst, creaseAngleDeg);
+    }
+
     // Computes discrete mean curvature & cavity AO per welded vertex and bakes crevice darkening + convex edge-wear
     // brightening directly into vertex colors (returns a colored Mesh3D compatible with all Zan renderers).
     public static Mesh3D BakeVertexCurvatureAo(Mesh3D src, float aoStrength = 0.42f, float edgeWearStrength = 0.18f,

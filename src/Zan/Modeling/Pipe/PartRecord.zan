@@ -11,6 +11,8 @@ public sealed class PartRecord {
     public Mesh3D Mesh;
     public int Color;
     public int MaterialSlot = -1;
+    public string SmartMaterial = "";
+    public float SmartMaterialTile = 0.0f;
     public string Unit = "m";
     public double UnitScaleToMeters = 1.0;
     public CadSurfaceTag[] FaceTags;
@@ -100,6 +102,9 @@ public sealed class PartRecord {
                 }
             }
         }
-        return new PartRecord(this.Name, newMesh, this.Color, this.MaterialSlot, newTags, this.Unit, this.UnitScaleToMeters);
+        PartRecord cloned = new PartRecord(this.Name, newMesh, this.Color, this.MaterialSlot, newTags, this.Unit, this.UnitScaleToMeters);
+        cloned.SmartMaterial = this.SmartMaterial;
+        cloned.SmartMaterialTile = this.SmartMaterialTile;
+        return cloned;
     }
 }

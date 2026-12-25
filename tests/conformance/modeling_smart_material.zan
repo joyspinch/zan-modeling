@@ -1,0 +1,147 @@
+using System;
+using System.Collections.Generic;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.Pipe;
+using Zan.Modeling.Textures;
+
+namespace ModelingSmartMaterialTest;
+
+public static class Program {
+    public static void Main() {
+        ScanMaterialLibrary lib = new ScanMaterialLibrary();
+        List<string> avail = lib.ListAvailable();
+        if (avail.Count < 8) {
+            Console.WriteLine($"FAIL_AVAIL:{avail.Count}");
+            return;
+        }
+
+        // Verify loading real CC0 scanned PBR base textures from assets/materials/cc0_scans.
+        PbrTextureSet iron = lib.Load("forged_iron");
+        PbrTextureSet rust = lib.Load("rusted_iron");
+        PbrTextureSet stone = lib.Load("castle_stone");
+        if (iron == null || rust == null || stone == null
+            || iron.Width != 512 || iron.Height != 512
+            || iron.AlbedoRgba == null || iron.NormalRgba == null || iron.OrmRgba == null) {
+            Console.WriteLine("FAIL_LOAD");
+            return;
+        }
+
+        // Build a beveled low-poly box and displaced high-poly rock/armor piece, then bake + compose.
+        Mesh3D low = Shapes.BeveledBox(1.8f, 1.8f, 1.8f, 0.08f);
+        Mesh3D high = MeshSculptor.DisplaceStone(MeshSculptor.SubdivideByMaxEdge(low, 0.55f, 2, 42.0f), 0.08f, 2.5f, 0.35f, 77);
+
+        SmartMaterialRecipe armorRecipe = SmartMaterialRecipe.AncientIronArmor();
+        PbrTextureSet armor = SmartMaterialComposer.BakeAndCompose(low, high, armorRecipe, lib, 128, 128, 0.25f, 8);
+        if (armor == null || armor.Width != 128 || armor.Height != 128
+            || armor.AlbedoRgba == null || armor.NormalRgba == null || armor.OrmRgba == null) {
+            Console.WriteLine("FAIL_ARMOR");
+            return;
+        }
+
+        // Verify synthetic AO + curvature edge-wear & cavity contrast on deterministic baked maps.
+        int w = 64;
+        int h = 64;
+        float[] ao = new float[w * h];
+        float[] cv = new float[w * h];
+        byte[] cov = new byte[w * h];
+        for (int y = 0; y < h; y = y + 1) {
+            for (int x = 0; x < w; x = x + 1) {
+                int i = y * w + x;
+                cov[i] = 1;
+                if (x < w / 2) {
+                    // Deep concave cavity
+                    ao[i] = 0.15f;
+                    cv[i] = 0.85f;
+                } else {
+                    // Exposed sharp convex edge
+                    ao[i] = 0.98f;
+                    cv[i] = -0.85f;
+                }
+            }
+        }
+        MeshBakedMaps synth = new MeshBakedMaps(w, h, ao, cv, cov);
+        PbrTextureSet composed = SmartMaterialComposer.Compose(synth, SmartMaterialRecipe.AncientIronArmor(), lib);
+
+        long cavRoughSum = 0;
+        long edgeRoughSum = 0;
+        long cavMetalSum = 0;
+        long edgeMetalSum = 0;
+        int nrmPerturbed = 0;
+        for (int y = 0; y < h; y = y + 1) {
+            for (int x = 0; x < w; x = x + 1) {
+                int p = (y * w + x) * 4;
+                if (composed.NormalRgba[p + 2] < 128 || composed.NormalRgba[p + 3] != 255) {
+                    Console.WriteLine("FAIL_NORMAL_Z");
+                    return;
+                }
+                if (Math.Abs((int)composed.NormalRgba[p + 0] - 128) > 6 || Math.Abs((int)composed.NormalRgba[p + 1] - 128) > 6) {
+                    nrmPerturbed = nrmPerturbed + 1;
+                }
+                if (x < w / 2) {
+                    cavRoughSum = cavRoughSum + composed.OrmRgba[p + 1];
+                    cavMetalSum = cavMetalSum + composed.OrmRgba[p + 2];
+                } else {
+                    edgeRoughSum = edgeRoughSum + composed.OrmRgba[p + 1];
+                    edgeMetalSum = edgeMetalSum + composed.OrmRgba[p + 2];
+                }
+            }
+        }
+        if (edgeRoughSum >= cavRoughSum) {
+            Console.WriteLine($"FAIL_EDGE_ROUGH:{edgeRoughSum}:{cavRoughSum}");
+            return;
+        }
+        if (edgeMetalSum <= cavMetalSum) {
+            Console.WriteLine($"FAIL_EDGE_METAL:{edgeMetalSum}:{cavMetalSum}");
+            return;
+        }
+        if (nrmPerturbed < 256) {
+            Console.WriteLine($"FAIL_NORMAL_DETAIL:{nrmPerturbed}");
+            return;
+        }
+
+        // Verify all 6 built-in commercial recipes compose cleanly.
+        SmartMaterialRecipe[] presets = new SmartMaterialRecipe[] {
+            SmartMaterialRecipe.AncientIronArmor(),
+            SmartMaterialRecipe.BattleWornBronze(),
+            SmartMaterialRecipe.CastleStoneWall(),
+            SmartMaterialRecipe.MossyDungeonStone(),
+            SmartMaterialRecipe.AgedSiegeWood(),
+            SmartMaterialRecipe.WornWarLeather()
+        };
+        for (int k = 0; k < presets.Length; k = k + 1) {
+            PbrTextureSet ts = SmartMaterialComposer.Compose(synth, presets[k], lib);
+            if (ts == null || ts.AlbedoRgba == null || ts.NormalRgba == null || ts.OrmRgba == null) {
+                Console.WriteLine($"FAIL_PRESET:{k}");
+                return;
+            }
+        }
+
+        // Verify .pipe smart_material(...) parsing, register reuse via use(@...), and SmartMaterialRecipe.FromPreset.
+        string pipeSrc =
+            "@plate = bevel_box(1.0, 0.4, 1.0, 0.06) | smart_material(\"AncientIronArmor\", 3.0)\n" +
+            "armor_left = use(@plate) | move(-1.0, 0.0, 0.0)\n" +
+            "pedestal = bevel_box(1.6, 0.5, 1.6, 0.05) | smart_material(\"castle_stone_wall\")\n";
+        List<PartRecord> pipeParts = ModelingScript.EvaluateParts(pipeSrc);
+        if (pipeParts.Count != 2
+            || pipeParts[0].SmartMaterial != "AncientIronArmor"
+            || Math.Abs(pipeParts[0].SmartMaterialTile - 3.0f) > 1.0e-4f
+            || pipeParts[1].SmartMaterial != "castle_stone_wall") {
+            Console.WriteLine("FAIL_PIPE_SMART_MATERIAL");
+            return;
+        }
+        SmartMaterialRecipe resolved = SmartMaterialRecipe.FromPreset(pipeParts[1].SmartMaterial);
+        if (resolved == null || resolved.BaseMaterial != "castle_stone" || resolved.CavityMaterial != "mossy_stone") {
+            Console.WriteLine("FAIL_FROM_PRESET");
+            return;
+        }
+        SmartMaterialRecipe fallback = SmartMaterialRecipe.FromPreset("woven_fabric");
+        if (fallback == null || fallback.BaseMaterial != "woven_fabric") {
+            Console.WriteLine("FAIL_FALLBACK_PRESET");
+            return;
+        }
+
+        Console.WriteLine("SMART_MATERIAL_OK");
+    }
+}

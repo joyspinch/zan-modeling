@@ -1,0 +1,151 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Drawing.Imaging;
+using Zan.Drawing.Imaging.Codecs;
+
+namespace Zan.Modeling.Textures;
+
+// Loader and in-memory cache for CC0 photoscanned PBR base materials stored under
+// `assets/materials/cc0_scans/<name>/{albedo.png,normal.png,orm.png}`.
+public sealed class ScanMaterialLibrary {
+    private readonly string rootDir;
+    private readonly Dictionary<string, PbrTextureSet> cache;
+
+    public ScanMaterialLibrary(string rootDir = null) {
+        this.rootDir = (rootDir != null && rootDir != "") ? rootDir : ScanMaterialLibrary.ResolveDefaultRoot();
+        this.cache = new Dictionary<string, PbrTextureSet>();
+    }
+
+    public string RootDirectory() {
+        return this.rootDir;
+    }
+
+    public static string ResolveDefaultRoot() {
+        string envDir = Environment.GetEnvironmentVariable("ZAN_MODELING_SCANS_DIR");
+        if (envDir != null && envDir != "" && Directory.Exists(envDir)) {
+            return envDir;
+        }
+        string cur = Directory.GetCurrentDirectory();
+        for (int depth = 0; depth < 6; depth = depth + 1) {
+            string p1 = Path.Combine(cur, "assets/materials/cc0_scans");
+            if (Directory.Exists(p1)) { return p1; }
+            string p2 = Path.Combine(cur, "zan-modeling/assets/materials/cc0_scans");
+            if (Directory.Exists(p2)) { return p2; }
+            string p3 = Path.Combine(cur, "zan-packages-split/zan-modeling/assets/materials/cc0_scans");
+            if (Directory.Exists(p3)) { return p3; }
+            string parent = Path.GetDirectoryName(cur);
+            if (parent == null || parent == "" || parent == cur) { break; }
+            cur = parent;
+        }
+        return "assets/materials/cc0_scans";
+    }
+
+    public bool HasMaterial(string name) {
+        if (name == null || name == "") { return false; }
+        PbrTextureSet existing = null;
+        if (this.cache.TryGetValue(name, out existing) && existing != null) { return true; }
+        string dir = Path.Combine(this.rootDir, name);
+        return File.Exists(Path.Combine(dir, "albedo.png"))
+            && File.Exists(Path.Combine(dir, "normal.png"))
+            && File.Exists(Path.Combine(dir, "orm.png"));
+    }
+
+    public List<string> ListAvailable() {
+        List<string> list = new List<string>();
+        string[] builtIn = new string[] {
+            "forged_iron", "rusted_iron", "castle_stone", "mossy_stone",
+            "aged_wood", "worn_leather", "woven_fabric", "battle_ground"
+        };
+        for (int i = 0; i < builtIn.Length; i = i + 1) {
+            if (this.HasMaterial(builtIn[i])) {
+                list.Add(builtIn[i]);
+            }
+        }
+        return list;
+    }
+
+    public void Register(string name, PbrTextureSet textureSet) {
+        if (name == null || name == "" || textureSet == null) {
+            throw new ArgumentException("Material name and textureSet must be non-empty.");
+        }
+        textureSet.EnsurePixelsDecoded();
+        this.cache[name] = textureSet;
+    }
+
+    public PbrTextureSet Load(string name) {
+        if (name == null || name == "") {
+            throw new ArgumentException("Material name cannot be empty.");
+        }
+        PbrTextureSet cached = null;
+        if (this.cache.TryGetValue(name, out cached) && cached != null) {
+            return cached;
+        }
+        string dir = Path.Combine(this.rootDir, name);
+        string albPath = Path.Combine(dir, "albedo.png");
+        string nrmPath = Path.Combine(dir, "normal.png");
+        string ormPath = Path.Combine(dir, "orm.png");
+        if (!File.Exists(albPath) || !File.Exists(nrmPath) || !File.Exists(ormPath)) {
+            throw new FileNotFoundException("CC0 scan material files not found for '" + name + "' under " + dir);
+        }
+
+        byte[] albBytes = File.ReadAllBytes(albPath);
+        byte[] nrmBytes = File.ReadAllBytes(nrmPath);
+        byte[] ormBytes = File.ReadAllBytes(ormPath);
+
+        DecodedImage alb = PngCodec.Decode(albBytes);
+        DecodedImage nrm = PngCodec.Decode(nrmBytes);
+        DecodedImage orm = PngCodec.Decode(ormBytes);
+        if (alb == null || nrm == null || orm == null
+            || alb.Pixels == null || nrm.Pixels == null || orm.Pixels == null
+            || alb.Width != nrm.Width || alb.Height != nrm.Height
+            || alb.Width != orm.Width || alb.Height != orm.Height) {
+            throw new InvalidOperationException("Failed to decode consistent RGBA8 PBR scan maps for '" + name + "'.");
+        }
+
+        PbrTextureSet ts = new PbrTextureSet(name, alb.Width, alb.Height, alb.Pixels, nrm.Pixels, orm.Pixels);
+        ts.SetPreEncodedPngs(albBytes, nrmBytes, ormBytes);
+        this.cache[name] = ts;
+        return ts;
+    }
+
+    public void ClearCache() {
+        this.cache.Clear();
+    }
+
+    // Tileable bilinear RGBA sample normalized to [0..1], writing r/g/b into outRgb[0..2].
+    public static void SampleTileBilinear(byte[] rgba, int w, int h, float u, float v, float[] outRgb) {
+        if (rgba == null || w <= 0 || h <= 0 || outRgb == null || outRgb.Length < 3) {
+            if (outRgb != null && outRgb.Length >= 3) {
+                outRgb[0] = 0.5f; outRgb[1] = 0.5f; outRgb[2] = 0.5f;
+            }
+            return;
+        }
+        float fu = u - (float)Math.Floor((double)u);
+        float fv = v - (float)Math.Floor((double)v);
+        float fx = fu * (float)w - 0.5f;
+        float fy = fv * (float)h - 0.5f;
+        int x0 = (int)Math.Floor((double)fx);
+        int y0 = (int)Math.Floor((double)fy);
+        float tx = fx - (float)x0;
+        float ty = fy - (float)y0;
+        int xa = ((x0 % w) + w) % w;
+        int xb = (xa + 1) % w;
+        int ya = ((y0 % h) + h) % h;
+        int yb = (ya + 1) % h;
+
+        int i00 = (ya * w + xa) * 4;
+        int i10 = (ya * w + xb) * 4;
+        int i01 = (yb * w + xa) * 4;
+        int i11 = (yb * w + xb) * 4;
+
+        float w00 = (1.0f - tx) * (1.0f - ty) * (1.0f / 255.0f);
+        float w10 = tx * (1.0f - ty) * (1.0f / 255.0f);
+        float w01 = (1.0f - tx) * ty * (1.0f / 255.0f);
+        float w11 = tx * ty * (1.0f / 255.0f);
+
+        outRgb[0] = (float)rgba[i00 + 0] * w00 + (float)rgba[i10 + 0] * w10 + (float)rgba[i01 + 0] * w01 + (float)rgba[i11 + 0] * w11;
+        outRgb[1] = (float)rgba[i00 + 1] * w00 + (float)rgba[i10 + 1] * w10 + (float)rgba[i01 + 1] * w01 + (float)rgba[i11 + 1] * w11;
+        outRgb[2] = (float)rgba[i00 + 2] * w00 + (float)rgba[i10 + 2] * w10 + (float)rgba[i01 + 2] * w01 + (float)rgba[i11 + 2] * w11;
+    }
+}

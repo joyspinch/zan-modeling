@@ -35,6 +35,8 @@ public static partial class ModelingScript {
         public double HullExponent;
         public SdfVolume ActiveSdf;
         public int CurrentMaterial = -1;
+        public string CurrentSmartMaterial = "";
+        public float CurrentSmartMaterialTile = 0.0f;
         public string UnitName = "m";
         public double UnitScaleToMeters = 1.0;
         public int NextSurfaceGroupId = 1;
@@ -134,6 +136,8 @@ public static partial class ModelingScript {
 
             List<PartRecord> localParts = new List<PartRecord>();
             ctx.CurrentMaterial = -1;
+            ctx.CurrentSmartMaterial = "";
+            ctx.CurrentSmartMaterialTile = 0.0f;
             ctx.ActiveSdf = null;
 
             for (int stepIdx = 0; stepIdx < steps.Count; stepIdx = stepIdx + 1) {
@@ -156,6 +160,10 @@ public static partial class ModelingScript {
             for (int k = 0; k < localParts.Count; k = k + 1) {
                 if (ctx.CurrentMaterial >= 0) {
                     localParts[k].MaterialSlot = ctx.CurrentMaterial;
+                }
+                if (ctx.CurrentSmartMaterial != "") {
+                    localParts[k].SmartMaterial = ctx.CurrentSmartMaterial;
+                    localParts[k].SmartMaterialTile = ctx.CurrentSmartMaterialTile;
                 }
                 localParts[k].Unit = ctx.UnitName;
                 localParts[k].UnitScaleToMeters = ctx.UnitScaleToMeters;
@@ -383,8 +391,11 @@ public static partial class ModelingScript {
                                 resMeshes[r].IndexCount() / 3,
                                 palette);
                             int outCol = resMeshes[r].Colored() ? 0 : baseRec.Color;
-                            nextChunks.Add(new PartRecord(baseRec.Name, resMeshes[r], outCol, baseRec.MaterialSlot,
-                                                          decoded, ctx.UnitName, ctx.UnitScaleToMeters));
+                            PartRecord chunk = new PartRecord(baseRec.Name, resMeshes[r], outCol, baseRec.MaterialSlot,
+                                                              decoded, ctx.UnitName, ctx.UnitScaleToMeters);
+                            chunk.SmartMaterial = baseRec.SmartMaterial;
+                            chunk.SmartMaterialTile = baseRec.SmartMaterialTile;
+                            nextChunks.Add(chunk);
                         }
                     }
                     working = nextChunks;
@@ -424,6 +435,25 @@ public static partial class ModelingScript {
                 parts[k].Mesh = ClothDraper.DrapeMesh(parts[k].Mesh, caps, iters, grav, pinTop, ease, bend, 0.0f, 68.0f, -0.45f);
                 parts[k].FaceTags = null;
                 parts[k].RecomputeBounds();
+            }
+            return;
+        }
+        if (op == "smart_material") {
+            if (rawArgs.Count < 1 || rawArgs.Count > 2) {
+                throw new ArgumentException("smart_material(\"preset\", [tileScale]) expects 1..2 arguments");
+            }
+            string preset = ModelingScript.Unquote(rawArgs[0]).Trim();
+            if (preset == "") {
+                throw new ArgumentException("smart_material preset name cannot be empty");
+            }
+            float tile = rawArgs.Count == 2
+                ? (float)Math.Clamp(ModelingScript.EvalExpr(rawArgs[1], ctx.Vars), 0.05, 64.0)
+                : 0.0f;
+            ctx.CurrentSmartMaterial = preset;
+            ctx.CurrentSmartMaterialTile = tile;
+            for (int k = 0; k < parts.Count; k = k + 1) {
+                parts[k].SmartMaterial = preset;
+                parts[k].SmartMaterialTile = tile;
             }
             return;
         }

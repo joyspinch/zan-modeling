@@ -1,0 +1,176 @@
+{
+  "license": "CC0-1.0",
+  "source": "https://polyhaven.com/textures",
+  "resolution": 512,
+  "orm_layout": "R=AO, G=Roughness, B=Metallic (glTF 2.0 ORM)",
+  "materials": [
+    {
+      "name": "forged_iron",
+      "polyhaven_id": "metal_plate_02",
+      "page": "https://polyhaven.com/a/metal_plate_02",
+      "default_metallic": 0.88,
+      "albedo": {
+        "file": "forged_iron/albedo.png",
+        "bytes": 379770,
+        "sha256": "a877ee1826ca95e4d9f0d2212e8c9e10d942d92dfcd83d8bd31669a721591f08"
+      },
+      "normal": {
+        "file": "forged_iron/normal.png",
+        "bytes": 148735,
+        "sha256": "9f7b61a8c825b4e69fa7aca2f68aa4158e3c0e6c2db946aeabcbb90e10c1b0cd"
+      },
+      "orm": {
+        "file": "forged_iron/orm.png",
+        "bytes": 484439,
+        "sha256": "f6ec2100dee27404a50b2f33bd36e205d0535d805836e2bc0c94a155544d1891"
+      }
+    },
+    {
+      "name": "rusted_iron",
+      "polyhaven_id": "rusty_metal_02",
+      "page": "https://polyhaven.com/a/rusty_metal_02",
+      "default_metallic": 0.35,
+      "albedo": {
+        "file": "rusted_iron/albedo.png",
+        "bytes": 469552,
+        "sha256": "5eb221d4d775a2d0f43f7d01095d3103c0843b0bec0057be54ddd52761256d05"
+      },
+      "normal": {
+        "file": "rusted_iron/normal.png",
+        "bytes": 366130,
+        "sha256": "9034a1da15818d57b85d146acad49e4b06b4a6205ac6317484d05ead7f856105"
+      },
+      "orm": {
+        "file": "rusted_iron/orm.png",
+        "bytes": 360505,
+        "sha256": "087a19563d923902ee3a1c5891920325dc78a2267f4421a40c65e43f113cbabb"
+      }
+    },
+    {
+      "name": "castle_stone",
+      "polyhaven_id": "castle_brick_02_red",
+      "page": "https://polyhaven.com/a/castle_brick_02_red",
+      "default_metallic": 0.0,
+      "albedo": {
+        "file": "castle_stone/albedo.png",
+        "bytes": 561452,
+        "sha256": "bd86d82d54343cac33c8adcd238c4afa110b0c82a5e7fb4522c7f5382f9f566a"
+      },
+      "normal": {
+        "file": "castle_stone/normal.png",
+        "bytes": 596958,
+        "sha256": "bb25501a0822b0b19d3f754610ec7b76692c7e954a28abf2d5d256ddea67aeb2"
+      },
+      "orm": {
+        "file": "castle_stone/orm.png",
+        "bytes": 458081,
+        "sha256": "b57c5da219aa2c4fac81d9af2b01b6b3be0f798c9b6532126dcc8fb0d68a4f71"
+      }
+    },
+    {
+      "name": "mossy_stone",
+      "polyhaven_id": "mossy_brick",
+      "page": "https://polyhaven.com/a/mossy_brick",
+      "default_metallic": 0.0,
+      "albedo": {
+        "file": "mossy_stone/albedo.png",
+        "bytes": 406838,
+        "sha256": "87f53d59de2df79d6dbd46cc27378f40b80554e6ce8a332469b58860727da61b"
+      },
+      "normal": {
+        "file": "mossy_stone/normal.png",
+        "bytes": 522903,
+        "sha256": "501346ae2531cdbaa6f6e4c1c0d893235c990d2162e167e1e40e8aaf23bb7db5"
+      },
+      "orm": {
+        "file": "mossy_stone/orm.png",
+        "bytes": 384895,
+        "sha256": "554ceae3334e0d7fbe95e9affe6ec749df303c8d41f50acaba40b7c8fe28b896"
+      }
+    },
+    {
+      "name": "aged_wood",
+      "polyhaven_id": "dark_wood",
+      "page": "https://polyhaven.com/a/dark_wood",
+      "default_metallic": 0.0,
+      "albedo": {
+        "file": "aged_wood/albedo.png",
+        "bytes": 385155,
+        "sha256": "ee950950c01d3c3551969ea493c38f83dce05e64d64662057b4c1ddef03c4673"
+      },
+      "normal": {
+        "file": "aged_wood/normal.png",
+        "bytes": 211686,
+        "sha256": "2b2cbb02f4d2ae2877efeab77b70898161b7e3c35c27dddc88f4af2393c88be2"
+      },
+      "orm": {
+        "file": "aged_wood/orm.png",
+        "bytes": 300985,
+        "sha256": "1848a8b3259f5117dcb494477b91f13e45cc8017ccdcf6838e281c1546f830b2"
+      }
+    },
+    {
+      "name": "worn_leather",
+      "polyhaven_id": "brown_leather",
+      "page": "https://polyhaven.com/a/brown_leather",
+      "default_metallic": 0.0,
+      "albedo": {
+        "file": "worn_leather/albedo.png",
+        "bytes": 435388,
+        "sha256": "a37f9d3af6a5266bc802c7ff6c18a3db38808d8bfef073cc12ef67ab23bab738"
+      },
+      "normal": {
+        "file": "worn_leather/normal.png",
+        "bytes": 480825,
+        "sha256": "35a6b80a2548974410271e665e64a63ed7c9f92119054ee34915e1f31f058005"
+      },
+      "orm": {
+        "file": "worn_leather/orm.png",
+        "bytes": 576457,
+        "sha256": "d0dc9a4ad4dacbf38f6406024e09023f587fcbf63871d30fce339bdd0309a50f"
+      }
+    },
+    {
+      "name": "woven_fabric",
+      "polyhaven_id": "denim_fabric",
+      "page": "https://polyhaven.com/a/denim_fabric",
+      "default_metallic": 0.0,
+      "albedo": {
+        "file": "woven_fabric/albedo.png",
+        "bytes": 541027,
+        "sha256": "1556c47105b4809c712b7c3bf50c83086e2170a9b9071a687b92e253caa267dc"
+      },
+      "normal": {
+        "file": "woven_fabric/normal.png",
+        "bytes": 363624,
+        "sha256": "ae41a95ebb2fa3704adf555b253fef79a9e6d9f177a04a1b98420e5f93b5fd9c"
+      },
+      "orm": {
+        "file": "woven_fabric/orm.png",
+        "bytes": 386742,
+        "sha256": "38b8127029aba3d8d3f50ead2b810bff15023fe81dead60f4b1bf701dd280eb7"
+      }
+    },
+    {
+      "name": "battle_ground",
+      "polyhaven_id": "mud_forest",
+      "page": "https://polyhaven.com/a/mud_forest",
+      "default_metallic": 0.0,
+      "albedo": {
+        "file": "battle_ground/albedo.png",
+        "bytes": 502795,
+        "sha256": "51c215b343cf0cbc48bd2d3f06528c8d3966da6dced2f247b500dfa898eb4cd9"
+      },
+      "normal": {
+        "file": "battle_ground/normal.png",
+        "bytes": 621062,
+        "sha256": "4c1f71de46542c12cff4408add3bb09087ef798cb9453364680f3d7d8929482f"
+      },
+      "orm": {
+        "file": "battle_ground/orm.png",
+        "bytes": 396075,
+        "sha256": "173581370f4a63c400a400788c58b275dea76e353411f370700f38d4d0954600"
+      }
+    }
+  ]
+}
