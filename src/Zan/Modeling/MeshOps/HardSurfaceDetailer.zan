@@ -1,0 +1,406 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+
+namespace Zan.Modeling.MeshOps;
+
+// Pure-Zan Blender / ZBrush / Houdini Hard-Surface Detailing & Solidify Engine:
+// - InsetBevelPanels: Blender Individual Inset + Extrude / ZModeler QMesh layered beveled paneling
+// - WireframeLatticeShell: Blender Wireframe Modifier / Houdini PolyWire tubular filigree & truss cage
+// - CarvePanelSeams: ZBrush Panel Loops / hard-surface flat-bottomed beveled seam groove engraving
+// - ThickenOpenSurface: Blender Solidify Modifier — thickens ANY open surface mesh with watertight rim walls
+public static class HardSurfaceDetailer {
+    private const int MaxUshortVertices = 65535;
+
+    private static float Clamp01(float x) {
+        if (x < 0.0f) { return 0.0f; }
+        if (x > 1.0f) { return 1.0f; }
+        return x;
+    }
+
+    private static float SmoothStep(float e0, float e1, float x) {
+        float t = HardSurfaceDetailer.Clamp01((x - e0) / (e1 - e0));
+        return t * t * (3.0f - 2.0f * t);
+    }
+
+    // Blender Individual Inset + Extrude / ZModeler QMesh Paneling:
+    // Insets each qualifying triangle toward its centroid by insetRatio (0.05..0.85), extrudes
+    // the inner face along the face normal by extrudeHeight (positive = raised panel, negative = recessed),
+    // and stitches crisp beveled chamfer walls around every panel.
+    public static Mesh3D InsetBevelPanels(
+        Mesh3D src,
+        float insetRatio = 0.22f,
+        float extrudeHeight = 0.006f,
+        float minFaceArea = 1.0e-6f,
+        float creaseAngleDeg = 28.0f) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        if (src.IndexCount() < 3) { return src; }
+
+        float inset = Math.Clamp(insetRatio, 0.04f, 0.85f);
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        bool colored = src.Colored();
+        int triCount = ix.Length / 3;
+
+        Mesh3D dst = new Mesh3D();
+        for (int t = 0; t < triCount; t = t + 1) {
+            int o0 = (int)ix[t * 3 + 0] * step;
+            int o1 = (int)ix[t * 3 + 1] * step;
+            int o2 = (int)ix[t * 3 + 2] * step;
+            Vector3 p0 = new Vector3(v[o0], v[o0 + 1], v[o0 + 2]);
+            Vector3 p1 = new Vector3(v[o1], v[o1 + 1], v[o1 + 2]);
+            Vector3 p2 = new Vector3(v[o2], v[o2 + 1], v[o2 + 2]);
+
+            Vector3 cross = Vector3.Cross(Vector3.Subtract(p1, p0), Vector3.Subtract(p2, p0));
+            float area = 0.5f * cross.Length();
+            if (area < minFaceArea || dst.VertexCount() + 6 >= MaxUshortVertices) {
+                if (dst.VertexCount() + 3 < MaxUshortVertices) {
+                    int a = HardSurfaceDetailer.EmitVert(dst, v, o0, colored, p0, MeshRefiner.SafeUnit(cross));
+                    int b = HardSurfaceDetailer.EmitVert(dst, v, o1, colored, p1, MeshRefiner.SafeUnit(cross));
+                    int c = HardSurfaceDetailer.EmitVert(dst, v, o2, colored, p2, MeshRefiner.SafeUnit(cross));
+                    dst.Triangle(a, b, c);
+                }
+                continue;
+            }
+
+            Vector3 fn = Vector3.Multiply(cross, 1.0f / (2.0f * area));
+            Vector3 centroid = Vector3.Multiply(Vector3.Add(p0, Vector3.Add(p1, p2)), 1.0f / 3.0f);
+            Vector3 shift = Vector3.Multiply(fn, extrudeHeight);
+
+            Vector3 q0 = Vector3.Add(Vector3.Lerp(p0, centroid, inset), shift);
+            Vector3 q1 = Vector3.Add(Vector3.Lerp(p1, centroid, inset), shift);
+            Vector3 q2 = Vector3.Add(Vector3.Lerp(p2, centroid, inset), shift);
+
+            int a0 = HardSurfaceDetailer.EmitVert(dst, v, o0, colored, p0, fn);
+            int a1 = HardSurfaceDetailer.EmitVert(dst, v, o1, colored, p1, fn);
+            int a2 = HardSurfaceDetailer.EmitVert(dst, v, o2, colored, p2, fn);
+            int b0 = HardSurfaceDetailer.EmitVert(dst, v, o0, colored, q0, fn);
+            int b1 = HardSurfaceDetailer.EmitVert(dst, v, o1, colored, q1, fn);
+            int b2 = HardSurfaceDetailer.EmitVert(dst, v, o2, colored, q2, fn);
+
+            // Inner extruded panel face
+            dst.Triangle(b0, b1, b2);
+            // 3 beveled perimeter quads around the inset panel
+            dst.Triangle(a0, a1, b1); dst.Triangle(a0, b1, b0);
+            dst.Triangle(a1, a2, b2); dst.Triangle(a1, b2, b1);
+            dst.Triangle(a2, a0, b0); dst.Triangle(a2, b0, b2);
+        }
+
+        return MeshRefiner.RecomputeNormals(dst, creaseAngleDeg);
+    }
+
+    // Blender Wireframe Modifier / Houdini PolyWire:
+    // Converts all unique welded edges of src into a watertight 3D tubular lattice/filigree cage
+    // of strutRadius thickness (ideal for hollow filigree guards, lantern cages, trusses, bone cages).
+    public static Mesh3D WireframeLatticeShell(
+        Mesh3D src,
+        float strutRadius,
+        int radialSegs = 6,
+        float creaseAngleDeg = 42.0f) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        if (src.IndexCount() < 3) { return new Mesh3D(); }
+        float rad = Math.Max(0.0004f, strutRadius);
+        int rSeg = Math.Clamp(radialSegs, 4, 16);
+
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        int triCount = ix.Length / 3;
+
+        int[] vToW;
+        List<Vector3> wPos = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
+
+        HashSet<long> seenEdges = new HashSet<long>();
+        List<int> edgeEnds = new List<int>(triCount * 3);
+        for (int t = 0; t < triCount; t = t + 1) {
+            int w0 = vToW[(int)ix[t * 3 + 0]];
+            int w1 = vToW[(int)ix[t * 3 + 1]];
+            int w2 = vToW[(int)ix[t * 3 + 2]];
+            HardSurfaceDetailer.CollectUniqueEdge(seenEdges, edgeEnds, w0, w1);
+            HardSurfaceDetailer.CollectUniqueEdge(seenEdges, edgeEnds, w1, w2);
+            HardSurfaceDetailer.CollectUniqueEdge(seenEdges, edgeEnds, w2, w0);
+        }
+
+        Mesh3D dst = new Mesh3D();
+        int edgeCount = edgeEnds.Count / 2;
+        int vertsPerStrut = (rSeg + 1) * 2 + 2;
+        float twoPi = 6.283185307f;
+
+        for (int e = 0; e < edgeCount; e = e + 1) {
+            if (dst.VertexCount() + vertsPerStrut >= MaxUshortVertices) { break; }
+            Vector3 pa = wPos[edgeEnds[e * 2 + 0]];
+            Vector3 pb = wPos[edgeEnds[e * 2 + 1]];
+            Vector3 ab = Vector3.Subtract(pb, pa);
+            float len = ab.Length();
+            if (len <= 1.0e-5f) { continue; }
+            Vector3 dir = Vector3.Multiply(ab, 1.0f / len);
+            Vector3 refUp = (Math.Abs(dir.Y) < 0.92f) ? Vector3.UnitY : Vector3.UnitX;
+            Vector3 uAxis = MeshRefiner.SafeUnit(Vector3.Cross(dir, refUp));
+            Vector3 vAxis = MeshRefiner.SafeUnit(Vector3.Cross(dir, uAxis));
+
+            // Slightly extend both strut ends by 0.45*rad so joint intersections seal cleanly without gaps
+            Vector3 startP = Vector3.Subtract(pa, Vector3.Multiply(dir, rad * 0.45f));
+            Vector3 endP = Vector3.Add(pb, Vector3.Multiply(dir, rad * 0.45f));
+
+            int ringA = dst.VertexCount();
+            for (int i = 0; i <= rSeg; i = i + 1) {
+                float uf = (float)i / (float)rSeg;
+                float ang = uf * twoPi;
+                float ca = (float)Math.Cos((double)ang);
+                float sa = (float)Math.Sin((double)ang);
+                Vector3 n = Vector3.Add(Vector3.Multiply(uAxis, ca), Vector3.Multiply(vAxis, sa));
+                Vector3 p = Vector3.Add(startP, Vector3.Multiply(n, rad));
+                dst.Vertex(p.X, p.Y, p.Z, n.X, n.Y, n.Z, uf, 0.0f);
+            }
+            int ringB = dst.VertexCount();
+            for (int i = 0; i <= rSeg; i = i + 1) {
+                float uf = (float)i / (float)rSeg;
+                float ang = uf * twoPi;
+                float ca = (float)Math.Cos((double)ang);
+                float sa = (float)Math.Sin((double)ang);
+                Vector3 n = Vector3.Add(Vector3.Multiply(uAxis, ca), Vector3.Multiply(vAxis, sa));
+                Vector3 p = Vector3.Add(endP, Vector3.Multiply(n, rad));
+                dst.Vertex(p.X, p.Y, p.Z, n.X, n.Y, n.Z, uf, 1.0f);
+            }
+            int capA = dst.Vertex(startP.X, startP.Y, startP.Z, -dir.X, -dir.Y, -dir.Z, 0.5f, 0.0f);
+            int capB = dst.Vertex(endP.X, endP.Y, endP.Z, dir.X, dir.Y, dir.Z, 0.5f, 1.0f);
+
+            for (int i = 0; i < rSeg; i = i + 1) {
+                int a0 = ringA + i;
+                int a1 = ringA + i + 1;
+                int b0 = ringB + i;
+                int b1 = ringB + i + 1;
+                dst.Triangle(a0, a1, b1);
+                dst.Triangle(a0, b1, b0);
+                dst.Triangle(capA, a1, a0);
+                dst.Triangle(capB, b0, b1);
+            }
+        }
+
+        return MeshRefiner.RecomputeNormals(dst, creaseAngleDeg);
+    }
+
+    // ZBrush Panel Loops / Hard-Surface Seam Engraving:
+    // Carves a crisp flat-bottomed, chamfered mechanical or ornamental groove along a 3D seamPolyline
+    // into any mesh (armor panel joints, sword fuller grooves, geometric runes, engraving channels).
+    public static Mesh3D CarvePanelSeams(
+        Mesh3D src,
+        Vector3[] seamPolyline,
+        float grooveHalfWidth,
+        float grooveDepth,
+        float bevelWidth = 0.002f,
+        float creaseAngleDeg = 28.0f) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        if (seamPolyline == null || seamPolyline.Length < 2 || grooveHalfWidth <= 1.0e-5f
+            || Math.Abs(grooveDepth) <= 1.0e-6f || src.VertexCount() < 3) {
+            return src;
+        }
+
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        bool colored = src.Colored();
+
+        int[] vToW;
+        List<Vector3> wPos = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
+        int wCount = wPos.Count;
+        Vector3[] wNrm = HardSurfaceDetailer.ComputeWeldedNormals(wPos, vToW, ix);
+
+        float flatW = Math.Max(0.0002f, grooveHalfWidth);
+        float bevW = Math.Max(0.0002f, bevelWidth);
+        float outerW = flatW + bevW;
+
+        Vector3[] dispPos = new Vector3[wCount];
+        for (int w = 0; w < wCount; w = w + 1) {
+            Vector3 p = wPos[w];
+            float dist = HardSurfaceDetailer.DistanceToPolyline(p, seamPolyline);
+            if (dist >= outerW) {
+                dispPos[w] = p;
+                continue;
+            }
+            float depthMask = (dist <= flatW)
+                ? 1.0f
+                : (1.0f - HardSurfaceDetailer.SmoothStep(flatW, outerW, dist));
+            dispPos[w] = Vector3.Subtract(p, Vector3.Multiply(wNrm[w], grooveDepth * depthMask));
+        }
+
+        Mesh3D dst = new Mesh3D();
+        for (int vi = 0; vi < vCount; vi = vi + 1) {
+            int o = vi * step;
+            Vector3 p = dispPos[vToW[vi]];
+            if (colored) {
+                dst.VertexC(p.X, p.Y, p.Z, v[o + 3], v[o + 4], v[o + 5],
+                            v[o + 6], v[o + 7], v[o + 8], v[o + 9], v[o + 10], v[o + 11]);
+            } else {
+                dst.Vertex(p.X, p.Y, p.Z, v[o + 3], v[o + 4], v[o + 5],
+                           v[o + 6], v[o + 7]);
+            }
+        }
+        int triCount = ix.Length / 3;
+        for (int t = 0; t < triCount; t = t + 1) {
+            dst.Triangle((int)ix[t * 3 + 0], (int)ix[t * 3 + 1], (int)ix[t * 3 + 2]);
+        }
+        return MeshRefiner.RecomputeNormals(dst, creaseAngleDeg);
+    }
+
+    // Blender Solidify Modifier:
+    // Thickens ANY open or semi-open surface mesh (cloth capes, draped banners, armor shells,
+    // leaves, curved panels) along welded vertex normals and stitches watertight rim walls along
+    // every automatically detected open boundary edge loop.
+    public static Mesh3D ThickenOpenSurface(
+        Mesh3D src,
+        float thickness,
+        float offset = 0.0f,
+        float creaseAngleDeg = 34.0f) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        if (src.VertexCount() < 3 || src.IndexCount() < 3) { return src; }
+        float thick = Math.Max(0.0004f, thickness);
+
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        bool colored = src.Colored();
+        int triCount = ix.Length / 3;
+
+        int[] vToW;
+        List<Vector3> wPos = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
+        int wCount = wPos.Count;
+        Vector3[] wNrm = HardSurfaceDetailer.ComputeWeldedNormals(wPos, vToW, ix);
+
+        // Count undirected welded edge references to identify open boundary edges (count == 1)
+        Dictionary<long, int> edgeCounts = new Dictionary<long, int>();
+        for (int t = 0; t < triCount; t = t + 1) {
+            int w0 = vToW[(int)ix[t * 3 + 0]];
+            int w1 = vToW[(int)ix[t * 3 + 1]];
+            int w2 = vToW[(int)ix[t * 3 + 2]];
+            if (w0 == w1 || w1 == w2 || w2 == w0) { continue; }
+            HardSurfaceDetailer.IncEdge(edgeCounts, w0, w1);
+            HardSurfaceDetailer.IncEdge(edgeCounts, w1, w2);
+            HardSurfaceDetailer.IncEdge(edgeCounts, w2, w0);
+        }
+
+        // Emit outer (+offset + thick*0.5) and inner (+offset - thick*0.5) shells
+        float outShift = offset + thick * 0.5f;
+        float inShift = offset - thick * 0.5f;
+        Mesh3D raw = new Mesh3D();
+        int[] outerId = new int[wCount];
+        int[] innerId = new int[wCount];
+        Vector2[] wUv = new Vector2[wCount];
+        for (int vi = 0; vi < vCount; vi = vi + 1) {
+            int o = vi * step;
+            wUv[vToW[vi]] = new Vector2(v[o + 6], v[o + 7]);
+        }
+        for (int w = 0; w < wCount; w = w + 1) {
+            Vector3 p = wPos[w];
+            Vector3 n = wNrm[w];
+            Vector3 pOut = Vector3.Add(p, Vector3.Multiply(n, outShift));
+            Vector3 pIn = Vector3.Add(p, Vector3.Multiply(n, inShift));
+            Vector2 uv = wUv[w];
+            outerId[w] = raw.Vertex(pOut.X, pOut.Y, pOut.Z, n.X, n.Y, n.Z, uv.X, uv.Y);
+            innerId[w] = raw.Vertex(pIn.X, pIn.Y, pIn.Z, -n.X, -n.Y, -n.Z, uv.X, uv.Y);
+        }
+
+        for (int t = 0; t < triCount; t = t + 1) {
+            int w0 = vToW[(int)ix[t * 3 + 0]];
+            int w1 = vToW[(int)ix[t * 3 + 1]];
+            int w2 = vToW[(int)ix[t * 3 + 2]];
+            if (w0 == w1 || w1 == w2 || w2 == w0) { continue; }
+            raw.Triangle(outerId[w0], outerId[w1], outerId[w2]);
+            raw.Triangle(innerId[w0], innerId[w2], innerId[w1]);
+
+            HardSurfaceDetailer.StitchBoundaryEdge(raw, edgeCounts, outerId, innerId, w0, w1);
+            HardSurfaceDetailer.StitchBoundaryEdge(raw, edgeCounts, outerId, innerId, w1, w2);
+            HardSurfaceDetailer.StitchBoundaryEdge(raw, edgeCounts, outerId, innerId, w2, w0);
+        }
+
+        return MeshRefiner.RecomputeNormals(raw, creaseAngleDeg);
+    }
+
+    private static int EmitVert(Mesh3D dst, float[] v, int o, bool colored, Vector3 p, Vector3 n) {
+        if (colored) {
+            return dst.VertexC(p.X, p.Y, p.Z, n.X, n.Y, n.Z,
+                               v[o + 6], v[o + 7], v[o + 8], v[o + 9], v[o + 10], v[o + 11]);
+        }
+        return dst.Vertex(p.X, p.Y, p.Z, n.X, n.Y, n.Z, v[o + 6], v[o + 7]);
+    }
+
+    private static long EdgeKey(int a, int b) {
+        int lo = Math.Min(a, b);
+        int hi = Math.Max(a, b);
+        return ((long)lo << 32) | (long)(uint)hi;
+    }
+
+    private static void CollectUniqueEdge(HashSet<long> seen, List<int> ends, int a, int b) {
+        if (a == b) { return; }
+        long k = HardSurfaceDetailer.EdgeKey(a, b);
+        if (!seen.Contains(k)) {
+            seen.Add(k);
+            ends.Add(a);
+            ends.Add(b);
+        }
+    }
+
+    private static void IncEdge(Dictionary<long, int> counts, int a, int b) {
+        long k = HardSurfaceDetailer.EdgeKey(a, b);
+        int cur = 0;
+        if (counts.TryGetValue(k, out cur)) {
+            counts[k] = cur + 1;
+        } else {
+            counts[k] = 1;
+        }
+    }
+
+    private static void StitchBoundaryEdge(Mesh3D dst, Dictionary<long, int> counts,
+                                           int[] outerId, int[] innerId, int wa, int wb) {
+        long k = HardSurfaceDetailer.EdgeKey(wa, wb);
+        int c = 0;
+        if (counts.TryGetValue(k, out c) && c == 1) {
+            dst.Triangle(outerId[wa], innerId[wa], innerId[wb]);
+            dst.Triangle(outerId[wa], innerId[wb], outerId[wb]);
+        }
+    }
+
+    private static float DistanceToPolyline(Vector3 p, Vector3[] pts) {
+        float bestSq = 1.0e30f;
+        for (int i = 0; i + 1 < pts.Length; i = i + 1) {
+            Vector3 a = pts[i];
+            Vector3 b = pts[i + 1];
+            Vector3 ab = Vector3.Subtract(b, a);
+            float lenSq = ab.LengthSquared();
+            float t = (lenSq > 1.0e-10f)
+                ? HardSurfaceDetailer.Clamp01(Vector3.Dot(Vector3.Subtract(p, a), ab) / lenSq)
+                : 0.0f;
+            Vector3 c = Vector3.Add(a, Vector3.Multiply(ab, t));
+            float dSq = Vector3.Subtract(p, c).LengthSquared();
+            if (dSq < bestSq) { bestSq = dSq; }
+        }
+        return (float)Math.Sqrt((double)bestSq);
+    }
+
+    private static Vector3[] ComputeWeldedNormals(List<Vector3> wPos, int[] vToW, ushort[] ix) {
+        int wCount = wPos.Count;
+        Vector3[] acc = new Vector3[wCount];
+        int triCount = ix.Length / 3;
+        for (int t = 0; t < triCount; t = t + 1) {
+            int w0 = vToW[(int)ix[t * 3 + 0]];
+            int w1 = vToW[(int)ix[t * 3 + 1]];
+            int w2 = vToW[(int)ix[t * 3 + 2]];
+            if (w0 == w1 || w1 == w2 || w2 == w0) { continue; }
+            Vector3 cross = Vector3.Cross(
+                Vector3.Subtract(wPos[w1], wPos[w0]),
+                Vector3.Subtract(wPos[w2], wPos[w0]));
+            acc[w0] = Vector3.Add(acc[w0], cross);
+            acc[w1] = Vector3.Add(acc[w1], cross);
+            acc[w2] = Vector3.Add(acc[w2], cross);
+        }
+        for (int w = 0; w < wCount; w = w + 1) {
+            acc[w] = MeshRefiner.SafeUnit(acc[w]);
+        }
+        return acc;
+    }
+}

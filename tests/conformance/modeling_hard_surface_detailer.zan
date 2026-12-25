@@ -1,0 +1,73 @@
+using System;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.MeshOps;
+
+namespace ModelingHardSurfaceDetailerTest;
+
+public static class Program {
+    private static void Assert(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Environment.Exit(1);
+        }
+    }
+
+    public static void Main() {
+        Mesh3D baseBox = Shapes.BeveledBox(0.24f, 0.16f, 0.12f, 0.008f);
+        int baseTris = baseBox.IndexCount() / 3;
+
+        // 1. InsetBevelPanels (layered recessed/raised beveled panels)
+        Mesh3D paneled = HardSurfaceDetailer.InsetBevelPanels(baseBox, 0.25f, 0.008f, 1.0e-5f, 28.0f);
+        Assert(paneled.IndexCount() / 3 > baseTris * 3, "InsetBevelPanels expanded panels with bevel rims");
+
+        // 2. WireframeLatticeShell (3D tubular filigree / truss cage)
+        Mesh3D cage = HardSurfaceDetailer.WireframeLatticeShell(baseBox, 0.004f, 6, 42.0f);
+        Assert(cage.VertexCount() > 500, "WireframeLatticeShell generated tubular struts");
+        Assert(cage.IndexCount() > 1500, "WireframeLatticeShell generated watertight strut triangles");
+
+        // 3. CarvePanelSeams (flat-bottomed hard-surface panel groove engraving)
+        Mesh3D densePlate = MeshRefiner.SubdivideLoop(Shapes.BeveledBox(0.24f, 0.16f, 0.04f, 0.004f), 2, 42.0f);
+        Vector3[] seam = new Vector3[] {
+            new Vector3(-0.08f, 0.0f, 0.02f),
+            new Vector3( 0.00f, 0.02f, 0.02f),
+            new Vector3( 0.08f, 0.0f, 0.02f)
+        };
+        Mesh3D carved = HardSurfaceDetailer.CarvePanelSeams(densePlate, seam, 0.006f, 0.005f, 0.004f, 28.0f);
+        Assert(carved.IndexCount() == densePlate.IndexCount(), "CarvePanelSeams preserved topology");
+        float[] cv = carved.VertexArray();
+        int cStep = carved.StrideFloats();
+        for (int i = 0; i < carved.VertexCount(); i = i + 1) {
+            Assert(float.IsFinite(cv[i * cStep + 2]), "finite carved seam vertex");
+        }
+
+        // 4. ThickenOpenSurface (Blender Solidify on an open curved grid sheet)
+        Mesh3D openSheet = new Mesh3D();
+        int nx = 8; int ny = 8;
+        for (int j = 0; j <= ny; j = j + 1) {
+            for (int i = 0; i <= nx; i = i + 1) {
+                float u = (float)i / (float)nx;
+                float vv = (float)j / (float)ny;
+                float x = (u - 0.5f) * 0.24f;
+                float y = (vv - 0.5f) * 0.24f;
+                float z = 0.03f * (float)Math.Cos((double)(x * 10.0f));
+                openSheet.Vertex(x, y, z, 0.0f, 0.0f, 1.0f, u, vv);
+            }
+        }
+        for (int j = 0; j < ny; j = j + 1) {
+            for (int i = 0; i < nx; i = i + 1) {
+                int k00 = j * (nx + 1) + i;
+                int k10 = k00 + 1;
+                int k01 = k00 + (nx + 1);
+                int k11 = k01 + 1;
+                openSheet.Triangle(k00, k10, k11);
+                openSheet.Triangle(k00, k11, k01);
+            }
+        }
+        Mesh3D solid = HardSurfaceDetailer.ThickenOpenSurface(openSheet, 0.012f, 0.0f, 34.0f);
+        Assert(solid.IndexCount() > openSheet.IndexCount() * 2, "ThickenOpenSurface emitted front, back, and stitched perimeter walls");
+
+        Console.WriteLine("HARD_SURFACE_DETAILER_OK");
+    }
+}
