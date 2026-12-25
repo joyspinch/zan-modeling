@@ -308,56 +308,86 @@ public static class MultiViewSdfReconstructor {
     private static float[] ExtractHighPassRelief(byte[] rgba, bool[] mask, int w, int h) {
         int n = w * h;
         float[] lum = new float[n];
+        float[] chR = new float[n];
+        float[] chG = new float[n];
+        float[] chB = new float[n];
         for (int i = 0; i < n; i = i + 1) {
             if (!mask[i]) { continue; }
             int p = i * 4;
-            lum[i] = (0.2126f * (float)(rgba[p] & 255)
-                    + 0.7152f * (float)(rgba[p + 1] & 255)
-                    + 0.0722f * (float)(rgba[p + 2] & 255)) / 255.0f;
+            float r = (float)(rgba[p] & 255) / 255.0f;
+            float g = (float)(rgba[p + 1] & 255) / 255.0f;
+            float b = (float)(rgba[p + 2] & 255) / 255.0f;
+            float l = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            lum[i] = l;
+            float inv = 1.0f / Math.Max(0.06f, l);
+            chR[i] = r * inv;
+            chG[i] = g * inv;
+            chB[i] = b * inv;
         }
-        float[] blurA = new float[n];
-        float[] blurB = new float[n];
-        int rad = Math.Clamp(Math.Min(w, h) / 28, 2, 6);
-
-        // Separable masked horizontal + vertical box blur (2 passes) to isolate surface relief from global shading.
-        for (int pass = 0; pass < 2; pass = pass + 1) {
-            float[] src = pass == 0 ? lum : blurB;
-            for (int y = 0; y < h; y = y + 1) {
-                for (int x = 0; x < w; x = x + 1) {
-                    int idx = y * w + x;
-                    if (!mask[idx]) { blurA[idx] = 0.0f; continue; }
-                    float sum = 0.0f; int cnt = 0;
-                    int x0 = Math.Max(0, x - rad);
-                    int x1 = Math.Min(w - 1, x + rad);
-                    for (int kx = x0; kx <= x1; kx = kx + 1) {
-                        int kIdx = y * w + kx;
-                        if (mask[kIdx]) { sum = sum + src[kIdx]; cnt = cnt + 1; }
-                    }
-                    blurA[idx] = cnt > 0 ? (sum / (float)cnt) : src[idx];
-                }
-            }
-            for (int y = 0; y < h; y = y + 1) {
-                for (int x = 0; x < w; x = x + 1) {
-                    int idx = y * w + x;
-                    if (!mask[idx]) { blurB[idx] = 0.0f; continue; }
-                    float sum = 0.0f; int cnt = 0;
-                    int y0 = Math.Max(0, y - rad);
-                    int y1 = Math.Min(h - 1, y + rad);
-                    for (int ky = y0; ky <= y1; ky = ky + 1) {
-                        int kIdx = ky * w + x;
-                        if (mask[kIdx]) { sum = sum + blurA[kIdx]; cnt = cnt + 1; }
-                    }
-                    blurB[idx] = cnt > 0 ? (sum / (float)cnt) : blurA[idx];
-                }
-            }
-        }
+        // Two-scale chromaticity-guided intrinsic shading extraction:
+        //   fineRad captures engravings/scales/grooves; medRad captures bevels/ridges/volume turns.
+        //   Neighbors with similar chromaticity belong to the same material, so their luminance contrast is pure shading.
+        int fineRad = Math.Clamp(Math.Min(w, h) / 28, 2, 6);
+        int medRad = Math.Clamp(Math.Min(w, h) / 10, 5, 16);
+        float[] blurFine = MultiViewSdfReconstructor.ChromaGuidedBlur(lum, chR, chG, chB, mask, w, h, fineRad);
+        float[] blurMed = MultiViewSdfReconstructor.ChromaGuidedBlur(lum, chR, chG, chB, mask, w, h, medRad);
 
         float[] relief = new float[n];
         for (int i = 0; i < n; i = i + 1) {
             if (!mask[i]) { continue; }
-            relief[i] = Math.Clamp((lum[i] - blurB[i]) * 3.2f, -1.0f, 1.0f);
+            float fineDetail = (lum[i] - blurFine[i]) * 2.6f;
+            float bevelTurn = (lum[i] - blurMed[i]) * 1.45f;
+            relief[i] = Math.Clamp(fineDetail + bevelTurn, -1.0f, 1.0f);
         }
         return relief;
+    }
+
+    private static float[] ChromaGuidedBlur(float[] lum, float[] chR, float[] chG, float[] chB,
+                                            bool[] mask, int w, int h, int rad) {
+        int n = w * h;
+        float[] blurA = new float[n];
+        float[] blurB = new float[n];
+        for (int y = 0; y < h; y = y + 1) {
+            for (int x = 0; x < w; x = x + 1) {
+                int idx = y * w + x;
+                if (!mask[idx]) { continue; }
+                float cr0 = chR[idx]; float cg0 = chG[idx]; float cb0 = chB[idx];
+                float sum = 0.0f; float wSum = 0.0f;
+                int x0 = Math.Max(0, x - rad);
+                int x1 = Math.Min(w - 1, x + rad);
+                for (int kx = x0; kx <= x1; kx = kx + 1) {
+                    int kIdx = y * w + kx;
+                    if (!mask[kIdx]) { continue; }
+                    float dr = chR[kIdx] - cr0; float dg = chG[kIdx] - cg0; float db = chB[kIdx] - cb0;
+                    float cDistSq = dr * dr + dg * dg + db * db;
+                    float cw = 1.0f / (1.0f + cDistSq * 18.0f);
+                    sum = sum + lum[kIdx] * cw;
+                    wSum = wSum + cw;
+                }
+                blurA[idx] = wSum > 1.0e-5f ? (sum / wSum) : lum[idx];
+            }
+        }
+        for (int y = 0; y < h; y = y + 1) {
+            for (int x = 0; x < w; x = x + 1) {
+                int idx = y * w + x;
+                if (!mask[idx]) { continue; }
+                float cr0 = chR[idx]; float cg0 = chG[idx]; float cb0 = chB[idx];
+                float sum = 0.0f; float wSum = 0.0f;
+                int y0 = Math.Max(0, y - rad);
+                int y1 = Math.Min(h - 1, y + rad);
+                for (int ky = y0; ky <= y1; ky = ky + 1) {
+                    int kIdx = ky * w + x;
+                    if (!mask[kIdx]) { continue; }
+                    float dr = chR[kIdx] - cr0; float dg = chG[kIdx] - cg0; float db = chB[kIdx] - cb0;
+                    float cDistSq = dr * dr + dg * dg + db * db;
+                    float cw = 1.0f / (1.0f + cDistSq * 18.0f);
+                    sum = sum + blurA[kIdx] * cw;
+                    wSum = wSum + cw;
+                }
+                blurB[idx] = wSum > 1.0e-5f ? (sum / wSum) : blurA[idx];
+            }
+        }
+        return blurB;
     }
 
     private static Vector3 InferDimensions(CroppedView f, CroppedView s, CroppedView t) {
@@ -790,12 +820,12 @@ public static class MultiViewSdfReconstructor {
 
         if (verts.Count < 4) { return null; }
 
-        Vector3 linCol = MeshRefiner.SrgbToLinear(domSrgb);
+        // Keep neutral white vertex color (uncolored Mesh3D) so projected PBR Albedo textures are not double-multiplied.
         Mesh3D mesh = new Mesh3D();
         for (int v = 0; v < verts.Count; v = v + 1) {
             Vector3 p = verts[v];
             Vector3 n = norms[v];
-            mesh.VertexC(p.X, p.Y, p.Z, n.X, n.Y, n.Z, 0.0f, 0.0f, linCol.X, linCol.Y, linCol.Z, 1.0f);
+            mesh.Vertex(p.X, p.Y, p.Z, n.X, n.Y, n.Z, 0.0f, 0.0f);
         }
 
         for (int k = 0; k < cz; k = k + 1) {

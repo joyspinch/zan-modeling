@@ -16,13 +16,15 @@ public static class MultiViewTextureProjector {
         public byte[] Pixels;
         public bool[] Mask;
         public float[] EdgeConfidence;
+        public float[] ShadeGradX;
+        public float[] ShadeGradY;
     }
 
     public static PbrTextureSet ProjectDeLitPbr(Mesh3D lowPoly, MeshBakedMaps baked, OrthoViewSet views,
                                                 Vector3 dims, string partName,
                                                 float defaultRoughness, float defaultMetallic,
                                                 int fallbackSrgb,
-                                                float deLightStrength = 0.65f, float aoMix = 0.35f) {
+                                                float deLightStrength = 0.65f, float aoMix = 0.25f) {
         if (baked == null) { throw new ArgumentNullException("baked"); }
         int w = baked.Width;
         int h = baked.Height;
@@ -55,6 +57,9 @@ public static class MultiViewTextureProjector {
         float[] rawR = new float[n];
         float[] rawG = new float[n];
         float[] rawB = new float[n];
+        float[] photoNx = new float[n];
+        float[] photoNy = new float[n];
+        float[] photoNz = new float[n];
         byte[] validMask = new byte[n];
 
         float sx = Math.Max(1.0e-5f, dims.X);
@@ -63,7 +68,8 @@ public static class MultiViewTextureProjector {
         float hx = sx * 0.5f;
         float hz = sz * 0.5f;
 
-        double lumaSum = 0.0;
+        // Track 256-bin luminance histogram to estimate lit-surface reference (72nd percentile) for true de-lighting.
+        int[] lumaHist = new int[256];
         int lumaCount = 0;
 
         for (int i = 0; i < n; i = i + 1) {
@@ -91,8 +97,11 @@ public static class MultiViewTextureProjector {
             float accG = 0.0f;
             float accB = 0.0f;
             float accW = 0.0f;
+            float accDx = 0.0f;
+            float accDy = 0.0f;
+            float accDz = 0.0f;
 
-            // Front (+Z): u = nx, v = 1 - ny
+            // Front (+Z): image +u -> +X, image +v -> -Y
             if (vFront != null) {
                 float dotF = Math.Max(0.0f, nz);
                 float wF = dotF * dotF * dotF;
@@ -100,35 +109,60 @@ public static class MultiViewTextureProjector {
                     float dB = -nz;
                     wF = wF + dB * dB * dB * 0.35f;
                 }
-                MultiViewTextureProjector.AccumulateView(vFront, uNormX, vNormY, wF, ref accR, ref accG, ref accB, ref accW);
+                float gx = 0.0f; float gy = 0.0f;
+                float usedW = MultiViewTextureProjector.AccumulateView(vFront, uNormX, vNormY, wF, ref accR, ref accG, ref accB, ref accW, out gx, out gy);
+                if (usedW > 0.0f) {
+                    accDx = accDx + gx * usedW;
+                    accDy = accDy - gy * usedW;
+                }
             }
 
-            // Back (-Z): u = 1 - nx, v = 1 - ny
+            // Back (-Z): image +u -> -X, image +v -> -Y
             if (vBack != null) {
                 float dotB = Math.Max(0.0f, -nz);
                 float wB = dotB * dotB * dotB;
-                MultiViewTextureProjector.AccumulateView(vBack, 1.0f - uNormX, vNormY, wB, ref accR, ref accG, ref accB, ref accW);
+                float gx = 0.0f; float gy = 0.0f;
+                float usedW = MultiViewTextureProjector.AccumulateView(vBack, 1.0f - uNormX, vNormY, wB, ref accR, ref accG, ref accB, ref accW, out gx, out gy);
+                if (usedW > 0.0f) {
+                    accDx = accDx - gx * usedW;
+                    accDy = accDy - gy * usedW;
+                }
             }
 
-            // Side (-X facing camera with +Z on right): u = nz, v = 1 - ny
+            // Side (-X facing camera with +Z on right): image +u -> +Z, image +v -> -Y
             if (vSide != null) {
                 float dotS = (vRight != null) ? Math.Max(0.0f, -nx) : Math.Abs(nx);
                 float wS = dotS * dotS * dotS;
-                MultiViewTextureProjector.AccumulateView(vSide, uNormZ, vNormY, wS, ref accR, ref accG, ref accB, ref accW);
+                float gx = 0.0f; float gy = 0.0f;
+                float usedW = MultiViewTextureProjector.AccumulateView(vSide, uNormZ, vNormY, wS, ref accR, ref accG, ref accB, ref accW, out gx, out gy);
+                if (usedW > 0.0f) {
+                    accDz = accDz + gx * usedW;
+                    accDy = accDy - gy * usedW;
+                }
             }
 
-            // RightSide (+X facing camera with +Z on left): u = 1 - nz, v = 1 - ny
+            // RightSide (+X facing camera with +Z on left): image +u -> -Z, image +v -> -Y
             if (vRight != null) {
                 float dotR = Math.Max(0.0f, nx);
                 float wR = dotR * dotR * dotR;
-                MultiViewTextureProjector.AccumulateView(vRight, 1.0f - uNormZ, vNormY, wR, ref accR, ref accG, ref accB, ref accW);
+                float gx = 0.0f; float gy = 0.0f;
+                float usedW = MultiViewTextureProjector.AccumulateView(vRight, 1.0f - uNormZ, vNormY, wR, ref accR, ref accG, ref accB, ref accW, out gx, out gy);
+                if (usedW > 0.0f) {
+                    accDz = accDz - gx * usedW;
+                    accDy = accDy - gy * usedW;
+                }
             }
 
-            // Top (+Y looking down with -Z up): u = nx, v = nz
+            // Top (+Y looking down with -Z up): image +u -> +X, image +v -> +Z
             if (vTop != null) {
                 float dotT = Math.Max(0.0f, ny);
                 float wT = dotT * dotT * dotT;
-                MultiViewTextureProjector.AccumulateView(vTop, uNormX, uNormZ, wT, ref accR, ref accG, ref accB, ref accW);
+                float gx = 0.0f; float gy = 0.0f;
+                float usedW = MultiViewTextureProjector.AccumulateView(vTop, uNormX, uNormZ, wT, ref accR, ref accG, ref accB, ref accW, out gx, out gy);
+                if (usedW > 0.0f) {
+                    accDx = accDx + gx * usedW;
+                    accDz = accDz + gy * usedW;
+                }
             }
 
             float cr; float cg; float cb;
@@ -136,6 +170,9 @@ public static class MultiViewTextureProjector {
                 cr = accR / accW;
                 cg = accG / accW;
                 cb = accB / accW;
+                photoNx[i] = accDx / accW;
+                photoNy[i] = accDy / accW;
+                photoNz[i] = accDz / accW;
             } else {
                 cr = fbR;
                 cg = fbG;
@@ -145,14 +182,27 @@ public static class MultiViewTextureProjector {
             rawG[i] = cg;
             rawB[i] = cb;
             validMask[i] = 1;
-            double lum = 0.2126 * (double)cr + 0.7152 * (double)cg + 0.0722 * (double)cb;
-            lumaSum = lumaSum + lum;
+            float lum = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
+            int bin = Math.Clamp((int)(lum * 255.0f + 0.5f), 0, 255);
+            lumaHist[bin] = lumaHist[bin] + 1;
             lumaCount = lumaCount + 1;
         }
 
-        float meanLuma = lumaCount > 0 ? (float)(lumaSum / (double)lumaCount) : 0.5f;
+        // Lit-surface reference = 72nd percentile luminance (recovers true un-shadowed Albedo instead of shadow-darkened mean).
+        float litRefLuma = 0.55f;
+        if (lumaCount > 0) {
+            int targetCnt = (int)((double)lumaCount * 0.72);
+            int acc = 0;
+            for (int b = 0; b < 256; b = b + 1) {
+                acc = acc + lumaHist[b];
+                if (acc >= targetCnt) {
+                    litRefLuma = Math.Clamp((float)b / 255.0f, 0.22f, 0.90f);
+                    break;
+                }
+            }
+        }
         float dl = Math.Clamp(deLightStrength, 0.0f, 0.90f);
-        float aoBlend = Math.Clamp(aoMix, 0.0f, 0.85f);
+        float aoBlend = Math.Clamp(aoMix, 0.0f, 0.65f);
 
         byte[] albedoRgba = new byte[n * 4];
         byte[] ormRgba = new byte[n * 4];
@@ -189,11 +239,13 @@ public static class MultiViewTextureProjector {
             float cg = rawG[i];
             float cb = rawB[i];
 
-            // Luminance-normalized de-lighting: preserves chroma ratios while stripping directional shadow/specular bake.
+            // Chromaticity-preserving intrinsic de-lighting: lift shadowed pixels toward lit-surface reference.
             float lum = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
+            float shadeRel = lum - litRefLuma;
             if (dl > 1.0e-4f && lum > 0.02f) {
-                float targetLum = lum + (meanLuma - lum) * dl * 0.55f;
-                float gain = Math.Clamp(targetLum / lum, 0.55f, 1.65f);
+                float pull = shadeRel < 0.0f ? (dl * 0.72f) : (dl * 0.40f);
+                float targetLum = lum + (litRefLuma - lum) * pull;
+                float gain = Math.Clamp(targetLum / lum, 0.65f, 1.95f);
                 cr = Math.Clamp(cr * gain, 0.0f, 1.0f);
                 cg = Math.Clamp(cg * gain, 0.0f, 1.0f);
                 cb = Math.Clamp(cb * gain, 0.0f, 1.0f);
@@ -202,8 +254,9 @@ public static class MultiViewTextureProjector {
             float ao = (baked.AoMap != null && i < baked.AoMap.Length) ? Math.Clamp(baked.AoMap[i], 0.0f, 1.0f) : 1.0f;
             float curv = (baked.CurvatureMap != null && i < baked.CurvatureMap.Length) ? Math.Clamp(baked.CurvatureMap[i], -1.0f, 1.0f) : 0.0f;
 
-            float cavityShade = 1.0f - aoBlend * (1.0f - ao);
-            float edgeLift = curv < 0.0f ? (1.0f + (-curv) * 0.06f) : 1.0f;
+            // Keep Albedo clean & bright (avoid double-darkening since ORM AO + SSAO already shade crevices in PBR).
+            float cavityShade = 1.0f - aoBlend * 0.45f * (1.0f - ao);
+            float edgeLift = curv < 0.0f ? (1.0f + (-curv) * 0.08f) : 1.0f;
             float finalGain = cavityShade * edgeLift;
 
             albedoRgba[p + 0] = (byte)Math.Clamp((int)(Math.Clamp(cr * finalGain, 0.0f, 1.0f) * 255.0f + 0.5f), 0, 255);
@@ -211,8 +264,44 @@ public static class MultiViewTextureProjector {
             albedoRgba[p + 2] = (byte)Math.Clamp((int)(Math.Clamp(cb * finalGain, 0.0f, 1.0f) * 255.0f + 0.5f), 0, 255);
             albedoRgba[p + 3] = 255;
 
-            // Concave cavities slightly rougher (+curv), sharp convex edges slightly smoother (-curv).
-            float rough = Math.Clamp(baseRough + curv * 0.12f + (1.0f - ao) * 0.08f, 0.04f, 0.98f);
+            // Photometric Shading-to-Normal fusion: turn chromaticity-consistent shading gradients into micro-bevel normals.
+            float pdx = photoNx[i];
+            float pdy = photoNy[i];
+            float pdz = photoNz[i];
+            if (pdx * pdx + pdy * pdy + pdz * pdz > 1.0e-7f) {
+                float wnx = nrmX[i]; float wny = nrmY[i]; float wnz = nrmZ[i];
+                float wLen = (float)Math.Sqrt((double)(wnx * wnx + wny * wny + wnz * wnz));
+                if (wLen > 1.0e-6f) { wnx = wnx / wLen; wny = wny / wLen; wnz = wnz / wLen; }
+                float upX = Math.Abs(wny) < 0.92f ? 0.0f : 1.0f;
+                float upY = Math.Abs(wny) < 0.92f ? 1.0f : 0.0f;
+                float upZ = 0.0f;
+                float tx = upY * wnz - upZ * wny;
+                float ty = upZ * wnx - upX * wnz;
+                float tz = upX * wny - upY * wnx;
+                float tL = (float)Math.Sqrt((double)(tx * tx + ty * ty + tz * tz));
+                if (tL > 1.0e-6f) { tx = tx / tL; ty = ty / tL; tz = tz / tL; }
+                float bx = wny * tz - wnz * ty;
+                float by = wnz * tx - wnx * tz;
+                float bz = wnx * ty - wny * tx;
+
+                float dU = Math.Clamp((pdx * tx + pdy * ty + pdz * tz) * 0.45f, -0.45f, 0.45f);
+                float dV = Math.Clamp((pdx * bx + pdy * by + pdz * bz) * 0.45f, -0.45f, 0.45f);
+                float bnX = ((float)(normalRgba[p + 0] & 255) / 255.0f) * 2.0f - 1.0f;
+                float bnY = ((float)(normalRgba[p + 1] & 255) / 255.0f) * 2.0f - 1.0f;
+                float bnZ = Math.Max(0.10f, ((float)(normalRgba[p + 2] & 255) / 255.0f) * 2.0f - 1.0f);
+                float mnX = bnX + dU;
+                float mnY = bnY + dV;
+                float mnZ = bnZ;
+                float mnL = (float)Math.Sqrt((double)(mnX * mnX + mnY * mnY + mnZ * mnZ));
+                if (mnL > 1.0e-6f) { mnX = mnX / mnL; mnY = mnY / mnL; mnZ = mnZ / mnL; }
+                normalRgba[p + 0] = (byte)Math.Clamp((int)((mnX * 0.5f + 0.5f) * 255.0f + 0.5f), 0, 255);
+                normalRgba[p + 1] = (byte)Math.Clamp((int)((mnY * 0.5f + 0.5f) * 255.0f + 0.5f), 0, 255);
+                normalRgba[p + 2] = (byte)Math.Clamp((int)((mnZ * 0.5f + 0.5f) * 255.0f + 0.5f), 0, 255);
+            }
+
+            // Specular highlight cues in concept art slightly polish roughness; shadow creases slightly roughen it.
+            float specMod = Math.Clamp(-shadeRel * 0.18f, -0.09f, 0.09f);
+            float rough = Math.Clamp(baseRough + curv * 0.10f + (1.0f - ao) * 0.07f + specMod, 0.04f, 0.98f);
             ormRgba[p + 0] = (byte)Math.Clamp((int)(ao * 255.0f + 0.5f), 0, 255);
             ormRgba[p + 1] = (byte)Math.Clamp((int)(rough * 255.0f + 0.5f), 0, 255);
             ormRgba[p + 2] = metalByte;
@@ -221,6 +310,7 @@ public static class MultiViewTextureProjector {
 
         MultiViewTextureProjector.DilateGutter(albedoRgba, validMask, w, h, 8);
         MultiViewTextureProjector.DilateGutter(ormRgba, validMask, w, h, 8);
+        MultiViewTextureProjector.DilateGutter(normalRgba, validMask, w, h, 8);
 
         baked.AlbedoRgba = albedoRgba;
         baked.OrmRgba = ormRgba;
@@ -228,9 +318,12 @@ public static class MultiViewTextureProjector {
         return new PbrTextureSet(partName, w, h, albedoRgba, normalRgba, ormRgba);
     }
 
-    private static void AccumulateView(ViewSampleBuffer vb, float u, float v, float geomW,
-                                       ref float accR, ref float accG, ref float accB, ref float accW) {
-        if (geomW <= 1.0e-5f || vb == null) { return; }
+    private static float AccumulateView(ViewSampleBuffer vb, float u, float v, float geomW,
+                                        ref float accR, ref float accG, ref float accB, ref float accW,
+                                        out float outGx, out float outGy) {
+        outGx = 0.0f;
+        outGy = 0.0f;
+        if (geomW <= 1.0e-5f || vb == null) { return 0.0f; }
         float fx = Math.Clamp(u, 0.0f, 1.0f) * (float)(vb.Width - 1);
         float fy = Math.Clamp(v, 0.0f, 1.0f) * (float)(vb.Height - 1);
         int x0 = Math.Clamp((int)fx, 0, vb.Width - 1);
@@ -240,22 +333,26 @@ public static class MultiViewTextureProjector {
         float tx = fx - (float)x0;
         float ty = fy - (float)y0;
 
-        float r = 0.0f; float g = 0.0f; float b = 0.0f; float wSum = 0.0f;
-        MultiViewTextureProjector.SampleTap(vb, x0, y0, (1.0f - tx) * (1.0f - ty), ref r, ref g, ref b, ref wSum);
-        MultiViewTextureProjector.SampleTap(vb, x1, y0, tx * (1.0f - ty), ref r, ref g, ref b, ref wSum);
-        MultiViewTextureProjector.SampleTap(vb, x0, y1, (1.0f - tx) * ty, ref r, ref g, ref b, ref wSum);
-        MultiViewTextureProjector.SampleTap(vb, x1, y1, tx * ty, ref r, ref g, ref b, ref wSum);
-        if (wSum <= 1.0e-5f) { return; }
+        float r = 0.0f; float g = 0.0f; float b = 0.0f; float gx = 0.0f; float gy = 0.0f; float wSum = 0.0f;
+        MultiViewTextureProjector.SampleTap(vb, x0, y0, (1.0f - tx) * (1.0f - ty), ref r, ref g, ref b, ref gx, ref gy, ref wSum);
+        MultiViewTextureProjector.SampleTap(vb, x1, y0, tx * (1.0f - ty), ref r, ref g, ref b, ref gx, ref gy, ref wSum);
+        MultiViewTextureProjector.SampleTap(vb, x0, y1, (1.0f - tx) * ty, ref r, ref g, ref b, ref gx, ref gy, ref wSum);
+        MultiViewTextureProjector.SampleTap(vb, x1, y1, tx * ty, ref r, ref g, ref b, ref gx, ref gy, ref wSum);
+        if (wSum <= 1.0e-5f) { return 0.0f; }
 
         float w = geomW * wSum;
         accR = accR + (r / wSum) * w;
         accG = accG + (g / wSum) * w;
         accB = accB + (b / wSum) * w;
         accW = accW + w;
+        outGx = gx / wSum;
+        outGy = gy / wSum;
+        return w;
     }
 
     private static void SampleTap(ViewSampleBuffer vb, int x, int y, float tapW,
-                                  ref float r, ref float g, ref float b, ref float wSum) {
+                                  ref float r, ref float g, ref float b,
+                                  ref float gx, ref float gy, ref float wSum) {
         int idx = y * vb.Width + x;
         if (!vb.Mask[idx]) { return; }
         float conf = vb.EdgeConfidence[idx];
@@ -264,6 +361,8 @@ public static class MultiViewTextureProjector {
         r = r + ((float)(vb.Pixels[p + 0] & 255) / 255.0f) * w;
         g = g + ((float)(vb.Pixels[p + 1] & 255) / 255.0f) * w;
         b = b + ((float)(vb.Pixels[p + 2] & 255) / 255.0f) * w;
+        gx = gx + vb.ShadeGradX[idx] * w;
+        gy = gy + vb.ShadeGradY[idx] * w;
         wSum = wSum + w;
     }
 
@@ -341,12 +440,53 @@ public static class MultiViewTextureProjector {
             }
         }
 
+        // Compute chromaticity-gated shading gradients (dS/dx, dS/dy): luminance changes between
+        // chromaticity-consistent neighbors represent 3D surface shading turns rather than paint edges.
+        int cn = cw * ch;
+        float[] lum = new float[cn];
+        float[] chR = new float[cn];
+        float[] chG = new float[cn];
+        float[] chB = new float[cn];
+        for (int i = 0; i < cn; i = i + 1) {
+            if (!mask[i]) { continue; }
+            int p = i * 4;
+            float r = (float)(croppedPx[p + 0] & 255) / 255.0f;
+            float g = (float)(croppedPx[p + 1] & 255) / 255.0f;
+            float b = (float)(croppedPx[p + 2] & 255) / 255.0f;
+            float l = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            lum[i] = l;
+            float inv = 1.0f / Math.Max(0.06f, l);
+            chR[i] = r * inv; chG[i] = g * inv; chB[i] = b * inv;
+        }
+        float[] sgX = new float[cn];
+        float[] sgY = new float[cn];
+        for (int y = 1; y < ch - 1; y = y + 1) {
+            for (int x = 1; x < cw - 1; x = x + 1) {
+                int idx = y * cw + x;
+                if (!mask[idx]) { continue; }
+                int iL = idx - 1; int iR = idx + 1;
+                if (mask[iL] && mask[iR]) {
+                    float dr = chR[iR] - chR[iL]; float dg = chG[iR] - chG[iL]; float db = chB[iR] - chB[iL];
+                    float gate = 1.0f / (1.0f + (dr * dr + dg * dg + db * db) * 20.0f);
+                    sgX[idx] = Math.Clamp((lum[iR] - lum[iL]) * 2.2f * gate, -1.0f, 1.0f);
+                }
+                int iU = idx - cw; int iD = idx + cw;
+                if (mask[iU] && mask[iD]) {
+                    float dr = chR[iD] - chR[iU]; float dg = chG[iD] - chG[iU]; float db = chB[iD] - chB[iU];
+                    float gate = 1.0f / (1.0f + (dr * dr + dg * dg + db * db) * 20.0f);
+                    sgY[idx] = Math.Clamp((lum[iD] - lum[iU]) * 2.2f * gate, -1.0f, 1.0f);
+                }
+            }
+        }
+
         ViewSampleBuffer vb = new ViewSampleBuffer();
         vb.Width = cw;
         vb.Height = ch;
         vb.Pixels = croppedPx;
         vb.Mask = mask;
         vb.EdgeConfidence = conf;
+        vb.ShadeGradX = sgX;
+        vb.ShadeGradY = sgY;
         return vb;
     }
 
