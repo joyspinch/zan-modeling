@@ -1,0 +1,164 @@
+using System;
+using Zan.Modeling.Textures;
+
+namespace Zan.Modeling.Creatures;
+
+// Reusable Procedural PBR Texture Factory for High-Precision Organic Creatures:
+// Generates Albedo + Tangent Normal + ORM PbrTextureSets via PbrCanvas for:
+// - Veined translucent-feel dragon/bat wing membranes
+// - Striated annular-ringed horns, dorsal spines & claws
+// - Overlapping segmented ventral belly scutes
+// - Vertical slit-pupil molten reptile eyes
+public static class CreatureTextureFactory {
+    private static int LerpSrgb(int a, int b, float t) {
+        float u = Math.Clamp(t, 0.0f, 1.0f);
+        int ar = (a >> 16) & 255;
+        int ag = (a >> 8) & 255;
+        int ab = a & 255;
+        int br = (b >> 16) & 255;
+        int bg = (b >> 8) & 255;
+        int bb = b & 255;
+        int r = (int)((float)ar + (float)(br - ar) * u);
+        int g = (int)((float)ag + (float)(bg - ag) * u);
+        int bl = (int)((float)ab + (float)(bb - ab) * u);
+        return (Math.Clamp(r, 0, 255) << 16) | (Math.Clamp(g, 0, 255) << 8) | Math.Clamp(bl, 0, 255);
+    }
+
+    // 1. Leathery veined wing membrane PBR (dark toughened margins, warm backlit inner web,
+    //    branching spline veins and elastic stretch creases)
+    public static PbrTextureSet BuildWingMembranePbr(
+        int outerSrgb = 0x261214,
+        int innerGlowSrgb = 0x7A2918,
+        int veinSrgb = 0x1A0B0D,
+        int size = 512) {
+        int dim = Math.Clamp(size, 128, 1024);
+        PbrCanvas c = new PbrCanvas(dim, dim, outerSrgb, 0.62f, 0.03f, 0.022f);
+
+        // Warm translucent-looking center glow (simulates thin backlit membrane between wing fingers)
+        int midWarm = CreatureTextureFactory.LerpSrgb(outerSrgb, innerGlowSrgb, 0.55f);
+        c.FillRectUv(0.14f, 0.16f, 0.86f, 0.82f, midWarm, 0.54f, 0.02f, 0.16f, -0.06f, 0.85f);
+        c.FillRectUv(0.26f, 0.28f, 0.74f, 0.70f, innerGlowSrgb, 0.48f, 0.02f, 0.14f, -0.10f, 0.72f);
+
+        // Darkened calloused leading-edge & trailing scallop borders
+        c.FillRectUv(0.0f, 0.0f, 1.0f, 0.10f, veinSrgb, 0.70f, 0.04f, 0.06f, 0.08f, 0.85f);
+        c.FillRectUv(0.0f, 0.88f, 1.0f, 1.0f, veinSrgb, 0.74f, 0.04f, 0.07f, 0.06f, 0.82f);
+
+        // Radiating branching wing veins from root (v=0) across the web toward trailing edge (v=1)
+        float[] v1 = new float[] { 0.18f, 0.04f,  0.24f, 0.34f,  0.34f, 0.66f,  0.40f, 0.94f };
+        float[] v2 = new float[] { 0.48f, 0.04f,  0.52f, 0.38f,  0.46f, 0.70f,  0.56f, 0.95f };
+        float[] v3 = new float[] { 0.78f, 0.04f,  0.72f, 0.36f,  0.64f, 0.68f,  0.74f, 0.94f };
+        float[] b1 = new float[] { 0.24f, 0.34f,  0.14f, 0.56f,  0.10f, 0.84f };
+        float[] b2 = new float[] { 0.52f, 0.38f,  0.66f, 0.54f,  0.84f, 0.72f };
+        float[] b3 = new float[] { 0.46f, 0.70f,  0.28f, 0.80f,  0.16f, 0.92f };
+        int veinHighlight = CreatureTextureFactory.LerpSrgb(veinSrgb, innerGlowSrgb, 0.25f);
+        c.PaintSplineRibbon(v1, 0.015f, 0.005f, veinHighlight, 0.46f, 0.04f, 0.006f);
+        c.PaintSplineRibbon(v2, 0.017f, 0.006f, veinHighlight, 0.46f, 0.04f, 0.006f);
+        c.PaintSplineRibbon(v3, 0.015f, 0.005f, veinHighlight, 0.46f, 0.04f, 0.006f);
+        c.PaintSplineRibbon(b1, 0.009f, 0.003f, veinSrgb, 0.50f, 0.04f, 0.004f);
+        c.PaintSplineRibbon(b2, 0.009f, 0.003f, veinSrgb, 0.50f, 0.04f, 0.004f);
+        c.PaintSplineRibbon(b3, 0.008f, 0.003f, veinSrgb, 0.50f, 0.04f, 0.004f);
+
+        // Elastic leather tension creases arched across the membrane
+        for (int i = 1; i <= 7; i = i + 1) {
+            float vv = 0.12f + (float)i * 0.11f;
+            c.CarveSeamLine(0.04f, vv, 0.50f, vv - 0.03f, 0.0032f, 0.45f);
+            c.CarveSeamLine(0.50f, vv - 0.03f, 0.96f, vv, 0.0032f, 0.45f);
+        }
+
+        c.ApplyVerticalWeathering(0.76f, 1.0f, 0x160A0B, 0.36f, 0.22f);
+        return c.Build("Creature_WingMembrane", 2.8f);
+    }
+
+    // 2. Striated bone/horn PBR (dark charcoal root -> aged ivory-gold tips + annular growth rings)
+    public static PbrTextureSet BuildHornBonePbr(
+        int rootSrgb = 0x2B2118,
+        int tipSrgb = 0xDFC48A,
+        int size = 512) {
+        int dim = Math.Clamp(size, 128, 1024);
+        PbrCanvas c = new PbrCanvas(dim, dim, rootSrgb, 0.48f, 0.10f, 0.018f);
+
+        // Smooth root-to-tip tonal gradient
+        int bands = 10;
+        for (int i = 0; i < bands; i = i + 1) {
+            float v0 = (float)i / (float)bands;
+            float v1 = (float)(i + 1) / (float)bands;
+            float t = (float)i / (float)(bands - 1);
+            int col = CreatureTextureFactory.LerpSrgb(rootSrgb, tipSrgb, t * t * 0.35f + t * 0.65f);
+            float rough = 0.56f - 0.24f * t;
+            c.FillRectUv(0.0f, v0, 1.0f, v1, col, rough, 0.08f + 0.10f * t, 0.08f, 0.02f * t, 0.90f);
+        }
+
+        // Longitudinal keratin flutes along horn shaft
+        for (int u = 0; u < 16; u = u + 1) {
+            float uu = ((float)u + 0.5f) / 16.0f;
+            c.CarveSeamLine(uu, 0.02f, uu, 0.98f, 0.0035f, 0.42f);
+        }
+
+        // Annular horn growth ridges concentrated toward root & mid-shaft
+        for (int r = 1; r <= 12; r = r + 1) {
+            float vv = 0.05f + (float)r * 0.068f;
+            c.CarveSeamLine(0.0f, vv, 1.0f, vv, 0.0055f, 0.72f);
+        }
+
+        c.ApplyVerticalWeathering(0.0f, 0.28f, 0x1B140E, 0.32f, 0.24f);
+        return c.Build("Creature_HornBone", 2.6f);
+    }
+
+    // 3. Armored overlapping ventral belly scutes PBR (aged bronze-ivory plates with deep dark seams)
+    public static PbrTextureSet BuildBellyScutePbr(
+        int plateSrgb = 0xC89F62,
+        int grooveSrgb = 0x3A2218,
+        int size = 512) {
+        int dim = Math.Clamp(size, 128, 1024);
+        PbrCanvas c = new PbrCanvas(dim, dim, plateSrgb, 0.44f, 0.14f, 0.020f);
+
+        // Darkened lateral edges blending smoothly into body scales
+        c.FillRectUv(0.0f, 0.0f, 0.16f, 1.0f, grooveSrgb, 0.64f, 0.08f, 0.10f, -0.05f, 0.78f);
+        c.FillRectUv(0.84f, 0.0f, 1.0f, 1.0f, grooveSrgb, 0.64f, 0.08f, 0.10f, -0.05f, 0.78f);
+
+        // Polished lighter ventral ridge highlight down the center
+        int ridgeSrgb = CreatureTextureFactory.LerpSrgb(plateSrgb, 0xEFE0B8, 0.38f);
+        c.FillRectUv(0.32f, 0.0f, 0.68f, 1.0f, ridgeSrgb, 0.34f, 0.18f, 0.12f, 0.08f, 0.55f);
+
+        // Horizontal overlapping armored scute bands
+        for (int i = 1; i <= 10; i = i + 1) {
+            float vv = (float)i / 11.0f;
+            c.CarveSeamLine(0.04f, vv, 0.96f, vv, 0.0068f, 0.88f);
+            // Subtle shadow under each overlapping plate lip
+            c.FillRectUv(0.06f, vv, 0.94f, Math.Min(1.0f, vv + 0.024f), grooveSrgb, 0.62f, 0.06f, 0.012f, -0.04f, 0.52f);
+        }
+
+        // Subtle central sternum split seam
+        c.CarveSeamLine(0.50f, 0.02f, 0.50f, 0.98f, 0.0030f, 0.40f);
+        return c.Build("Creature_BellyScutes", 3.0f);
+    }
+
+    // 4. Molten vertical slit-pupil reptile eye PBR (fierce dark limbal ring + blazing amber iris + sharp vertical slit)
+    public static PbrTextureSet BuildReptileEyePbr(
+        int irisSrgb = 0xFFB81C,
+        int size = 256) {
+        int dim = Math.Clamp(size, 64, 512);
+        int outerRim = CreatureTextureFactory.LerpSrgb(irisSrgb, 0x260802, 0.84f);
+        int deepAmber = CreatureTextureFactory.LerpSrgb(irisSrgb, 0xD9480F, 0.50f);
+        int hotCore = CreatureTextureFactory.LerpSrgb(irisSrgb, 0xFFF2A6, 0.45f);
+        PbrCanvas c = new PbrCanvas(dim, dim, outerRim, 0.10f, 0.04f, 0.012f);
+
+        // Glowing iris band around UV equator with fiery orange-gold gradient
+        c.FillRectUv(0.0f, 0.18f, 1.0f, 0.82f, deepAmber, 0.08f, 0.05f, 0.10f, 0.02f, 0.94f);
+        c.FillRectUv(0.0f, 0.28f, 1.0f, 0.72f, irisSrgb, 0.06f, 0.06f, 0.08f, 0.03f, 0.90f);
+        c.FillRectUv(0.0f, 0.38f, 1.0f, 0.62f, hotCore, 0.05f, 0.08f, 0.06f, 0.04f, 0.72f);
+
+        // Razor-sharp vertical obsidian slit pupils aligned outward along +/-X (u=0.0, 0.5, 1.0)
+        float[] centers = new float[] { 0.0f, 0.50f, 0.999f };
+        for (int i = 0; i < centers.Length; i = i + 1) {
+            float cu = centers[i];
+            float[] slit = new float[] { cu, 0.20f,  cu, 0.50f,  cu, 0.80f };
+            c.PaintSplineRibbon(slit, 0.024f, 0.024f, 0x040203, 0.04f, 0.02f, 0.008f);
+            float u0 = Math.Max(0.0f, cu - 0.032f);
+            float u1 = Math.Min(1.0f, cu + 0.032f);
+            c.FillRectUv(u0, 0.34f, u1, 0.66f, 0x030102, 0.03f, 0.02f, 0.014f, -0.03f, 0.98f);
+        }
+
+        return c.Build("Creature_ReptileEye", 1.1f);
+    }
+}
