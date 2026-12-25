@@ -148,6 +148,82 @@ public static class MeshSculptor {
         return MeshRefiner.RecomputeNormals(dst, creaseAngleDeg);
     }
 
+    // Displaces mesh geometry along welded vertex normals using seamless world-space triplanar sampling
+    // of a reconstructed scan height map ([0..1]), producing real displaced silhouettes for masonry, stone,
+    // and relief surfaces before high-poly -> low-poly baking.
+    public static Mesh3D DisplaceFromScanHeight(Mesh3D src, float[] heightMap, int mapW, int mapH,
+                                                float amplitude, float worldTileMeters = 1.0f,
+                                                float creaseAngleDeg = 48.0f) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        if (heightMap == null || mapW <= 0 || mapH <= 0 || heightMap.Length != mapW * mapH
+            || !float.IsFinite(amplitude) || Math.Abs(amplitude) <= 1.0e-6f || src.VertexCount() < 3) {
+            return src;
+        }
+
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        bool colored = src.Colored();
+
+        int[] vToW;
+        List<Vector3> wPos = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
+        int wCount = wPos.Count;
+        Vector3[] wNrm = MeshSculptor.ComputeWeldedNormals(wPos, vToW, ix);
+
+        float invTile = 1.0f / Math.Max(0.05f, worldTileMeters);
+        Vector3[] dispPos = new Vector3[wCount];
+        for (int w = 0; w < wCount; w = w + 1) {
+            Vector3 p = wPos[w];
+            Vector3 n = wNrm[w];
+            float ax = Math.Abs(n.X);
+            float ay = Math.Abs(n.Y);
+            float az = Math.Abs(n.Z);
+            float wx = ax * ax * ax * ax;
+            float wy = ay * ay * ay * ay;
+            float wz = az * az * az * az;
+            float wSum = wx + wy + wz;
+            if (wSum > 1.0e-7f) {
+                float invW = 1.0f / wSum;
+                wx = wx * invW; wy = wy * invW; wz = wz * invW;
+            } else {
+                wx = 0.0f; wy = 1.0f; wz = 0.0f;
+            }
+
+            float hX = MeshSculptor.SampleHeightBilinear(heightMap, mapW, mapH, p.Z * invTile, -p.Y * invTile);
+            float hY = MeshSculptor.SampleHeightBilinear(heightMap, mapW, mapH, p.X * invTile, p.Z * invTile);
+            float hZ = MeshSculptor.SampleHeightBilinear(heightMap, mapW, mapH, p.X * invTile, -p.Y * invTile);
+            float hVal = hX * wx + hY * wy + hZ * wz;
+            float d = (hVal - 0.5f) * 2.0f * amplitude;
+            dispPos[w] = Vector3.Add(p, Vector3.Multiply(n, d));
+        }
+
+        Mesh3D dst = MeshSculptor.RebuildWithWeldedPositions(v, step, vCount, colored, ix, vToW, dispPos);
+        return MeshRefiner.RecomputeNormals(dst, creaseAngleDeg);
+    }
+
+    private static float SampleHeightBilinear(float[] heightMap, int w, int h, float u, float v) {
+        float fu = u - (float)Math.Floor((double)u);
+        float fv = v - (float)Math.Floor((double)v);
+        float fx = fu * (float)w - 0.5f;
+        float fy = fv * (float)h - 0.5f;
+        int x0 = (int)Math.Floor((double)fx);
+        int y0 = (int)Math.Floor((double)fy);
+        float tx = fx - (float)x0;
+        float ty = fy - (float)y0;
+        int xa = ((x0 % w) + w) % w;
+        int xb = (xa + 1) % w;
+        int ya = ((y0 % h) + h) % h;
+        int yb = (ya + 1) % h;
+        float h00 = heightMap[ya * w + xa];
+        float h10 = heightMap[ya * w + xb];
+        float h01 = heightMap[yb * w + xa];
+        float h11 = heightMap[yb * w + xb];
+        float top = h00 + (h10 - h00) * tx;
+        float bot = h01 + (h11 - h01) * tx;
+        return top + (bot - top) * ty;
+    }
+
     // Computes discrete mean curvature & cavity AO per welded vertex and bakes crevice darkening + convex edge-wear
     // brightening directly into vertex colors (returns a colored Mesh3D compatible with all Zan renderers).
     public static Mesh3D BakeVertexCurvatureAo(Mesh3D src, float aoStrength = 0.42f, float edgeWearStrength = 0.18f,

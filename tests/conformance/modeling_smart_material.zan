@@ -142,6 +142,113 @@ public static class Program {
             return;
         }
 
+        // Phase 1: Verify BakeFromHighPoly populates world-space G-buffer & tangent basis for triplanar projection.
+        MeshBakedMaps bakedReal = MeshTextureBaker.BakeFromHighPoly(low, high, 128, 128, 0.25f, 8, 0.0f, 4, null, 0.65f, 0.0f);
+        if (!bakedReal.HasWorldSpaceData() || !bakedReal.HasTangentBasis()
+            || bakedReal.BoundsMaxY <= bakedReal.BoundsMinY) {
+            Console.WriteLine("FAIL_WORLD_SPACE_GBUFFER");
+            return;
+        }
+        PbrTextureSet triComposed = SmartMaterialComposer.Compose(bakedReal, SmartMaterialRecipe.CastleStoneWall(), lib);
+        if (triComposed == null || triComposed.AlbedoRgba == null || triComposed.NormalRgba == null || triComposed.OrmRgba == null) {
+            Console.WriteLine("FAIL_TRIPLANAR_COMPOSE");
+            return;
+        }
+
+        // Phase 2: Verify world-space directional weathering (top moss on Normal.Y=+1 vs ground contact near BoundsMinY).
+        int dw = 64;
+        int dh = 64;
+        int dn = dw * dh;
+        float[] dAo = new float[dn];
+        float[] dCv = new float[dn];
+        byte[] dCov = new byte[dn];
+        float[] dPX = new float[dn]; float[] dPY = new float[dn]; float[] dPZ = new float[dn];
+        float[] dNX = new float[dn]; float[] dNY = new float[dn]; float[] dNZ = new float[dn];
+        float[] dTX = new float[dn]; float[] dTY = new float[dn]; float[] dTZ = new float[dn];
+        float[] dBX = new float[dn]; float[] dBY = new float[dn]; float[] dBZ = new float[dn];
+        for (int y = 0; y < dh; y = y + 1) {
+            for (int x = 0; x < dw; x = x + 1) {
+                int i = y * dw + x;
+                dAo[i] = 0.95f;
+                dCv[i] = 0.0f;
+                dCov[i] = 1;
+                dPX[i] = ((float)x / (float)dw) * 2.0f;
+                dPZ[i] = ((float)y / (float)dh) * 2.0f;
+                if (y < dh / 2) {
+                    dPY[i] = 2.0f;
+                    dNX[i] = 0.0f; dNY[i] = 1.0f; dNZ[i] = 0.0f;
+                    dTX[i] = 1.0f; dTY[i] = 0.0f; dTZ[i] = 0.0f;
+                    dBX[i] = 0.0f; dBY[i] = 0.0f; dBZ[i] = 1.0f;
+                } else {
+                    dPY[i] = 0.02f;
+                    dNX[i] = 0.0f; dNY[i] = 0.0f; dNZ[i] = 1.0f;
+                    dTX[i] = 1.0f; dTY[i] = 0.0f; dTZ[i] = 0.0f;
+                    dBX[i] = 0.0f; dBY[i] = -1.0f; dBZ[i] = 0.0f;
+                }
+            }
+        }
+        MeshBakedMaps dirMaps = new MeshBakedMaps(dw, dh, dAo, dCv, dCov);
+        dirMaps.SetWorldSpaceBuffers(dPX, dPY, dPZ, dNX, dNY, dNZ, dTX, dTY, dTZ, dBX, dBY, dBZ, 0.0f, 2.0f);
+        SmartMaterialRecipe stoneDir = SmartMaterialRecipe.CastleStoneWall();
+        PbrTextureSet dirTex = SmartMaterialComposer.Compose(dirMaps, stoneDir, lib);
+        long topGreenBias = 0;
+        long botRoughSum = 0;
+        long topRoughSum = 0;
+        for (int y = 0; y < dh; y = y + 1) {
+            for (int x = 0; x < dw; x = x + 1) {
+                int p = (y * dw + x) * 4;
+                if (y < dh / 2) {
+                    topGreenBias = topGreenBias + ((int)dirTex.AlbedoRgba[p + 1] - (int)dirTex.AlbedoRgba[p + 2]);
+                    topRoughSum = topRoughSum + dirTex.OrmRgba[p + 1];
+                } else {
+                    botRoughSum = botRoughSum + dirTex.OrmRgba[p + 1];
+                }
+            }
+        }
+        if (botRoughSum >= topRoughSum) {
+            Console.WriteLine($"FAIL_GROUND_DAMP:{botRoughSum}:{topRoughSum}");
+            return;
+        }
+        if (topGreenBias <= 0) {
+            Console.WriteLine($"FAIL_TOP_MOSS:{topGreenBias}");
+            return;
+        }
+
+        // Phase 3: Verify scan height-map reconstruction + triplanar physical silhouette displacement.
+        int hmW; int hmH;
+        float[] stoneHeight = lib.LoadHeightMap("castle_stone", out hmW, out hmH);
+        if (stoneHeight == null || hmW != 512 || hmH != 512 || stoneHeight.Length != hmW * hmH) {
+            Console.WriteLine("FAIL_HEIGHTMAP_LOAD");
+            return;
+        }
+        float hmMin = 2.0f; float hmMax = -1.0f;
+        for (int i = 0; i < stoneHeight.Length; i = i + 1) {
+            if (stoneHeight[i] < hmMin) { hmMin = stoneHeight[i]; }
+            if (stoneHeight[i] > hmMax) { hmMax = stoneHeight[i]; }
+        }
+        if (hmMax - hmMin < 0.8f) {
+            Console.WriteLine($"FAIL_HEIGHTMAP_RANGE:{hmMin}:{hmMax}");
+            return;
+        }
+        Mesh3D subBox = MeshSculptor.SubdivideByMaxEdge(low, 0.35f, 2, 46.0f);
+        Mesh3D dispBox = MeshSculptor.DisplaceFromScanHeight(subBox, stoneHeight, hmW, hmH, 0.06f, 1.15f, 48.0f);
+        float[] sv = subBox.VertexArray();
+        float[] dv = dispBox.VertexArray();
+        int stepF = subBox.StrideFloats();
+        float maxDisp = 0.0f;
+        for (int i = 0; i < subBox.VertexCount(); i = i + 1) {
+            int o = i * stepF;
+            float dx = dv[o] - sv[o];
+            float dy = dv[o + 1] - sv[o + 1];
+            float dz = dv[o + 2] - sv[o + 2];
+            float d = (float)Math.Sqrt((double)(dx * dx + dy * dy + dz * dz));
+            if (d > maxDisp) { maxDisp = d; }
+        }
+        if (maxDisp < 0.01f) {
+            Console.WriteLine($"FAIL_SCAN_DISPLACE:{maxDisp}");
+            return;
+        }
+
         Console.WriteLine("SMART_MATERIAL_OK");
     }
 }

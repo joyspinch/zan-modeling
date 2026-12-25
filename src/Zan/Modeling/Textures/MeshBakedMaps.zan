@@ -17,6 +17,23 @@ public sealed class MeshBakedMaps {
     public byte[] AlbedoRgba;
     public byte[] OrmRgba;
 
+    // Optional world-space G-buffer baked alongside UV maps (enables seamless world-space
+    // triplanar projection and directional weathering in SmartMaterialComposer).
+    public float[] WorldPosX;
+    public float[] WorldPosY;
+    public float[] WorldPosZ;
+    public float[] WorldNrmX;
+    public float[] WorldNrmY;
+    public float[] WorldNrmZ;
+    public float[] WorldTanX;
+    public float[] WorldTanY;
+    public float[] WorldTanZ;
+    public float[] WorldBitX;
+    public float[] WorldBitY;
+    public float[] WorldBitZ;
+    public float BoundsMinY;
+    public float BoundsMaxY;
+
     public MeshBakedMaps(int width, int height, float[] aoMap, float[] curvatureMap, byte[] coverageMask) {
         this.Width = width;
         this.Height = height;
@@ -26,6 +43,8 @@ public sealed class MeshBakedMaps {
         this.NormalRgba = null;
         this.AlbedoRgba = null;
         this.OrmRgba = null;
+        this.BoundsMinY = 0.0f;
+        this.BoundsMaxY = 1.0f;
     }
 
     public MeshBakedMaps(int width, int height, float[] aoMap, float[] curvatureMap, byte[] coverageMask,
@@ -38,6 +57,51 @@ public sealed class MeshBakedMaps {
         this.NormalRgba = normalRgba;
         this.AlbedoRgba = albedoRgba;
         this.OrmRgba = ormRgba;
+        this.BoundsMinY = 0.0f;
+        this.BoundsMaxY = 1.0f;
+    }
+
+    public void SetWorldSpaceBuffers(float[] posX, float[] posY, float[] posZ,
+                                     float[] nrmX, float[] nrmY, float[] nrmZ,
+                                     float[] tanX, float[] tanY, float[] tanZ,
+                                     float[] bitX, float[] bitY, float[] bitZ,
+                                     float boundsMinY, float boundsMaxY) {
+        this.WorldPosX = posX;
+        this.WorldPosY = posY;
+        this.WorldPosZ = posZ;
+        this.WorldNrmX = nrmX;
+        this.WorldNrmY = nrmY;
+        this.WorldNrmZ = nrmZ;
+        this.WorldTanX = tanX;
+        this.WorldTanY = tanY;
+        this.WorldTanZ = tanZ;
+        this.WorldBitX = bitX;
+        this.WorldBitY = bitY;
+        this.WorldBitZ = bitZ;
+        this.BoundsMinY = boundsMinY;
+        this.BoundsMaxY = boundsMaxY;
+    }
+
+    public bool HasWorldSpaceData() {
+        int n = this.Width * this.Height;
+        return n > 0
+            && this.WorldPosX != null && this.WorldPosX.Length == n
+            && this.WorldPosY != null && this.WorldPosY.Length == n
+            && this.WorldPosZ != null && this.WorldPosZ.Length == n
+            && this.WorldNrmX != null && this.WorldNrmX.Length == n
+            && this.WorldNrmY != null && this.WorldNrmY.Length == n
+            && this.WorldNrmZ != null && this.WorldNrmZ.Length == n;
+    }
+
+    public bool HasTangentBasis() {
+        int n = this.Width * this.Height;
+        return this.HasWorldSpaceData()
+            && this.WorldTanX != null && this.WorldTanX.Length == n
+            && this.WorldTanY != null && this.WorldTanY.Length == n
+            && this.WorldTanZ != null && this.WorldTanZ.Length == n
+            && this.WorldBitX != null && this.WorldBitX.Length == n
+            && this.WorldBitY != null && this.WorldBitY.Length == n
+            && this.WorldBitZ != null && this.WorldBitZ.Length == n;
     }
 
     // Packages baked maps into a complete PbrTextureSet ready for GPU upload or GLB export.

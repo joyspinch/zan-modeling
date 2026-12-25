@@ -214,62 +214,104 @@ public static class MeshTextureBaker {
             traceRows(0, h);
         }
 
-        // 6. Dilate UV island gutters so bilinear/mipmap sampling across UV seams never bleeds.
+        // 6. Parallel double-buffered UV island gutter dilation (includes world-space pos/normal).
         if (dilate > 0) {
             byte[] workMask = new byte[n];
             for (int i = 0; i < n; i = i + 1) { workMask[i] = mask[i]; }
             float[] nextAo = new float[n];
             float[] nextCurv = new float[n];
+            float[] nextPosX = new float[n]; float[] nextPosY = new float[n]; float[] nextPosZ = new float[n];
+            float[] nextNrmX = new float[n]; float[] nextNrmY = new float[n]; float[] nextNrmZ = new float[n];
             byte[] nextMask = new byte[n];
+            int[] rowFilled = new int[h];
+            bool useParDil = (h >= 16 && Parallel.ProcessorCount > 1);
 
             for (int pass = 0; pass < dilate; pass = pass + 1) {
-                bool anyFilled = false;
-                for (int y = 0; y < h; y = y + 1) {
-                    int row = y * w;
-                    for (int x = 0; x < w; x = x + 1) {
-                        int idx = row + x;
-                        nextAo[idx] = aoMap[idx];
-                        nextCurv[idx] = curvMap[idx];
-                        nextMask[idx] = workMask[idx];
-                        if (workMask[idx] != 0) { continue; }
+                float[] curAo = aoMap; float[] dstAo = nextAo;
+                float[] curCurv = curvMap; float[] dstCurv = nextCurv;
+                float[] curPX = posX; float[] dstPX = nextPosX;
+                float[] curPY = posY; float[] dstPY = nextPosY;
+                float[] curPZ = posZ; float[] dstPZ = nextPosZ;
+                float[] curNX = nrmX; float[] dstNX = nextNrmX;
+                float[] curNY = nrmY; float[] dstNY = nextNrmY;
+                float[] curNZ = nrmZ; float[] dstNZ = nextNrmZ;
+                byte[] curMask = workMask; byte[] dstMask = nextMask;
 
-                        float sumAo = 0.0f;
-                        float sumCurv = 0.0f;
-                        int cnt = 0;
-                        for (int dy = -1; dy <= 1; dy = dy + 1) {
-                            int ny = y + dy;
-                            if (ny < 0 || ny >= h) { continue; }
-                            int nRow = ny * w;
-                            for (int dx = -1; dx <= 1; dx = dx + 1) {
-                                int nx = x + dx;
-                                if (nx < 0 || nx >= w) { continue; }
-                                int nIdx = nRow + nx;
-                                if (workMask[nIdx] != 0) {
-                                    sumAo = sumAo + aoMap[nIdx];
-                                    sumCurv = sumCurv + curvMap[nIdx];
-                                    cnt = cnt + 1;
+                Action<int, int> dilRows = (int y0, int y1) => {
+                    for (int y = y0; y < y1; y = y + 1) {
+                        int filled = 0;
+                        int row = y * w;
+                        for (int x = 0; x < w; x = x + 1) {
+                            int idx = row + x;
+                            if (curMask[idx] != 0) {
+                                dstAo[idx] = curAo[idx];
+                                dstCurv[idx] = curCurv[idx];
+                                dstPX[idx] = curPX[idx]; dstPY[idx] = curPY[idx]; dstPZ[idx] = curPZ[idx];
+                                dstNX[idx] = curNX[idx]; dstNY[idx] = curNY[idx]; dstNZ[idx] = curNZ[idx];
+                                dstMask[idx] = curMask[idx];
+                                continue;
+                            }
+                            float sumAo = 0.0f; float sumCurv = 0.0f;
+                            float spx = 0.0f; float spy = 0.0f; float spz = 0.0f;
+                            float snx = 0.0f; float sny = 0.0f; float snz = 0.0f;
+                            int cnt = 0;
+                            for (int dy = -1; dy <= 1; dy = dy + 1) {
+                                int ny = y + dy;
+                                if (ny < 0 || ny >= h) { continue; }
+                                int nRow = ny * w;
+                                for (int dx = -1; dx <= 1; dx = dx + 1) {
+                                    int nx = x + dx;
+                                    if (nx < 0 || nx >= w) { continue; }
+                                    int nIdx = nRow + nx;
+                                    if (curMask[nIdx] != 0) {
+                                        sumAo = sumAo + curAo[nIdx];
+                                        sumCurv = sumCurv + curCurv[nIdx];
+                                        spx = spx + curPX[nIdx]; spy = spy + curPY[nIdx]; spz = spz + curPZ[nIdx];
+                                        snx = snx + curNX[nIdx]; sny = sny + curNY[nIdx]; snz = snz + curNZ[nIdx];
+                                        cnt = cnt + 1;
+                                    }
                                 }
                             }
+                            if (cnt > 0) {
+                                float invC = 1.0f / (float)cnt;
+                                dstAo[idx] = sumAo * invC;
+                                dstCurv[idx] = sumCurv * invC;
+                                dstPX[idx] = spx * invC; dstPY[idx] = spy * invC; dstPZ[idx] = spz * invC;
+                                float nl = (float)Math.Sqrt((double)(snx * snx + sny * sny + snz * snz));
+                                if (nl > 1.0e-6f) { float invNl = 1.0f / nl; dstNX[idx] = snx * invNl; dstNY[idx] = sny * invNl; dstNZ[idx] = snz * invNl; }
+                                else { dstNX[idx] = 0.0f; dstNY[idx] = 1.0f; dstNZ[idx] = 0.0f; }
+                                dstMask[idx] = 1;
+                                filled = 1;
+                            } else {
+                                dstAo[idx] = curAo[idx];
+                                dstCurv[idx] = curCurv[idx];
+                                dstPX[idx] = curPX[idx]; dstPY[idx] = curPY[idx]; dstPZ[idx] = curPZ[idx];
+                                dstNX[idx] = curNX[idx]; dstNY[idx] = curNY[idx]; dstNZ[idx] = curNZ[idx];
+                                dstMask[idx] = 0;
+                            }
                         }
-                        if (cnt > 0) {
-                            float invC = 1.0f / (float)cnt;
-                            nextAo[idx] = sumAo * invC;
-                            nextCurv[idx] = sumCurv * invC;
-                            nextMask[idx] = 1;
-                            anyFilled = true;
-                        }
+                        rowFilled[y] = filled;
                     }
-                }
-                for (int i = 0; i < n; i = i + 1) {
-                    aoMap[i] = nextAo[i];
-                    curvMap[i] = nextCurv[i];
-                    workMask[i] = nextMask[i];
-                }
+                };
+                if (useParDil) { Parallel.ForRange(0, h, dilRows); } else { dilRows(0, h); }
+
+                aoMap = dstAo; nextAo = curAo;
+                curvMap = dstCurv; nextCurv = curCurv;
+                posX = dstPX; nextPosX = curPX; posY = dstPY; nextPosY = curPY; posZ = dstPZ; nextPosZ = curPZ;
+                nrmX = dstNX; nextNrmX = curNX; nrmY = dstNY; nextNrmY = curNY; nrmZ = dstNZ; nextNrmZ = curNZ;
+                workMask = dstMask; nextMask = curMask;
+
+                bool anyFilled = false;
+                for (int y = 0; y < h; y = y + 1) { if (rowFilled[y] != 0) { anyFilled = true; break; } }
                 if (!anyFilled) { break; }
             }
         }
 
-        return new MeshBakedMaps(w, h, aoMap, curvMap, mask);
+        MeshBakedMaps maps = new MeshBakedMaps(w, h, aoMap, curvMap, mask);
+        float minY = bvh.NodeCount > 0 ? bvh.NMinY[0] : 0.0f;
+        float maxY = bvh.NodeCount > 0 ? bvh.NMaxY[0] : 1.0f;
+        maps.SetWorldSpaceBuffers(posX, posY, posZ, nrmX, nrmY, nrmZ, null, null, null, null, null, null, minY, maxY);
+        return maps;
     }
 
     // Composites baked raytraced AO + crevice grime + convex edge-wear onto any procedural PbrTextureSet
@@ -588,55 +630,64 @@ public static class MeshTextureBaker {
             bakeRows(0, h);
         }
 
-        // 3. Dilate UV island gutters so bilinear/mipmap filtering never bleeds flat seams.
+        // 3. Parallel double-buffered UV island gutter dilation.
         if (dilate > 0) {
             byte[] workMask = new byte[n];
             for (int i = 0; i < n; i = i + 1) { workMask[i] = mask[i]; }
             byte[] nextNrm = new byte[n * 4];
             byte[] nextMask = new byte[n];
+            int[] rowFilled = new int[h];
+            bool useParDil = (h >= 16 && Parallel.ProcessorCount > 1);
             for (int pass = 0; pass < dilate; pass = pass + 1) {
-                bool anyFilled = false;
-                for (int y = 0; y < h; y = y + 1) {
-                    int row = y * w;
-                    for (int x = 0; x < w; x = x + 1) {
-                        int idx = row + x;
-                        int p = idx * 4;
-                        nextNrm[p + 0] = outNrm[p + 0];
-                        nextNrm[p + 1] = outNrm[p + 1];
-                        nextNrm[p + 2] = outNrm[p + 2];
-                        nextNrm[p + 3] = 255;
-                        nextMask[idx] = workMask[idx];
-                        if (workMask[idx] != 0) { continue; }
-
-                        int sr = 0; int sg = 0; int sb = 0; int cnt = 0;
-                        for (int dy = -1; dy <= 1; dy = dy + 1) {
-                            int ny = y + dy;
-                            if (ny < 0 || ny >= h) { continue; }
-                            int nRow = ny * w;
-                            for (int dx = -1; dx <= 1; dx = dx + 1) {
-                                int nx = x + dx;
-                                if (nx < 0 || nx >= w) { continue; }
-                                int nIdx = nRow + nx;
-                                if (workMask[nIdx] != 0) {
-                                    int np = nIdx * 4;
-                                    sr = sr + (int)outNrm[np + 0];
-                                    sg = sg + (int)outNrm[np + 1];
-                                    sb = sb + (int)outNrm[np + 2];
-                                    cnt = cnt + 1;
+                byte[] curNrm = outNrm; byte[] dstNrm = nextNrm;
+                byte[] curMask = workMask; byte[] dstMask = nextMask;
+                Action<int, int> dilRows = (int y0, int y1) => {
+                    for (int y = y0; y < y1; y = y + 1) {
+                        int filled = 0;
+                        int row = y * w;
+                        for (int x = 0; x < w; x = x + 1) {
+                            int idx = row + x;
+                            int p = idx * 4;
+                            if (curMask[idx] != 0) {
+                                dstNrm[p + 0] = curNrm[p + 0]; dstNrm[p + 1] = curNrm[p + 1]; dstNrm[p + 2] = curNrm[p + 2]; dstNrm[p + 3] = 255;
+                                dstMask[idx] = curMask[idx];
+                                continue;
+                            }
+                            int sr = 0; int sg = 0; int sb = 0; int cnt = 0;
+                            for (int dy = -1; dy <= 1; dy = dy + 1) {
+                                int ny = y + dy;
+                                if (ny < 0 || ny >= h) { continue; }
+                                int nRow = ny * w;
+                                for (int dx = -1; dx <= 1; dx = dx + 1) {
+                                    int nx = x + dx;
+                                    if (nx < 0 || nx >= w) { continue; }
+                                    int nIdx = nRow + nx;
+                                    if (curMask[nIdx] != 0) {
+                                        int np = nIdx * 4;
+                                        sr = sr + (int)curNrm[np + 0];
+                                        sg = sg + (int)curNrm[np + 1];
+                                        sb = sb + (int)curNrm[np + 2];
+                                        cnt = cnt + 1;
+                                    }
                                 }
                             }
+                            if (cnt > 0) {
+                                dstNrm[p + 0] = (byte)(sr / cnt); dstNrm[p + 1] = (byte)(sg / cnt); dstNrm[p + 2] = (byte)(sb / cnt); dstNrm[p + 3] = 255;
+                                dstMask[idx] = 1;
+                                filled = 1;
+                            } else {
+                                dstNrm[p + 0] = curNrm[p + 0]; dstNrm[p + 1] = curNrm[p + 1]; dstNrm[p + 2] = curNrm[p + 2]; dstNrm[p + 3] = 255;
+                                dstMask[idx] = 0;
+                            }
                         }
-                        if (cnt > 0) {
-                            nextNrm[p + 0] = (byte)(sr / cnt);
-                            nextNrm[p + 1] = (byte)(sg / cnt);
-                            nextNrm[p + 2] = (byte)(sb / cnt);
-                            nextMask[idx] = 1;
-                            anyFilled = true;
-                        }
+                        rowFilled[y] = filled;
                     }
-                }
-                for (int i = 0; i < n; i = i + 1) { workMask[i] = nextMask[i]; }
-                for (int i = 0; i < n * 4; i = i + 1) { outNrm[i] = nextNrm[i]; }
+                };
+                if (useParDil) { Parallel.ForRange(0, h, dilRows); } else { dilRows(0, h); }
+                outNrm = dstNrm; nextNrm = curNrm;
+                workMask = dstMask; nextMask = curMask;
+                bool anyFilled = false;
+                for (int y = 0; y < h; y = y + 1) { if (rowFilled[y] != 0) { anyFilled = true; break; } }
                 if (!anyFilled) { break; }
             }
         }
@@ -899,6 +950,7 @@ public static class MeshTextureBaker {
                     float hpx = hw0 * hv[h0 + 0] + hitU * hv[h1 + 0] + hitV * hv[h2 + 0];
                     float hpy = hw0 * hv[h0 + 1] + hitU * hv[h1 + 1] + hitV * hv[h2 + 1];
                     float hpz = hw0 * hv[h0 + 2] + hitU * hv[h1 + 2] + hitV * hv[h2 + 2];
+                    posX[idx] = hpx; posY[idx] = hpy; posZ[idx] = hpz;
 
                     Vector3 hiN = MeshRefiner.SafeUnit(new Vector3(
                         hw0 * hv[h0 + 3] + hitU * hv[h1 + 3] + hitV * hv[h2 + 3],
@@ -1008,7 +1060,7 @@ public static class MeshTextureBaker {
             bakeRows(0, h);
         }
 
-        // 5. Unified UV gutter dilation across all baked channels.
+        // 5. Parallel double-buffered UV gutter dilation across all baked & world-space G-buffer channels.
         if (dilate > 0) {
             byte[] workMask = new byte[n];
             for (int i = 0; i < n; i = i + 1) { workMask[i] = mask[i]; }
@@ -1017,74 +1069,144 @@ public static class MeshTextureBaker {
             byte[] nextNrm = new byte[n * 4];
             byte[] nextAlb = new byte[n * 4];
             byte[] nextOrm = new byte[n * 4];
+            float[] nextPosX = new float[n]; float[] nextPosY = new float[n]; float[] nextPosZ = new float[n];
+            float[] nextNrmX = new float[n]; float[] nextNrmY = new float[n]; float[] nextNrmZ = new float[n];
+            float[] nextTanX = new float[n]; float[] nextTanY = new float[n]; float[] nextTanZ = new float[n];
+            float[] nextBitX = new float[n]; float[] nextBitY = new float[n]; float[] nextBitZ = new float[n];
             byte[] nextMask = new byte[n];
+            int[] rowFilled = new int[h];
+            bool useParDil = (h >= 16 && Parallel.ProcessorCount > 1);
 
             for (int pass = 0; pass < dilate; pass = pass + 1) {
-                bool anyFilled = false;
-                for (int y = 0; y < h; y = y + 1) {
-                    int row = y * w;
-                    for (int x = 0; x < w; x = x + 1) {
-                        int idx = row + x;
-                        int p = idx * 4;
-                        nextAo[idx] = aoMap[idx];
-                        nextCurv[idx] = curvMap[idx];
-                        nextMask[idx] = workMask[idx];
-                        nextNrm[p + 0] = outNrm[p + 0]; nextNrm[p + 1] = outNrm[p + 1]; nextNrm[p + 2] = outNrm[p + 2]; nextNrm[p + 3] = outNrm[p + 3];
-                        nextAlb[p + 0] = outAlb[p + 0]; nextAlb[p + 1] = outAlb[p + 1]; nextAlb[p + 2] = outAlb[p + 2]; nextAlb[p + 3] = outAlb[p + 3];
-                        nextOrm[p + 0] = outOrm[p + 0]; nextOrm[p + 1] = outOrm[p + 1]; nextOrm[p + 2] = outOrm[p + 2]; nextOrm[p + 3] = outOrm[p + 3];
-                        if (workMask[idx] != 0) { continue; }
+                float[] curAo = aoMap; float[] dstAo = nextAo;
+                float[] curCurv = curvMap; float[] dstCurv = nextCurv;
+                byte[] curNrm = outNrm; byte[] dstNrm = nextNrm;
+                byte[] curAlb = outAlb; byte[] dstAlb = nextAlb;
+                byte[] curOrm = outOrm; byte[] dstOrm = nextOrm;
+                float[] curPX = posX; float[] dstPX = nextPosX;
+                float[] curPY = posY; float[] dstPY = nextPosY;
+                float[] curPZ = posZ; float[] dstPZ = nextPosZ;
+                float[] curNX = nrmX; float[] dstNX = nextNrmX;
+                float[] curNY = nrmY; float[] dstNY = nextNrmY;
+                float[] curNZ = nrmZ; float[] dstNZ = nextNrmZ;
+                float[] curTX = tanX; float[] dstTX = nextTanX;
+                float[] curTY = tanY; float[] dstTY = nextTanY;
+                float[] curTZ = tanZ; float[] dstTZ = nextTanZ;
+                float[] curBX = bitX; float[] dstBX = nextBitX;
+                float[] curBY = bitY; float[] dstBY = nextBitY;
+                float[] curBZ = bitZ; float[] dstBZ = nextBitZ;
+                byte[] curMask = workMask; byte[] dstMask = nextMask;
 
-                        float sumAo = 0.0f; float sumCurv = 0.0f;
-                        int nr = 0; int ng = 0; int nb = 0;
-                        int ar = 0; int ag = 0; int ab = 0; int aa = 0;
-                        int orr = 0; int org = 0; int orb = 0;
-                        int cnt = 0;
-                        for (int dy = -1; dy <= 1; dy = dy + 1) {
-                            int ny = y + dy;
-                            if (ny < 0 || ny >= h) { continue; }
-                            int nRow = ny * w;
-                            for (int dx = -1; dx <= 1; dx = dx + 1) {
-                                int nx = x + dx;
-                                if (nx < 0 || nx >= w) { continue; }
-                                int nIdx = nRow + nx;
-                                if (workMask[nIdx] != 0) {
-                                    int np = nIdx * 4;
-                                    sumAo = sumAo + aoMap[nIdx];
-                                    sumCurv = sumCurv + curvMap[nIdx];
-                                    nr = nr + (int)outNrm[np + 0]; ng = ng + (int)outNrm[np + 1]; nb = nb + (int)outNrm[np + 2];
-                                    ar = ar + (int)outAlb[np + 0]; ag = ag + (int)outAlb[np + 1]; ab = ab + (int)outAlb[np + 2]; aa = aa + (int)outAlb[np + 3];
-                                    orr = orr + (int)outOrm[np + 0]; org = org + (int)outOrm[np + 1]; orb = orb + (int)outOrm[np + 2];
-                                    cnt = cnt + 1;
+                Action<int, int> dilRows = (int y0, int y1) => {
+                    for (int y = y0; y < y1; y = y + 1) {
+                        int filled = 0;
+                        int row = y * w;
+                        for (int x = 0; x < w; x = x + 1) {
+                            int idx = row + x;
+                            int p = idx * 4;
+                            if (curMask[idx] != 0) {
+                                dstAo[idx] = curAo[idx]; dstCurv[idx] = curCurv[idx];
+                                dstNrm[p + 0] = curNrm[p + 0]; dstNrm[p + 1] = curNrm[p + 1]; dstNrm[p + 2] = curNrm[p + 2]; dstNrm[p + 3] = curNrm[p + 3];
+                                dstAlb[p + 0] = curAlb[p + 0]; dstAlb[p + 1] = curAlb[p + 1]; dstAlb[p + 2] = curAlb[p + 2]; dstAlb[p + 3] = curAlb[p + 3];
+                                dstOrm[p + 0] = curOrm[p + 0]; dstOrm[p + 1] = curOrm[p + 1]; dstOrm[p + 2] = curOrm[p + 2]; dstOrm[p + 3] = curOrm[p + 3];
+                                dstPX[idx] = curPX[idx]; dstPY[idx] = curPY[idx]; dstPZ[idx] = curPZ[idx];
+                                dstNX[idx] = curNX[idx]; dstNY[idx] = curNY[idx]; dstNZ[idx] = curNZ[idx];
+                                dstTX[idx] = curTX[idx]; dstTY[idx] = curTY[idx]; dstTZ[idx] = curTZ[idx];
+                                dstBX[idx] = curBX[idx]; dstBY[idx] = curBY[idx]; dstBZ[idx] = curBZ[idx];
+                                dstMask[idx] = curMask[idx];
+                                continue;
+                            }
+
+                            float sumAo = 0.0f; float sumCurv = 0.0f;
+                            int nr = 0; int ng = 0; int nb = 0;
+                            int ar = 0; int ag = 0; int ab = 0; int aa = 0;
+                            int orr = 0; int org = 0; int orb = 0;
+                            float spx = 0.0f; float spy = 0.0f; float spz = 0.0f;
+                            float snx = 0.0f; float sny = 0.0f; float snz = 0.0f;
+                            float stx = 0.0f; float sty = 0.0f; float stz = 0.0f;
+                            float sbx = 0.0f; float sby = 0.0f; float sbz = 0.0f;
+                            int cnt = 0;
+                            for (int dy = -1; dy <= 1; dy = dy + 1) {
+                                int ny = y + dy;
+                                if (ny < 0 || ny >= h) { continue; }
+                                int nRow = ny * w;
+                                for (int dx = -1; dx <= 1; dx = dx + 1) {
+                                    int nx = x + dx;
+                                    if (nx < 0 || nx >= w) { continue; }
+                                    int nIdx = nRow + nx;
+                                    if (curMask[nIdx] != 0) {
+                                        int np = nIdx * 4;
+                                        sumAo = sumAo + curAo[nIdx];
+                                        sumCurv = sumCurv + curCurv[nIdx];
+                                        nr = nr + (int)curNrm[np + 0]; ng = ng + (int)curNrm[np + 1]; nb = nb + (int)curNrm[np + 2];
+                                        ar = ar + (int)curAlb[np + 0]; ag = ag + (int)curAlb[np + 1]; ab = ab + (int)curAlb[np + 2]; aa = aa + (int)curAlb[np + 3];
+                                        orr = orr + (int)curOrm[np + 0]; org = org + (int)curOrm[np + 1]; orb = orb + (int)curOrm[np + 2];
+                                        spx = spx + curPX[nIdx]; spy = spy + curPY[nIdx]; spz = spz + curPZ[nIdx];
+                                        snx = snx + curNX[nIdx]; sny = sny + curNY[nIdx]; snz = snz + curNZ[nIdx];
+                                        stx = stx + curTX[nIdx]; sty = sty + curTY[nIdx]; stz = stz + curTZ[nIdx];
+                                        sbx = sbx + curBX[nIdx]; sby = sby + curBY[nIdx]; sbz = sbz + curBZ[nIdx];
+                                        cnt = cnt + 1;
+                                    }
                                 }
                             }
+                            if (cnt > 0) {
+                                float invC = 1.0f / (float)cnt;
+                                dstAo[idx] = sumAo * invC;
+                                dstCurv[idx] = sumCurv * invC;
+                                dstNrm[p + 0] = (byte)(nr / cnt); dstNrm[p + 1] = (byte)(ng / cnt); dstNrm[p + 2] = (byte)(nb / cnt); dstNrm[p + 3] = 255;
+                                dstAlb[p + 0] = (byte)(ar / cnt); dstAlb[p + 1] = (byte)(ag / cnt); dstAlb[p + 2] = (byte)(ab / cnt); dstAlb[p + 3] = (byte)(aa / cnt);
+                                dstOrm[p + 0] = (byte)(orr / cnt); dstOrm[p + 1] = (byte)(org / cnt); dstOrm[p + 2] = (byte)(orb / cnt); dstOrm[p + 3] = 255;
+                                dstPX[idx] = spx * invC; dstPY[idx] = spy * invC; dstPZ[idx] = spz * invC;
+                                float nl = (float)Math.Sqrt((double)(snx * snx + sny * sny + snz * snz));
+                                if (nl > 1.0e-6f) { float invNl = 1.0f / nl; dstNX[idx] = snx * invNl; dstNY[idx] = sny * invNl; dstNZ[idx] = snz * invNl; }
+                                else { dstNX[idx] = 0.0f; dstNY[idx] = 1.0f; dstNZ[idx] = 0.0f; }
+                                float tl = (float)Math.Sqrt((double)(stx * stx + sty * sty + stz * stz));
+                                if (tl > 1.0e-6f) { float invTl = 1.0f / tl; dstTX[idx] = stx * invTl; dstTY[idx] = sty * invTl; dstTZ[idx] = stz * invTl; }
+                                else { dstTX[idx] = 1.0f; dstTY[idx] = 0.0f; dstTZ[idx] = 0.0f; }
+                                float bl = (float)Math.Sqrt((double)(sbx * sbx + sby * sby + sbz * sbz));
+                                if (bl > 1.0e-6f) { float invBl = 1.0f / bl; dstBX[idx] = sbx * invBl; dstBY[idx] = sby * invBl; dstBZ[idx] = sbz * invBl; }
+                                else { dstBX[idx] = 0.0f; dstBY[idx] = 0.0f; dstBZ[idx] = 1.0f; }
+                                dstMask[idx] = 1;
+                                filled = 1;
+                            } else {
+                                dstAo[idx] = curAo[idx]; dstCurv[idx] = curCurv[idx];
+                                dstNrm[p + 0] = curNrm[p + 0]; dstNrm[p + 1] = curNrm[p + 1]; dstNrm[p + 2] = curNrm[p + 2]; dstNrm[p + 3] = curNrm[p + 3];
+                                dstAlb[p + 0] = curAlb[p + 0]; dstAlb[p + 1] = curAlb[p + 1]; dstAlb[p + 2] = curAlb[p + 2]; dstAlb[p + 3] = curAlb[p + 3];
+                                dstOrm[p + 0] = curOrm[p + 0]; dstOrm[p + 1] = curOrm[p + 1]; dstOrm[p + 2] = curOrm[p + 2]; dstOrm[p + 3] = curOrm[p + 3];
+                                dstPX[idx] = curPX[idx]; dstPY[idx] = curPY[idx]; dstPZ[idx] = curPZ[idx];
+                                dstNX[idx] = curNX[idx]; dstNY[idx] = curNY[idx]; dstNZ[idx] = curNZ[idx];
+                                dstTX[idx] = curTX[idx]; dstTY[idx] = curTY[idx]; dstTZ[idx] = curTZ[idx];
+                                dstBX[idx] = curBX[idx]; dstBY[idx] = curBY[idx]; dstBZ[idx] = curBZ[idx];
+                                dstMask[idx] = 0;
+                            }
                         }
-                        if (cnt > 0) {
-                            float invC = 1.0f / (float)cnt;
-                            nextAo[idx] = sumAo * invC;
-                            nextCurv[idx] = sumCurv * invC;
-                            nextNrm[p + 0] = (byte)(nr / cnt); nextNrm[p + 1] = (byte)(ng / cnt); nextNrm[p + 2] = (byte)(nb / cnt); nextNrm[p + 3] = 255;
-                            nextAlb[p + 0] = (byte)(ar / cnt); nextAlb[p + 1] = (byte)(ag / cnt); nextAlb[p + 2] = (byte)(ab / cnt); nextAlb[p + 3] = (byte)(aa / cnt);
-                            nextOrm[p + 0] = (byte)(orr / cnt); nextOrm[p + 1] = (byte)(org / cnt); nextOrm[p + 2] = (byte)(orb / cnt); nextOrm[p + 3] = 255;
-                            nextMask[idx] = 1;
-                            anyFilled = true;
-                        }
+                        rowFilled[y] = filled;
                     }
-                }
-                for (int i = 0; i < n; i = i + 1) {
-                    aoMap[i] = nextAo[i];
-                    curvMap[i] = nextCurv[i];
-                    workMask[i] = nextMask[i];
-                }
-                for (int i = 0; i < n * 4; i = i + 1) {
-                    outNrm[i] = nextNrm[i];
-                    outAlb[i] = nextAlb[i];
-                    outOrm[i] = nextOrm[i];
-                }
+                };
+                if (useParDil) { Parallel.ForRange(0, h, dilRows); } else { dilRows(0, h); }
+
+                aoMap = dstAo; nextAo = curAo;
+                curvMap = dstCurv; nextCurv = curCurv;
+                outNrm = dstNrm; nextNrm = curNrm;
+                outAlb = dstAlb; nextAlb = curAlb;
+                outOrm = dstOrm; nextOrm = curOrm;
+                posX = dstPX; nextPosX = curPX; posY = dstPY; nextPosY = curPY; posZ = dstPZ; nextPosZ = curPZ;
+                nrmX = dstNX; nextNrmX = curNX; nrmY = dstNY; nextNrmY = curNY; nrmZ = dstNZ; nextNrmZ = curNZ;
+                tanX = dstTX; nextTanX = curTX; tanY = dstTY; nextTanY = curTY; tanZ = dstTZ; nextTanZ = curTZ;
+                bitX = dstBX; nextBitX = curBX; bitY = dstBY; nextBitY = curBY; bitZ = dstBZ; nextBitZ = curBZ;
+                workMask = dstMask; nextMask = curMask;
+
+                bool anyFilled = false;
+                for (int y = 0; y < h; y = y + 1) { if (rowFilled[y] != 0) { anyFilled = true; break; } }
                 if (!anyFilled) { break; }
             }
         }
 
-        return new MeshBakedMaps(w, h, aoMap, curvMap, mask, outNrm, outAlb, outOrm);
+        MeshBakedMaps maps = new MeshBakedMaps(w, h, aoMap, curvMap, mask, outNrm, outAlb, outOrm);
+        float boundsMinY = hiBvh.NodeCount > 0 ? hiBvh.NMinY[0] : 0.0f;
+        float boundsMaxY = hiBvh.NodeCount > 0 ? hiBvh.NMaxY[0] : 1.0f;
+        maps.SetWorldSpaceBuffers(posX, posY, posZ, nrmX, nrmY, nrmZ, tanX, tanY, tanZ, bitX, bitY, bitZ, boundsMinY, boundsMaxY);
+        return maps;
     }
 
     // Convenience one-shot high-poly -> low-poly PBR texture set baker (Albedo + Normal + ORM).

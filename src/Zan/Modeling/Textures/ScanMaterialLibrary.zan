@@ -1,20 +1,24 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using Zan.Drawing.Imaging;
 using Zan.Drawing.Imaging.Codecs;
 
 namespace Zan.Modeling.Textures;
 
 // Loader and in-memory cache for CC0 photoscanned PBR base materials stored under
-// `assets/materials/cc0_scans/<name>/{albedo.png,normal.png,orm.png}`.
+// `assets/materials/cc0_scans/<name>/{albedo.png,normal.png,orm.png}`, plus seamless
+// scan height-map reconstruction for physical silhouette displacement.
 public sealed class ScanMaterialLibrary {
     private readonly string rootDir;
     private readonly Dictionary<string, PbrTextureSet> cache;
+    private readonly Dictionary<string, float[]> heightCache;
 
     public ScanMaterialLibrary(string rootDir = null) {
         this.rootDir = (rootDir != null && rootDir != "") ? rootDir : ScanMaterialLibrary.ResolveDefaultRoot();
         this.cache = new Dictionary<string, PbrTextureSet>();
+        this.heightCache = new Dictionary<string, float[]>();
     }
 
     public string RootDirectory() {
@@ -71,6 +75,7 @@ public sealed class ScanMaterialLibrary {
         }
         textureSet.EnsurePixelsDecoded();
         this.cache[name] = textureSet;
+        this.heightCache.Remove(name);
     }
 
     public PbrTextureSet Load(string name) {
@@ -109,8 +114,157 @@ public sealed class ScanMaterialLibrary {
         return ts;
     }
 
+    // Loads or reconstructs a cached seamless [0..1] height field from a CC0 scan's tangent normal + AO.
+    public float[] LoadHeightMap(string name, out int width, out int height) {
+        PbrTextureSet scan = this.Load(name);
+        width = scan.Width;
+        height = scan.Height;
+        float[] cached = null;
+        if (this.heightCache.TryGetValue(name, out cached) && cached != null && cached.Length == width * height) {
+            return cached;
+        }
+        float[] built = ScanMaterialLibrary.BuildHeightMap(scan, 24);
+        this.heightCache[name] = built;
+        return built;
+    }
+
+    // Reconstructs a tileable [0..1] height map from tangent-space normal gradients + AO/luminance anchor
+    // via parallel periodic Poisson-Jacobi relaxation (zero external height files required).
+    public static float[] BuildHeightMap(PbrTextureSet scan, int iterations = 24) {
+        if (scan == null) { throw new ArgumentNullException("scan"); }
+        scan.EnsurePixelsDecoded();
+        int w = scan.Width;
+        int h = scan.Height;
+        int n = w * h;
+        if (w <= 0 || h <= 0) { return new float[0]; }
+
+        byte[] nrm = scan.NormalRgba;
+        byte[] orm = scan.OrmRgba;
+        byte[] alb = scan.AlbedoRgba;
+
+        float[] gx = new float[n];
+        float[] gy = new float[n];
+        float[] anchor = new float[n];
+        float inv255 = 1.0f / 255.0f;
+
+        for (int i = 0; i < n; i = i + 1) {
+            int p = i * 4;
+            if (nrm != null && p + 2 < nrm.Length) {
+                float nx = (float)nrm[p + 0] * inv255 * 2.0f - 1.0f;
+                float ny = (float)nrm[p + 1] * inv255 * 2.0f - 1.0f;
+                float nz = (float)nrm[p + 2] * inv255 * 2.0f - 1.0f;
+                if (nz < 0.25f) { nz = 0.25f; }
+                gx[i] = -nx / nz;
+                gy[i] = -ny / nz;
+            }
+            float aoVal = (orm != null && p < orm.Length) ? ((float)orm[p + 0] * inv255) : 0.5f;
+            float lumVal = 0.5f;
+            if (alb != null && p + 2 < alb.Length) {
+                lumVal = (0.299f * (float)alb[p + 0] + 0.587f * (float)alb[p + 1] + 0.114f * (float)alb[p + 2]) * inv255;
+            }
+            anchor[i] = aoVal * 0.65f + lumVal * 0.35f;
+        }
+
+        // Compute periodic divergence of the slope field: div(g) = (gx(x+1)-gx(x-1))/2 + (gy(y+1)-gy(y-1))/2.
+        float[] div = new float[n];
+        for (int y = 0; y < h; y = y + 1) {
+            int ym = (y - 1 + h) % h;
+            int yp = (y + 1) % h;
+            int row = y * w;
+            int rowM = ym * w;
+            int rowP = yp * w;
+            for (int x = 0; x < w; x = x + 1) {
+                int xm = (x - 1 + w) % w;
+                int xp = (x + 1) % w;
+                div[row + x] = 0.5f * (gx[row + xp] - gx[row + xm]) + 0.5f * (gy[rowP + x] - gy[rowM + x]);
+            }
+        }
+
+        float[] cur = new float[n];
+        float[] nxt = new float[n];
+        for (int i = 0; i < n; i = i + 1) { cur[i] = anchor[i]; }
+
+        int iters = Math.Clamp(iterations, 4, 64);
+        float anchorWeight = 0.08f;
+        float invDenom = 1.0f / (4.0f + anchorWeight);
+        bool usePar = (h >= 32 && Parallel.ProcessorCount > 1);
+
+        for (int it = 0; it < iters; it = it + 1) {
+            float[] srcBuf = cur;
+            float[] dstBuf = nxt;
+            Action<int, int> relaxRows = (int y0, int y1) => {
+                for (int y = y0; y < y1; y = y + 1) {
+                    int ym = (y - 1 + h) % h;
+                    int yp = (y + 1) % h;
+                    int row = y * w;
+                    int rowM = ym * w;
+                    int rowP = yp * w;
+                    for (int x = 0; x < w; x = x + 1) {
+                        int xm = (x - 1 + w) % w;
+                        int xp = (x + 1) % w;
+                        int idx = row + x;
+                        float sumNbr = srcBuf[row + xm] + srcBuf[row + xp] + srcBuf[rowM + x] + srcBuf[rowP + x];
+                        dstBuf[idx] = (sumNbr - div[idx] + anchorWeight * anchor[idx]) * invDenom;
+                    }
+                }
+            };
+            if (usePar) {
+                Parallel.ForRange(0, h, relaxRows);
+            } else {
+                relaxRows(0, h);
+            }
+            float[] tmp = cur;
+            cur = nxt;
+            nxt = tmp;
+        }
+
+        // Normalize into [0..1] while preserving contrast.
+        float minV = cur[0];
+        float maxV = cur[0];
+        for (int i = 1; i < n; i = i + 1) {
+            float v = cur[i];
+            if (v < minV) { minV = v; }
+            if (v > maxV) { maxV = v; }
+        }
+        float span = maxV - minV;
+        if (span > 1.0e-5f) {
+            float invSpan = 1.0f / span;
+            for (int i = 0; i < n; i = i + 1) {
+                cur[i] = Math.Clamp((cur[i] - minV) * invSpan, 0.0f, 1.0f);
+            }
+        } else {
+            for (int i = 0; i < n; i = i + 1) { cur[i] = 0.5f; }
+        }
+        return cur;
+    }
+
+    // Tileable bilinear height sample in [0..1].
+    public static float SampleHeightBilinear(float[] heightMap, int w, int h, float u, float v) {
+        if (heightMap == null || w <= 0 || h <= 0 || heightMap.Length != w * h) { return 0.5f; }
+        float fu = u - (float)Math.Floor((double)u);
+        float fv = v - (float)Math.Floor((double)v);
+        float fx = fu * (float)w - 0.5f;
+        float fy = fv * (float)h - 0.5f;
+        int x0 = (int)Math.Floor((double)fx);
+        int y0 = (int)Math.Floor((double)fy);
+        float tx = fx - (float)x0;
+        float ty = fy - (float)y0;
+        int xa = ((x0 % w) + w) % w;
+        int xb = (xa + 1) % w;
+        int ya = ((y0 % h) + h) % h;
+        int yb = (ya + 1) % h;
+        float h00 = heightMap[ya * w + xa];
+        float h10 = heightMap[ya * w + xb];
+        float h01 = heightMap[yb * w + xa];
+        float h11 = heightMap[yb * w + xb];
+        float top = h00 + (h10 - h00) * tx;
+        float bot = h01 + (h11 - h01) * tx;
+        return top + (bot - top) * ty;
+    }
+
     public void ClearCache() {
         this.cache.Clear();
+        this.heightCache.Clear();
     }
 
     // Tileable bilinear RGBA sample normalized to [0..1], writing r/g/b into outRgb[0..2].

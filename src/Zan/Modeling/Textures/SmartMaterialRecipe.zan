@@ -40,6 +40,24 @@ public sealed class SmartMaterialRecipe {
     public float ScratchStrength = 0.28f;
     public float AoContrast = 1.45f;
 
+    // Phase 1: Seamless world-space triplanar projection (auto-enabled when MeshBakedMaps has world-space buffers).
+    public bool UseTriplanar = true;
+    public float WorldTileMeters = 1.0f;
+    public float TriplanarSharpness = 4.0f;
+
+    // Phase 2: World-space directional weathering (top moss/dust, ground-contact mud/dampness, vertical streaks).
+    public float TopWeatheringStrength = 0.0f;
+    public float TopWeatheringThreshold = 0.52f;
+    public string TopWeatheringMaterial = null;
+    public float GroundGrimeStrength = 0.0f;
+    public float GroundGrimeHeight = 0.28f;
+    public string GroundGrimeMaterial = "battle_ground";
+    public float GroundDampness = 0.0f;
+    public float StreakStrength = 0.0f;
+    public float StreakR = 0.24f;
+    public float StreakG = 0.17f;
+    public float StreakB = 0.12f;
+
     public SmartMaterialRecipe(string name, string baseMaterial, string cavityMaterial) {
         this.Name = (name != null && name != "") ? name : "SmartMaterial";
         this.BaseMaterial = (baseMaterial != null && baseMaterial != "") ? baseMaterial : "forged_iron";
@@ -62,6 +80,15 @@ public sealed class SmartMaterialRecipe {
         r.EdgeWearBreakup = 0.62f;
         r.ScratchStrength = 0.42f;
         r.AoContrast = 1.55f;
+        r.WorldTileMeters = 0.72f;
+        r.TopWeatheringStrength = 0.20f;
+        r.TopWeatheringThreshold = 0.56f;
+        r.TopWeatheringMaterial = "battle_ground";
+        r.GroundGrimeStrength = 0.34f;
+        r.GroundGrimeHeight = 0.26f;
+        r.GroundDampness = 0.14f;
+        r.StreakStrength = 0.30f;
+        r.StreakR = 0.34f; r.StreakG = 0.16f; r.StreakB = 0.09f;
         return r;
     }
 
@@ -81,6 +108,15 @@ public sealed class SmartMaterialRecipe {
         r.EdgeWearBreakup = 0.58f;
         r.ScratchStrength = 0.36f;
         r.AoContrast = 1.50f;
+        r.WorldTileMeters = 0.75f;
+        r.TopWeatheringStrength = 0.28f;
+        r.TopWeatheringThreshold = 0.54f;
+        r.TopWeatheringMaterial = "mossy_stone";
+        r.GroundGrimeStrength = 0.30f;
+        r.GroundGrimeHeight = 0.25f;
+        r.GroundDampness = 0.14f;
+        r.StreakStrength = 0.28f;
+        r.StreakR = 0.18f; r.StreakG = 0.34f; r.StreakB = 0.27f;
         return r;
     }
 
@@ -99,6 +135,15 @@ public sealed class SmartMaterialRecipe {
         r.EdgeWearBreakup = 0.68f;
         r.ScratchStrength = 0.08f;
         r.AoContrast = 1.60f;
+        r.WorldTileMeters = 1.15f;
+        r.TopWeatheringStrength = 0.68f;
+        r.TopWeatheringThreshold = 0.48f;
+        r.TopWeatheringMaterial = "mossy_stone";
+        r.GroundGrimeStrength = 0.58f;
+        r.GroundGrimeHeight = 0.32f;
+        r.GroundDampness = 0.34f;
+        r.StreakStrength = 0.38f;
+        r.StreakR = 0.16f; r.StreakG = 0.20f; r.StreakB = 0.14f;
         return r;
     }
 
@@ -118,6 +163,15 @@ public sealed class SmartMaterialRecipe {
         r.EdgeWearBreakup = 0.65f;
         r.ScratchStrength = 0.05f;
         r.AoContrast = 1.65f;
+        r.WorldTileMeters = 1.10f;
+        r.TopWeatheringStrength = 0.78f;
+        r.TopWeatheringThreshold = 0.44f;
+        r.TopWeatheringMaterial = "mossy_stone";
+        r.GroundGrimeStrength = 0.65f;
+        r.GroundGrimeHeight = 0.38f;
+        r.GroundDampness = 0.46f;
+        r.StreakStrength = 0.44f;
+        r.StreakR = 0.14f; r.StreakG = 0.20f; r.StreakB = 0.13f;
         return r;
     }
 
@@ -136,6 +190,15 @@ public sealed class SmartMaterialRecipe {
         r.EdgeWearBreakup = 0.60f;
         r.ScratchStrength = 0.18f;
         r.AoContrast = 1.50f;
+        r.WorldTileMeters = 0.90f;
+        r.TopWeatheringStrength = 0.34f;
+        r.TopWeatheringThreshold = 0.52f;
+        r.TopWeatheringMaterial = "mossy_stone";
+        r.GroundGrimeStrength = 0.48f;
+        r.GroundGrimeHeight = 0.30f;
+        r.GroundDampness = 0.28f;
+        r.StreakStrength = 0.26f;
+        r.StreakR = 0.18f; r.StreakG = 0.14f; r.StreakB = 0.10f;
         return r;
     }
 
@@ -154,6 +217,15 @@ public sealed class SmartMaterialRecipe {
         r.EdgeWearBreakup = 0.58f;
         r.ScratchStrength = 0.24f;
         r.AoContrast = 1.45f;
+        r.WorldTileMeters = 0.65f;
+        r.TopWeatheringStrength = 0.18f;
+        r.TopWeatheringThreshold = 0.56f;
+        r.TopWeatheringMaterial = "battle_ground";
+        r.GroundGrimeStrength = 0.36f;
+        r.GroundGrimeHeight = 0.25f;
+        r.GroundDampness = 0.12f;
+        r.StreakStrength = 0.14f;
+        r.StreakR = 0.20f; r.StreakG = 0.14f; r.StreakB = 0.10f;
         return r;
     }
 
