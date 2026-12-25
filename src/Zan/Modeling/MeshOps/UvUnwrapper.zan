@@ -275,50 +275,52 @@ public static class UvUnwrapper {
             chartNormals.Add(avgN);
         }
 
-        // 2b. Micro-chart absorption: merge tiny (<= 4 tri) organic crease slivers into their best-aligned
-        // neighbor chart without causing back-face fold-overs, reducing UV seams and boosting atlas density.
-        for (int c = 0; c < charts.Count; c = c + 1) {
-            List<int> mem = charts[c];
-            if (mem.Count == 0 || mem.Count > 4) { continue; }
-            int bestNb = -1;
-            float bestDot = 0.25f;
-            for (int k = 0; k < mem.Count; k = k + 1) {
-                int t = mem[k];
-                int w0 = vToW[(int)ix[t * 3 + 0]];
-                int w1 = vToW[(int)ix[t * 3 + 1]];
-                int w2 = vToW[(int)ix[t * 3 + 2]];
-                int[] eu = new int[] { w0, w1, w2 };
-                int[] ev = new int[] { w1, w2, w0 };
-                for (int e = 0; e < 3; e = e + 1) {
-                    long ek = UvUnwrapper.UndirectedEdgeKey(eu[e], ev[e]);
-                    List<int> inc = null;
-                    if (!edgeToTris.TryGetValue(ek, out inc)) { continue; }
-                    for (int j = 0; j < inc.Count; j = j + 1) {
-                        int nbTri = inc[j];
-                        int nbCid = triChart[nbTri];
-                        if (nbCid < 0 || nbCid == c || charts[nbCid].Count <= mem.Count) { continue; }
-                        float d = Vector3.Dot(chartNormals[c], chartNormals[nbCid]);
-                        if (d > bestDot) {
-                            bestDot = d;
-                            bestNb = nbCid;
+        // 2b. Micro-chart absorption (2 passes): merge tiny (<= 14 tri) organic crease slivers into their
+        // best-aligned neighbor chart without causing back-face fold-overs, reducing UV seams and gutter waste.
+        for (int absorbPass = 0; absorbPass < 2; absorbPass = absorbPass + 1) {
+            for (int c = 0; c < charts.Count; c = c + 1) {
+                List<int> mem = charts[c];
+                if (mem.Count == 0 || mem.Count > 14) { continue; }
+                int bestNb = -1;
+                float bestDot = 0.20f;
+                for (int k = 0; k < mem.Count; k = k + 1) {
+                    int t = mem[k];
+                    int w0 = vToW[(int)ix[t * 3 + 0]];
+                    int w1 = vToW[(int)ix[t * 3 + 1]];
+                    int w2 = vToW[(int)ix[t * 3 + 2]];
+                    int[] eu = new int[] { w0, w1, w2 };
+                    int[] ev = new int[] { w1, w2, w0 };
+                    for (int e = 0; e < 3; e = e + 1) {
+                        long ek = UvUnwrapper.UndirectedEdgeKey(eu[e], ev[e]);
+                        List<int> inc = null;
+                        if (!edgeToTris.TryGetValue(ek, out inc)) { continue; }
+                        for (int j = 0; j < inc.Count; j = j + 1) {
+                            int nbTri = inc[j];
+                            int nbCid = triChart[nbTri];
+                            if (nbCid < 0 || nbCid == c || charts[nbCid].Count <= mem.Count) { continue; }
+                            float d = Vector3.Dot(chartNormals[c], chartNormals[nbCid]);
+                            if (d > bestDot) {
+                                bestDot = d;
+                                bestNb = nbCid;
+                            }
                         }
                     }
                 }
-            }
-            if (bestNb >= 0) {
-                Vector3 nbN = chartNormals[bestNb];
-                bool safe = true;
-                for (int k = 0; k < mem.Count; k = k + 1) {
-                    if (Vector3.Dot(triNrm[mem[k]], nbN) <= 0.18f) { safe = false; break; }
-                }
-                if (safe) {
-                    List<int> dstMem = charts[bestNb];
+                if (bestNb >= 0) {
+                    Vector3 nbN = chartNormals[bestNb];
+                    bool safe = true;
                     for (int k = 0; k < mem.Count; k = k + 1) {
-                        int mt = mem[k];
-                        triChart[mt] = bestNb;
-                        dstMem.Add(mt);
+                        if (Vector3.Dot(triNrm[mem[k]], nbN) <= 0.14f) { safe = false; break; }
                     }
-                    mem.Clear();
+                    if (safe) {
+                        List<int> dstMem = charts[bestNb];
+                        for (int k = 0; k < mem.Count; k = k + 1) {
+                            int mt = mem[k];
+                            triChart[mt] = bestNb;
+                            dstMem.Add(mt);
+                        }
+                        mem.Clear();
+                    }
                 }
             }
         }
@@ -334,7 +336,121 @@ public static class UvUnwrapper {
         charts = compactCharts;
         chartNormals = compactNormals;
 
-        // 3. Per-chart tangent-plane 2D PCA orientation -> tight oriented bounding boxes.
+        // 2c. Sparse/concave chart splitting: organic curved/L-shaped/C-shaped/U-shaped islands often fill
+        // < 55% of their 2D bounding box, starving MaxRects packing. Test splits along BOTH major and minor
+        // OBB axes and pick the split that maximally reduces combined OBB area (up to 6 passes).
+        for (int splitPass = 0; splitPass < 6; splitPass = splitPass + 1) {
+            bool anySplit = false;
+            List<List<int>> nextCharts = new List<List<int>>(charts.Count + 16);
+            List<Vector3> nextNormals = new List<Vector3>(charts.Count + 16);
+
+            for (int c = 0; c < charts.Count; c = c + 1) {
+                List<int> mem = charts[c];
+                Vector3 n = chartNormals[c];
+                if (mem.Count < 10) {
+                    nextCharts.Add(mem);
+                    nextNormals.Add(n);
+                    continue;
+                }
+
+                Vector3 pU; Vector3 pV;
+                float loU; float loV; float w; float h;
+                UvUnwrapper.ComputeMinAreaObb(v, step, ix, mem, n, out pU, out pV, out loU, out loV, out w, out h);
+                float boxArea = w * h;
+
+                double projArea = 0.0;
+                for (int k = 0; k < mem.Count; k = k + 1) {
+                    int t = mem[k];
+                    float dn = Vector3.Dot(triNrm[t], n);
+                    if (dn > 0.0f) { projArea = projArea + (double)(triArea[t] * dn); }
+                }
+                float fill = boxArea > 1.0e-8f ? (float)(projArea / (double)boxArea) : 1.0f;
+                float aspect = w >= h ? (w / Math.Max(1.0e-5f, h)) : (h / Math.Max(1.0e-5f, w));
+                if (fill >= 0.70f && aspect < 4.0f) {
+                    nextCharts.Add(mem);
+                    nextNormals.Add(n);
+                    continue;
+                }
+
+                List<int> bestA = null;
+                List<int> bestB = null;
+                Vector3 bestNA = n;
+                Vector3 bestNB = n;
+                float bestSplitArea = aspect >= 4.0f ? (boxArea * 1.02f) : (boxArea * 0.92f);
+
+                for (int axisTry = 0; axisTry < 2; axisTry = axisTry + 1) {
+                    Vector3 splitDir = axisTry == 0 ? pU : pV;
+                    float splitMid = axisTry == 0 ? (loU + w * 0.5f) : (loV + h * 0.5f);
+                    List<int> partA = new List<int>(mem.Count / 2 + 2);
+                    List<int> partB = new List<int>(mem.Count / 2 + 2);
+                    Vector3 sumNA = Vector3.Zero;
+                    Vector3 sumNB = Vector3.Zero;
+
+                    for (int k = 0; k < mem.Count; k = k + 1) {
+                        int t = mem[k];
+                        int o0 = (int)ix[t * 3 + 0] * step;
+                        int o1 = (int)ix[t * 3 + 1] * step;
+                        int o2 = (int)ix[t * 3 + 2] * step;
+                        float cx = (v[o0] + v[o1] + v[o2]) * 0.33333334f;
+                        float cy = (v[o0 + 1] + v[o1 + 1] + v[o2 + 1]) * 0.33333334f;
+                        float cz = (v[o0 + 2] + v[o1 + 2] + v[o2 + 2]) * 0.33333334f;
+                        float proj = cx * splitDir.X + cy * splitDir.Y + cz * splitDir.Z;
+                        Vector3 wn = Vector3.Multiply(triNrm[t], Math.Max(1.0e-6f, triArea[t]));
+                        if (proj <= splitMid) {
+                            partA.Add(t);
+                            sumNA = Vector3.Add(sumNA, wn);
+                        } else {
+                            partB.Add(t);
+                            sumNB = Vector3.Add(sumNB, wn);
+                        }
+                    }
+
+                    if (partA.Count < 4 || partB.Count < 4) { continue; }
+                    Vector3 nA = MeshRefiner.SafeUnit(sumNA);
+                    Vector3 nB = MeshRefiner.SafeUnit(sumNB);
+                    bool safeSplit = true;
+                    for (int k = 0; k < partA.Count; k = k + 1) {
+                        if (Vector3.Dot(triNrm[partA[k]], nA) <= 0.12f) { safeSplit = false; break; }
+                    }
+                    if (safeSplit) {
+                        for (int k = 0; k < partB.Count; k = k + 1) {
+                            if (Vector3.Dot(triNrm[partB[k]], nB) <= 0.12f) { safeSplit = false; break; }
+                        }
+                    }
+                    if (!safeSplit) { continue; }
+
+                    Vector3 aU; Vector3 aV; float aLoU; float aLoV; float aW; float aH;
+                    Vector3 bU; Vector3 bV; float bLoU; float bLoV; float bW; float bH;
+                    UvUnwrapper.ComputeMinAreaObb(v, step, ix, partA, nA, out aU, out aV, out aLoU, out aLoV, out aW, out aH);
+                    UvUnwrapper.ComputeMinAreaObb(v, step, ix, partB, nB, out bU, out bV, out bLoU, out bLoV, out bW, out bH);
+                    float combArea = aW * aH + bW * bH;
+                    if (combArea < bestSplitArea) {
+                        bestSplitArea = combArea;
+                        bestA = partA;
+                        bestB = partB;
+                        bestNA = nA;
+                        bestNB = nB;
+                    }
+                }
+
+                if (bestA != null && bestB != null) {
+                    nextCharts.Add(bestA);
+                    nextNormals.Add(bestNA);
+                    nextCharts.Add(bestB);
+                    nextNormals.Add(bestNB);
+                    anySplit = true;
+                } else {
+                    nextCharts.Add(mem);
+                    nextNormals.Add(n);
+                }
+            }
+
+            charts = nextCharts;
+            chartNormals = nextNormals;
+            if (!anySplit) { break; }
+        }
+
+        // 3. Per-chart tangent-plane minimum-area OBB orientation (12-angle rotating sweep).
         int cCount = charts.Count;
         Vector3[] axisU = new Vector3[cCount];
         Vector3[] axisV = new Vector3[cCount];
@@ -347,69 +463,14 @@ public static class UvUnwrapper {
         float maxSide = 1.0e-4f;
 
         for (int c = 0; c < cCount; c = c + 1) {
-            Vector3 n = chartNormals[c];
-            Vector3 up = Math.Abs(n.Y) < 0.9f ? Vector3.UnitY : Vector3.UnitX;
-            Vector3 bU = MeshRefiner.SafeUnit(Vector3.Cross(up, n));
-            Vector3 bV = Vector3.Cross(n, bU);
-
-            List<int> mem = charts[c];
-            double meanU = 0.0;
-            double meanV = 0.0;
-            int sampleCnt = 0;
-            for (int k = 0; k < mem.Count; k = k + 1) {
-                int t = mem[k];
-                for (int ci = 0; ci < 3; ci = ci + 1) {
-                    int o = (int)ix[t * 3 + ci] * step;
-                    Vector3 p = new Vector3(v[o], v[o + 1], v[o + 2]);
-                    meanU = meanU + (double)Vector3.Dot(p, bU);
-                    meanV = meanV + (double)Vector3.Dot(p, bV);
-                    sampleCnt = sampleCnt + 1;
-                }
-            }
-            double invS = 1.0 / (double)Math.Max(1, sampleCnt);
-            meanU = meanU * invS;
-            meanV = meanV * invS;
-
-            double cxx = 0.0;
-            double cxy = 0.0;
-            double cyy = 0.0;
-            for (int k = 0; k < mem.Count; k = k + 1) {
-                int t = mem[k];
-                for (int ci = 0; ci < 3; ci = ci + 1) {
-                    int o = (int)ix[t * 3 + ci] * step;
-                    Vector3 p = new Vector3(v[o], v[o + 1], v[o + 2]);
-                    double du = (double)Vector3.Dot(p, bU) - meanU;
-                    double dv = (double)Vector3.Dot(p, bV) - meanV;
-                    cxx = cxx + du * du;
-                    cxy = cxy + du * dv;
-                    cyy = cyy + dv * dv;
-                }
-            }
-            double theta = 0.5 * Math.Atan2(2.0 * cxy, cxx - cyy);
-            float ct = (float)Math.Cos(theta);
-            float st = (float)Math.Sin(theta);
-            Vector3 pU = Vector3.Add(Vector3.Multiply(bU, ct), Vector3.Multiply(bV, st));
-            Vector3 pV = Vector3.Add(Vector3.Multiply(bU, -st), Vector3.Multiply(bV, ct));
+            Vector3 pU; Vector3 pV;
+            float loU; float loV; float w; float h;
+            UvUnwrapper.ComputeMinAreaObb(v, step, ix, charts[c], chartNormals[c],
+                                          out pU, out pV, out loU, out loV, out w, out h);
             axisU[c] = pU;
             axisV[c] = pV;
-
-            float loU = float.MaxValue; float hiU = -float.MaxValue;
-            float loV = float.MaxValue; float hiV = -float.MaxValue;
-            for (int k = 0; k < mem.Count; k = k + 1) {
-                int t = mem[k];
-                for (int ci = 0; ci < 3; ci = ci + 1) {
-                    int o = (int)ix[t * 3 + ci] * step;
-                    Vector3 p = new Vector3(v[o], v[o + 1], v[o + 2]);
-                    float pu = Vector3.Dot(p, pU);
-                    float pv = Vector3.Dot(p, pV);
-                    if (pu < loU) { loU = pu; } if (pu > hiU) { hiU = pu; }
-                    if (pv < loV) { loV = pv; } if (pv > hiV) { hiV = pv; }
-                }
-            }
             minU[c] = loU;
             minV[c] = loV;
-            float w = Math.Max(1.0e-5f, hiU - loU);
-            float h = Math.Max(1.0e-5f, hiV - loV);
             chartW[c] = w;
             chartH[c] = h;
             chartBoxArea[c] = w * h;
@@ -455,7 +516,7 @@ public static class UvUnwrapper {
         }
 
         if (anyFit) {
-            for (int iter = 0; iter < 10; iter = iter + 1) {
+            for (int iter = 0; iter < 12; iter = iter + 1) {
                 float mid = (loScale + hiScale) * 0.5f;
                 if (UvUnwrapper.TryPackMaxRects(order, chartW, chartH, cCount, mid, pad, tryX, tryY, tryRot)) {
                     bestScale = mid;
@@ -610,6 +671,67 @@ public static class UvUnwrapper {
         int lo = a < b ? a : b;
         int hi = a < b ? b : a;
         return ((long)lo << 32) | (long)(uint)hi;
+    }
+
+    private static void ComputeMinAreaObb(float[] v, int step, ushort[] ix, List<int> mem, Vector3 n,
+                                          out Vector3 outU, out Vector3 outV,
+                                          out float outMinU, out float outMinV,
+                                          out float outW, out float outH) {
+        Vector3 up = Math.Abs(n.Y) < 0.9f ? Vector3.UnitY : Vector3.UnitX;
+        Vector3 bU = MeshRefiner.SafeUnit(Vector3.Cross(up, n));
+        Vector3 bV = Vector3.Cross(n, bU);
+
+        float bestArea = float.MaxValue;
+        Vector3 bestU = bU;
+        Vector3 bestV = bV;
+        float bestMinU = 0.0f;
+        float bestMinV = 0.0f;
+        float bestW = 1.0e-5f;
+        float bestH = 1.0e-5f;
+
+        // Sweep 12 angles across [0, pi/2) to find the true minimum-area oriented bounding box.
+        const int AngleSteps = 12;
+        double stepRad = (Math.PI * 0.5) / (double)AngleSteps;
+        for (int a = 0; a < AngleSteps; a = a + 1) {
+            double th = (double)a * stepRad;
+            float ct = (float)Math.Cos(th);
+            float st = (float)Math.Sin(th);
+            Vector3 pU = Vector3.Add(Vector3.Multiply(bU, ct), Vector3.Multiply(bV, st));
+            Vector3 pV = Vector3.Add(Vector3.Multiply(bU, -st), Vector3.Multiply(bV, ct));
+
+            float loU = float.MaxValue; float hiU = -float.MaxValue;
+            float loV = float.MaxValue; float hiV = -float.MaxValue;
+            for (int k = 0; k < mem.Count; k = k + 1) {
+                int t = mem[k];
+                for (int ci = 0; ci < 3; ci = ci + 1) {
+                    int o = (int)ix[t * 3 + ci] * step;
+                    float px = v[o]; float py = v[o + 1]; float pz = v[o + 2];
+                    float pu = px * pU.X + py * pU.Y + pz * pU.Z;
+                    float pv = px * pV.X + py * pV.Y + pz * pV.Z;
+                    if (pu < loU) { loU = pu; } if (pu > hiU) { hiU = pu; }
+                    if (pv < loV) { loV = pv; } if (pv > hiV) { hiV = pv; }
+                }
+            }
+            float w = Math.Max(1.0e-5f, hiU - loU);
+            float h = Math.Max(1.0e-5f, hiV - loV);
+            float area = w * h;
+            if (area < bestArea) {
+                bestArea = area;
+                bestU = pU;
+                bestV = pV;
+                bestMinU = loU;
+                bestMinV = loV;
+                bestW = w;
+                bestH = h;
+            }
+        }
+
+        outU = bestU;
+        outV = bestV;
+        outMinU = bestMinU;
+        outMinV = bestMinV;
+        outW = bestW;
+        outH = bestH;
     }
 
     private static void AddEdgeTri(Dictionary<long, List<int>> map, int a, int b, int triIdx) {

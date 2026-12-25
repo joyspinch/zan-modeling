@@ -262,8 +262,13 @@ public static class CreatureBuilder {
                 float pull = scallopDepth * arch * v * v;
                 Vector3 chord = Vector3.Subtract(pTip, pRoot);
                 Vector3 p = Vector3.Add(pRoot, Vector3.Multiply(chord, Math.Max(0.05f, v - pull)));
-                float camber = camberLift * arch * MathF.Sin(v * 3.14159265f);
-                p = Vector3.Add(p, Vector3.Multiply(panelUp, camber));
+                float vEnv = MathF.Sin(v * 3.14159265f);
+                float camber = camberLift * arch * vEnv;
+                // Multi-frequency 3D elastic membrane tension ripples & skin folds (zero at bone seams)
+                float rippleA = MathF.Sin(u * 9.424778f + v * 4.2f) * 0.28f;
+                float rippleB = MathF.Sin(u * 18.849556f - v * 7.5f) * 0.11f;
+                float fold = camberLift * (rippleA + rippleB) * arch * vEnv;
+                p = Vector3.Add(p, Vector3.Multiply(panelUp, camber + fold));
                 dst.Vertex(p.X, p.Y, p.Z, panelUp.X, panelUp.Y, panelUp.Z, u, v);
             }
         }
@@ -284,10 +289,10 @@ public static class CreatureBuilder {
         Vector3 f1Tip, Vector3 f2Tip, Vector3 f3Tip, Vector3 f4Tip, Vector3 flank,
         float thick, float s) {
         Mesh3D raw = new Mesh3D();
-        CreatureBuilder.AppendScallopedWingPanel(raw, wWr, f1Tip, wWr, f2Tip, 0.24f, 0.036f * s, 7, 6);
-        CreatureBuilder.AppendScallopedWingPanel(raw, wWr, f2Tip, wWr, f3Tip, 0.26f, 0.042f * s, 7, 6);
-        CreatureBuilder.AppendScallopedWingPanel(raw, wWr, f3Tip, wEl, f4Tip, 0.27f, 0.038f * s, 7, 6);
-        CreatureBuilder.AppendScallopedWingPanel(raw, wEl, f4Tip, wSh, flank, 0.30f, 0.032f * s, 7, 6);
+        CreatureBuilder.AppendScallopedWingPanel(raw, wWr, f1Tip, wWr, f2Tip, 0.24f, 0.038f * s, 12, 9);
+        CreatureBuilder.AppendScallopedWingPanel(raw, wWr, f2Tip, wWr, f3Tip, 0.26f, 0.044f * s, 12, 9);
+        CreatureBuilder.AppendScallopedWingPanel(raw, wWr, f3Tip, wEl, f4Tip, 0.27f, 0.040f * s, 12, 9);
+        CreatureBuilder.AppendScallopedWingPanel(raw, wEl, f4Tip, wSh, flank, 0.30f, 0.034f * s, 12, 9);
         Mesh3D rightWeb = HardSurfaceDetailer.ThickenOpenSurface(raw, thick, 0.0f, 38.0f);
         return ImageGuidedSculptor.MirrorSymmetryX(rightWeb, true);
     }
@@ -456,45 +461,50 @@ public static class CreatureBuilder {
     }
 
     private static Mesh3D BuildDragonFangs(float s) {
-        List<Mesh3D> teeth = new List<Mesh3D>(16);
-        // Upper saber fangs + serrated rear row
-        float[] uZ = new float[] { 1.33f, 1.26f, 1.19f, 1.12f, 1.05f };
-        float[] uX = new float[] { 0.046f, 0.060f, 0.070f, 0.076f, 0.080f };
-        float[] uLen = new float[] { 0.078f, 0.046f, 0.042f, 0.034f, 0.028f };
-        for (int i = 0; i < 5; i = i + 1) {
-            Vector3 root = new Vector3(uX[i] * s, 1.675f * s, uZ[i] * s);
-            Vector3 mid = new Vector3(uX[i] * 0.96f * s, (1.675f - uLen[i] * 0.55f) * s, (uZ[i] - 0.006f) * s);
-            Vector3 tip = new Vector3(uX[i] * 0.90f * s, (1.675f - uLen[i]) * s, (uZ[i] - 0.018f) * s);
+        List<Mesh3D> teeth = new List<Mesh3D>(22);
+        // Upper saber canines + staggered jagged predatory teeth
+        float[] uZ = new float[] { 1.34f, 1.28f, 1.22f, 1.16f, 1.10f, 1.04f };
+        float[] uX = new float[] { 0.044f, 0.056f, 0.065f, 0.072f, 0.078f, 0.082f };
+        float[] uLen = new float[] { 0.084f, 0.044f, 0.060f, 0.036f, 0.046f, 0.028f };
+        float[] uRad = new float[] { 0.018f, 0.011f, 0.014f, 0.010f, 0.012f, 0.009f };
+        for (int i = 0; i < 6; i = i + 1) {
+            Vector3 root = new Vector3(uX[i] * s, 1.678f * s, uZ[i] * s);
+            Vector3 mid = new Vector3(uX[i] * 0.95f * s, (1.678f - uLen[i] * 0.55f) * s, (uZ[i] - 0.007f) * s);
+            Vector3 tip = new Vector3(uX[i] * 0.88f * s, (1.678f - uLen[i]) * s, (uZ[i] - 0.020f) * s);
             Vector3[] tp = new Vector3[] { root, mid, tip };
-            float[] tr = new float[] { (i == 0 ? 0.017f : 0.012f) * s, 0.008f * s, 0.002f * s };
+            float[] tr = new float[] { uRad[i] * s, uRad[i] * 0.52f * s, 0.002f * s };
             teeth.Add(OrganicStructureBuilder.BuildZSphereChain(tp, tr, 7, 2, true, 0.0f, 0.0f, 35.0f));
         }
-        // Lower fangs
-        float[] lZ = new float[] { 1.26f, 1.19f, 1.12f, 1.05f };
-        float[] lX = new float[] { 0.040f, 0.055f, 0.065f, 0.072f };
-        float[] lY = new float[] { 1.462f, 1.495f, 1.525f, 1.552f };
-        float[] lLen = new float[] { 0.062f, 0.040f, 0.034f, 0.026f };
-        for (int i = 0; i < 4; i = i + 1) {
+        // Lower interlocking fangs
+        float[] lZ = new float[] { 1.27f, 1.21f, 1.15f, 1.09f, 1.03f };
+        float[] lX = new float[] { 0.038f, 0.051f, 0.061f, 0.069f, 0.075f };
+        float[] lY = new float[] { 1.460f, 1.488f, 1.515f, 1.542f, 1.568f };
+        float[] lLen = new float[] { 0.068f, 0.036f, 0.050f, 0.032f, 0.026f };
+        float[] lRad = new float[] { 0.015f, 0.010f, 0.013f, 0.010f, 0.009f };
+        for (int i = 0; i < 5; i = i + 1) {
             Vector3 root = new Vector3(lX[i] * s, lY[i] * s, lZ[i] * s);
-            Vector3 mid = new Vector3(lX[i] * 0.96f * s, (lY[i] + lLen[i] * 0.55f) * s, (lZ[i] + 0.005f) * s);
-            Vector3 tip = new Vector3(lX[i] * 0.92f * s, (lY[i] + lLen[i]) * s, (lZ[i] + 0.012f) * s);
+            Vector3 mid = new Vector3(lX[i] * 0.95f * s, (lY[i] + lLen[i] * 0.55f) * s, (lZ[i] + 0.006f) * s);
+            Vector3 tip = new Vector3(lX[i] * 0.90f * s, (lY[i] + lLen[i]) * s, (lZ[i] + 0.014f) * s);
             Vector3[] tp = new Vector3[] { root, mid, tip };
-            float[] tr = new float[] { (i == 0 ? 0.015f : 0.011f) * s, 0.007f * s, 0.002f * s };
+            float[] tr = new float[] { lRad[i] * s, lRad[i] * 0.52f * s, 0.002f * s };
             teeth.Add(OrganicStructureBuilder.BuildZSphereChain(tp, tr, 7, 2, true, 0.0f, 0.0f, 35.0f));
         }
         Mesh3D rightSide = CreatureBuilder.MergeMeshes(teeth);
         return ImageGuidedSculptor.MirrorSymmetryX(rightSide, true);
     }
 
-    // Sculpted forked dragon tongue coiled fiercely inside the open roaring maw
-    private static Mesh3D BuildDragonTongue(float s) {
+    // Sculpted oral soft tissues: forked dragon tongue + upper/lower gum ridges + taut roaring jaw cheek membranes
+    private static Mesh3D BuildDragonOralTissue(float s) {
+        List<Mesh3D> parts = new List<Mesh3D>(6);
+
+        // Forked dragon tongue
         Vector3[] basePts = new Vector3[] {
             new Vector3(0.0f, 1.55f * s, 0.98f * s),
             new Vector3(0.0f, 1.53f * s, 1.10f * s),
             new Vector3(0.0f, 1.52f * s, 1.18f * s)
         };
         float[] baseRads = new float[] { 0.034f * s, 0.026f * s, 0.016f * s };
-        Mesh3D mainStem = OrganicStructureBuilder.BuildZSphereChain(basePts, baseRads, 8, 3, true, 0.0f, 0.0f, 38.0f);
+        parts.Add(OrganicStructureBuilder.BuildZSphereChain(basePts, baseRads, 8, 3, true, 0.0f, 0.0f, 38.0f));
 
         Vector3[] forkR = new Vector3[] {
             new Vector3(0.005f * s, 1.52f * s, 1.17f * s),
@@ -502,18 +512,187 @@ public static class CreatureBuilder {
             new Vector3(0.026f * s, 1.48f * s, 1.27f * s)
         };
         float[] forkRads = new float[] { 0.013f * s, 0.007f * s, 0.002f * s };
-        Mesh3D forks = ImageGuidedSculptor.MirrorSymmetryX(
-            OrganicStructureBuilder.BuildZSphereChain(forkR, forkRads, 6, 3, true, 0.0f, 0.0f, 36.0f), true);
+        parts.Add(ImageGuidedSculptor.MirrorSymmetryX(
+            OrganicStructureBuilder.BuildZSphereChain(forkR, forkRads, 6, 3, true, 0.0f, 0.0f, 36.0f), true));
 
-        List<Mesh3D> parts = new List<Mesh3D>(2);
-        parts.Add(mainStem);
-        parts.Add(forks);
+        // Upper & lower fleshy gum ridges seating the fangs
+        Vector3[] uGumR = new Vector3[] {
+            new Vector3(0.084f * s, 1.678f * s, 1.02f * s),
+            new Vector3(0.068f * s, 1.680f * s, 1.18f * s),
+            new Vector3(0.044f * s, 1.680f * s, 1.34f * s)
+        };
+        float[] uGumRad = new float[] { 0.016f * s, 0.015f * s, 0.014f * s };
+        parts.Add(ImageGuidedSculptor.MirrorSymmetryX(
+            OrganicStructureBuilder.BuildZSphereChain(uGumR, uGumRad, 7, 3, true, 0.0f, 0.0f, 36.0f), true));
+
+        Vector3[] lGumR = new Vector3[] {
+            new Vector3(0.076f * s, 1.572f * s, 1.02f * s),
+            new Vector3(0.060f * s, 1.515f * s, 1.15f * s),
+            new Vector3(0.038f * s, 1.460f * s, 1.27f * s)
+        };
+        float[] lGumRad = new float[] { 0.015f * s, 0.014f * s, 0.013f * s };
+        parts.Add(ImageGuidedSculptor.MirrorSymmetryX(
+            OrganicStructureBuilder.BuildZSphereChain(lGumR, lGumRad, 7, 3, true, 0.0f, 0.0f, 36.0f), true));
+
+        // Taut stretched buccal jaw membranes connecting upper & lower jaws at the mouth corners
+        Mesh3D rawWeb = new Mesh3D();
+        int uSteps = 5;
+        int vSteps = 5;
+        int cols = uSteps + 1;
+        Vector3 topBack = new Vector3(0.088f * s, 1.668f * s, 0.96f * s);
+        Vector3 topFront = new Vector3(0.074f * s, 1.672f * s, 1.12f * s);
+        Vector3 botBack = new Vector3(0.084f * s, 1.560f * s, 0.96f * s);
+        Vector3 botFront = new Vector3(0.064f * s, 1.515f * s, 1.11f * s);
+        for (int iv = 0; iv <= vSteps; iv = iv + 1) {
+            float v = (float)iv / (float)vSteps;
+            for (int iu = 0; iu <= uSteps; iu = iu + 1) {
+                float u = (float)iu / (float)uSteps;
+                Vector3 pTop = Vector3.Lerp(topBack, topFront, u);
+                Vector3 pBot = Vector3.Lerp(botBack, botFront, u);
+                Vector3 p = Vector3.Lerp(pTop, pBot, v);
+                float midV = 4.0f * v * (1.0f - v);
+                p.Z = p.Z - 0.042f * s * midV * u * u;
+                p.X = p.X - 0.010f * s * midV + 0.004f * s * MathF.Sin(u * 14.0f) * midV;
+                rawWeb.Vertex(p.X, p.Y, p.Z, 1.0f, 0.0f, 0.0f, u, v);
+            }
+        }
+        for (int iv = 0; iv < vSteps; iv = iv + 1) {
+            for (int iu = 0; iu < uSteps; iu = iu + 1) {
+                int a = iv * cols + iu;
+                int b = a + 1;
+                int c = a + cols;
+                int d = c + 1;
+                rawWeb.Triangle(a, c, b);
+                rawWeb.Triangle(b, c, d);
+            }
+        }
+        Mesh3D thickWeb = HardSurfaceDetailer.ThickenOpenSurface(rawWeb, 0.010f * s, 0.0f, 36.0f);
+        parts.Add(ImageGuidedSculptor.MirrorSymmetryX(thickWeb, true));
         return CreatureBuilder.MergeMeshes(parts);
     }
 
+    // Sculpted heavy fierce upper & lower reptilian eyelids wrapping the recessed eyes
+    private static Mesh3D BuildDragonEyelids(float s) {
+        List<Mesh3D> lids = new List<Mesh3D>(2);
+        // Fierce downward-angled upper eyelid hooding top third of the eye
+        Vector3[] upperPts = new Vector3[] {
+            new Vector3(0.106f * s, 1.770f * s, 1.028f * s),
+            new Vector3(0.122f * s, 1.766f * s, 1.064f * s),
+            new Vector3(0.102f * s, 1.752f * s, 1.100f * s)
+        };
+        float[] upperRads = new float[] { 0.015f * s, 0.018f * s, 0.012f * s };
+        lids.Add(OrganicStructureBuilder.BuildZSphereChain(upperPts, upperRads, 8, 3, true, 0.0f, 0.0f, 36.0f));
+
+        // Lower armored eyelid ridge cradling bottom of eye
+        Vector3[] lowerPts = new Vector3[] {
+            new Vector3(0.104f * s, 1.724f * s, 1.032f * s),
+            new Vector3(0.118f * s, 1.718f * s, 1.066f * s),
+            new Vector3(0.098f * s, 1.732f * s, 1.098f * s)
+        };
+        float[] lowerRads = new float[] { 0.011f * s, 0.013f * s, 0.010f * s };
+        lids.Add(OrganicStructureBuilder.BuildZSphereChain(lowerPts, lowerRads, 8, 3, true, 0.0f, 0.0f, 36.0f));
+
+        return ImageGuidedSculptor.MirrorSymmetryX(CreatureBuilder.MergeMeshes(lids), true);
+    }
+
+    // 3D diamond-keeled osteoderm armor scale stamp for real silhouette breakup on brow, shoulders & flanks
+    private static Mesh3D BuildArmorOsteodermStamp(float s) {
+        Vector3[] pts = new Vector3[] {
+            new Vector3(0.0f, -0.008f * s,  0.022f * s),
+            new Vector3(0.0f,  0.022f * s,  0.000f * s),
+            new Vector3(0.0f,  0.036f * s, -0.042f * s)
+        };
+        float[] rads = new float[] { 0.024f * s, 0.028f * s, 0.005f * s };
+        Mesh3D raw = OrganicStructureBuilder.BuildZSphereChain(pts, rads, 7, 3, true, 0.0f, 0.0f, 34.0f);
+        float[] v = raw.VertexArray();
+        ushort[] ix = raw.IndexArray();
+        int step = raw.StrideFloats();
+        int vc = raw.VertexCount();
+        Mesh3D plate = new Mesh3D();
+        for (int i = 0; i < vc; i = i + 1) {
+            int o = i * step;
+            plate.Vertex(v[o] * 1.15f, v[o + 1] * 0.72f, v[o + 2] * 1.35f,
+                         v[o + 3], v[o + 4], v[o + 5], v[o + 6], v[o + 7]);
+        }
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            plate.Triangle((int)ix[t], (int)ix[t + 1], (int)ix[t + 2]);
+        }
+        return MeshRefiner.RecomputeNormals(plate, 34.0f);
+    }
+
+    // Real 3D silhouette osteoderm armor plates & limb spurs across brow, snout, shoulders, elbows & hocks
+    private static Mesh3D BuildDragonArmorPlates(Mesh3D bodyMesh, float s) {
+        List<Mesh3D> all = new List<Mesh3D>(12);
+        Mesh3D plateStamp = CreatureBuilder.BuildArmorOsteodermStamp(s);
+        Mesh3D spikeStamp = CreatureBuilder.BuildDorsalSpineStamp(s);
+
+        // 1. Central snout bridge osteoderm crest (behind nasal horn up to forehead)
+        Vector3[] snoutCrest = new Vector3[] {
+            new Vector3(0.0f, 1.79f * s, 1.24f * s),
+            new Vector3(0.0f, 1.81f * s, 1.10f * s),
+            new Vector3(0.0f, 1.85f * s, 0.94f * s)
+        };
+        all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
+            bodyMesh, plateStamp, snoutCrest, 5, 0.65f, 0.95f, -0.008f * s));
+
+        // 2. Twin armored brow ridges + shoulder pauldron rows + lateral flank scale ridges
+        for (int side = -1; side <= 1; side = side + 2) {
+            float sx = (float)side;
+            Vector3[] browRow = new Vector3[] {
+                new Vector3(sx * 0.118f * s, 1.795f * s, 1.11f * s),
+                new Vector3(sx * 0.112f * s, 1.825f * s, 1.00f * s),
+                new Vector3(sx * 0.098f * s, 1.845f * s, 0.89f * s)
+            };
+            all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
+                bodyMesh, plateStamp, browRow, 4, 0.55f, 0.85f, -0.006f * s));
+
+            Vector3[] shoulderPauldron = new Vector3[] {
+                new Vector3(sx * 0.30f * s, 1.24f * s, 0.42f * s),
+                new Vector3(sx * 0.34f * s, 1.18f * s, 0.28f * s),
+                new Vector3(sx * 0.32f * s, 1.10f * s, 0.12f * s)
+            };
+            all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
+                bodyMesh, plateStamp, shoulderPauldron, 5, 1.35f, 1.05f, -0.012f * s));
+
+            Vector3[] flankRidge = new Vector3[] {
+                new Vector3(sx * 0.28f * s, 1.02f * s,  0.14f * s),
+                new Vector3(sx * 0.24f * s, 0.94f * s, -0.14f * s),
+                new Vector3(sx * 0.26f * s, 0.84f * s, -0.44f * s)
+            };
+            all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
+                bodyMesh, plateStamp, flankRidge, 6, 1.05f, 0.85f, -0.010f * s));
+        }
+
+        // 3. Sharp elbow & hock spurs matching asymmetric hero pose
+        all.Add(CreatureBuilder.BuildCurvedTalon(
+            new Vector3(-0.37f * s, 0.58f * s, 0.18f * s),
+            new Vector3(-0.41f * s, 0.62f * s, 0.08f * s),
+            new Vector3(-0.43f * s, 0.70f * s, -0.02f * s), 0.026f * s));
+        all.Add(CreatureBuilder.BuildCurvedTalon(
+            new Vector3(0.43f * s, 0.74f * s, 0.32f * s),
+            new Vector3(0.48f * s, 0.76f * s, 0.20f * s),
+            new Vector3(0.50f * s, 0.82f * s, 0.10f * s), 0.026f * s));
+        for (int side = -1; side <= 1; side = side + 2) {
+            float sx = (float)side;
+            all.Add(CreatureBuilder.BuildCurvedTalon(
+                new Vector3(sx * 0.33f * s, 0.20f * s, -0.54f * s),
+                new Vector3(sx * 0.35f * s, 0.24f * s, -0.63f * s),
+                new Vector3(sx * 0.36f * s, 0.31f * s, -0.70f * s), 0.024f * s));
+        }
+        Vector3[] neckSideR = new Vector3[] {
+            new Vector3(0.14f * s, 1.46f * s, 0.66f * s),
+            new Vector3(0.18f * s, 1.32f * s, 0.52f * s)
+        };
+        all.Add(ImageGuidedSculptor.MirrorSymmetryX(
+            SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
+                bodyMesh, spikeStamp, neckSideR, 3, 0.58f, 0.45f, -0.008f * s), true));
+
+        return CreatureBuilder.MergeMeshes(all);
+    }
+
     // 2. High-Precision Winged Dragon Boss (AAA Hero Rearing Stance + SDF Muscle Fusion +
-    //    Asymmetric Raised Claw + Coiled S-Tail + 4-Fingered Soaring Wings + 9 Multi-Material Layers +
-    //    1024x1024 High-to-Low PBR Smart Material Baking + Procedural Wing/Horn/Belly/Eye PBR Textures)
+    //    Asymmetric Raised Claw + Coiled S-Tail + 4-Fingered Soaring Wings + 11 Multi-Material Layers +
+    //    Sculpted Eyelids, Oral Soft Tissues, 3D Osteoderm Armor Plates + 1024x1024 High-to-Low PBR)
     public static CreatureModel BuildWingedDragon(
         string name = "EmberWyvern",
         float scale = 1.0f,
@@ -571,38 +750,47 @@ public static class CreatureBuilder {
             new Vector3(0.08f * s, 1.66f * s, 0.84f * s),
             0.095f * s, 0.068f * s, 0.052f * s, scaleColor);
 
-        // Fierce sculpted dragon skull: broad cranium, flared cheek plates, armored brow ridges, angular snout
+        // Sharp chiseled reptilian skull: cranium, zygomatic cheekbone arches, armored brow hoods,
+        // tapered angular snout with raised twin nasal ridges, heavy masseter jaw angle & chin barb
         vol.AddEllipsoid(new Vector3(0.0f, 1.74f * s, 0.94f * s),
-                         new Vector3(0.165f * s, 0.145f * s, 0.19f * s), Quaternion.Identity, 0.048f * s, scaleColor);
+                         new Vector3(0.168f * s, 0.145f * s, 0.195f * s), Quaternion.Identity, 0.046f * s, scaleColor);
         CreatureBuilder.AddSymCapsule(vol,
-            new Vector3(0.090f * s, 1.82f * s, 0.94f * s),
-            new Vector3(0.125f * s, 1.79f * s, 1.12f * s),
-            0.048f * s, 0.036f * s, 0.028f * s, scaleColor);
+            new Vector3(0.088f * s, 1.83f * s, 0.92f * s),
+            new Vector3(0.132f * s, 1.79f * s, 1.13f * s),
+            0.050f * s, 0.036f * s, 0.026f * s, scaleColor);
         CreatureBuilder.AddSymCapsule(vol,
-            new Vector3(0.13f * s, 1.68f * s, 0.90f * s),
-            new Vector3(0.20f * s, 1.66f * s, 0.78f * s),
-            0.048f * s, 0.024f * s, 0.026f * s, scaleColor);
+            new Vector3(0.132f * s, 1.68f * s, 0.92f * s),
+            new Vector3(0.205f * s, 1.65f * s, 0.79f * s),
+            0.052f * s, 0.026f * s, 0.025f * s, scaleColor);
+        CreatureBuilder.AddSymCapsule(vol,
+            new Vector3(0.118f * s, 1.69f * s, 1.05f * s),
+            new Vector3(0.142f * s, 1.66f * s, 0.88f * s),
+            0.034f * s, 0.042f * s, 0.022f * s, scaleColor);
         vol.AddCapsule(new Vector3(0.0f, 1.72f * s, 1.02f * s),
-                       new Vector3(0.0f, 1.71f * s, 1.38f * s), 0.120f * s, 0.070f * s, 0.036f * s, scaleColor);
-        vol.AddCapsule(new Vector3(0.0f, 1.78f * s, 1.08f * s),
-                       new Vector3(0.0f, 1.76f * s, 1.34f * s), 0.048f * s, 0.032f * s, 0.022f * s, scaleColor);
-        // Deep roaring lower jaw + armored chin barb
+                       new Vector3(0.0f, 1.71f * s, 1.40f * s), 0.118f * s, 0.058f * s, 0.032f * s, scaleColor);
+        CreatureBuilder.AddSymCapsule(vol,
+            new Vector3(0.032f * s, 1.78f * s, 1.08f * s),
+            new Vector3(0.026f * s, 1.75f * s, 1.37f * s),
+            0.036f * s, 0.024f * s, 0.018f * s, scaleColor);
         vol.AddCapsule(new Vector3(0.0f, 1.60f * s, 0.95f * s),
-                       new Vector3(0.0f, 1.44f * s, 1.29f * s), 0.092f * s, 0.050f * s, 0.032f * s, scaleColor);
-        vol.AddCone(new Vector3(0.0f, 1.44f * s, 1.25f * s),
-                    new Vector3(0.0f, 1.35f * s, 1.18f * s), 0.036f * s, 0.008f * s, 0.016f * s, scaleColor);
+                       new Vector3(0.0f, 1.44f * s, 1.30f * s), 0.094f * s, 0.046f * s, 0.030f * s, scaleColor);
+        CreatureBuilder.AddSymCapsule(vol,
+            new Vector3(0.088f * s, 1.57f * s, 0.93f * s),
+            new Vector3(0.042f * s, 1.44f * s, 1.26f * s),
+            0.038f * s, 0.024f * s, 0.020f * s, scaleColor);
+        vol.AddCone(new Vector3(0.0f, 1.44f * s, 1.26f * s),
+                    new Vector3(0.0f, 1.34f * s, 1.18f * s), 0.038f * s, 0.008f * s, 0.015f * s, scaleColor);
 
-        // Carve recessed eye sockets, deep roaring mouth cavity, and flared nostrils via SDF subtraction
-        vol.SubtractEllipsoid(new Vector3(0.0f, 1.59f * s, 1.20f * s),
-                              new Vector3(0.072f * s, 0.068f * s, 0.18f * s),
+        // Carve deeper recessed eye sockets, roaring mouth interior cavity, and flared nostrils via SDF subtraction
+        vol.SubtractEllipsoid(new Vector3(0.0f, 1.59f * s, 1.21f * s),
+                              new Vector3(0.072f * s, 0.072f * s, 0.19f * s),
                               CreatureBuilder.RotX(0.28f), 0.020f * s);
-        vol.SubtractSphere(new Vector3( 0.110f * s, 1.745f * s, 1.06f * s), 0.046f * s, 0.015f * s);
-        vol.SubtractSphere(new Vector3(-0.110f * s, 1.745f * s, 1.06f * s), 0.046f * s, 0.015f * s);
-        vol.SubtractSphere(new Vector3( 0.038f * s, 1.745f * s, 1.35f * s), 0.018f * s, 0.006f * s);
-        vol.SubtractSphere(new Vector3(-0.038f * s, 1.745f * s, 1.35f * s), 0.018f * s, 0.006f * s);
+        vol.SubtractSphere(new Vector3( 0.112f * s, 1.745f * s, 1.06f * s), 0.050f * s, 0.014f * s);
+        vol.SubtractSphere(new Vector3(-0.112f * s, 1.745f * s, 1.06f * s), 0.050f * s, 0.014f * s);
+        vol.SubtractSphere(new Vector3( 0.034f * s, 1.742f * s, 1.37f * s), 0.018f * s, 0.006f * s);
+        vol.SubtractSphere(new Vector3(-0.034f * s, 1.742f * s, 1.37f * s), 0.018f * s, 0.006f * s);
 
         // Asymmetric Front Legs (heavier muscular proportions for apex dragon power):
-        // Right Foreleg (-X side): Firmly planted muscular support leg with splayed toes
         vol.AddEllipsoid(new Vector3(-0.27f * s, 1.04f * s, 0.30f * s),
                          new Vector3(0.16f * s, 0.18f * s, 0.18f * s), Quaternion.Identity, 0.058f * s, scaleColor);
         vol.AddCapsule(new Vector3(-0.28f * s, 1.00f * s, 0.30f * s),
@@ -618,7 +806,6 @@ public static class CreatureBuilder {
         vol.AddCapsule(new Vector3(-0.38f * s, 0.060f * s, 0.49f * s),
                        new Vector3(-0.41f * s, 0.052f * s, 0.56f * s), 0.030f * s, 0.022f * s, 0.016f * s, scaleColor);
 
-        // Left Foreleg (+X side): Dynamically raised & reaching forward in predatory strike pose
         vol.AddEllipsoid(new Vector3(0.27f * s, 1.08f * s, 0.34f * s),
                          new Vector3(0.16f * s, 0.18f * s, 0.18f * s), Quaternion.Identity, 0.058f * s, scaleColor);
         vol.AddCapsule(new Vector3(0.28f * s, 1.04f * s, 0.34f * s),
@@ -662,15 +849,21 @@ public static class CreatureBuilder {
 
         CreatureBuilder.AddSymCapsule(vol, wSh, wEl, 0.104f * s, 0.076f * s, 0.052f * s, scaleColor);
         CreatureBuilder.AddSymCapsule(vol, wEl, wWr, 0.074f * s, 0.064f * s, 0.038f * s, scaleColor);
-        // 4 sturdy curved wing finger bones (min radius >= 0.78 * voxelSize for crisp continuous extraction)
-        CreatureBuilder.AddSymBezier(vol, wWr, new Vector3(1.84f * s, 2.12f * s, 0.04f * s), f1Tip,
-                                     0.052f * s, 0.028f * s, 8, 0.026f * s, scaleColor);
-        CreatureBuilder.AddSymBezier(vol, wWr, new Vector3(1.72f * s, 1.78f * s, -0.18f * s), f2Tip,
-                                     0.046f * s, 0.027f * s, 8, 0.024f * s, scaleColor);
-        CreatureBuilder.AddSymBezier(vol, wWr, new Vector3(1.48f * s, 1.56f * s, -0.28f * s), f3Tip,
-                                     0.040f * s, 0.026f * s, 7, 0.022f * s, scaleColor);
-        CreatureBuilder.AddSymBezier(vol, wEl, new Vector3(0.92f * s, 1.24f * s, -0.38f * s), f4Tip,
-                                     0.040f * s, 0.026f * s, 7, 0.022f * s, scaleColor);
+        Vector3 f1Mid = new Vector3(1.84f * s, 2.12f * s, 0.04f * s);
+        Vector3 f2Mid = new Vector3(1.72f * s, 1.78f * s, -0.18f * s);
+        Vector3 f3Mid = new Vector3(1.48f * s, 1.56f * s, -0.28f * s);
+        Vector3 f4Mid = new Vector3(0.92f * s, 1.24f * s, -0.38f * s);
+        CreatureBuilder.AddSymBezier(vol, wWr, f1Mid, f1Tip, 0.052f * s, 0.028f * s, 8, 0.026f * s, scaleColor);
+        CreatureBuilder.AddSymBezier(vol, wWr, f2Mid, f2Tip, 0.046f * s, 0.027f * s, 8, 0.024f * s, scaleColor);
+        CreatureBuilder.AddSymBezier(vol, wWr, f3Mid, f3Tip, 0.040f * s, 0.026f * s, 7, 0.022f * s, scaleColor);
+        CreatureBuilder.AddSymBezier(vol, wEl, f4Mid, f4Tip, 0.040f * s, 0.026f * s, 7, 0.022f * s, scaleColor);
+        // Anatomical wing elbow, wrist & phalangeal finger joint knuckles
+        CreatureBuilder.AddSymEllipsoid(vol, wEl, new Vector3(0.092f * s, 0.092f * s, 0.092f * s), Quaternion.Identity, 0.032f * s, scaleColor);
+        CreatureBuilder.AddSymEllipsoid(vol, wWr, new Vector3(0.088f * s, 0.094f * s, 0.088f * s), Quaternion.Identity, 0.030f * s, scaleColor);
+        CreatureBuilder.AddSymEllipsoid(vol, Vector3.Lerp(wWr, f1Tip, 0.50f), new Vector3(0.056f * s, 0.054f * s, 0.056f * s), Quaternion.Identity, 0.022f * s, scaleColor);
+        CreatureBuilder.AddSymEllipsoid(vol, Vector3.Lerp(wWr, f2Tip, 0.50f), new Vector3(0.050f * s, 0.048f * s, 0.050f * s), Quaternion.Identity, 0.020f * s, scaleColor);
+        CreatureBuilder.AddSymEllipsoid(vol, Vector3.Lerp(wWr, f3Tip, 0.50f), new Vector3(0.044f * s, 0.044f * s, 0.044f * s), Quaternion.Identity, 0.018f * s, scaleColor);
+        CreatureBuilder.AddSymEllipsoid(vol, Vector3.Lerp(wEl, f4Tip, 0.50f), new Vector3(0.044f * s, 0.044f * s, 0.044f * s), Quaternion.Identity, 0.018f * s, scaleColor);
 
         // Layer 3A: Anatomical ribcage + muscular striations + imbricated scale micro-relief in SDF
         vol.SetOrganicRelief(-0.55f * s, 0.52f * s, 0.70f * s, 1.38f * s, 0.0026f * s, 0.0052f * s, 0.0068f * s);
@@ -693,23 +886,34 @@ public static class CreatureBuilder {
             ScanMaterialLibrary scanLib = new ScanMaterialLibrary();
             SmartMaterialRecipe recipe = SmartMaterialRecipe.WornWarLeather();
             recipe.Name = "DragonScaleSmartHQ";
-            recipe.NormalStrength = 1.65f;
-            recipe.TintR = Math.Min(1.0f, ((float)((scaleColor >> 16) & 255) / 255.0f) * 1.38f);
-            recipe.TintG = Math.Min(1.0f, ((float)((scaleColor >> 8) & 255) / 255.0f) * 1.22f);
-            recipe.TintB = Math.Min(1.0f, ((float)(scaleColor & 255) / 255.0f) * 1.15f);
-            recipe.CavityStrength = 0.80f;
-            recipe.EdgeWearStrength = 0.56f;
-            recipe.EdgeWearR = 0.88f;
-            recipe.EdgeWearG = 0.56f;
-            recipe.EdgeWearB = 0.30f;
-            recipe.EdgeWearRoughness = 0.32f;
-            recipe.EdgeWearMetallic = 0.30f;
-            recipe.MicroDetailStrength = 0.65f;
-            recipe.AoContrast = 1.65f;
+            recipe.NormalStrength = 1.68f;
+            recipe.TintR = Math.Min(1.0f, ((float)((scaleColor >> 16) & 255) / 255.0f) * 1.62f);
+            recipe.TintG = Math.Min(1.0f, ((float)((scaleColor >> 8) & 255) / 255.0f) * 1.16f);
+            recipe.TintB = Math.Min(1.0f, ((float)(scaleColor & 255) / 255.0f) * 1.08f);
+            recipe.CavityStrength = 0.82f;
+            recipe.EdgeWearStrength = 0.62f;
+            recipe.EdgeWearR = 0.96f;
+            recipe.EdgeWearG = 0.52f;
+            recipe.EdgeWearB = 0.22f;
+            recipe.EdgeWearRoughness = 0.30f;
+            recipe.EdgeWearMetallic = 0.34f;
+            recipe.MicroDetailStrength = 0.68f;
+            recipe.AoContrast = 1.68f;
+            // Biological dorsal-to-ventral gradient: obsidian-charcoal dorsal spine -> crimson flanks -> scorched limb grime
+            recipe.TopWeatheringStrength = 0.86f;
+            recipe.TopWeatheringThreshold = 0.16f;
+            recipe.TopWeatheringMaterial = "";
+            recipe.TopTintR = 0.055f;
+            recipe.TopTintG = 0.045f;
+            recipe.TopTintB = 0.060f;
+            recipe.GroundGrimeStrength = 0.58f;
+            recipe.GroundGrimeHeight = 0.25f;
+            recipe.GroundGrimeMaterial = "";
+            recipe.GroundDampness = 0.24f;
 
             GameAssetPackage pkg = GameAssetPipeline.BuildFromHighPoly(
                 sculptedHigh, model.Name, 10500, new float[] { 0.50f, 0.25f },
-                1024, 74.0f, 0.65f, 0.0f, 10, 0.50f, 0.16f, recipe, scanLib);
+                1024, 48.0f, 0.65f, 0.0f, 10, 0.50f, 0.16f, recipe, scanLib);
             bodyMesh = pkg.Lod0;
             bodyTextures = pkg.PbrTextures;
             model.BakedPackage = pkg;
@@ -725,6 +929,9 @@ public static class CreatureBuilder {
         PbrTextureSet hornTex = bakePbr
             ? CreatureTextureFactory.BuildHornBonePbr(0x2B2018, hornColor, 512)
             : null;
+        PbrTextureSet armorTex = bakePbr
+            ? CreatureTextureFactory.BuildHornBonePbr(0x1E1311, 0x8A4E32, 512)
+            : null;
         PbrTextureSet bellyTex = bakePbr
             ? CreatureTextureFactory.BuildBellyScutePbr(0xCCA264, 0x3A2016, 512)
             : null;
@@ -736,12 +943,20 @@ public static class CreatureBuilder {
         Mesh3D bellyScutes = CreatureBuilder.BuildDragonBellyScutes(s);
         model.AddPart("BellyScutes", bellyScutes, 0xCCA264, 0.42f, 0.14f, bellyTex, false);
 
-        // Layer 2B: Veined Scalloped 4-Panel Wing Membranes
+        // Layer 2B: Real 3D Silhouette Osteoderm Armor Plates & Limb Spurs
+        Mesh3D armorPlates = CreatureBuilder.BuildDragonArmorPlates(bodyMesh, s);
+        model.AddPart("DragonArmorPlates", armorPlates, 0x4A221A, 0.42f, 0.22f, armorTex, false);
+
+        // Layer 2C: Sculpted Fierce Reptilian Eyelids framing the recessed eyes
+        Mesh3D eyelids = CreatureBuilder.BuildDragonEyelids(s);
+        model.AddPart("DragonEyelids", eyelids, 0x361412, 0.44f, 0.10f, armorTex, false);
+
+        // Layer 2D: Veined Scalloped 4-Panel Wing Membranes
         Mesh3D wingWebs = CreatureBuilder.BuildScallopedWingWebPair(
             wSh, wEl, wWr, f1Tip, f2Tip, f3Tip, f4Tip, wFl, 0.015f * s, s);
         model.AddPart("WingMembranes", wingWebs, wingColor, 0.56f, 0.04f, wingTex, true);
 
-        // Layer 2C: Sweeping Double-Curved S-Horns + Cheek Horns + Nasal Horn + Flaring Neck Frill Spikes
+        // Layer 2E: Sweeping Double-Curved S-Horns + Cheek Horns + Nasal Horn + Flaring Neck Frill Spikes
         Vector3[] mainHornPts = new Vector3[] {
             new Vector3(0.088f * s, 1.82f * s, 0.90f * s),
             new Vector3(0.24f * s, 1.94f * s, 0.62f * s),
@@ -764,11 +979,10 @@ public static class CreatureBuilder {
             new Vector3(0.22f * s, 1.62f * s, 0.54f * s),
             0.028f * s, 5.0f);
 
-        // Prominent curved nasal horn on snout bridge
         Vector3[] nasalPts = new Vector3[] {
-            new Vector3(0.0f, 1.77f * s, 1.30f * s),
-            new Vector3(0.0f, 1.84f * s, 1.29f * s),
-            new Vector3(0.0f, 1.91f * s, 1.22f * s)
+            new Vector3(0.0f, 1.77f * s, 1.32f * s),
+            new Vector3(0.0f, 1.84f * s, 1.31f * s),
+            new Vector3(0.0f, 1.91f * s, 1.24f * s)
         };
         float[] nasalRads = new float[] { 0.026f * s, 0.015f * s, 0.003f * s };
         Mesh3D nasalHorn = OrganicStructureBuilder.BuildZSphereChain(nasalPts, nasalRads, 8, 3, true, 0.05f, 5.0f, 36.0f);
@@ -780,7 +994,7 @@ public static class CreatureBuilder {
         hornList.Add(nasalHorn);
         model.AddPart("DragonHorns", CreatureBuilder.MergeMeshes(hornList), hornColor, 0.34f, 0.18f, hornTex, false);
 
-        // Layer 2D: Surface-snapped dorsal blade spines along full neck -> back -> S-coiled tail ridge
+        // Layer 2F: Surface-snapped dorsal blade spines along full neck -> back -> S-coiled tail ridge
         Vector3[] spineCurve = new Vector3[] {
             new Vector3(0.0f, 1.83f * s,  0.84f * s),
             new Vector3(0.0f, 1.62f * s,  0.70f * s),
@@ -797,22 +1011,26 @@ public static class CreatureBuilder {
             bodyMesh, spineStamp, spineCurve, 26, 1.28f, 0.46f, -0.012f * s);
         model.AddPart("DorsalSpines", dorsalSpines, hornColor, 0.38f, 0.16f, hornTex, false);
 
-        // Layer 2E: Independent Razor-Sharp Obsidian/Bone Claws (12 paw talons + 2 wing-wrist spurs)
+        // Layer 2G: Independent Razor-Sharp Obsidian/Bone Claws (12 paw talons + 2 wing-wrist spurs)
         Mesh3D claws = CreatureBuilder.BuildDragonClawsAndSpurs(wWr, s);
         model.AddPart("DragonClaws", claws, 0x241D18, 0.26f, 0.22f, hornTex, false);
 
-        // Layer 2F: Upper & lower roaring jaw fangs
+        // Layer 2H: Upper & lower roaring jaw fangs
         Mesh3D fangs = CreatureBuilder.BuildDragonFangs(s);
         model.AddPart("DragonFangs", fangs, 0xF0E6D2, 0.20f, 0.05f, null, false);
 
-        // Layer 2G: Sculpted Forked Dragon Tongue inside the roaring maw
-        Mesh3D tongue = CreatureBuilder.BuildDragonTongue(s);
-        model.AddPart("DragonTongue", tongue, 0x8C1E26, 0.24f, 0.02f, null, false);
+        // Layer 2I: Sculpted Oral Soft Tissues (forked tongue, gum ridges & taut roaring cheek membranes)
+        Mesh3D oralTissue = CreatureBuilder.BuildDragonOralTissue(s);
+        model.AddPart("DragonOralTissue", oralTissue, 0x7A1820, 0.22f, 0.02f, null, true);
 
-        // Layer 2H: Molten-gold slit-pupil dragon eyes seated deep under heavy armored brow ridges
+        // Layer 2I-b: Molten ember throat core deep inside roaring jaws (HDR emissive fire glow)
+        Mesh3D emberThroat = CreatureBuilder.BuildSphereAt(new Vector3(0.0f, 1.595f * s, 1.035f * s), 0.048f * s, 8, 12);
+        model.AddPart("DragonEmberThroat", emberThroat, 0xFF5A10, 0.08f, 0.05f, null, false, 3.4f);
+
+        // Layer 2J: Molten-gold slit-pupil dragon eyes recessed deeply under armored eyelids
         Mesh3D eyes = ImageGuidedSculptor.MirrorSymmetryX(
-            CreatureBuilder.BuildSphereAt(new Vector3(0.102f * s, 1.745f * s, 1.065f * s), 0.032f * s, 10, 16), true);
-        model.AddPart("DragonEyes", eyes, eyeColor, 0.06f, 0.04f, eyeTex, false);
+            CreatureBuilder.BuildSphereAt(new Vector3(0.095f * s, 1.744f * s, 1.065f * s), 0.030f * s, 10, 16), true);
+        model.AddPart("DragonEyes", eyes, eyeColor, 0.06f, 0.04f, eyeTex, false, 0.35f);
 
         // Dragon 17-bone Skeleton (Spine, Neck, Head, Coiled Tail, Left/Right Wing Chains)
         Skeleton rig = new Skeleton();

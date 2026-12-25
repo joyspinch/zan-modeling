@@ -368,11 +368,11 @@ public static class SmartMaterialComposer {
                                     sny = sny + (topNrm[1] - sny) * topMask;
                                     snz = snz + (topNrm[2] - snz) * topMask;
                                 } else {
-                                    r = r + (0.48f - r) * topMask * 0.65f;
-                                    g = g + (0.46f - g) * topMask * 0.65f;
-                                    b = b + (0.40f - b) * topMask * 0.65f;
-                                    rough = Math.Clamp(rough + topMask * 0.32f, 0.04f, 0.98f);
-                                    metal = metal * (1.0f - topMask * 0.75f);
+                                    r = r + (recipe.TopTintR - r) * topMask * 0.80f;
+                                    g = g + (recipe.TopTintG - g) * topMask * 0.80f;
+                                    b = b + (recipe.TopTintB - b) * topMask * 0.80f;
+                                    rough = Math.Clamp(rough + topMask * 0.16f, 0.04f, 0.98f);
+                                    metal = metal * (1.0f - topMask * 0.35f);
                                 }
                             }
                         }

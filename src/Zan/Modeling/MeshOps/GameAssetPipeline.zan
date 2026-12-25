@@ -47,8 +47,9 @@ public static class GameAssetPipeline {
             ? SurfaceDetailTransfer.ShrinkwrapProject(decimated, highPoly, shrinkwrapBlend, 0.0f, 1.0e6f, 42.0f)
             : decimated;
 
-        // Step 3: Automatic UV unwrapping & atlas packing
-        Mesh3D lod0 = UvUnwrapper.AutoUnwrap(snapped, uvAngleDeg);
+        // Step 3: Automatic UV unwrapping & atlas packing (pass actual texDim so gutter scales cleanly)
+        int gutterPx = texDim >= 1024 ? 3 : 4;
+        Mesh3D lod0 = UvUnwrapper.AutoUnwrap(snapped, uvAngleDeg, texDim, gutterPx);
         float coverage = UvUnwrapper.ComputeAtlasCoverage(lod0);
 
         // Step 4: Parallel BVH High-Poly -> Low-Poly baking (Normal, AO, Curvature, Albedo, ORM)

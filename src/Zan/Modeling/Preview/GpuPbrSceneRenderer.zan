@@ -1764,7 +1764,7 @@ public static partial class GpuPbrSceneRenderer {
             }
         }
 
-        // Dedicated Cool-Silver 3D Back-Rim Light (damped on matte skin/fabric/hair so organic surfaces never turn plastic)
+        // Dedicated Cool-Silver 3D Back-Rim Light (elevated cinematic steel-blue separation in DarkStudioBackdrop)
         float rimNdl = Math.Max(Vector3.Dot(n, rimDir), 0.0f);
         if (rimNdl > 0.001f) {
             Vector3 rimHalf = Vector3.Normalize(Vector3.Add(rimDir, viewDir));
@@ -1772,10 +1772,13 @@ public static partial class GpuPbrSceneRenderer {
             float rimFres = (float)Math.Pow((double)(1.0f - ndv), 2.8);
             float smoothFactor = Math.Max(0.14f, 1.0f - rough * 0.86f);
             float rimSpecDamp = (isCloth || isKeratinHair) ? 0.06f : (isSkin ? 0.24f : 1.0f);
+            bool darkStudio = opt.DarkStudioBackdrop;
+            float rimSpecBase = darkStudio ? 0.085f : 0.045f;
             float rimSpec = (float)Math.Pow((double)rimNdh, Math.Clamp(18.0f / Math.Max(0.08f, rough), 4.0f, 160.0f))
-                          * (0.045f * smoothFactor * rimSpecDamp + 0.55f * metal + 0.25f * clearcoat);
-            Vector3 rimRad = new Vector3(0.42f, 0.48f, 0.58f);
-            float rimDiff = rimNdl * (0.16f + 0.64f * rimFres) * ao;
+                          * (rimSpecBase * smoothFactor * rimSpecDamp + 0.55f * metal + 0.25f * clearcoat);
+            Vector3 rimRad = darkStudio ? new Vector3(0.62f, 0.80f, 1.08f) : new Vector3(0.42f, 0.48f, 0.58f);
+            float rimWrap = darkStudio ? (0.20f + 0.92f * rimFres) : (0.16f + 0.64f * rimFres);
+            float rimDiff = rimNdl * rimWrap * ao;
             direct = new Vector3(
                 direct.X + rimRad.X * (kD.X * baseCol.X * rimDiff + rimSpec * rimNdl),
                 direct.Y + rimRad.Y * (kD.Y * baseCol.Y * rimDiff + rimSpec * rimNdl),
@@ -2625,11 +2628,11 @@ public static partial class GpuPbrSceneRenderer {
                     g = g + goldStrip * 5.20f;
                     b = b + goldStrip * 3.60f;
 
-                    // Tall crisp back-rim silver contour strip
+                    // Tall crisp back-rim steel-blue contour strip
                     float rimStrip = GpuPbrSceneRenderer.EvalStudioWindowPanel(dir, rimDir, rimU, rimV, 0.14f, 0.44f, 0.060f, false);
-                    r = r + rimStrip * 5.20f;
-                    g = g + rimStrip * 6.00f;
-                    b = b + rimStrip * 7.40f;
+                    r = r + rimStrip * 6.00f;
+                    g = g + rimStrip * 7.40f;
+                    b = b + rimStrip * 9.80f;
                 } else {
                     float down = -dir.Y;
                     r = 0.082f * (1.0f - down) + 0.032f * down;

@@ -45,10 +45,13 @@ public sealed class SmartMaterialRecipe {
     public float WorldTileMeters = 1.0f;
     public float TriplanarSharpness = 4.0f;
 
-    // Phase 2: World-space directional weathering (top moss/dust, ground-contact mud/dampness, vertical streaks).
+    // Phase 2: World-space directional weathering (top moss/dust/dorsal gradient, ground-contact mud/dampness, vertical streaks).
     public float TopWeatheringStrength = 0.0f;
     public float TopWeatheringThreshold = 0.52f;
     public string TopWeatheringMaterial = null;
+    public float TopTintR = 0.48f;
+    public float TopTintG = 0.46f;
+    public float TopTintB = 0.40f;
     public float GroundGrimeStrength = 0.0f;
     public float GroundGrimeHeight = 0.28f;
     public string GroundGrimeMaterial = "battle_ground";

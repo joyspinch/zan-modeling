@@ -21,13 +21,14 @@ public sealed class CreatureModel {
     public List<float> PartMetallic = new List<float>();
     public List<PbrTextureSet> PartTextures = new List<PbrTextureSet>();
     public List<bool> PartDoubleSided = new List<bool>();
+    public List<float> PartEmissiveStrength = new List<float>();
     public Dictionary<string, Vector3> Sockets = new Dictionary<string, Vector3>();
     public Skeleton Rig;
     public SkinnedMesh3D SkinnedBody;
     public GameAssetPackage BakedPackage;
 
     public void AddPart(string name, Mesh3D mesh, int srgb, float roughness, float metallic,
-                        PbrTextureSet textures = null, bool doubleSided = false) {
+                        PbrTextureSet textures = null, bool doubleSided = false, float emissiveStrength = 0.0f) {
         if (mesh == null || mesh.IndexCount() == 0) { return; }
         this.Parts.Add(mesh);
         this.PartNames.Add(name != null && name != "" ? name : "Part");
@@ -36,6 +37,7 @@ public sealed class CreatureModel {
         this.PartMetallic.Add(metallic);
         this.PartTextures.Add(textures);
         this.PartDoubleSided.Add(doubleSided);
+        this.PartEmissiveStrength.Add(Math.Max(0.0f, emissiveStrength));
     }
 
     public void SetSocket(string socketName, Vector3 position) {
@@ -103,8 +105,9 @@ public sealed class CreatureModel {
         }
         for (int i = 0; i < this.Parts.Count; i = i + 1) {
             Mesh3D m = r >= 0.999f ? this.Parts[i] : MeshSimplifier.SimplifyRatio(this.Parts[i], r, 45.0f);
+            float em = i < this.PartEmissiveStrength.Count ? this.PartEmissiveStrength[i] : 0.0f;
             lod.AddPart(this.PartNames[i], m, this.PartColors[i], this.PartRoughness[i],
-                        this.PartMetallic[i], this.PartTextures[i], this.PartDoubleSided[i]);
+                        this.PartMetallic[i], this.PartTextures[i], this.PartDoubleSided[i], em);
         }
         return lod;
     }
