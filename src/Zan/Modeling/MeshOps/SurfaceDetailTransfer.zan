@@ -1,0 +1,571 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+
+namespace Zan.Modeling.MeshOps;
+
+// Pure-Zan ZBrush / Blender / Houdini Surface Detail Transfer & Scattering Engine:
+// - ShrinkwrapProject: ZBrush ProjectAll / Blender Shrinkwrap closest-surface snapping with normal offset
+// - ExtractShellByMask: ZBrush Mesh Extract — turns any masked region of a body/mesh into a watertight thickened armor plate
+// - ScatterOnSurface: ZBrush NanoMesh / Geometry-Nodes area-weighted normal-aligned surface instancing (rivets, studs, spikes, gems)
+// - ScatterAlongCurveOnSurface: ZBrush IMM Curve Brush — snaps a 3D guide curve to a surface and stamps scaled aligned details along it
+public static class SurfaceDetailTransfer {
+    private const int MaxUshortVertices = 65535;
+
+    private static float Clamp01(float x) {
+        if (x < 0.0f) { return 0.0f; }
+        if (x > 1.0f) { return 1.0f; }
+        return x;
+    }
+
+    // ZBrush ProjectAll / Blender Shrinkwrap:
+    // Projects every welded vertex of source onto the closest point on target's triangle surface,
+    // with optional blend [0..1], outward normalOffset (for form-fitting armor/cloth layers), and maxSearchDist.
+    public static Mesh3D ShrinkwrapProject(
+        Mesh3D source,
+        Mesh3D target,
+        float blend = 1.0f,
+        float normalOffset = 0.0f,
+        float maxSearchDist = 1.0e6f,
+        float creaseAngleDeg = 40.0f) {
+        if (source == null) { throw new ArgumentNullException("source"); }
+        if (target == null) { throw new ArgumentNullException("target"); }
+        if (source.VertexCount() < 3 || target.IndexCount() < 3) { return source; }
+
+        float b = SurfaceDetailTransfer.Clamp01(blend);
+        if (b <= 1.0e-5f) { return source; }
+        float maxDistSq = (maxSearchDist > 1.0e14f) ? 1.0e28f : (maxSearchDist * maxSearchDist);
+
+        float[] sv = source.VertexArray();
+        ushort[] six = source.IndexArray();
+        int sStep = source.StrideFloats();
+        int svCount = source.VertexCount();
+        bool sColored = source.Colored();
+
+        int[] vToW;
+        List<Vector3> wPos = MeshRefiner.WeldPositions(sv, sStep, svCount, out vToW);
+        int wCount = wPos.Count;
+
+        // Precompute target triangles and bounding boxes for fast AABB-pruned closest-point queries
+        float[] tv = target.VertexArray();
+        ushort[] tix = target.IndexArray();
+        int tStep = target.StrideFloats();
+        int tTriCount = tix.Length / 3;
+        Vector3[] ta = new Vector3[tTriCount];
+        Vector3[] tb = new Vector3[tTriCount];
+        Vector3[] tc = new Vector3[tTriCount];
+        Vector3[] tn = new Vector3[tTriCount];
+        Vector3[] tMin = new Vector3[tTriCount];
+        Vector3[] tMax = new Vector3[tTriCount];
+
+        for (int t = 0; t < tTriCount; t = t + 1) {
+            int o0 = (int)tix[t * 3 + 0] * tStep;
+            int o1 = (int)tix[t * 3 + 1] * tStep;
+            int o2 = (int)tix[t * 3 + 2] * tStep;
+            Vector3 a = new Vector3(tv[o0], tv[o0 + 1], tv[o0 + 2]);
+            Vector3 bb = new Vector3(tv[o1], tv[o1 + 1], tv[o1 + 2]);
+            Vector3 c = new Vector3(tv[o2], tv[o2 + 1], tv[o2 + 2]);
+            ta[t] = a;
+            tb[t] = bb;
+            tc[t] = c;
+            tn[t] = MeshRefiner.SafeUnit(Vector3.Cross(Vector3.Subtract(bb, a), Vector3.Subtract(c, a)));
+            tMin[t] = Vector3.Min(a, Vector3.Min(bb, c));
+            tMax[t] = Vector3.Max(a, Vector3.Max(bb, c));
+        }
+
+        Vector3[] projPos = new Vector3[wCount];
+        for (int w = 0; w < wCount; w = w + 1) {
+            Vector3 p = wPos[w];
+            float bestSq = maxDistSq;
+            Vector3 bestPt = p;
+            Vector3 bestN = Vector3.UnitY;
+            bool found = false;
+
+            for (int t = 0; t < tTriCount; t = t + 1) {
+                float boxSq = SurfaceDetailTransfer.PointAabbDistSq(p, tMin[t], tMax[t]);
+                if (boxSq >= bestSq) { continue; }
+                Vector3 q;
+                float dSq = SurfaceDetailTransfer.ClosestPointOnTriangle(p, ta[t], tb[t], tc[t], out q);
+                if (dSq < bestSq) {
+                    bestSq = dSq;
+                    bestPt = q;
+                    bestN = tn[t];
+                    found = true;
+                }
+            }
+
+            if (found) {
+                Vector3 targetPos = (Math.Abs(normalOffset) > 1.0e-6f)
+                    ? Vector3.Add(bestPt, Vector3.Multiply(bestN, normalOffset))
+                    : bestPt;
+                projPos[w] = Vector3.Lerp(p, targetPos, b);
+            } else {
+                projPos[w] = p;
+            }
+        }
+
+        Mesh3D dst = new Mesh3D();
+        for (int vi = 0; vi < svCount; vi = vi + 1) {
+            int o = vi * sStep;
+            Vector3 q = projPos[vToW[vi]];
+            if (sColored) {
+                dst.VertexC(q.X, q.Y, q.Z, sv[o + 3], sv[o + 4], sv[o + 5],
+                            sv[o + 6], sv[o + 7], sv[o + 8], sv[o + 9], sv[o + 10], sv[o + 11]);
+            } else {
+                dst.Vertex(q.X, q.Y, q.Z, sv[o + 3], sv[o + 4], sv[o + 5],
+                           sv[o + 6], sv[o + 7]);
+            }
+        }
+        int sTriCount = six.Length / 3;
+        for (int t = 0; t < sTriCount; t = t + 1) {
+            dst.Triangle((int)six[t * 3 + 0], (int)six[t * 3 + 1], (int)six[t * 3 + 2]);
+        }
+        return MeshRefiner.RecomputeNormals(dst, creaseAngleDeg);
+    }
+
+    // ZBrush Mesh Extract:
+    // Extracts triangles whose centroids lie within (regionCenter, regionRadius) from source,
+    // thickens them into a watertight, double-sided, perimeter-stitched 3D armor plate/shell
+    // along welded outward vertex normals (ideal for pauldrons, collars, chestplates, straps).
+    public static Mesh3D ExtractShellByMask(
+        Mesh3D source,
+        Vector3 regionCenter,
+        float regionRadius,
+        float thickness,
+        float innerOffset = 0.0f,
+        float creaseAngleDeg = 34.0f) {
+        if (source == null) { throw new ArgumentNullException("source"); }
+        if (!float.IsFinite(regionRadius) || regionRadius <= 1.0e-5f) {
+            throw new ArgumentException("regionRadius must be positive.");
+        }
+        float thick = Math.Max(0.0005f, thickness);
+        float radSq = regionRadius * regionRadius;
+
+        float[] v = source.VertexArray();
+        ushort[] ix = source.IndexArray();
+        int step = source.StrideFloats();
+        int vCount = source.VertexCount();
+        int triCount = ix.Length / 3;
+
+        int[] vToW;
+        List<Vector3> wPos = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
+        int wCount = wPos.Count;
+        Vector3[] wNrm = SurfaceDetailTransfer.ComputeWeldedNormals(wPos, vToW, ix);
+
+        // Select triangles inside mask region
+        List<int> selTris = new List<int>(triCount);
+        Dictionary<long, int> edgeUseCount = new Dictionary<long, int>();
+        for (int t = 0; t < triCount; t = t + 1) {
+            int w0 = vToW[(int)ix[t * 3 + 0]];
+            int w1 = vToW[(int)ix[t * 3 + 1]];
+            int w2 = vToW[(int)ix[t * 3 + 2]];
+            if (w0 == w1 || w1 == w2 || w2 == w0) { continue; }
+            Vector3 centroid = Vector3.Multiply(Vector3.Add(wPos[w0], Vector3.Add(wPos[w1], wPos[w2])), 1.0f / 3.0f);
+            if (Vector3.Subtract(centroid, regionCenter).LengthSquared() > radSq) { continue; }
+            selTris.Add(w0);
+            selTris.Add(w1);
+            selTris.Add(w2);
+            SurfaceDetailTransfer.IncrementUndirectedEdge(edgeUseCount, w0, w1);
+            SurfaceDetailTransfer.IncrementUndirectedEdge(edgeUseCount, w1, w2);
+            SurfaceDetailTransfer.IncrementUndirectedEdge(edgeUseCount, w2, w0);
+        }
+
+        if (selTris.Count < 3) {
+            throw new InvalidOperationException("ExtractShellByMask selected zero triangles in the target region.");
+        }
+
+        int[] innerId = new int[wCount];
+        int[] outerId = new int[wCount];
+        for (int w = 0; w < wCount; w = w + 1) {
+            innerId[w] = -1;
+            outerId[w] = -1;
+        }
+
+        Mesh3D raw = new Mesh3D();
+        int selCount = selTris.Count / 3;
+        for (int t = 0; t < selCount; t = t + 1) {
+            for (int k = 0; k < 3; k = k + 1) {
+                int w = selTris[t * 3 + k];
+                if (innerId[w] >= 0) { continue; }
+                Vector3 p = wPos[w];
+                Vector3 n = wNrm[w];
+                Vector3 pIn = Vector3.Add(p, Vector3.Multiply(n, innerOffset));
+                Vector3 pOut = Vector3.Add(p, Vector3.Multiply(n, innerOffset + thick));
+                Vector2 uv = SurfaceDetailTransfer.TriplanarUv(pOut, n, Math.Max(0.05f, regionRadius * 2.0f));
+                outerId[w] = raw.Vertex(pOut.X, pOut.Y, pOut.Z, n.X, n.Y, n.Z, uv.X, uv.Y);
+                innerId[w] = raw.Vertex(pIn.X, pIn.Y, pIn.Z, -n.X, -n.Y, -n.Z, uv.X, uv.Y);
+            }
+        }
+
+        // Emit outer face, reversed inner face, and stitched boundary rim walls
+        for (int t = 0; t < selCount; t = t + 1) {
+            int w0 = selTris[t * 3 + 0];
+            int w1 = selTris[t * 3 + 1];
+            int w2 = selTris[t * 3 + 2];
+            raw.Triangle(outerId[w0], outerId[w1], outerId[w2]);
+            raw.Triangle(innerId[w0], innerId[w2], innerId[w1]);
+
+            SurfaceDetailTransfer.StitchIfBoundary(raw, edgeUseCount, outerId, innerId, w0, w1);
+            SurfaceDetailTransfer.StitchIfBoundary(raw, edgeUseCount, outerId, innerId, w1, w2);
+            SurfaceDetailTransfer.StitchIfBoundary(raw, edgeUseCount, outerId, innerId, w2, w0);
+        }
+
+        return MeshRefiner.RecomputeNormals(raw, creaseAngleDeg);
+    }
+
+    // ZBrush NanoMesh / Blender Geometry-Nodes Surface Scattering:
+    // Area-weighted deterministic scattering of detailStamp (rivets, armor studs, gems, spikes, scales)
+    // across targetSurface, aligned to local surface normals with optional upward-slope filter (minUpDot).
+    public static Mesh3D ScatterOnSurface(
+        Mesh3D targetSurface,
+        Mesh3D detailStamp,
+        int count,
+        int seed = 1337,
+        float scaleMin = 0.85f,
+        float scaleMax = 1.15f,
+        float normalOffset = 0.0f,
+        float minUpDot = -1.0f,
+        bool alignToNormal = true,
+        bool randomSpin = true) {
+        if (targetSurface == null) { throw new ArgumentNullException("targetSurface"); }
+        if (detailStamp == null) { throw new ArgumentNullException("detailStamp"); }
+        if (count <= 0 || targetSurface.IndexCount() < 3 || detailStamp.VertexCount() < 3) {
+            return new Mesh3D();
+        }
+
+        float[] tv = targetSurface.VertexArray();
+        ushort[] tix = targetSurface.IndexArray();
+        int tStep = targetSurface.StrideFloats();
+        int tTriCount = tix.Length / 3;
+
+        float[] cdf = new float[tTriCount];
+        float totalArea = 0.0f;
+        for (int t = 0; t < tTriCount; t = t + 1) {
+            int o0 = (int)tix[t * 3 + 0] * tStep;
+            int o1 = (int)tix[t * 3 + 1] * tStep;
+            int o2 = (int)tix[t * 3 + 2] * tStep;
+            Vector3 a = new Vector3(tv[o0], tv[o0 + 1], tv[o0 + 2]);
+            Vector3 b = new Vector3(tv[o1], tv[o1 + 1], tv[o1 + 2]);
+            Vector3 c = new Vector3(tv[o2], tv[o2 + 1], tv[o2 + 2]);
+            Vector3 cross = Vector3.Cross(Vector3.Subtract(b, a), Vector3.Subtract(c, a));
+            float len = cross.Length();
+            float upDot = (len > 1.0e-10f) ? (cross.Y / len) : 0.0f;
+            float area = (upDot >= minUpDot) ? (0.5f * len) : 0.0f;
+            totalArea = totalArea + area;
+            cdf[t] = totalArea;
+        }
+        if (totalArea <= 1.0e-10f) { return new Mesh3D(); }
+
+        Mesh3D combined = new Mesh3D();
+        int stampVerts = detailStamp.VertexCount();
+        uint rng = (uint)(seed == 0 ? 1337 : seed);
+        float sLo = Math.Max(0.01f, Math.Min(scaleMin, scaleMax));
+        float sHi = Math.Max(sLo, Math.Max(scaleMin, scaleMax));
+
+        for (int i = 0; i < count; i = i + 1) {
+            if (combined.VertexCount() + stampVerts >= MaxUshortVertices) { break; }
+            float rArea = SurfaceDetailTransfer.NextFloat01(ref rng) * totalArea;
+            int lo = 0;
+            int hi = tTriCount - 1;
+            while (lo < hi) {
+                int mid = (lo + hi) >> 1;
+                if (cdf[mid] < rArea) { lo = mid + 1; } else { hi = mid; }
+            }
+            int o0 = (int)tix[lo * 3 + 0] * tStep;
+            int o1 = (int)tix[lo * 3 + 1] * tStep;
+            int o2 = (int)tix[lo * 3 + 2] * tStep;
+            Vector3 a = new Vector3(tv[o0], tv[o0 + 1], tv[o0 + 2]);
+            Vector3 b = new Vector3(tv[o1], tv[o1 + 1], tv[o1 + 2]);
+            Vector3 c = new Vector3(tv[o2], tv[o2 + 1], tv[o2 + 2]);
+
+            float r1 = (float)Math.Sqrt((double)SurfaceDetailTransfer.NextFloat01(ref rng));
+            float r2 = SurfaceDetailTransfer.NextFloat01(ref rng);
+            float w0 = 1.0f - r1;
+            float w1 = r1 * (1.0f - r2);
+            float w2 = r1 * r2;
+            Vector3 pos = Vector3.Add(Vector3.Multiply(a, w0), Vector3.Add(Vector3.Multiply(b, w1), Vector3.Multiply(c, w2)));
+            Vector3 nrm = MeshRefiner.SafeUnit(Vector3.Cross(Vector3.Subtract(b, a), Vector3.Subtract(c, a)));
+            pos = Vector3.Add(pos, Vector3.Multiply(nrm, normalOffset));
+
+            Vector3 up = alignToNormal ? nrm : Vector3.UnitY;
+            Vector3 refAxis = (Math.Abs(up.Y) < 0.92f) ? Vector3.UnitY : Vector3.UnitX;
+            Vector3 right = MeshRefiner.SafeUnit(Vector3.Cross(refAxis, up));
+            Vector3 fwd = MeshRefiner.SafeUnit(Vector3.Cross(up, right));
+            if (randomSpin) {
+                float spin = SurfaceDetailTransfer.NextFloat01(ref rng) * 6.283185307f;
+                float cs = (float)Math.Cos((double)spin);
+                float sn = (float)Math.Sin((double)spin);
+                Vector3 rRight = Vector3.Add(Vector3.Multiply(right, cs), Vector3.Multiply(fwd, sn));
+                Vector3 rFwd = Vector3.Subtract(Vector3.Multiply(fwd, cs), Vector3.Multiply(right, sn));
+                right = rRight;
+                fwd = rFwd;
+            }
+            float sc = sLo + (sHi - sLo) * SurfaceDetailTransfer.NextFloat01(ref rng);
+            SurfaceDetailTransfer.AppendStampInstance(combined, detailStamp, pos, right, up, fwd, sc);
+        }
+        return combined;
+    }
+
+    // ZBrush IMM Curve Brush on Surface:
+    // Snaps a 3D guide polyline onto targetSurface and stamps `count` instances of detailStamp
+    // along the curve aligned to (CurveTangent, SurfaceNormal, Bitangent) with progressive scaling
+    // (ideal for dorsal dragon spines, armor seam rivets, jaw teeth, ornamental bead chains).
+    public static Mesh3D ScatterAlongCurveOnSurface(
+        Mesh3D targetSurface,
+        Mesh3D detailStamp,
+        Vector3[] guideCurve,
+        int count,
+        float scaleStart = 1.0f,
+        float scaleEnd = 1.0f,
+        float normalOffset = 0.0f) {
+        if (targetSurface == null) { throw new ArgumentNullException("targetSurface"); }
+        if (detailStamp == null) { throw new ArgumentNullException("detailStamp"); }
+        if (guideCurve == null || guideCurve.Length < 2 || count <= 0 || targetSurface.IndexCount() < 3) {
+            return new Mesh3D();
+        }
+
+        // Precompute cumulative arc length along guideCurve
+        int nPts = guideCurve.Length;
+        float[] cumLen = new float[nPts];
+        cumLen[0] = 0.0f;
+        for (int i = 1; i < nPts; i = i + 1) {
+            cumLen[i] = cumLen[i - 1] + Vector3.Subtract(guideCurve[i], guideCurve[i - 1]).Length();
+        }
+        float totalLen = Math.Max(1.0e-5f, cumLen[nPts - 1]);
+
+        // Precompute target triangles
+        float[] tv = targetSurface.VertexArray();
+        ushort[] tix = targetSurface.IndexArray();
+        int tStep = targetSurface.StrideFloats();
+        int tTriCount = tix.Length / 3;
+        Vector3[] ta = new Vector3[tTriCount];
+        Vector3[] tb = new Vector3[tTriCount];
+        Vector3[] tc = new Vector3[tTriCount];
+        Vector3[] tn = new Vector3[tTriCount];
+        Vector3[] tMin = new Vector3[tTriCount];
+        Vector3[] tMax = new Vector3[tTriCount];
+        for (int t = 0; t < tTriCount; t = t + 1) {
+            int o0 = (int)tix[t * 3 + 0] * tStep;
+            int o1 = (int)tix[t * 3 + 1] * tStep;
+            int o2 = (int)tix[t * 3 + 2] * tStep;
+            Vector3 a = new Vector3(tv[o0], tv[o0 + 1], tv[o0 + 2]);
+            Vector3 b = new Vector3(tv[o1], tv[o1 + 1], tv[o1 + 2]);
+            Vector3 c = new Vector3(tv[o2], tv[o2 + 1], tv[o2 + 2]);
+            ta[t] = a; tb[t] = b; tc[t] = c;
+            tn[t] = MeshRefiner.SafeUnit(Vector3.Cross(Vector3.Subtract(b, a), Vector3.Subtract(c, a)));
+            tMin[t] = Vector3.Min(a, Vector3.Min(b, c));
+            tMax[t] = Vector3.Max(a, Vector3.Max(b, c));
+        }
+
+        Mesh3D combined = new Mesh3D();
+        int stampVerts = detailStamp.VertexCount();
+        for (int i = 0; i < count; i = i + 1) {
+            if (combined.VertexCount() + stampVerts >= MaxUshortVertices) { break; }
+            float u = (count == 1) ? 0.5f : ((float)i / (float)(count - 1));
+            float targetS = u * totalLen;
+            int seg = 0;
+            while (seg + 1 < nPts - 1 && cumLen[seg + 1] < targetS) { seg = seg + 1; }
+            float segSpan = Math.Max(1.0e-6f, cumLen[seg + 1] - cumLen[seg]);
+            float f = SurfaceDetailTransfer.Clamp01((targetS - cumLen[seg]) / segSpan);
+            Vector3 rawPos = Vector3.Lerp(guideCurve[seg], guideCurve[seg + 1], f);
+            Vector3 tan = MeshRefiner.SafeUnit(Vector3.Subtract(guideCurve[seg + 1], guideCurve[seg]));
+
+            // Snap rawPos to closest point on targetSurface
+            float bestSq = 1.0e28f;
+            Vector3 bestPt = rawPos;
+            Vector3 bestN = Vector3.UnitY;
+            for (int t = 0; t < tTriCount; t = t + 1) {
+                float boxSq = SurfaceDetailTransfer.PointAabbDistSq(rawPos, tMin[t], tMax[t]);
+                if (boxSq >= bestSq) { continue; }
+                Vector3 q;
+                float dSq = SurfaceDetailTransfer.ClosestPointOnTriangle(rawPos, ta[t], tb[t], tc[t], out q);
+                if (dSq < bestSq) {
+                    bestSq = dSq;
+                    bestPt = q;
+                    bestN = tn[t];
+                }
+            }
+
+            Vector3 up = bestN;
+            Vector3 fwd = MeshRefiner.SafeUnit(Vector3.Subtract(tan, Vector3.Multiply(up, Vector3.Dot(tan, up))));
+            Vector3 right = MeshRefiner.SafeUnit(Vector3.Cross(up, fwd));
+            fwd = MeshRefiner.SafeUnit(Vector3.Cross(right, up));
+            Vector3 pos = Vector3.Add(bestPt, Vector3.Multiply(up, normalOffset));
+            float sc = scaleStart + (scaleEnd - scaleStart) * u;
+            SurfaceDetailTransfer.AppendStampInstance(combined, detailStamp, pos, right, up, fwd, sc);
+        }
+        return combined;
+    }
+
+    private static void AppendStampInstance(
+        Mesh3D dst,
+        Mesh3D stamp,
+        Vector3 origin,
+        Vector3 right,
+        Vector3 up,
+        Vector3 fwd,
+        float scale) {
+        float[] sv = stamp.VertexArray();
+        ushort[] six = stamp.IndexArray();
+        int sStep = stamp.StrideFloats();
+        int svCount = stamp.VertexCount();
+        bool colored = stamp.Colored();
+        int vBase = dst.VertexCount();
+
+        for (int i = 0; i < svCount; i = i + 1) {
+            int o = i * sStep;
+            float lx = sv[o + 0] * scale;
+            float ly = sv[o + 1] * scale;
+            float lz = sv[o + 2] * scale;
+            Vector3 wp = Vector3.Add(origin,
+                Vector3.Add(Vector3.Multiply(right, lx),
+                Vector3.Add(Vector3.Multiply(up, ly), Vector3.Multiply(fwd, lz))));
+            Vector3 wn = MeshRefiner.SafeUnit(
+                Vector3.Add(Vector3.Multiply(right, sv[o + 3]),
+                Vector3.Add(Vector3.Multiply(up, sv[o + 4]), Vector3.Multiply(fwd, sv[o + 5]))));
+            if (colored) {
+                dst.VertexC(wp.X, wp.Y, wp.Z, wn.X, wn.Y, wn.Z,
+                            sv[o + 6], sv[o + 7], sv[o + 8], sv[o + 9], sv[o + 10], sv[o + 11]);
+            } else {
+                dst.Vertex(wp.X, wp.Y, wp.Z, wn.X, wn.Y, wn.Z, sv[o + 6], sv[o + 7]);
+            }
+        }
+        int triCount = six.Length / 3;
+        for (int t = 0; t < triCount; t = t + 1) {
+            dst.Triangle(vBase + (int)six[t * 3 + 0], vBase + (int)six[t * 3 + 1], vBase + (int)six[t * 3 + 2]);
+        }
+    }
+
+    private static float NextFloat01(ref uint state) {
+        uint x = state;
+        x = x ^ (x << 13);
+        x = x ^ (x >> 17);
+        x = x ^ (x << 5);
+        state = x;
+        return (float)(x & 0x00FFFFFFu) / 16777216.0f;
+    }
+
+    private static long UndirectedEdgeKey(int a, int b) {
+        int lo = Math.Min(a, b);
+        int hi = Math.Max(a, b);
+        return ((long)lo << 32) | (long)(uint)hi;
+    }
+
+    private static void IncrementUndirectedEdge(Dictionary<long, int> counts, int a, int b) {
+        long k = SurfaceDetailTransfer.UndirectedEdgeKey(a, b);
+        int cur = 0;
+        if (counts.TryGetValue(k, out cur)) {
+            counts[k] = cur + 1;
+        } else {
+            counts[k] = 1;
+        }
+    }
+
+    private static void StitchIfBoundary(Mesh3D dst, Dictionary<long, int> edgeCounts,
+                                         int[] outerId, int[] innerId, int wa, int wb) {
+        long k = SurfaceDetailTransfer.UndirectedEdgeKey(wa, wb);
+        int c = 0;
+        if (edgeCounts.TryGetValue(k, out c) && c == 1) {
+            dst.Triangle(outerId[wa], innerId[wa], innerId[wb]);
+            dst.Triangle(outerId[wa], innerId[wb], outerId[wb]);
+        }
+    }
+
+    private static float PointAabbDistSq(Vector3 p, Vector3 bMin, Vector3 bMax) {
+        float dx = 0.0f;
+        if (p.X < bMin.X) { dx = bMin.X - p.X; } else if (p.X > bMax.X) { dx = p.X - bMax.X; }
+        float dy = 0.0f;
+        if (p.Y < bMin.Y) { dy = bMin.Y - p.Y; } else if (p.Y > bMax.Y) { dy = p.Y - bMax.Y; }
+        float dz = 0.0f;
+        if (p.Z < bMin.Z) { dz = bMin.Z - p.Z; } else if (p.Z > bMax.Z) { dz = p.Z - bMax.Z; }
+        return dx * dx + dy * dy + dz * dz;
+    }
+
+    private static float ClosestPointOnTriangle(Vector3 p, Vector3 a, Vector3 b, Vector3 c, out Vector3 closest) {
+        Vector3 ab = Vector3.Subtract(b, a);
+        Vector3 ac = Vector3.Subtract(c, a);
+        Vector3 ap = Vector3.Subtract(p, a);
+        float d1 = Vector3.Dot(ab, ap);
+        float d2 = Vector3.Dot(ac, ap);
+        if (d1 <= 0.0f && d2 <= 0.0f) {
+            closest = a;
+            return ap.LengthSquared();
+        }
+
+        Vector3 bp = Vector3.Subtract(p, b);
+        float d3 = Vector3.Dot(ab, bp);
+        float d4 = Vector3.Dot(ac, bp);
+        if (d3 >= 0.0f && d4 <= d3) {
+            closest = b;
+            return bp.LengthSquared();
+        }
+
+        float vc = d1 * d4 - d3 * d2;
+        if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+            float v = d1 / Math.Max(1.0e-12f, d1 - d3);
+            closest = Vector3.Add(a, Vector3.Multiply(ab, v));
+            return Vector3.Subtract(p, closest).LengthSquared();
+        }
+
+        Vector3 cp = Vector3.Subtract(p, c);
+        float d5 = Vector3.Dot(ab, cp);
+        float d6 = Vector3.Dot(ac, cp);
+        if (d6 >= 0.0f && d5 <= d6) {
+            closest = c;
+            return cp.LengthSquared();
+        }
+
+        float vb = d5 * d2 - d1 * d6;
+        if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+            float w = d2 / Math.Max(1.0e-12f, d2 - d6);
+            closest = Vector3.Add(a, Vector3.Multiply(ac, w));
+            return Vector3.Subtract(p, closest).LengthSquared();
+        }
+
+        float va = d3 * d6 - d5 * d4;
+        if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
+            float w = (d4 - d3) / Math.Max(1.0e-12f, (d4 - d3) + (d5 - d6));
+            closest = Vector3.Add(b, Vector3.Multiply(Vector3.Subtract(c, b), w));
+            return Vector3.Subtract(p, closest).LengthSquared();
+        }
+
+        float denom = 1.0f / Math.Max(1.0e-12f, va + vb + vc);
+        float fv = vb * denom;
+        float fw = vc * denom;
+        closest = Vector3.Add(a, Vector3.Add(Vector3.Multiply(ab, fv), Vector3.Multiply(ac, fw)));
+        return Vector3.Subtract(p, closest).LengthSquared();
+    }
+
+    private static Vector3[] ComputeWeldedNormals(List<Vector3> wPos, int[] vToW, ushort[] ix) {
+        int wCount = wPos.Count;
+        Vector3[] acc = new Vector3[wCount];
+        int triCount = ix.Length / 3;
+        for (int t = 0; t < triCount; t = t + 1) {
+            int w0 = vToW[(int)ix[t * 3 + 0]];
+            int w1 = vToW[(int)ix[t * 3 + 1]];
+            int w2 = vToW[(int)ix[t * 3 + 2]];
+            if (w0 == w1 || w1 == w2 || w2 == w0) { continue; }
+            Vector3 cross = Vector3.Cross(
+                Vector3.Subtract(wPos[w1], wPos[w0]),
+                Vector3.Subtract(wPos[w2], wPos[w0]));
+            acc[w0] = Vector3.Add(acc[w0], cross);
+            acc[w1] = Vector3.Add(acc[w1], cross);
+            acc[w2] = Vector3.Add(acc[w2], cross);
+        }
+        for (int w = 0; w < wCount; w = w + 1) {
+            acc[w] = MeshRefiner.SafeUnit(acc[w]);
+        }
+        return acc;
+    }
+
+    private static Vector2 TriplanarUv(Vector3 p, Vector3 n, float uvScale) {
+        float ax = Math.Abs(n.X);
+        float ay = Math.Abs(n.Y);
+        float az = Math.Abs(n.Z);
+        float inv = 1.0f / Math.Max(1.0e-4f, uvScale);
+        if (ax >= ay && ax >= az) { return new Vector2(p.Z * inv + 0.5f, p.Y * inv + 0.5f); }
+        if (ay >= az) { return new Vector2(p.X * inv + 0.5f, p.Z * inv + 0.5f); }
+        return new Vector2(p.X * inv + 0.5f, p.Y * inv + 0.5f);
+    }
+}

@@ -1,0 +1,73 @@
+using System;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.MeshOps;
+
+namespace ModelingSurfaceDetailTransferTest;
+
+public static class Program {
+    private static void Assert(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Environment.Exit(1);
+        }
+    }
+
+    private static Mesh3D BuildSphere(float radius, int latSegs, int lonSegs) {
+        Vector2[] prof = new Vector2[latSegs + 1];
+        for (int i = 0; i <= latSegs; i = i + 1) {
+            double ang = -Math.PI * 0.5 + Math.PI * (double)i / (double)latSegs;
+            float r = (i == 0 || i == latSegs) ? 0.0f : (float)(Math.Cos(ang) * (double)radius);
+            float y = (float)(Math.Sin(ang) * (double)radius);
+            prof[i] = new Vector2(r, y);
+        }
+        return Shapes.Revolve(prof, lonSegs, false);
+    }
+
+    public static void Main() {
+        Mesh3D targetSphere = BuildSphere(0.12f, 20, 28);
+        Mesh3D outerCube = MeshRefiner.SubdivideLoop(Shapes.BeveledBox(0.32f, 0.32f, 0.32f, 0.01f), 2, 42.0f);
+
+        // 1. ShrinkwrapProject (ZBrush ProjectAll / Blender Shrinkwrap)
+        Mesh3D wrapped = SurfaceDetailTransfer.ShrinkwrapProject(outerCube, targetSphere, 1.0f, 0.005f, 1.0f, 40.0f);
+        Assert(wrapped.IndexCount() > outerCube.IndexCount() / 2, "Shrinkwrap produced valid snapped surface");
+        float[] wv = wrapped.VertexArray();
+        int wStep = wrapped.StrideFloats();
+        float maxErr = 0.0f;
+        for (int i = 0; i < wrapped.VertexCount(); i = i + 1) {
+            int o = i * wStep;
+            float r = (float)Math.Sqrt((double)(wv[o] * wv[o] + wv[o + 1] * wv[o + 1] + wv[o + 2] * wv[o + 2]));
+            Assert(float.IsFinite(r), "finite wrapped vertex");
+            float err = Math.Abs(r - 0.125f);
+            if (err > maxErr) { maxErr = err; }
+        }
+        Assert(maxErr < 0.012f, "Shrinkwrap snapped cube cleanly to target sphere + normalOffset");
+
+        // 2. ExtractShellByMask (ZBrush Mesh Extract armor plate)
+        Mesh3D armorPlate = SurfaceDetailTransfer.ExtractShellByMask(
+            targetSphere, new Vector3(0.0f, 0.12f, 0.0f), 0.095f, 0.010f, 0.002f, 34.0f);
+        Assert(armorPlate.VertexCount() > 100, "ExtractShellByMask produced armor plate vertices");
+        Assert(armorPlate.IndexCount() > 300, "ExtractShellByMask produced watertight double-sided plate");
+
+        // 3. ScatterOnSurface (ZBrush NanoMesh / Geometry Nodes area-weighted stud scatter)
+        Mesh3D rivet = BuildSphere(0.008f, 6, 8);
+        Mesh3D rivets = SurfaceDetailTransfer.ScatterOnSurface(
+            targetSphere, rivet, 24, 42, 0.85f, 1.20f, 0.001f, 0.0f, true, true);
+        Assert(rivets.VertexCount() == rivet.VertexCount() * 24, "ScatterOnSurface placed all 24 rivets");
+        Assert(rivets.IndexCount() == rivet.IndexCount() * 24, "ScatterOnSurface preserved stamp triangles");
+
+        // 4. ScatterAlongCurveOnSurface (ZBrush IMM Curve Brush — dorsal spines along curve)
+        Vector3[] guide = new Vector3[] {
+            new Vector3(0.0f, 0.02f, -0.14f),
+            new Vector3(0.0f, 0.14f,  0.00f),
+            new Vector3(0.0f, 0.02f,  0.14f)
+        };
+        Mesh3D spines = SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
+            targetSphere, rivet, guide, 12, 1.3f, 0.6f, 0.002f);
+        Assert(spines.VertexCount() == rivet.VertexCount() * 12, "ScatterAlongCurveOnSurface placed 12 spines");
+        Assert(spines.IndexCount() == rivet.IndexCount() * 12, "ScatterAlongCurveOnSurface preserved stamp triangles");
+
+        Console.WriteLine("SURFACE_DETAIL_TRANSFER_OK");
+    }
+}
