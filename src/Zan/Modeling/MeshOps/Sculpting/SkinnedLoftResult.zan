@@ -1,0 +1,22 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Animation;
+using Zan.Game.Render3D;
+using Zan.Modeling.MeshOps;
+namespace Zan.Modeling.MeshOps.Sculpting;
+
+// Output of bone-driven organic lofting: watertight Mesh3D + 1-to-1 4-bone smooth skinning weights.
+public sealed class SkinnedLoftResult {
+    public Mesh3D Mesh;
+    public int[] BoneIndices4;
+    public float[] BoneWeights4;
+    public int VertexCount;
+
+    public SkinnedLoftResult(Mesh3D mesh, int[] boneIndices4, float[] boneWeights4, int vertexCount) {
+        this.Mesh = mesh;
+        this.BoneIndices4 = boneIndices4;
+        this.BoneWeights4 = boneWeights4;
+        this.VertexCount = vertexCount;
+    }
+}

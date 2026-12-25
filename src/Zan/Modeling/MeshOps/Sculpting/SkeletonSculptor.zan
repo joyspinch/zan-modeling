@@ -8,49 +8,6 @@ using Zan.Modeling.MeshOps;
 
 namespace Zan.Modeling.MeshOps.Sculpting;
 
-// Defines a single skeletal joint cross-section along an organic bone chain (spine, limb, neck, tail, horn, branch).
-public sealed class BoneProfileNode {
-    public Vector3 Position;
-    public float RadiusX;
-    public float RadiusY;
-    public float RidgeStrength;
-    public float BulgeAmplitude;
-    public float BulgeCenterT;
-    public float BulgeWidth;
-    public int BoneIndex;
-    public float ColorR;
-    public float ColorG;
-    public float ColorB;
-
-    public BoneProfileNode(Vector3 position, float radiusX, float radiusY = 0.0f, int boneIndex = 0) {
-        this.Position = position;
-        this.RadiusX = Math.Max(0.002f, radiusX);
-        this.RadiusY = radiusY > 0.002f ? radiusY : this.RadiusX;
-        this.RidgeStrength = 0.0f;
-        this.BulgeAmplitude = 0.0f;
-        this.BulgeCenterT = 0.45f;
-        this.BulgeWidth = 0.22f;
-        this.BoneIndex = Math.Max(0, boneIndex);
-        this.ColorR = 1.0f;
-        this.ColorG = 1.0f;
-        this.ColorB = 1.0f;
-    }
-}
-
-// Output of bone-driven organic lofting: watertight Mesh3D + 1-to-1 4-bone smooth skinning weights.
-public sealed class SkinnedLoftResult {
-    public Mesh3D Mesh;
-    public int[] BoneIndices4;
-    public float[] BoneWeights4;
-    public int VertexCount;
-
-    public SkinnedLoftResult(Mesh3D mesh, int[] boneIndices4, float[] boneWeights4, int vertexCount) {
-        this.Mesh = mesh;
-        this.BoneIndices4 = boneIndices4;
-        this.BoneWeights4 = boneWeights4;
-        this.VertexCount = vertexCount;
-    }
-}
 
 // Pure-Zan bone-driven organic/anatomical mesh sculptor:
 // - Catmull-Rom centerline interpolation with Rotation-Minimizing Frames (zero gimbal twist);
