@@ -1,0 +1,456 @@
+using System;
+using System.Numerics;
+using Zan.Drawing.Imaging.Codecs;
+using Zan.Game.Render3D;
+using Zan.Modeling.Textures;
+
+namespace Zan.Modeling.Reconstruction;
+
+// Projects multi-view orthographic concept art (Front/Back/Side/RightSide/Top) onto a low-poly UV atlas,
+// performs luminance-normalized de-lighting to strip baked directional shadows/highlights, blends baked
+// high-poly Ambient Occlusion and Curvature into ORM/Albedo, and dilates UV gutters cleanly.
+public static class MultiViewTextureProjector {
+    private sealed class ViewSampleBuffer {
+        public int Width;
+        public int Height;
+        public byte[] Pixels;
+        public bool[] Mask;
+        public float[] EdgeConfidence;
+    }
+
+    public static PbrTextureSet ProjectDeLitPbr(Mesh3D lowPoly, MeshBakedMaps baked, OrthoViewSet views,
+                                                Vector3 dims, string partName,
+                                                float defaultRoughness, float defaultMetallic,
+                                                int fallbackSrgb,
+                                                float deLightStrength = 0.65f, float aoMix = 0.35f) {
+        if (baked == null) { throw new ArgumentNullException("baked"); }
+        int w = baked.Width;
+        int h = baked.Height;
+        int n = w * h;
+        if (w <= 0 || h <= 0) { throw new ArgumentException("Baked maps must have positive dimensions."); }
+
+        ViewSampleBuffer vFront = MultiViewTextureProjector.PrepareView(views != null ? views.Front : null);
+        ViewSampleBuffer vBack = MultiViewTextureProjector.PrepareView(views != null ? views.Back : null);
+        ViewSampleBuffer vSide = MultiViewTextureProjector.PrepareView(views != null ? views.Side : null);
+        ViewSampleBuffer vRight = MultiViewTextureProjector.PrepareView(views != null ? views.RightSide : null);
+        ViewSampleBuffer vTop = MultiViewTextureProjector.PrepareView(views != null ? views.Top : null);
+
+        float[] posX = baked.WorldPosX;
+        float[] posY = baked.WorldPosY;
+        float[] posZ = baked.WorldPosZ;
+        float[] nrmX = baked.WorldNrmX;
+        float[] nrmY = baked.WorldNrmY;
+        float[] nrmZ = baked.WorldNrmZ;
+        byte[] cov = baked.CoverageMask;
+
+        if (!baked.HasWorldSpaceData() && lowPoly != null) {
+            MultiViewTextureProjector.RasterizeLowPolyGbuffer(
+                lowPoly, w, h, out posX, out posY, out posZ, out nrmX, out nrmY, out nrmZ, out cov);
+        }
+
+        float fbR = (float)((fallbackSrgb >> 16) & 255) / 255.0f;
+        float fbG = (float)((fallbackSrgb >> 8) & 255) / 255.0f;
+        float fbB = (float)(fallbackSrgb & 255) / 255.0f;
+
+        float[] rawR = new float[n];
+        float[] rawG = new float[n];
+        float[] rawB = new float[n];
+        byte[] validMask = new byte[n];
+
+        float sx = Math.Max(1.0e-5f, dims.X);
+        float sy = Math.Max(1.0e-5f, dims.Y);
+        float sz = Math.Max(1.0e-5f, dims.Z);
+        float hx = sx * 0.5f;
+        float hz = sz * 0.5f;
+
+        double lumaSum = 0.0;
+        int lumaCount = 0;
+
+        for (int i = 0; i < n; i = i + 1) {
+            bool covered = (cov != null && i < cov.Length && cov[i] != 0);
+            if (!covered || posX == null || nrmX == null) { continue; }
+
+            float px = posX[i];
+            float py = posY[i];
+            float pz = posZ[i];
+            float nx = nrmX[i];
+            float ny = nrmY[i];
+            float nz = nrmZ[i];
+            float nLen = (float)Math.Sqrt((double)(nx * nx + ny * ny + nz * nz));
+            if (nLen > 1.0e-6f) {
+                nx = nx / nLen; ny = ny / nLen; nz = nz / nLen;
+            } else {
+                nz = 1.0f;
+            }
+
+            float uNormX = Math.Clamp((px + hx) / sx, 0.0f, 1.0f);
+            float vNormY = Math.Clamp(1.0f - (py / sy), 0.0f, 1.0f);
+            float uNormZ = Math.Clamp((pz + hz) / sz, 0.0f, 1.0f);
+
+            float accR = 0.0f;
+            float accG = 0.0f;
+            float accB = 0.0f;
+            float accW = 0.0f;
+
+            // Front (+Z): u = nx, v = 1 - ny
+            if (vFront != null) {
+                float dotF = Math.Max(0.0f, nz);
+                float wF = dotF * dotF * dotF;
+                if (vBack == null && nz < 0.0f) {
+                    float dB = -nz;
+                    wF = wF + dB * dB * dB * 0.35f;
+                }
+                MultiViewTextureProjector.AccumulateView(vFront, uNormX, vNormY, wF, ref accR, ref accG, ref accB, ref accW);
+            }
+
+            // Back (-Z): u = 1 - nx, v = 1 - ny
+            if (vBack != null) {
+                float dotB = Math.Max(0.0f, -nz);
+                float wB = dotB * dotB * dotB;
+                MultiViewTextureProjector.AccumulateView(vBack, 1.0f - uNormX, vNormY, wB, ref accR, ref accG, ref accB, ref accW);
+            }
+
+            // Side (-X facing camera with +Z on right): u = nz, v = 1 - ny
+            if (vSide != null) {
+                float dotS = (vRight != null) ? Math.Max(0.0f, -nx) : Math.Abs(nx);
+                float wS = dotS * dotS * dotS;
+                MultiViewTextureProjector.AccumulateView(vSide, uNormZ, vNormY, wS, ref accR, ref accG, ref accB, ref accW);
+            }
+
+            // RightSide (+X facing camera with +Z on left): u = 1 - nz, v = 1 - ny
+            if (vRight != null) {
+                float dotR = Math.Max(0.0f, nx);
+                float wR = dotR * dotR * dotR;
+                MultiViewTextureProjector.AccumulateView(vRight, 1.0f - uNormZ, vNormY, wR, ref accR, ref accG, ref accB, ref accW);
+            }
+
+            // Top (+Y looking down with -Z up): u = nx, v = nz
+            if (vTop != null) {
+                float dotT = Math.Max(0.0f, ny);
+                float wT = dotT * dotT * dotT;
+                MultiViewTextureProjector.AccumulateView(vTop, uNormX, uNormZ, wT, ref accR, ref accG, ref accB, ref accW);
+            }
+
+            float cr; float cg; float cb;
+            if (accW > 1.0e-5f) {
+                cr = accR / accW;
+                cg = accG / accW;
+                cb = accB / accW;
+            } else {
+                cr = fbR;
+                cg = fbG;
+                cb = fbB;
+            }
+            rawR[i] = cr;
+            rawG[i] = cg;
+            rawB[i] = cb;
+            validMask[i] = 1;
+            double lum = 0.2126 * (double)cr + 0.7152 * (double)cg + 0.0722 * (double)cb;
+            lumaSum = lumaSum + lum;
+            lumaCount = lumaCount + 1;
+        }
+
+        float meanLuma = lumaCount > 0 ? (float)(lumaSum / (double)lumaCount) : 0.5f;
+        float dl = Math.Clamp(deLightStrength, 0.0f, 0.90f);
+        float aoBlend = Math.Clamp(aoMix, 0.0f, 0.85f);
+
+        byte[] albedoRgba = new byte[n * 4];
+        byte[] ormRgba = new byte[n * 4];
+        byte[] normalRgba = new byte[n * 4];
+
+        if (baked.NormalRgba != null && baked.NormalRgba.Length == n * 4) {
+            for (int i = 0; i < n * 4; i = i + 1) { normalRgba[i] = baked.NormalRgba[i]; }
+        } else {
+            for (int i = 0; i < n; i = i + 1) {
+                int p = i * 4;
+                normalRgba[p + 0] = 128; normalRgba[p + 1] = 128; normalRgba[p + 2] = 255; normalRgba[p + 3] = 255;
+            }
+        }
+
+        float baseRough = Math.Clamp(defaultRoughness, 0.04f, 0.98f);
+        float baseMetal = Math.Clamp(defaultMetallic, 0.0f, 1.0f);
+        byte metalByte = (byte)Math.Clamp((int)(baseMetal * 255.0f + 0.5f), 0, 255);
+
+        for (int i = 0; i < n; i = i + 1) {
+            int p = i * 4;
+            if (validMask[i] == 0) {
+                albedoRgba[p + 0] = (byte)((fallbackSrgb >> 16) & 255);
+                albedoRgba[p + 1] = (byte)((fallbackSrgb >> 8) & 255);
+                albedoRgba[p + 2] = (byte)(fallbackSrgb & 255);
+                albedoRgba[p + 3] = 255;
+                ormRgba[p + 0] = 255;
+                ormRgba[p + 1] = (byte)Math.Clamp((int)(baseRough * 255.0f + 0.5f), 0, 255);
+                ormRgba[p + 2] = metalByte;
+                ormRgba[p + 3] = 255;
+                continue;
+            }
+
+            float cr = rawR[i];
+            float cg = rawG[i];
+            float cb = rawB[i];
+
+            // Luminance-normalized de-lighting: preserves chroma ratios while stripping directional shadow/specular bake.
+            float lum = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
+            if (dl > 1.0e-4f && lum > 0.02f) {
+                float targetLum = lum + (meanLuma - lum) * dl * 0.55f;
+                float gain = Math.Clamp(targetLum / lum, 0.55f, 1.65f);
+                cr = Math.Clamp(cr * gain, 0.0f, 1.0f);
+                cg = Math.Clamp(cg * gain, 0.0f, 1.0f);
+                cb = Math.Clamp(cb * gain, 0.0f, 1.0f);
+            }
+
+            float ao = (baked.AoMap != null && i < baked.AoMap.Length) ? Math.Clamp(baked.AoMap[i], 0.0f, 1.0f) : 1.0f;
+            float curv = (baked.CurvatureMap != null && i < baked.CurvatureMap.Length) ? Math.Clamp(baked.CurvatureMap[i], -1.0f, 1.0f) : 0.0f;
+
+            float cavityShade = 1.0f - aoBlend * (1.0f - ao);
+            float edgeLift = curv < 0.0f ? (1.0f + (-curv) * 0.06f) : 1.0f;
+            float finalGain = cavityShade * edgeLift;
+
+            albedoRgba[p + 0] = (byte)Math.Clamp((int)(Math.Clamp(cr * finalGain, 0.0f, 1.0f) * 255.0f + 0.5f), 0, 255);
+            albedoRgba[p + 1] = (byte)Math.Clamp((int)(Math.Clamp(cg * finalGain, 0.0f, 1.0f) * 255.0f + 0.5f), 0, 255);
+            albedoRgba[p + 2] = (byte)Math.Clamp((int)(Math.Clamp(cb * finalGain, 0.0f, 1.0f) * 255.0f + 0.5f), 0, 255);
+            albedoRgba[p + 3] = 255;
+
+            // Concave cavities slightly rougher (+curv), sharp convex edges slightly smoother (-curv).
+            float rough = Math.Clamp(baseRough + curv * 0.12f + (1.0f - ao) * 0.08f, 0.04f, 0.98f);
+            ormRgba[p + 0] = (byte)Math.Clamp((int)(ao * 255.0f + 0.5f), 0, 255);
+            ormRgba[p + 1] = (byte)Math.Clamp((int)(rough * 255.0f + 0.5f), 0, 255);
+            ormRgba[p + 2] = metalByte;
+            ormRgba[p + 3] = 255;
+        }
+
+        MultiViewTextureProjector.DilateGutter(albedoRgba, validMask, w, h, 8);
+        MultiViewTextureProjector.DilateGutter(ormRgba, validMask, w, h, 8);
+
+        baked.AlbedoRgba = albedoRgba;
+        baked.OrmRgba = ormRgba;
+        baked.NormalRgba = normalRgba;
+        return new PbrTextureSet(partName, w, h, albedoRgba, normalRgba, ormRgba);
+    }
+
+    private static void AccumulateView(ViewSampleBuffer vb, float u, float v, float geomW,
+                                       ref float accR, ref float accG, ref float accB, ref float accW) {
+        if (geomW <= 1.0e-5f || vb == null) { return; }
+        float fx = Math.Clamp(u, 0.0f, 1.0f) * (float)(vb.Width - 1);
+        float fy = Math.Clamp(v, 0.0f, 1.0f) * (float)(vb.Height - 1);
+        int x0 = Math.Clamp((int)fx, 0, vb.Width - 1);
+        int y0 = Math.Clamp((int)fy, 0, vb.Height - 1);
+        int x1 = Math.Min(x0 + 1, vb.Width - 1);
+        int y1 = Math.Min(y0 + 1, vb.Height - 1);
+        float tx = fx - (float)x0;
+        float ty = fy - (float)y0;
+
+        float r = 0.0f; float g = 0.0f; float b = 0.0f; float wSum = 0.0f;
+        MultiViewTextureProjector.SampleTap(vb, x0, y0, (1.0f - tx) * (1.0f - ty), ref r, ref g, ref b, ref wSum);
+        MultiViewTextureProjector.SampleTap(vb, x1, y0, tx * (1.0f - ty), ref r, ref g, ref b, ref wSum);
+        MultiViewTextureProjector.SampleTap(vb, x0, y1, (1.0f - tx) * ty, ref r, ref g, ref b, ref wSum);
+        MultiViewTextureProjector.SampleTap(vb, x1, y1, tx * ty, ref r, ref g, ref b, ref wSum);
+        if (wSum <= 1.0e-5f) { return; }
+
+        float w = geomW * wSum;
+        accR = accR + (r / wSum) * w;
+        accG = accG + (g / wSum) * w;
+        accB = accB + (b / wSum) * w;
+        accW = accW + w;
+    }
+
+    private static void SampleTap(ViewSampleBuffer vb, int x, int y, float tapW,
+                                  ref float r, ref float g, ref float b, ref float wSum) {
+        int idx = y * vb.Width + x;
+        if (!vb.Mask[idx]) { return; }
+        float conf = vb.EdgeConfidence[idx];
+        float w = tapW * conf;
+        int p = idx * 4;
+        r = r + ((float)(vb.Pixels[p + 0] & 255) / 255.0f) * w;
+        g = g + ((float)(vb.Pixels[p + 1] & 255) / 255.0f) * w;
+        b = b + ((float)(vb.Pixels[p + 2] & 255) / 255.0f) * w;
+        wSum = wSum + w;
+    }
+
+    private static ViewSampleBuffer PrepareView(DecodedImage img) {
+        if (img == null || img.Width < 4 || img.Height < 4 || img.Pixels == null) { return null; }
+        int w = img.Width;
+        int h = img.Height;
+        byte[] px = img.Pixels;
+
+        bool hasAlpha = false;
+        for (int i = 0; i < w * h; i = i + 1) {
+            if ((px[i * 4 + 3] & 255) < 248) { hasAlpha = true; break; }
+        }
+        int c0 = 0;
+        int c1 = (w - 1) * 4;
+        int c2 = ((h - 1) * w) * 4;
+        int c3 = ((h - 1) * w + (w - 1)) * 4;
+        int bgR = ((px[c0] & 255) + (px[c1] & 255) + (px[c2] & 255) + (px[c3] & 255)) / 4;
+        int bgG = ((px[c0 + 1] & 255) + (px[c1 + 1] & 255) + (px[c2 + 1] & 255) + (px[c3 + 1] & 255)) / 4;
+        int bgB = ((px[c0 + 2] & 255) + (px[c1 + 2] & 255) + (px[c2 + 2] & 255) + (px[c3 + 2] & 255)) / 4;
+
+        bool[] rawMask = new bool[w * h];
+        int minX = w; int minY = h; int maxX = -1; int maxY = -1;
+        for (int y = 0; y < h; y = y + 1) {
+            for (int x = 0; x < w; x = x + 1) {
+                int idx = y * w + x;
+                int p = idx * 4;
+                bool fg;
+                if (hasAlpha) {
+                    fg = (px[p + 3] & 255) > 32;
+                } else {
+                    int dr = (px[p] & 255) - bgR;
+                    int dg = (px[p + 1] & 255) - bgG;
+                    int db = (px[p + 2] & 255) - bgB;
+                    fg = (dr * dr + dg * dg + db * db) > (18 * 18);
+                }
+                rawMask[idx] = fg;
+                if (fg) {
+                    if (x < minX) { minX = x; }
+                    if (x > maxX) { maxX = x; }
+                    if (y < minY) { minY = y; }
+                    if (y > maxY) { maxY = y; }
+                }
+            }
+        }
+        if (maxX < minX || maxY < minY) { return null; }
+
+        int cw = maxX - minX + 1;
+        int ch = maxY - minY + 1;
+        bool[] mask = new bool[cw * ch];
+        byte[] croppedPx = new byte[cw * ch * 4];
+        for (int y = 0; y < ch; y = y + 1) {
+            int sy = minY + y;
+            for (int x = 0; x < cw; x = x + 1) {
+                int sx = minX + x;
+                int dIdx = y * cw + x;
+                int sIdx = sy * w + sx;
+                mask[dIdx] = rawMask[sIdx];
+                croppedPx[dIdx * 4 + 0] = px[sIdx * 4 + 0];
+                croppedPx[dIdx * 4 + 1] = px[sIdx * 4 + 1];
+                croppedPx[dIdx * 4 + 2] = px[sIdx * 4 + 2];
+                croppedPx[dIdx * 4 + 3] = px[sIdx * 4 + 3];
+            }
+        }
+
+        // Compute interior confidence: pixels adjacent to background get lower confidence to avoid halo bleed.
+        float[] conf = new float[cw * ch];
+        for (int y = 0; y < ch; y = y + 1) {
+            for (int x = 0; x < cw; x = x + 1) {
+                int idx = y * cw + x;
+                if (!mask[idx]) { conf[idx] = 0.0f; continue; }
+                bool border1 = (x == 0 || y == 0 || x == cw - 1 || y == ch - 1)
+                    || !mask[idx - 1] || !mask[idx + 1] || !mask[idx - cw] || !mask[idx + cw];
+                conf[idx] = border1 ? 0.35f : 1.0f;
+            }
+        }
+
+        ViewSampleBuffer vb = new ViewSampleBuffer();
+        vb.Width = cw;
+        vb.Height = ch;
+        vb.Pixels = croppedPx;
+        vb.Mask = mask;
+        vb.EdgeConfidence = conf;
+        return vb;
+    }
+
+    private static void DilateGutter(byte[] rgba, byte[] origMask, int w, int h, int passes) {
+        int n = w * h;
+        byte[] curMask = new byte[n];
+        byte[] nextMask = new byte[n];
+        byte[] tmp = new byte[n * 4];
+        for (int i = 0; i < n; i = i + 1) { curMask[i] = origMask[i]; }
+        for (int i = 0; i < n * 4; i = i + 1) { tmp[i] = rgba[i]; }
+
+        for (int p = 0; p < passes; p = p + 1) {
+            bool anyFilled = false;
+            for (int i = 0; i < n; i = i + 1) { nextMask[i] = curMask[i]; }
+            for (int y = 0; y < h; y = y + 1) {
+                for (int x = 0; x < w; x = x + 1) {
+                    int idx = y * w + x;
+                    if (curMask[idx] != 0) { continue; }
+                    int sumR = 0; int sumG = 0; int sumB = 0; int cnt = 0;
+                    for (int dy = -1; dy <= 1; dy = dy + 1) {
+                        int ny = y + dy;
+                        if (ny < 0 || ny >= h) { continue; }
+                        for (int dx = -1; dx <= 1; dx = dx + 1) {
+                            if (dx == 0 && dy == 0) { continue; }
+                            int nx = x + dx;
+                            if (nx < 0 || nx >= w) { continue; }
+                            int nIdx = ny * w + nx;
+                            if (curMask[nIdx] != 0) {
+                                int off = nIdx * 4;
+                                sumR = sumR + (rgba[off + 0] & 255);
+                                sumG = sumG + (rgba[off + 1] & 255);
+                                sumB = sumB + (rgba[off + 2] & 255);
+                                cnt = cnt + 1;
+                            }
+                        }
+                    }
+                    if (cnt > 0) {
+                        int dOff = idx * 4;
+                        tmp[dOff + 0] = (byte)(sumR / cnt);
+                        tmp[dOff + 1] = (byte)(sumG / cnt);
+                        tmp[dOff + 2] = (byte)(sumB / cnt);
+                        tmp[dOff + 3] = 255;
+                        nextMask[idx] = 1;
+                        anyFilled = true;
+                    }
+                }
+            }
+            for (int i = 0; i < n; i = i + 1) { curMask[i] = nextMask[i]; }
+            for (int i = 0; i < n * 4; i = i + 1) { rgba[i] = tmp[i]; }
+            if (!anyFilled) { break; }
+        }
+    }
+
+    private static void RasterizeLowPolyGbuffer(Mesh3D mesh, int w, int h,
+                                                out float[] posX, out float[] posY, out float[] posZ,
+                                                out float[] nrmX, out float[] nrmY, out float[] nrmZ,
+                                                out byte[] cov) {
+        int n = w * h;
+        posX = new float[n]; posY = new float[n]; posZ = new float[n];
+        nrmX = new float[n]; nrmY = new float[n]; nrmZ = new float[n];
+        cov = new byte[n];
+
+        float[] v = mesh.VertexArray();
+        ushort[] ix = mesh.IndexArray();
+        int step = mesh.StrideFloats();
+        int triCount = ix.Length / 3;
+
+        for (int t = 0; t < triCount; t = t + 1) {
+            int i0 = (int)ix[t * 3 + 0] * step;
+            int i1 = (int)ix[t * 3 + 1] * step;
+            int i2 = (int)ix[t * 3 + 2] * step;
+
+            float u0 = v[i0 + 6] * (float)w; float v0 = v[i0 + 7] * (float)h;
+            float u1 = v[i1 + 6] * (float)w; float v1 = v[i1 + 7] * (float)h;
+            float u2 = v[i2 + 6] * (float)w; float v2 = v[i2 + 7] * (float)h;
+
+            float denom = (v1 - v2) * (u0 - u2) + (u2 - u1) * (v0 - v2);
+            if (Math.Abs(denom) < 1.0e-7f) { continue; }
+            float invD = 1.0f / denom;
+
+            int minX = Math.Clamp((int)Math.Floor((double)Math.Min(u0, Math.Min(u1, u2))), 0, w - 1);
+            int maxX = Math.Clamp((int)Math.Ceiling((double)Math.Max(u0, Math.Max(u1, u2))), 0, w - 1);
+            int minY = Math.Clamp((int)Math.Floor((double)Math.Min(v0, Math.Min(v1, v2))), 0, h - 1);
+            int maxY = Math.Clamp((int)Math.Ceiling((double)Math.Max(v0, Math.Max(v1, v2))), 0, h - 1);
+
+            for (int py = minY; py <= maxY; py = py + 1) {
+                float cy = (float)py + 0.5f;
+                for (int px = minX; px <= maxX; px = px + 1) {
+                    float cx = (float)px + 0.5f;
+                    float l0 = ((v1 - v2) * (cx - u2) + (u2 - u1) * (cy - v2)) * invD;
+                    float l1 = ((v2 - v0) * (cx - u2) + (u0 - u2) * (cy - v2)) * invD;
+                    float l2 = 1.0f - l0 - l1;
+                    if (l0 < -1.0e-4f || l1 < -1.0e-4f || l2 < -1.0e-4f) { continue; }
+
+                    int idx = py * w + px;
+                    posX[idx] = l0 * v[i0 + 0] + l1 * v[i1 + 0] + l2 * v[i2 + 0];
+                    posY[idx] = l0 * v[i0 + 1] + l1 * v[i1 + 1] + l2 * v[i2 + 1];
+                    posZ[idx] = l0 * v[i0 + 2] + l1 * v[i1 + 2] + l2 * v[i2 + 2];
+                    nrmX[idx] = l0 * v[i0 + 3] + l1 * v[i1 + 3] + l2 * v[i2 + 3];
+                    nrmY[idx] = l0 * v[i0 + 4] + l1 * v[i1 + 4] + l2 * v[i2 + 4];
+                    nrmZ[idx] = l0 * v[i0 + 5] + l1 * v[i1 + 5] + l2 * v[i2 + 5];
+                    cov[idx] = 1;
+                }
+            }
+        }
+    }
+}

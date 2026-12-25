@@ -1,0 +1,134 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Drawing.Imaging.Codecs;
+
+namespace Zan.Modeling.Reconstruction;
+
+// Multi-view orthographic input bundle for annotated 2D-to-3D SDF reconstruction,
+// relief carving, high-to-low retopology, and de-lit multi-view PBR texture projection.
+public sealed class OrthoViewSet {
+    public DecodedImage Front;
+    public DecodedImage Back;
+    public DecodedImage Side;
+    public DecodedImage RightSide;
+    public DecodedImage Top;
+
+    public DecodedImage FrontLabels;
+    public DecodedImage BackLabels;
+    public DecodedImage SideLabels;
+    public DecodedImage RightSideLabels;
+    public DecodedImage TopLabels;
+
+    public DecodedImage FrontRelief;
+    public DecodedImage BackRelief;
+    public DecodedImage SideRelief;
+    public DecodedImage RightSideRelief;
+    public DecodedImage TopRelief;
+
+    public Vector3 TargetSize;
+    public int VoxelResolution;
+    public int TargetPartTriangles;
+    public int TextureSize;
+    public int AoRays;
+    public bool InferReliefFromColor;
+    public float ReliefStrength;
+    public float DeLightStrength;
+    public float AoMix;
+    public float DefaultRoughness;
+    public float DefaultMetallic;
+    public bool SymmetricX;
+
+    internal List<string> PartNames;
+    internal List<int> PartLabelRgbs;
+    internal List<float> PartRoughness;
+    internal List<float> PartMetallic;
+
+    public OrthoViewSet() {
+        this.TargetSize = Vector3.Zero;
+        this.VoxelResolution = 64;
+        this.TargetPartTriangles = 1600;
+        this.TextureSize = 512;
+        this.AoRays = 12;
+        this.InferReliefFromColor = true;
+        this.ReliefStrength = 0.016f;
+        this.DeLightStrength = 0.65f;
+        this.AoMix = 0.35f;
+        this.DefaultRoughness = 0.52f;
+        this.DefaultMetallic = 0.25f;
+        this.SymmetricX = false;
+        this.PartNames = new List<string>();
+        this.PartLabelRgbs = new List<int>();
+        this.PartRoughness = new List<float>();
+        this.PartMetallic = new List<float>();
+    }
+
+    public static OrthoViewSet FromPngBytes(byte[] frontPng, byte[] sidePng,
+                                            byte[] backPng = null, byte[] topPng = null,
+                                            byte[] rightSidePng = null,
+                                            Vector3 targetSize = default(Vector3)) {
+        if (frontPng == null || sidePng == null) {
+            throw new ArgumentNullException("frontPng and sidePng are required.");
+        }
+        OrthoViewSet set = new OrthoViewSet();
+        set.Front = OrthoViewSet.DecodeRequired(frontPng, "frontPng");
+        set.Side = OrthoViewSet.DecodeRequired(sidePng, "sidePng");
+        set.Back = OrthoViewSet.DecodeOptional(backPng);
+        set.Top = OrthoViewSet.DecodeOptional(topPng);
+        set.RightSide = OrthoViewSet.DecodeOptional(rightSidePng);
+        set.TargetSize = targetSize;
+        return set;
+    }
+
+    public OrthoViewSet WithSemanticLabelPngs(byte[] frontLabelPng, byte[] sideLabelPng = null,
+                                              byte[] backLabelPng = null, byte[] topLabelPng = null,
+                                              byte[] rightSideLabelPng = null) {
+        this.FrontLabels = OrthoViewSet.DecodeOptional(frontLabelPng);
+        this.SideLabels = OrthoViewSet.DecodeOptional(sideLabelPng);
+        this.BackLabels = OrthoViewSet.DecodeOptional(backLabelPng);
+        this.TopLabels = OrthoViewSet.DecodeOptional(topLabelPng);
+        this.RightSideLabels = OrthoViewSet.DecodeOptional(rightSideLabelPng);
+        return this;
+    }
+
+    public OrthoViewSet WithReliefPngs(byte[] frontReliefPng, byte[] sideReliefPng = null,
+                                       byte[] backReliefPng = null, byte[] topReliefPng = null,
+                                       byte[] rightSideReliefPng = null) {
+        this.FrontRelief = OrthoViewSet.DecodeOptional(frontReliefPng);
+        this.SideRelief = OrthoViewSet.DecodeOptional(sideReliefPng);
+        this.BackRelief = OrthoViewSet.DecodeOptional(backReliefPng);
+        this.TopRelief = OrthoViewSet.DecodeOptional(topReliefPng);
+        this.RightSideRelief = OrthoViewSet.DecodeOptional(rightSideReliefPng);
+        return this;
+    }
+
+    public OrthoViewSet RegisterSemanticPart(string name, int labelRgb,
+                                             float roughness = 0.52f, float metallic = 0.25f) {
+        string cleanName = (name != null && name.Length > 0) ? name : ("Part" + this.PartNames.Count.ToString());
+        this.PartNames.Add(cleanName);
+        this.PartLabelRgbs.Add(labelRgb & 0xFFFFFF);
+        this.PartRoughness.Add(Math.Clamp(roughness, 0.04f, 0.98f));
+        this.PartMetallic.Add(Math.Clamp(metallic, 0.0f, 1.0f));
+        return this;
+    }
+
+    public bool HasSemanticLabels() {
+        return this.FrontLabels != null || this.SideLabels != null
+            || this.BackLabels != null || this.TopLabels != null || this.RightSideLabels != null;
+    }
+
+    private static DecodedImage DecodeRequired(byte[] png, string paramName) {
+        DecodedImage img = PngCodec.Decode(png);
+        if (img == null || img.Width < 8 || img.Height < 8) {
+            throw new ArgumentException("Could not decode required orthographic view PNG: " + paramName);
+        }
+        return img;
+    }
+
+    private static DecodedImage DecodeOptional(byte[] png) {
+        if (png == null || png.Length == 0) { return null; }
+        DecodedImage img = PngCodec.Decode(png);
+        if (img == null || img.Width < 8 || img.Height < 8) { return null; }
+        return img;
+    }
+}

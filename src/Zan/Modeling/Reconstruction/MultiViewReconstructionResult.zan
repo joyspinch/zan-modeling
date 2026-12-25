@@ -1,0 +1,26 @@
+using System.Collections.Generic;
+using Zan.Modeling.Props;
+
+namespace Zan.Modeling.Reconstruction;
+
+// Aggregate output of MultiViewSdfReconstructor containing all reconstructed semantic parts,
+// the assembled multi-material GamePropModel, closed-loop orthogonal IoU metrics, and diff overlay PNG.
+public sealed class MultiViewReconstructionResult {
+    public float SizeX;
+    public float SizeY;
+    public float SizeZ;
+    public List<MultiViewPartResult> Parts;
+    public GamePropModel PropModel;
+    public float OverallFrontIoU;
+    public float OverallSideIoU;
+    public float OverallBackIoU;
+    public float OverallTopIoU;
+    public float OverallMeanIoU;
+    public int TotalHighPolyTriangles;
+    public int TotalLowPolyTriangles;
+    public byte[] CompareOverlayPng;
+
+    public MultiViewReconstructionResult() {
+        this.Parts = new List<MultiViewPartResult>();
+    }
+}

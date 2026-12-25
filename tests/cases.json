@@ -14,6 +14,11 @@
     "out": "tests/conformance/modeling_manifold_contacts.out",
     "src": "tests/conformance/modeling_manifold_contacts.zan"
   },
+  "modeling_multiview_sdf": {
+    "arc": true,
+    "out": "tests/conformance/modeling_multiview_sdf.out",
+    "src": "tests/conformance/modeling_multiview_sdf.zan"
+  },
   "modeling_phase2_selectors_placement": {
     "arc": true,
     "out": "tests/conformance/modeling_phase2_selectors_placement.out",

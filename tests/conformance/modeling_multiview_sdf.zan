@@ -1,0 +1,204 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Drawing.Imaging;
+using Zan.Game.Render3D;
+using Zan.Modeling.Reconstruction;
+using Zan.Modeling.Sdf;
+using Zan.Render3D.Software;
+
+namespace ModelingMultiViewSdfTest;
+
+public static class Program {
+    private static byte[] RenderOrthoPng(List<Mesh3D> meshes, List<int> argbs, Vector3 dims, int mode, int size, bool flatLabel) {
+        SoftRaster3D raster = new SoftRaster3D();
+        try {
+            if (!raster.Resize(size, size)) { throw new InvalidOperationException("SoftRaster3D resize failed."); }
+            raster.ZeroToOneDepth = false;
+            raster.ClearLights();
+            raster.Ambient = flatLabel ? 1.0f : 0.45f;
+            if (!flatLabel) {
+                raster.AddDirectionalLight(0.45f, 0.75f, 0.65f, 0.75f, 0.08f);
+            }
+
+            float ix = 1.80f / dims.X;
+            float iy = 1.80f / dims.Y;
+            float iz = 1.80f / dims.Z;
+            float hy = dims.Y * 0.5f;
+            float[] mvp;
+            if (mode == 0) {
+                mvp = new float[] {
+                    ix, 0.0f, 0.0f, 0.0f,
+                    0.0f, iy, 0.0f, -iy * hy,
+                    0.0f, 0.0f, -iz * 0.8f, 0.0f,
+                    0.0f, 0.0f, 0.0f, 1.0f
+                };
+            } else if (mode == 1) {
+                mvp = new float[] {
+                    0.0f, 0.0f, iz, 0.0f,
+                    0.0f, iy, 0.0f, -iy * hy,
+                    ix * 0.8f, 0.0f, 0.0f, 0.0f,
+                    0.0f, 0.0f, 0.0f, 1.0f
+                };
+            } else if (mode == 2) {
+                mvp = new float[] {
+                    -ix, 0.0f, 0.0f, 0.0f,
+                    0.0f, iy, 0.0f, -iy * hy,
+                    0.0f, 0.0f, iz * 0.8f, 0.0f,
+                    0.0f, 0.0f, 0.0f, 1.0f
+                };
+            } else {
+                mvp = new float[] {
+                    ix, 0.0f, 0.0f, 0.0f,
+                    0.0f, 0.0f, -iz, 0.0f,
+                    0.0f, -iy * 0.8f, 0.0f, iy * 0.8f * hy,
+                    0.0f, 0.0f, 0.0f, 1.0f
+                };
+            }
+
+            raster.SetMvp(mvp);
+            raster.Clear(0x00000000);
+
+            for (int k = 0; k < meshes.Count; k = k + 1) {
+                float[] v = meshes[k].VertexArray();
+                ushort[] idx = meshes[k].IndexArray();
+                int step = meshes[k].StrideFloats();
+                int[] ids = new int[idx.Length];
+                for (int i = 0; i < idx.Length; i = i + 1) { ids[i] = (int)idx[i]; }
+                raster.TintArgb = argbs[k];
+                raster.DrawTrianglesArray(v, step, 0, 3, -1, ids);
+            }
+
+            byte[] rgba = new byte[size * size * 4];
+            for (int y = 0; y < size; y = y + 1) {
+                for (int x = 0; x < size; x = x + 1) {
+                    int px = raster.ReadPixel(x, y);
+                    int off = (y * size + x) * 4;
+                    int rgb = px & 0xFFFFFF;
+                    if (rgb == 0) {
+                        rgba[off + 0] = 0; rgba[off + 1] = 0; rgba[off + 2] = 0; rgba[off + 3] = 0;
+                    } else {
+                        rgba[off + 0] = (byte)((px >> 16) & 255);
+                        rgba[off + 1] = (byte)((px >> 8) & 255);
+                        rgba[off + 2] = (byte)(px & 255);
+                        rgba[off + 3] = 255;
+                    }
+                }
+            }
+            return Png.Encode(size, size, rgba);
+        } finally {
+            raster.Dispose();
+        }
+    }
+
+    private static bool HasColorVariance(byte[] rgba) {
+        if (rgba == null || rgba.Length < 16) { return false; }
+        int minSum = 9999;
+        int maxSum = -1;
+        for (int i = 0; i < rgba.Length; i = i + 4) {
+            int s = (rgba[i] & 255) + (rgba[i + 1] & 255) + (rgba[i + 2] & 255);
+            if (s < minSum) { minSum = s; }
+            if (s > maxSum) { maxSum = s; }
+        }
+        return (maxSum - minSum) >= 12;
+    }
+
+    public static void Main() {
+        // 1. Build a 2-part ground-truth ornate shield (Steel Body + Gold Center Crest)
+        SdfVolume bodyVol = new SdfVolume();
+        bodyVol.AddRoundedBox(new Vector3(0.0f, 0.45f, 0.0f), new Vector3(0.28f, 0.42f, 0.07f), 0.045f,
+                              Quaternion.Identity, 0.01f, 0x3A5888);
+        Mesh3D gtBody = bodyVol.BuildMesh(0.025f, true, 1.0f);
+
+        SdfVolume crestVol = new SdfVolume();
+        crestVol.AddEllipsoid(new Vector3(0.0f, 0.48f, 0.11f), new Vector3(0.11f, 0.14f, 0.06f),
+                              Quaternion.Identity, 0.01f, 0xE6B84C);
+        Mesh3D gtCrest = crestVol.BuildMesh(0.020f, true, 1.0f);
+
+        List<Mesh3D> gtMeshes = new List<Mesh3D>();
+        gtMeshes.Add(gtBody);
+        gtMeshes.Add(gtCrest);
+
+        List<int> colorArgbs = new List<int>();
+        colorArgbs.Add(unchecked((int)0xFF3A5888));
+        colorArgbs.Add(unchecked((int)0xFFE6B84C));
+
+        List<int> labelArgbs = new List<int>();
+        labelArgbs.Add(unchecked((int)0xFFFF2020));
+        labelArgbs.Add(unchecked((int)0xFF20FF20));
+
+        Vector3 dims = new Vector3(0.56f, 0.84f, 0.24f);
+        int imgSize = 192;
+
+        byte[] frontCol = Program.RenderOrthoPng(gtMeshes, colorArgbs, dims, 0, imgSize, false);
+        byte[] sideCol = Program.RenderOrthoPng(gtMeshes, colorArgbs, dims, 1, imgSize, false);
+        byte[] backCol = Program.RenderOrthoPng(gtMeshes, colorArgbs, dims, 2, imgSize, false);
+        byte[] topCol = Program.RenderOrthoPng(gtMeshes, colorArgbs, dims, 3, imgSize, false);
+
+        byte[] frontLab = Program.RenderOrthoPng(gtMeshes, labelArgbs, dims, 0, imgSize, true);
+        byte[] sideLab = Program.RenderOrthoPng(gtMeshes, labelArgbs, dims, 1, imgSize, true);
+        byte[] backLab = Program.RenderOrthoPng(gtMeshes, labelArgbs, dims, 2, imgSize, true);
+        byte[] topLab = Program.RenderOrthoPng(gtMeshes, labelArgbs, dims, 3, imgSize, true);
+
+        // 2. Run pure-Zan MultiViewSdfReconstructor (semantic isolation + 2D EDT + Surface Nets + relief + retopo + de-lit PBR)
+        OrthoViewSet views = OrthoViewSet.FromPngBytes(frontCol, sideCol, backCol, topCol, null, dims)
+            .WithSemanticLabelPngs(frontLab, sideLab, backLab, topLab, null)
+            .RegisterSemanticPart("ShieldBody", 0xFF2020, 0.38f, 0.85f)
+            .RegisterSemanticPart("CenterCrest", 0x20FF20, 0.20f, 0.92f);
+        views.VoxelResolution = 40;
+        views.TargetPartTriangles = 520;
+        views.TextureSize = 256;
+        views.AoRays = 6;
+        views.ReliefStrength = 0.015f;
+
+        MultiViewReconstructionResult res = MultiViewSdfReconstructor.Reconstruct(views);
+
+        if (res.Parts.Count != 2) {
+            throw new InvalidOperationException("Expected 2 isolated semantic parts, got " + res.Parts.Count.ToString());
+        }
+        if (res.PropModel == null || res.PropModel.Parts.Count != 2) {
+            throw new InvalidOperationException("Expected assembled GamePropModel with 2 parts.");
+        }
+        if (res.OverallMeanIoU < 0.82f) {
+            throw new InvalidOperationException("Expected OverallMeanIoU >= 0.82, got " + res.OverallMeanIoU.ToString());
+        }
+        if (res.OverallFrontIoU < 0.85f || res.OverallSideIoU < 0.80f) {
+            throw new InvalidOperationException("Front/Side IoU too low: "
+                + res.OverallFrontIoU.ToString() + " / " + res.OverallSideIoU.ToString());
+        }
+        if (res.CompareOverlayPng == null || res.CompareOverlayPng.Length < 200) {
+            throw new InvalidOperationException("CompareOverlayPng missing or empty.");
+        }
+
+        for (int i = 0; i < res.Parts.Count; i = i + 1) {
+            MultiViewPartResult pr = res.Parts[i];
+            if (pr.HighPolyTriangles < 100 || pr.LowPolyTriangles < 60) {
+                throw new InvalidOperationException("Part triangle count too low: " + pr.PartName);
+            }
+            if (pr.LowPolyTriangles > pr.HighPolyTriangles) {
+                throw new InvalidOperationException("Retopo did not reduce triangles for: " + pr.PartName);
+            }
+            if (pr.UvCoverage < 0.15f) {
+                throw new InvalidOperationException("UV coverage too low for: " + pr.PartName);
+            }
+            if (pr.Textures == null) {
+                throw new InvalidOperationException("Missing PBR textures for: " + pr.PartName);
+            }
+            byte[] albPng = pr.Textures.GetAlbedoPng();
+            byte[] nrmPng = pr.Textures.GetNormalPng();
+            byte[] ormPng = pr.Textures.GetOrmPng();
+            if (albPng == null || albPng.Length < 100 || nrmPng == null || nrmPng.Length < 100 || ormPng == null || ormPng.Length < 100) {
+                throw new InvalidOperationException("Invalid PBR PNG output for: " + pr.PartName);
+            }
+            if (!Program.HasColorVariance(pr.Textures.AlbedoRgba)) {
+                throw new InvalidOperationException("Projected Albedo lacks color/AO variance for: " + pr.PartName);
+            }
+        }
+
+        Console.WriteLine("PARTS=" + res.Parts.Count.ToString());
+        Console.WriteLine("PROP_PARTS=" + res.PropModel.Parts.Count.ToString());
+        Console.WriteLine("IOU_OK=true");
+        Console.WriteLine("PBR_OK=true");
+        Console.WriteLine("OVERLAY_OK=true");
+    }
+}

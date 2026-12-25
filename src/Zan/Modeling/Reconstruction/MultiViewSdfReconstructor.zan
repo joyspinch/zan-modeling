@@ -1,0 +1,1145 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Drawing.Imaging;
+using Zan.Drawing.Imaging.Codecs;
+using Zan.Game.Render3D;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.Props;
+using Zan.Modeling.Textures;
+using Zan.Render3D.Software;
+
+namespace Zan.Modeling.Reconstruction;
+
+// Pure-Zan multi-view annotated 2D-to-3D SDF reconstructor, relief sculptor,
+// high-to-low retopologizer, and de-lit PBR projector.
+// Pipeline:
+//   1. Foreground segmentation & aligned multi-view cropping
+//   2. Semantic part-ID isolation from annotated label maps (zero part webbing)
+//   3. Exact O(W*H) Felzenszwalb-Huttenlocher 2D Euclidean Distance Transform per view/part
+//   4. 3D Visual Hull SDF intersection + watertight Surface Nets dual extraction + Taubin smoothing
+//   5. Normal-weighted multi-view relief displacement carving on the high-poly mesh
+//   6. High-to-low retopology (QEM + Shrinkwrap + UV Unwrap + BVH Normal/AO/Curvature bake)
+//   7. Multi-view de-lit concept-art Albedo projection & PBR texture synthesis
+//   8. Closed-loop SoftRaster3D orthogonal IoU verification & diff overlay PNG
+public static class MultiViewSdfReconstructor {
+    private sealed class CroppedView {
+        public int Width;
+        public int Height;
+        public byte[] Rgba;
+        public bool[] FgMask;
+        public byte[] LabelRgba;
+        public float[] Relief;
+    }
+
+    private sealed class SemanticPartSpec {
+        public string Name;
+        public int LabelRgb;
+        public float Roughness;
+        public float Metallic;
+    }
+
+    public static MultiViewReconstructionResult Reconstruct(OrthoViewSet views) {
+        if (views == null || views.Front == null || views.Side == null) {
+            throw new ArgumentNullException("views (with Front and Side) is required.");
+        }
+
+        CroppedView cvFront = MultiViewSdfReconstructor.CropAlignedView(
+            views.Front, views.FrontLabels, views.FrontRelief, views.InferReliefFromColor);
+        CroppedView cvSide = MultiViewSdfReconstructor.CropAlignedView(
+            views.Side, views.SideLabels, views.SideRelief, views.InferReliefFromColor);
+        CroppedView cvBack = views.Back != null
+            ? MultiViewSdfReconstructor.CropAlignedView(views.Back, views.BackLabels, views.BackRelief, views.InferReliefFromColor)
+            : null;
+        CroppedView cvRight = views.RightSide != null
+            ? MultiViewSdfReconstructor.CropAlignedView(views.RightSide, views.RightSideLabels, views.RightSideRelief, views.InferReliefFromColor)
+            : null;
+        CroppedView cvTop = views.Top != null
+            ? MultiViewSdfReconstructor.CropAlignedView(views.Top, views.TopLabels, views.TopRelief, views.InferReliefFromColor)
+            : null;
+
+        Vector3 dims = (views.TargetSize.X > 0.0f && views.TargetSize.Y > 0.0f && views.TargetSize.Z > 0.0f)
+            ? views.TargetSize
+            : MultiViewSdfReconstructor.InferDimensions(cvFront, cvSide, cvTop);
+
+        List<SemanticPartSpec> specs = MultiViewSdfReconstructor.DiscoverSemanticParts(
+            views, cvFront, cvSide, cvBack, cvRight, cvTop);
+
+        MultiViewReconstructionResult result = new MultiViewReconstructionResult();
+        result.SizeX = dims.X;
+        result.SizeY = dims.Y;
+        result.SizeZ = dims.Z;
+        result.PropModel = new GamePropModel();
+        result.PropModel.Name = "MultiViewReconstructed";
+
+        List<Mesh3D> allLowMeshes = new List<Mesh3D>();
+        int voxelRes = Math.Clamp(views.VoxelResolution, 24, 128);
+        int targetTris = Math.Clamp(views.TargetPartTriangles, 120, 12000);
+        int texSize = Math.Clamp(views.TextureSize, 128, 2048);
+        int aoRays = Math.Clamp(views.AoRays, 4, 32);
+
+        for (int p = 0; p < specs.Count; p = p + 1) {
+            SemanticPartSpec spec = specs[p];
+            bool useLabel = spec.LabelRgb >= 0;
+
+            bool[] mFront = MultiViewSdfReconstructor.ExtractPartMask(cvFront, spec.LabelRgb, useLabel);
+            bool[] mSide = MultiViewSdfReconstructor.ExtractPartMask(cvSide, spec.LabelRgb, useLabel);
+            bool[] mBack = cvBack != null ? MultiViewSdfReconstructor.ExtractPartMask(cvBack, spec.LabelRgb, useLabel) : null;
+            bool[] mRight = cvRight != null ? MultiViewSdfReconstructor.ExtractPartMask(cvRight, spec.LabelRgb, useLabel) : null;
+            bool[] mTop = cvTop != null ? MultiViewSdfReconstructor.ExtractPartMask(cvTop, spec.LabelRgb, useLabel) : null;
+
+            if (!MultiViewSdfReconstructor.HasAnyTrue(mFront) && !MultiViewSdfReconstructor.HasAnyTrue(mSide)) {
+                continue;
+            }
+            // If a part is occluded in one side view but visible in Front, fall back to full foreground in the occluded view.
+            if (!MultiViewSdfReconstructor.HasAnyTrue(mFront)) { mFront = cvFront.FgMask; }
+            if (!MultiViewSdfReconstructor.HasAnyTrue(mSide)) { mSide = cvSide.FgMask; }
+            if (mBack != null && !MultiViewSdfReconstructor.HasAnyTrue(mBack)) { mBack = null; }
+            if (mRight != null && !MultiViewSdfReconstructor.HasAnyTrue(mRight)) { mRight = null; }
+            if (mTop != null && !MultiViewSdfReconstructor.HasAnyTrue(mTop)) { mTop = null; }
+
+            float[] sdfFront = MultiViewSdfReconstructor.ComputeSignedDistanceMeters(mFront, cvFront.Width, cvFront.Height, dims.X, dims.Y);
+            float[] sdfSide = MultiViewSdfReconstructor.ComputeSignedDistanceMeters(mSide, cvSide.Width, cvSide.Height, dims.Z, dims.Y);
+            float[] sdfBack = mBack != null
+                ? MultiViewSdfReconstructor.ComputeSignedDistanceMeters(mBack, cvBack.Width, cvBack.Height, dims.X, dims.Y)
+                : null;
+            float[] sdfRight = mRight != null
+                ? MultiViewSdfReconstructor.ComputeSignedDistanceMeters(mRight, cvRight.Width, cvRight.Height, dims.Z, dims.Y)
+                : null;
+            float[] sdfTop = mTop != null
+                ? MultiViewSdfReconstructor.ComputeSignedDistanceMeters(mTop, cvTop.Width, cvTop.Height, dims.X, dims.Z)
+                : null;
+
+            int domSrgb = MultiViewSdfReconstructor.DominantMaskColor(cvFront, mFront, cvSide, mSide);
+
+            Mesh3D highPoly = MultiViewSdfReconstructor.ExtractVisualHullSurfaceNets(
+                dims, voxelRes, views.SymmetricX, domSrgb,
+                cvFront, mFront, sdfFront,
+                cvSide, mSide, sdfSide,
+                cvBack, mBack, sdfBack,
+                cvRight, mRight, sdfRight,
+                cvTop, mTop, sdfTop);
+            if (highPoly == null || highPoly.IndexCount() < 12) { continue; }
+
+            highPoly = MeshRefiner.TaubinSmooth(highPoly, 3, 0.42f, -0.44f, 55.0f);
+
+            if (views.ReliefStrength > 1.0e-5f) {
+                highPoly = MultiViewSdfReconstructor.ApplyMultiViewRelief(
+                    highPoly, dims, views.ReliefStrength, cvFront, cvSide, cvBack, cvRight, cvTop);
+            }
+
+            int partTargetTris = Math.Min(targetTris, Math.Max(120, highPoly.IndexCount() / 3));
+            GameAssetPackage pkg = GameAssetPipeline.BuildFromHighPoly(
+                highPoly, spec.Name, partTargetTris, null, texSize,
+                62.0f, 0.70f, 0.0f, aoRays, spec.Roughness, spec.Metallic);
+
+            PbrTextureSet projectedPbr = MultiViewTextureProjector.ProjectDeLitPbr(
+                pkg.Lod0, pkg.BakedMaps, views, dims, spec.Name,
+                spec.Roughness, spec.Metallic, domSrgb,
+                views.DeLightStrength, views.AoMix);
+
+            List<Mesh3D> singlePartList = new List<Mesh3D>();
+            singlePartList.Add(pkg.Lod0);
+            float pFi; float pSi; float pBi; float pTi;
+            bool[] dPF; bool[] dPS; bool[] dPB; bool[] dPT;
+            MultiViewSdfReconstructor.EvaluateOrthogonalIoU(
+                singlePartList, dims,
+                cvFront, mFront, cvSide, mSide, cvBack, mBack, cvTop, mTop,
+                out pFi, out pSi, out pBi, out pTi, out dPF, out dPS, out dPB, out dPT);
+
+            float pSum = pFi + pSi;
+            int pCnt = 2;
+            if (mBack != null) { pSum = pSum + pBi; pCnt = pCnt + 1; }
+            if (mTop != null) { pSum = pSum + pTi; pCnt = pCnt + 1; }
+
+            MultiViewPartResult pr = new MultiViewPartResult();
+            pr.PartName = spec.Name;
+            pr.LabelRgb = spec.LabelRgb;
+            pr.DominantSrgb = domSrgb;
+            pr.Roughness = spec.Roughness;
+            pr.Metallic = spec.Metallic;
+            pr.HighPoly = highPoly;
+            pr.LowPoly = pkg.Lod0;
+            pr.Textures = projectedPbr;
+            pr.BakedMaps = pkg.BakedMaps;
+            pr.HighPolyTriangles = highPoly.IndexCount() / 3;
+            pr.LowPolyTriangles = pkg.Lod0.IndexCount() / 3;
+            pr.UvCoverage = pkg.UvCoverage;
+            pr.FrontIoU = pFi;
+            pr.SideIoU = pSi;
+            pr.BackIoU = pBi;
+            pr.TopIoU = pTi;
+            pr.MeanIoU = pSum / (float)pCnt;
+
+            result.Parts.Add(pr);
+            result.TotalHighPolyTriangles = result.TotalHighPolyTriangles + pr.HighPolyTriangles;
+            result.TotalLowPolyTriangles = result.TotalLowPolyTriangles + pr.LowPolyTriangles;
+            allLowMeshes.Add(pkg.Lod0);
+
+            result.PropModel.AddPart(spec.Name, pkg.Lod0, domSrgb, spec.Roughness, spec.Metallic,
+                                     Vector3.Zero, projectedPbr);
+        }
+
+        if (allLowMeshes.Count == 0) {
+            throw new InvalidOperationException("MultiViewSdfReconstructor produced zero valid parts.");
+        }
+
+        bool[] predF; bool[] predS; bool[] predB; bool[] predT;
+        MultiViewSdfReconstructor.EvaluateOrthogonalIoU(
+            allLowMeshes, dims,
+            cvFront, cvFront.FgMask, cvSide, cvSide.FgMask,
+            cvBack, cvBack != null ? cvBack.FgMask : null,
+            cvTop, cvTop != null ? cvTop.FgMask : null,
+            out result.OverallFrontIoU, out result.OverallSideIoU,
+            out result.OverallBackIoU, out result.OverallTopIoU,
+            out predF, out predS, out predB, out predT);
+
+        float sumIoU = result.OverallFrontIoU + result.OverallSideIoU;
+        int viewCnt = 2;
+        if (cvBack != null) { sumIoU = sumIoU + result.OverallBackIoU; viewCnt = viewCnt + 1; }
+        if (cvTop != null) { sumIoU = sumIoU + result.OverallTopIoU; viewCnt = viewCnt + 1; }
+        result.OverallMeanIoU = sumIoU / (float)viewCnt;
+
+        result.CompareOverlayPng = MultiViewSdfReconstructor.EncodeCompareOverlay(
+            cvFront, predF, cvSide, predS, cvBack, predB, cvTop, predT);
+
+        return result;
+    }
+
+    private static CroppedView CropAlignedView(DecodedImage img, DecodedImage labelImg,
+                                               DecodedImage reliefImg, bool inferRelief) {
+        int w = img.Width;
+        int h = img.Height;
+        byte[] px = img.Pixels;
+
+        bool hasAlpha = false;
+        for (int i = 0; i < w * h; i = i + 1) {
+            if ((px[i * 4 + 3] & 255) < 248) { hasAlpha = true; break; }
+        }
+        int c0 = 0;
+        int c1 = (w - 1) * 4;
+        int c2 = ((h - 1) * w) * 4;
+        int c3 = ((h - 1) * w + (w - 1)) * 4;
+        int bgR = ((px[c0] & 255) + (px[c1] & 255) + (px[c2] & 255) + (px[c3] & 255)) / 4;
+        int bgG = ((px[c0 + 1] & 255) + (px[c1 + 1] & 255) + (px[c2 + 1] & 255) + (px[c3 + 1] & 255)) / 4;
+        int bgB = ((px[c0 + 2] & 255) + (px[c1 + 2] & 255) + (px[c2 + 2] & 255) + (px[c3 + 2] & 255)) / 4;
+
+        bool[] rawMask = new bool[w * h];
+        int minX = w; int minY = h; int maxX = -1; int maxY = -1;
+        for (int y = 0; y < h; y = y + 1) {
+            for (int x = 0; x < w; x = x + 1) {
+                int idx = y * w + x;
+                int p = idx * 4;
+                bool fg;
+                if (hasAlpha) {
+                    fg = (px[p + 3] & 255) > 32;
+                } else {
+                    int dr = (px[p] & 255) - bgR;
+                    int dg = (px[p + 1] & 255) - bgG;
+                    int db = (px[p + 2] & 255) - bgB;
+                    fg = (dr * dr + dg * dg + db * db) > (18 * 18);
+                }
+                rawMask[idx] = fg;
+                if (fg) {
+                    if (x < minX) { minX = x; }
+                    if (x > maxX) { maxX = x; }
+                    if (y < minY) { minY = y; }
+                    if (y > maxY) { maxY = y; }
+                }
+            }
+        }
+        if (maxX < minX || maxY < minY) {
+            throw new ArgumentException("No foreground silhouette pixels detected in orthographic view.");
+        }
+
+        int cw = maxX - minX + 1;
+        int ch = maxY - minY + 1;
+        CroppedView cv = new CroppedView();
+        cv.Width = cw;
+        cv.Height = ch;
+        cv.Rgba = new byte[cw * ch * 4];
+        cv.FgMask = new bool[cw * ch];
+        bool hasLab = (labelImg != null && labelImg.Width == w && labelImg.Height == h && labelImg.Pixels != null);
+        if (hasLab) { cv.LabelRgba = new byte[cw * ch * 4]; }
+
+        for (int y = 0; y < ch; y = y + 1) {
+            int sy = minY + y;
+            for (int x = 0; x < cw; x = x + 1) {
+                int sx = minX + x;
+                int dIdx = y * cw + x;
+                int sIdx = sy * w + sx;
+                cv.FgMask[dIdx] = rawMask[sIdx];
+                cv.Rgba[dIdx * 4 + 0] = px[sIdx * 4 + 0];
+                cv.Rgba[dIdx * 4 + 1] = px[sIdx * 4 + 1];
+                cv.Rgba[dIdx * 4 + 2] = px[sIdx * 4 + 2];
+                cv.Rgba[dIdx * 4 + 3] = px[sIdx * 4 + 3];
+                if (hasLab) {
+                    cv.LabelRgba[dIdx * 4 + 0] = labelImg.Pixels[sIdx * 4 + 0];
+                    cv.LabelRgba[dIdx * 4 + 1] = labelImg.Pixels[sIdx * 4 + 1];
+                    cv.LabelRgba[dIdx * 4 + 2] = labelImg.Pixels[sIdx * 4 + 2];
+                    cv.LabelRgba[dIdx * 4 + 3] = labelImg.Pixels[sIdx * 4 + 3];
+                }
+            }
+        }
+
+        if (reliefImg != null && reliefImg.Width == w && reliefImg.Height == h && reliefImg.Pixels != null) {
+            cv.Relief = new float[cw * ch];
+            for (int y = 0; y < ch; y = y + 1) {
+                int sy = minY + y;
+                for (int x = 0; x < cw; x = x + 1) {
+                    int sx = minX + x;
+                    int dIdx = y * cw + x;
+                    if (!cv.FgMask[dIdx]) { continue; }
+                    int sp = (sy * w + sx) * 4;
+                    float lum = (0.2126f * (float)(reliefImg.Pixels[sp] & 255)
+                               + 0.7152f * (float)(reliefImg.Pixels[sp + 1] & 255)
+                               + 0.0722f * (float)(reliefImg.Pixels[sp + 2] & 255)) / 255.0f;
+                    cv.Relief[dIdx] = Math.Clamp((lum - 0.5f) * 2.0f, -1.0f, 1.0f);
+                }
+            }
+        } else if (inferRelief) {
+            cv.Relief = MultiViewSdfReconstructor.ExtractHighPassRelief(cv.Rgba, cv.FgMask, cw, ch);
+        }
+
+        return cv;
+    }
+
+    private static float[] ExtractHighPassRelief(byte[] rgba, bool[] mask, int w, int h) {
+        int n = w * h;
+        float[] lum = new float[n];
+        for (int i = 0; i < n; i = i + 1) {
+            if (!mask[i]) { continue; }
+            int p = i * 4;
+            lum[i] = (0.2126f * (float)(rgba[p] & 255)
+                    + 0.7152f * (float)(rgba[p + 1] & 255)
+                    + 0.0722f * (float)(rgba[p + 2] & 255)) / 255.0f;
+        }
+        float[] blurA = new float[n];
+        float[] blurB = new float[n];
+        int rad = Math.Clamp(Math.Min(w, h) / 28, 2, 6);
+
+        // Separable masked horizontal + vertical box blur (2 passes) to isolate surface relief from global shading.
+        for (int pass = 0; pass < 2; pass = pass + 1) {
+            float[] src = pass == 0 ? lum : blurB;
+            for (int y = 0; y < h; y = y + 1) {
+                for (int x = 0; x < w; x = x + 1) {
+                    int idx = y * w + x;
+                    if (!mask[idx]) { blurA[idx] = 0.0f; continue; }
+                    float sum = 0.0f; int cnt = 0;
+                    int x0 = Math.Max(0, x - rad);
+                    int x1 = Math.Min(w - 1, x + rad);
+                    for (int kx = x0; kx <= x1; kx = kx + 1) {
+                        int kIdx = y * w + kx;
+                        if (mask[kIdx]) { sum = sum + src[kIdx]; cnt = cnt + 1; }
+                    }
+                    blurA[idx] = cnt > 0 ? (sum / (float)cnt) : src[idx];
+                }
+            }
+            for (int y = 0; y < h; y = y + 1) {
+                for (int x = 0; x < w; x = x + 1) {
+                    int idx = y * w + x;
+                    if (!mask[idx]) { blurB[idx] = 0.0f; continue; }
+                    float sum = 0.0f; int cnt = 0;
+                    int y0 = Math.Max(0, y - rad);
+                    int y1 = Math.Min(h - 1, y + rad);
+                    for (int ky = y0; ky <= y1; ky = ky + 1) {
+                        int kIdx = ky * w + x;
+                        if (mask[kIdx]) { sum = sum + blurA[kIdx]; cnt = cnt + 1; }
+                    }
+                    blurB[idx] = cnt > 0 ? (sum / (float)cnt) : blurA[idx];
+                }
+            }
+        }
+
+        float[] relief = new float[n];
+        for (int i = 0; i < n; i = i + 1) {
+            if (!mask[i]) { continue; }
+            relief[i] = Math.Clamp((lum[i] - blurB[i]) * 3.2f, -1.0f, 1.0f);
+        }
+        return relief;
+    }
+
+    private static Vector3 InferDimensions(CroppedView f, CroppedView s, CroppedView t) {
+        double yOverX = (double)f.Height / Math.Max(1.0, (double)f.Width);
+        double zOverY = (double)s.Width / Math.Max(1.0, (double)s.Height);
+        double zOverX = yOverX * zOverY;
+        if (t != null) {
+            double zOverXDirect = (double)t.Height / Math.Max(1.0, (double)t.Width);
+            zOverX = Math.Sqrt(zOverX * zOverXDirect);
+        }
+        double scale = 1.0 / Math.Max(1.0, Math.Max(yOverX, zOverX));
+        return new Vector3((float)(1.0 * scale), (float)(yOverX * scale), (float)(zOverX * scale));
+    }
+
+    private static List<SemanticPartSpec> DiscoverSemanticParts(OrthoViewSet views,
+                                                                CroppedView f, CroppedView s,
+                                                                CroppedView b, CroppedView r, CroppedView t) {
+        List<SemanticPartSpec> list = new List<SemanticPartSpec>();
+        bool hasAnyLabels = (f.LabelRgba != null || s.LabelRgba != null
+            || (b != null && b.LabelRgba != null)
+            || (r != null && r.LabelRgba != null)
+            || (t != null && t.LabelRgba != null));
+
+        if (!hasAnyLabels) {
+            SemanticPartSpec body = new SemanticPartSpec();
+            body.Name = "Body";
+            body.LabelRgb = -1;
+            body.Roughness = views.DefaultRoughness;
+            body.Metallic = views.DefaultMetallic;
+            list.Add(body);
+            return list;
+        }
+
+        if (views.PartNames.Count > 0) {
+            for (int i = 0; i < views.PartNames.Count; i = i + 1) {
+                SemanticPartSpec sp = new SemanticPartSpec();
+                sp.Name = views.PartNames[i];
+                sp.LabelRgb = views.PartLabelRgbs[i];
+                sp.Roughness = views.PartRoughness[i];
+                sp.Metallic = views.PartMetallic[i];
+                list.Add(sp);
+            }
+            return list;
+        }
+
+        // Auto-discover distinct quantized label colors from the primary Front label map.
+        Dictionary<int, int> counts = new Dictionary<int, int>();
+        CroppedView src = f.LabelRgba != null ? f : s;
+        int totalPx = src.Width * src.Height;
+        for (int i = 0; i < totalPx; i = i + 1) {
+            if (!src.FgMask[i]) { continue; }
+            int p = i * 4;
+            if ((src.LabelRgba[p + 3] & 255) <= 32) { continue; }
+            int lr = ((src.LabelRgba[p + 0] & 255) >> 4) << 4;
+            int lg = ((src.LabelRgba[p + 1] & 255) >> 4) << 4;
+            int lb = ((src.LabelRgba[p + 2] & 255) >> 4) << 4;
+            int packed = (lr << 16) | (lg << 8) | lb;
+            if (packed == 0) { continue; }
+            int c = 0;
+            counts.TryGetValue(packed, out c);
+            counts[packed] = c + 1;
+        }
+
+        int minPixels = Math.Max(16, totalPx / 400);
+        int idx = 0;
+        foreach (int k in counts) {
+            int cnt = 0;
+            counts.TryGetValue(k, out cnt);
+            if (cnt >= minPixels) {
+                SemanticPartSpec sp = new SemanticPartSpec();
+                sp.Name = "Part_" + idx.ToString();
+                sp.LabelRgb = k;
+                sp.Roughness = views.DefaultRoughness;
+                sp.Metallic = views.DefaultMetallic;
+                list.Add(sp);
+                idx = idx + 1;
+            }
+        }
+        if (list.Count == 0) {
+            SemanticPartSpec body = new SemanticPartSpec();
+            body.Name = "Body";
+            body.LabelRgb = -1;
+            body.Roughness = views.DefaultRoughness;
+            body.Metallic = views.DefaultMetallic;
+            list.Add(body);
+        }
+        return list;
+    }
+
+    private static bool[] ExtractPartMask(CroppedView cv, int labelRgb, bool useLabel) {
+        int n = cv.Width * cv.Height;
+        bool[] m = new bool[n];
+        if (!useLabel || cv.LabelRgba == null) {
+            for (int i = 0; i < n; i = i + 1) { m[i] = cv.FgMask[i]; }
+            return m;
+        }
+        int tr = (labelRgb >> 16) & 255;
+        int tg = (labelRgb >> 8) & 255;
+        int tb = labelRgb & 255;
+        int tolSq = 36 * 36;
+        for (int i = 0; i < n; i = i + 1) {
+            if (!cv.FgMask[i]) { continue; }
+            int p = i * 4;
+            if ((cv.LabelRgba[p + 3] & 255) <= 32) { continue; }
+            int dr = (cv.LabelRgba[p + 0] & 255) - tr;
+            int dg = (cv.LabelRgba[p + 1] & 255) - tg;
+            int db = (cv.LabelRgba[p + 2] & 255) - tb;
+            if (dr * dr + dg * dg + db * db <= tolSq) {
+                m[i] = true;
+            }
+        }
+        return m;
+    }
+
+    private static bool HasAnyTrue(bool[] mask) {
+        if (mask == null) { return false; }
+        for (int i = 0; i < mask.Length; i = i + 1) {
+            if (mask[i]) { return true; }
+        }
+        return false;
+    }
+
+    // Exact O(W*H) separable 2D Felzenszwalb-Huttenlocher Euclidean Distance Transform.
+    // Returns signed physical-meter distance (< 0 inside mask, > 0 outside, 0 on exact half-pixel edge).
+    private static float[] ComputeSignedDistanceMeters(bool[] mask, int w, int h, float physW, float physH) {
+        int pw = w + 2;
+        int ph = h + 2;
+        int pn = pw * ph;
+        float inf = 1.0e12f;
+
+        float[] fOut = new float[pn];
+        float[] fIn = new float[pn];
+        for (int i = 0; i < pn; i = i + 1) {
+            fOut[i] = inf;
+            fIn[i] = 0.0f;
+        }
+        for (int y = 0; y < h; y = y + 1) {
+            for (int x = 0; x < w; x = x + 1) {
+                int pi = (y + 1) * pw + (x + 1);
+                if (mask[y * w + x]) {
+                    fOut[pi] = 0.0f;
+                    fIn[pi] = inf;
+                }
+            }
+        }
+
+        float[] dOutSq = MultiViewSdfReconstructor.Edt2D(fOut, pw, ph);
+        float[] dInSq = MultiViewSdfReconstructor.Edt2D(fIn, pw, ph);
+
+        float meterPerPx = 0.5f * (physW / (float)Math.Max(1, w) + physH / (float)Math.Max(1, h));
+        float[] sdf = new float[w * h];
+        for (int y = 0; y < h; y = y + 1) {
+            for (int x = 0; x < w; x = x + 1) {
+                int idx = y * w + x;
+                int pi = (y + 1) * pw + (x + 1);
+                if (mask[idx]) {
+                    float distIn = (float)Math.Sqrt((double)Math.Max(0.0f, dInSq[pi]));
+                    sdf[idx] = -(distIn - 0.5f) * meterPerPx;
+                } else {
+                    float distOut = (float)Math.Sqrt((double)Math.Max(0.0f, dOutSq[pi]));
+                    sdf[idx] = (distOut - 0.5f) * meterPerPx;
+                }
+            }
+        }
+        return sdf;
+    }
+
+    private static float[] Edt2D(float[] grid, int w, int h) {
+        int maxDim = Math.Max(w, h);
+        float[] tmp = new float[w * h];
+        float[] dst = new float[w * h];
+        float[] lineIn = new float[maxDim];
+        float[] lineOut = new float[maxDim];
+        int[] v = new int[maxDim];
+        float[] z = new float[maxDim + 1];
+
+        // Transform along rows
+        for (int y = 0; y < h; y = y + 1) {
+            int row = y * w;
+            for (int x = 0; x < w; x = x + 1) { lineIn[x] = grid[row + x]; }
+            MultiViewSdfReconstructor.Edt1D(lineIn, w, lineOut, v, z);
+            for (int x = 0; x < w; x = x + 1) { tmp[row + x] = lineOut[x]; }
+        }
+        // Transform along columns
+        for (int x = 0; x < w; x = x + 1) {
+            for (int y = 0; y < h; y = y + 1) { lineIn[y] = tmp[y * w + x]; }
+            MultiViewSdfReconstructor.Edt1D(lineIn, h, lineOut, v, z);
+            for (int y = 0; y < h; y = y + 1) { dst[y * w + x] = lineOut[y]; }
+        }
+        return dst;
+    }
+
+    private static void Edt1D(float[] f, int n, float[] d, int[] v, float[] z) {
+        int k = 0;
+        v[0] = 0;
+        z[0] = -1.0e20f;
+        z[1] = 1.0e20f;
+        for (int q = 1; q < n; q = q + 1) {
+            float fq = f[q];
+            float s = 0.0f;
+            while (true) {
+                int r = v[k];
+                s = ((fq + (float)(q * q)) - (f[r] + (float)(r * r))) / (float)(2 * (q - r));
+                if (s > z[k]) { break; }
+                k = k - 1;
+                if (k < 0) { k = 0; break; }
+            }
+            k = k + 1;
+            v[k] = q;
+            z[k] = s;
+            z[k + 1] = 1.0e20f;
+        }
+        k = 0;
+        for (int q = 0; q < n; q = q + 1) {
+            while (z[k + 1] < (float)q) { k = k + 1; }
+            int r = v[k];
+            float diff = (float)(q - r);
+            d[q] = diff * diff + f[r];
+        }
+    }
+
+    private static Mesh3D ExtractVisualHullSurfaceNets(
+            Vector3 dims, int voxelRes, bool symmetricX, int domSrgb,
+            CroppedView cvFront, bool[] mFront, float[] sdfFront,
+            CroppedView cvSide, bool[] mSide, float[] sdfSide,
+            CroppedView cvBack, bool[] mBack, float[] sdfBack,
+            CroppedView cvRight, bool[] mRight, float[] sdfRight,
+            CroppedView cvTop, bool[] mTop, float[] sdfTop) {
+
+        float fx0; float fx1; float fy0; float fy1;
+        MultiViewSdfReconstructor.MaskBoundsNorm(mFront, cvFront.Width, cvFront.Height, out fx0, out fx1, out fy0, out fy1);
+        float sz0; float sz1; float sy0; float sy1;
+        MultiViewSdfReconstructor.MaskBoundsNorm(mSide, cvSide.Width, cvSide.Height, out sz0, out sz1, out sy0, out sy1);
+
+        // Intersect normalized bounds from Front (X, Y) and Side (Z, Y)
+        float nMinX = fx0;
+        float nMaxX = fx1;
+        float nMinY = Math.Max(1.0f - fy1, 1.0f - sy1);
+        float nMaxY = Math.Min(1.0f - fy0, 1.0f - sy0);
+        float nMinZ = sz0;
+        float nMaxZ = sz1;
+
+        if (nMaxY <= nMinY) {
+            nMinY = Math.Min(1.0f - fy1, 1.0f - sy1);
+            nMaxY = Math.Max(1.0f - fy0, 1.0f - sy0);
+        }
+
+        float hx = dims.X * 0.5f;
+        float hz = dims.Z * 0.5f;
+        Vector3 pMin = new Vector3(nMinX * dims.X - hx, nMinY * dims.Y, nMinZ * dims.Z - hz);
+        Vector3 pMax = new Vector3(nMaxX * dims.X - hx, nMaxY * dims.Y, nMaxZ * dims.Z - hz);
+        if (symmetricX) {
+            float maxAbsX = Math.Max(Math.Abs(pMin.X), Math.Abs(pMax.X));
+            pMin.X = -maxAbsX;
+            pMax.X = maxAbsX;
+        }
+
+        Vector3 span = Vector3.Subtract(pMax, pMin);
+        float maxSpan = Math.Max(span.X, Math.Max(span.Y, span.Z));
+        if (maxSpan < 1.0e-5f) { return null; }
+
+        float voxelSize = maxSpan / (float)voxelRes;
+        float pad = voxelSize * 2.5f;
+        Vector3 gMin = Vector3.Subtract(pMin, new Vector3(pad, pad, pad));
+        Vector3 gMax = Vector3.Add(pMax, new Vector3(pad, pad, pad));
+
+        int nx = Math.Clamp((int)Math.Ceiling((double)(gMax.X - gMin.X) / (double)voxelSize) + 1, 6, 136);
+        int ny = Math.Clamp((int)Math.Ceiling((double)(gMax.Y - gMin.Y) / (double)voxelSize) + 1, 6, 136);
+        int nz = Math.Clamp((int)Math.Ceiling((double)(gMax.Z - gMin.Z) / (double)voxelSize) + 1, 6, 136);
+
+        float[] field = new float[nx * ny * nz];
+        for (int k = 0; k < nz; k = k + 1) {
+            float pz = gMin.Z + (float)k * voxelSize;
+            float uZ = (pz + hz) / Math.Max(1.0e-5f, dims.Z);
+            for (int j = 0; j < ny; j = j + 1) {
+                float py = gMin.Y + (float)j * voxelSize;
+                float vY = 1.0f - (py / Math.Max(1.0e-5f, dims.Y));
+                int rowOff = (k * ny + j) * nx;
+                for (int i = 0; i < nx; i = i + 1) {
+                    float px = gMin.X + (float)i * voxelSize;
+                    float effX = symmetricX ? Math.Abs(px) : px;
+                    float uX = (effX + hx) / Math.Max(1.0e-5f, dims.X);
+
+                    float d = MultiViewSdfReconstructor.SampleSdf2D(sdfFront, cvFront.Width, cvFront.Height, uX, vY, dims.X, dims.Y);
+                    if (symmetricX) {
+                        float uXMir = (-effX + hx) / Math.Max(1.0e-5f, dims.X);
+                        float dMir = MultiViewSdfReconstructor.SampleSdf2D(sdfFront, cvFront.Width, cvFront.Height, uXMir, vY, dims.X, dims.Y);
+                        d = 0.5f * (d + dMir);
+                    }
+
+                    float ds = MultiViewSdfReconstructor.SampleSdf2D(sdfSide, cvSide.Width, cvSide.Height, uZ, vY, dims.Z, dims.Y);
+                    if (ds > d) { d = ds; }
+
+                    if (sdfBack != null) {
+                        float db = MultiViewSdfReconstructor.SampleSdf2D(sdfBack, cvBack.Width, cvBack.Height, 1.0f - uX, vY, dims.X, dims.Y);
+                        if (db > d) { d = db; }
+                    }
+                    if (sdfRight != null) {
+                        float dr = MultiViewSdfReconstructor.SampleSdf2D(sdfRight, cvRight.Width, cvRight.Height, 1.0f - uZ, vY, dims.Z, dims.Y);
+                        if (dr > d) { d = dr; }
+                    }
+                    if (sdfTop != null) {
+                        float dt = MultiViewSdfReconstructor.SampleSdf2D(sdfTop, cvTop.Width, cvTop.Height, uX, uZ, dims.X, dims.Z);
+                        if (dt > d) { d = dt; }
+                    }
+
+                    // Enforce positive outer grid shell so extracted surface is guaranteed watertight.
+                    if (i == 0 || j == 0 || k == 0 || i == nx - 1 || j == ny - 1 || k == nz - 1) {
+                        if (d < voxelSize * 0.5f) { d = voxelSize * 0.5f; }
+                    }
+                    field[rowOff + i] = d;
+                }
+            }
+        }
+
+        // Surface Nets dual extraction
+        int cx = nx - 1;
+        int cy = ny - 1;
+        int cz = nz - 1;
+        int[] cellVert = new int[cx * cy * cz];
+        for (int i = 0; i < cellVert.Length; i = i + 1) { cellVert[i] = -1; }
+
+        List<Vector3> verts = new List<Vector3>(4096);
+        List<Vector3> norms = new List<Vector3>(4096);
+        int[] edgeA = new int[] { 0, 2, 4, 6, 0, 1, 4, 5, 0, 1, 2, 3 };
+        int[] edgeB = new int[] { 1, 3, 5, 7, 2, 3, 6, 7, 4, 5, 6, 7 };
+        float[] cvVal = new float[8];
+        Vector3[] cvPos = new Vector3[8];
+
+        for (int k = 0; k < cz; k = k + 1) {
+            for (int j = 0; j < cy; j = j + 1) {
+                for (int i = 0; i < cx; i = i + 1) {
+                    int mask = 0;
+                    for (int c = 0; c < 8; c = c + 1) {
+                        int dx = c & 1;
+                        int dy = (c >> 1) & 1;
+                        int dz = (c >> 2) & 1;
+                        float val = field[((k + dz) * ny + (j + dy)) * nx + (i + dx)];
+                        cvVal[c] = val;
+                        cvPos[c] = new Vector3(
+                            gMin.X + (float)(i + dx) * voxelSize,
+                            gMin.Y + (float)(j + dy) * voxelSize,
+                            gMin.Z + (float)(k + dz) * voxelSize);
+                        if (val < 0.0f) { mask = mask | (1 << c); }
+                    }
+                    if (mask == 0 || mask == 255) { continue; }
+
+                    Vector3 sum = Vector3.Zero;
+                    int cross = 0;
+                    for (int e = 0; e < 12; e = e + 1) {
+                        float va = cvVal[edgeA[e]];
+                        float vb = cvVal[edgeB[e]];
+                        if ((va < 0.0f) == (vb < 0.0f)) { continue; }
+                        float denom = va - vb;
+                        float t = Math.Abs(denom) > 1.0e-12f ? Math.Clamp(va / denom, 0.0f, 1.0f) : 0.5f;
+                        sum = Vector3.Add(sum, Vector3.Lerp(cvPos[edgeA[e]], cvPos[edgeB[e]], t));
+                        cross = cross + 1;
+                    }
+                    if (cross == 0) { continue; }
+                    if (verts.Count >= 65500) { break; }
+
+                    Vector3 pos = Vector3.Multiply(sum, 1.0f / (float)cross);
+                    float gx = (cvVal[1] + cvVal[3] + cvVal[5] + cvVal[7]) - (cvVal[0] + cvVal[2] + cvVal[4] + cvVal[6]);
+                    float gy = (cvVal[2] + cvVal[3] + cvVal[6] + cvVal[7]) - (cvVal[0] + cvVal[1] + cvVal[4] + cvVal[5]);
+                    float gz = (cvVal[4] + cvVal[5] + cvVal[6] + cvVal[7]) - (cvVal[0] + cvVal[1] + cvVal[2] + cvVal[3]);
+                    Vector3 nrm = MeshRefiner.SafeUnit(new Vector3(gx, gy, gz));
+
+                    int vId = verts.Count;
+                    verts.Add(pos);
+                    norms.Add(nrm);
+                    cellVert[(k * cy + j) * cx + i] = vId;
+                }
+            }
+        }
+
+        if (verts.Count < 4) { return null; }
+
+        Vector3 linCol = MeshRefiner.SrgbToLinear(domSrgb);
+        Mesh3D mesh = new Mesh3D();
+        for (int v = 0; v < verts.Count; v = v + 1) {
+            Vector3 p = verts[v];
+            Vector3 n = norms[v];
+            mesh.VertexC(p.X, p.Y, p.Z, n.X, n.Y, n.Z, 0.0f, 0.0f, linCol.X, linCol.Y, linCol.Z, 1.0f);
+        }
+
+        for (int k = 0; k < cz; k = k + 1) {
+            for (int j = 0; j < cy; j = j + 1) {
+                for (int i = 0; i < cx; i = i + 1) {
+                    bool neg0 = field[(k * ny + j) * nx + i] < 0.0f;
+
+                    if (j >= 1 && k >= 1) {
+                        bool negX = field[(k * ny + j) * nx + (i + 1)] < 0.0f;
+                        if (neg0 != negX) {
+                            int c00 = cellVert[((k - 1) * cy + (j - 1)) * cx + i];
+                            int c10 = cellVert[((k - 1) * cy + j) * cx + i];
+                            int c11 = cellVert[(k * cy + j) * cx + i];
+                            int c01 = cellVert[(k * cy + (j - 1)) * cx + i];
+                            MultiViewSdfReconstructor.EmitDualQuad(mesh, verts, norms, c00, c10, c11, c01);
+                        }
+                    }
+                    if (i >= 1 && k >= 1) {
+                        bool negY = field[(k * ny + (j + 1)) * nx + i] < 0.0f;
+                        if (neg0 != negY) {
+                            int c00 = cellVert[((k - 1) * cy + j) * cx + (i - 1)];
+                            int c01 = cellVert[(k * cy + j) * cx + (i - 1)];
+                            int c11 = cellVert[(k * cy + j) * cx + i];
+                            int c10 = cellVert[((k - 1) * cy + j) * cx + i];
+                            MultiViewSdfReconstructor.EmitDualQuad(mesh, verts, norms, c00, c01, c11, c10);
+                        }
+                    }
+                    if (i >= 1 && j >= 1) {
+                        bool negZ = field[((k + 1) * ny + j) * nx + i] < 0.0f;
+                        if (neg0 != negZ) {
+                            int c00 = cellVert[(k * cy + (j - 1)) * cx + (i - 1)];
+                            int c10 = cellVert[(k * cy + (j - 1)) * cx + i];
+                            int c11 = cellVert[(k * cy + j) * cx + i];
+                            int c01 = cellVert[(k * cy + j) * cx + (i - 1)];
+                            MultiViewSdfReconstructor.EmitDualQuad(mesh, verts, norms, c00, c10, c11, c01);
+                        }
+                    }
+                }
+            }
+        }
+
+        return mesh;
+    }
+
+    private static void EmitDualQuad(Mesh3D mesh, List<Vector3> pos, List<Vector3> nrm,
+                                     int a, int b, int c, int d) {
+        if (a < 0 || b < 0 || c < 0 || d < 0) { return; }
+        float ac = Vector3.Subtract(pos[a], pos[c]).LengthSquared();
+        float bd = Vector3.Subtract(pos[b], pos[d]).LengthSquared();
+        if (ac <= bd) {
+            MultiViewSdfReconstructor.EmitOrientedTri(mesh, pos, nrm, a, b, c);
+            MultiViewSdfReconstructor.EmitOrientedTri(mesh, pos, nrm, a, c, d);
+        } else {
+            MultiViewSdfReconstructor.EmitOrientedTri(mesh, pos, nrm, a, b, d);
+            MultiViewSdfReconstructor.EmitOrientedTri(mesh, pos, nrm, b, c, d);
+        }
+    }
+
+    private static void EmitOrientedTri(Mesh3D mesh, List<Vector3> pos, List<Vector3> nrm, int a, int b, int c) {
+        if (a == b || b == c || a == c) { return; }
+        Vector3 cross = Vector3.Cross(Vector3.Subtract(pos[b], pos[a]), Vector3.Subtract(pos[c], pos[a]));
+        if (cross.LengthSquared() <= 1.0e-15f) { return; }
+        Vector3 avgN = Vector3.Add(Vector3.Add(nrm[a], nrm[b]), nrm[c]);
+        if (Vector3.Dot(cross, avgN) < 0.0f) {
+            mesh.Triangle(a, c, b);
+        } else {
+            mesh.Triangle(a, b, c);
+        }
+    }
+
+    private static Mesh3D ApplyMultiViewRelief(Mesh3D src, Vector3 dims, float strength,
+                                               CroppedView f, CroppedView s,
+                                               CroppedView b, CroppedView r, CroppedView t) {
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        bool colored = src.Colored();
+
+        float minDim = Math.Min(dims.X, Math.Min(dims.Y, dims.Z));
+        float amp = strength * minDim;
+        float sx = Math.Max(1.0e-5f, dims.X);
+        float sy = Math.Max(1.0e-5f, dims.Y);
+        float sz = Math.Max(1.0e-5f, dims.Z);
+        float hx = sx * 0.5f;
+        float hz = sz * 0.5f;
+
+        Mesh3D dst = new Mesh3D();
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            Vector3 p = new Vector3(v[o + 0], v[o + 1], v[o + 2]);
+            Vector3 n = MeshRefiner.SafeUnit(new Vector3(v[o + 3], v[o + 4], v[o + 5]));
+
+            float uX = Math.Clamp((p.X + hx) / sx, 0.0f, 1.0f);
+            float vY = Math.Clamp(1.0f - p.Y / sy, 0.0f, 1.0f);
+            float uZ = Math.Clamp((p.Z + hz) / sz, 0.0f, 1.0f);
+
+            float accD = 0.0f;
+            float accW = 0.0f;
+
+            if (f != null && f.Relief != null) {
+                float wF = Math.Max(0.0f, n.Z);
+                wF = wF * wF;
+                if (wF > 1.0e-4f) {
+                    accD = accD + MultiViewSdfReconstructor.SampleFloat2D(f.Relief, f.Width, f.Height, uX, vY) * wF;
+                    accW = accW + wF;
+                }
+            }
+            if (b != null && b.Relief != null) {
+                float wB = Math.Max(0.0f, -n.Z);
+                wB = wB * wB;
+                if (wB > 1.0e-4f) {
+                    accD = accD + MultiViewSdfReconstructor.SampleFloat2D(b.Relief, b.Width, b.Height, 1.0f - uX, vY) * wB;
+                    accW = accW + wB;
+                }
+            }
+            if (s != null && s.Relief != null) {
+                float wS = (r != null) ? Math.Max(0.0f, -n.X) : Math.Abs(n.X);
+                wS = wS * wS;
+                if (wS > 1.0e-4f) {
+                    accD = accD + MultiViewSdfReconstructor.SampleFloat2D(s.Relief, s.Width, s.Height, uZ, vY) * wS;
+                    accW = accW + wS;
+                }
+            }
+            if (r != null && r.Relief != null) {
+                float wR = Math.Max(0.0f, n.X);
+                wR = wR * wR;
+                if (wR > 1.0e-4f) {
+                    accD = accD + MultiViewSdfReconstructor.SampleFloat2D(r.Relief, r.Width, r.Height, 1.0f - uZ, vY) * wR;
+                    accW = accW + wR;
+                }
+            }
+            if (t != null && t.Relief != null) {
+                float wT = Math.Max(0.0f, n.Y);
+                wT = wT * wT;
+                if (wT > 1.0e-4f) {
+                    accD = accD + MultiViewSdfReconstructor.SampleFloat2D(t.Relief, t.Width, t.Height, uX, uZ) * wT;
+                    accW = accW + wT;
+                }
+            }
+
+            float disp = accW > 1.0e-4f ? (accD / accW) * amp : 0.0f;
+            Vector3 dp = Vector3.Add(p, Vector3.Multiply(n, disp));
+            if (colored) {
+                dst.VertexC(dp.X, dp.Y, dp.Z, n.X, n.Y, n.Z, v[o + 6], v[o + 7],
+                            v[o + 8], v[o + 9], v[o + 10], v[o + 11]);
+            } else {
+                dst.Vertex(dp.X, dp.Y, dp.Z, n.X, n.Y, n.Z, v[o + 6], v[o + 7]);
+            }
+        }
+        for (int tr = 0; tr + 2 < ix.Length; tr = tr + 3) {
+            dst.Triangle((int)ix[tr], (int)ix[tr + 1], (int)ix[tr + 2]);
+        }
+
+        dst = MeshRefiner.TaubinSmooth(dst, 1, 0.22f, -0.23f, 48.0f);
+        return MeshRefiner.RecomputeNormals(dst, 45.0f);
+    }
+
+    private static float SampleSdf2D(float[] sdf, int w, int h, float u, float v, float physW, float physH) {
+        float cu = Math.Clamp(u, 0.0f, 1.0f);
+        float cv = Math.Clamp(v, 0.0f, 1.0f);
+        float outDx = (u < 0.0f ? -u : (u > 1.0f ? u - 1.0f : 0.0f)) * physW;
+        float outDy = (v < 0.0f ? -v : (v > 1.0f ? v - 1.0f : 0.0f)) * physH;
+        float baseVal = MultiViewSdfReconstructor.SampleFloat2D(sdf, w, h, cu, cv);
+        if (outDx > 0.0f || outDy > 0.0f) {
+            return Math.Max(baseVal, 0.0f) + (float)Math.Sqrt((double)(outDx * outDx + outDy * outDy));
+        }
+        return baseVal;
+    }
+
+    private static float SampleFloat2D(float[] arr, int w, int h, float u, float v) {
+        float fx = Math.Clamp(u, 0.0f, 1.0f) * (float)(w - 1);
+        float fy = Math.Clamp(v, 0.0f, 1.0f) * (float)(h - 1);
+        int x0 = Math.Clamp((int)fx, 0, w - 1);
+        int y0 = Math.Clamp((int)fy, 0, h - 1);
+        int x1 = Math.Min(x0 + 1, w - 1);
+        int y1 = Math.Min(y0 + 1, h - 1);
+        float tx = fx - (float)x0;
+        float ty = fy - (float)y0;
+        float c00 = arr[y0 * w + x0];
+        float c10 = arr[y0 * w + x1];
+        float c01 = arr[y1 * w + x0];
+        float c11 = arr[y1 * w + x1];
+        float top = c00 + (c10 - c00) * tx;
+        float bot = c01 + (c11 - c01) * tx;
+        return top + (bot - top) * ty;
+    }
+
+    private static void MaskBoundsNorm(bool[] mask, int w, int h,
+                                       out float u0, out float u1, out float v0, out float v1) {
+        int minX = w; int maxX = -1; int minY = h; int maxY = -1;
+        for (int y = 0; y < h; y = y + 1) {
+            for (int x = 0; x < w; x = x + 1) {
+                if (mask[y * w + x]) {
+                    if (x < minX) { minX = x; }
+                    if (x > maxX) { maxX = x; }
+                    if (y < minY) { minY = y; }
+                    if (y > maxY) { maxY = y; }
+                }
+            }
+        }
+        if (maxX < minX || maxY < minY) {
+            u0 = 0.0f; u1 = 1.0f; v0 = 0.0f; v1 = 1.0f;
+            return;
+        }
+        u0 = (float)minX / (float)Math.Max(1, w - 1);
+        u1 = (float)maxX / (float)Math.Max(1, w - 1);
+        v0 = (float)minY / (float)Math.Max(1, h - 1);
+        v1 = (float)maxY / (float)Math.Max(1, h - 1);
+    }
+
+    private static int DominantMaskColor(CroppedView f, bool[] mf, CroppedView s, bool[] ms) {
+        long sr = 0; long sg = 0; long sb = 0; int cnt = 0;
+        for (int i = 0; i < mf.Length; i = i + 1) {
+            if (!mf[i]) { continue; }
+            int p = i * 4;
+            sr = sr + (f.Rgba[p + 0] & 255);
+            sg = sg + (f.Rgba[p + 1] & 255);
+            sb = sb + (f.Rgba[p + 2] & 255);
+            cnt = cnt + 1;
+        }
+        if (cnt == 0 && ms != null) {
+            for (int i = 0; i < ms.Length; i = i + 1) {
+                if (!ms[i]) { continue; }
+                int p = i * 4;
+                sr = sr + (s.Rgba[p + 0] & 255);
+                sg = sg + (s.Rgba[p + 1] & 255);
+                sb = sb + (s.Rgba[p + 2] & 255);
+                cnt = cnt + 1;
+            }
+        }
+        if (cnt == 0) { return 0xB8C2CC; }
+        return ((int)(sr / cnt) << 16) | ((int)(sg / cnt) << 8) | (int)(sb / cnt);
+    }
+
+    private static void EvaluateOrthogonalIoU(List<Mesh3D> meshes, Vector3 dims,
+                                              CroppedView cvF, bool[] mF,
+                                              CroppedView cvS, bool[] mS,
+                                              CroppedView cvB, bool[] mB,
+                                              CroppedView cvT, bool[] mT,
+                                              out float fIoU, out float sIoU, out float bIoU, out float tIoU,
+                                              out bool[] pF, out bool[] pS, out bool[] pB, out bool[] pT) {
+        fIoU = 0.0f; sIoU = 0.0f; bIoU = 0.0f; tIoU = 0.0f;
+        pF = null; pS = null; pB = null; pT = null;
+
+        SoftRaster3D raster = new SoftRaster3D();
+        try {
+            if (!raster.Resize(256, 256)) {
+                throw new InvalidOperationException("SoftRaster3D allocation failed.");
+            }
+            raster.ZeroToOneDepth = false;
+            raster.Ambient = 1.0f;
+            raster.ClearLights();
+
+            // Front (+Z): clipX = 2*x/X, clipY = 2*(y - Y/2)/Y, clipZ = -2*z/Z
+            fIoU = MultiViewSdfReconstructor.RenderExactOrthoIoU(
+                raster, 256, 256, meshes, dims, 0, cvF.Width, cvF.Height, mF, out pF);
+            // Side (-X looking +X, +Z right): clipX = 2*z/Z, clipY = 2*(y - Y/2)/Y, clipZ = 2*x/X
+            sIoU = MultiViewSdfReconstructor.RenderExactOrthoIoU(
+                raster, 256, 256, meshes, dims, 1, cvS.Width, cvS.Height, mS, out pS);
+            if (cvB != null && mB != null) {
+                bIoU = MultiViewSdfReconstructor.RenderExactOrthoIoU(
+                    raster, 256, 256, meshes, dims, 2, cvB.Width, cvB.Height, mB, out pB);
+            }
+            if (cvT != null && mT != null) {
+                tIoU = MultiViewSdfReconstructor.RenderExactOrthoIoU(
+                    raster, 256, 256, meshes, dims, 3, cvT.Width, cvT.Height, mT, out pT);
+            }
+        } finally {
+            raster.Dispose();
+        }
+    }
+
+    private static float RenderExactOrthoIoU(SoftRaster3D raster, int rw, int rh,
+                                             List<Mesh3D> meshes, Vector3 dims, int mode,
+                                             int refW, int refH, bool[] refMask, out bool[] predResized) {
+        float ix = 1.96f / Math.Max(1.0e-5f, dims.X);
+        float iy = 1.96f / Math.Max(1.0e-5f, dims.Y);
+        float iz = 1.96f / Math.Max(1.0e-5f, dims.Z);
+        float hy = dims.Y * 0.5f;
+
+        float[] mvp;
+        if (mode == 0) {
+            // Front (+Z)
+            mvp = new float[] {
+                ix, 0.0f, 0.0f, 0.0f,
+                0.0f, iy, 0.0f, -iy * hy,
+                0.0f, 0.0f, -iz * 0.9f, 0.0f,
+                0.0f, 0.0f, 0.0f, 1.0f
+            };
+        } else if (mode == 1) {
+            // Side (-X, +Z right)
+            mvp = new float[] {
+                0.0f, 0.0f, iz, 0.0f,
+                0.0f, iy, 0.0f, -iy * hy,
+                ix * 0.9f, 0.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, 0.0f, 1.0f
+            };
+        } else if (mode == 2) {
+            // Back (-Z, -X right)
+            mvp = new float[] {
+                -ix, 0.0f, 0.0f, 0.0f,
+                0.0f, iy, 0.0f, -iy * hy,
+                0.0f, 0.0f, iz * 0.9f, 0.0f,
+                0.0f, 0.0f, 0.0f, 1.0f
+            };
+        } else {
+            // Top (+Y looking down, -Z up -> clipY = -2*z/Z)
+            mvp = new float[] {
+                ix, 0.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, -iz, 0.0f,
+                0.0f, -iy * 0.9f, 0.0f, iy * 0.9f * hy,
+                0.0f, 0.0f, 0.0f, 1.0f
+            };
+        }
+
+        raster.SetMvp(mvp);
+        raster.Clear(0xFF000000);
+        raster.TintArgb = unchecked((int)0xFFFFFFFF);
+
+        for (int k = 0; k < meshes.Count; k = k + 1) {
+            float[] v = meshes[k].VertexArray();
+            ushort[] idx = meshes[k].IndexArray();
+            int step = meshes[k].StrideFloats();
+            int[] ids = new int[idx.Length];
+            for (int i = 0; i < idx.Length; i = i + 1) { ids[i] = (int)idx[i]; }
+            raster.DrawTrianglesArray(v, step, 0, 3, -1, ids);
+        }
+
+        predResized = new bool[refW * refH];
+        int inter = 0;
+        int uni = 0;
+        // Map ref normalized [0..1] to the 0.98-scaled clip box [0.01..0.99] of the raster
+        for (int y = 0; y < refH; y = y + 1) {
+            float vn = ((float)y + 0.5f) / (float)refH;
+            int ry = Math.Clamp((int)((0.01f + vn * 0.98f) * (float)rh), 0, rh - 1);
+            for (int x = 0; x < refW; x = x + 1) {
+                float un = ((float)x + 0.5f) / (float)refW;
+                int rx = Math.Clamp((int)((0.01f + un * 0.98f) * (float)rw), 0, rw - 1);
+                bool p = (raster.ReadPixel(rx, ry) & 0xFFFFFF) != 0;
+                bool r = refMask[y * refW + x];
+                predResized[y * refW + x] = p;
+                if (p && r) { inter = inter + 1; }
+                if (p || r) { uni = uni + 1; }
+            }
+        }
+        return uni > 0 ? (float)inter / (float)uni : 0.0f;
+    }
+
+    private static byte[] EncodeCompareOverlay(CroppedView f, bool[] pF,
+                                               CroppedView s, bool[] pS,
+                                               CroppedView b, bool[] pB,
+                                               CroppedView t, bool[] pT) {
+        int panelH = 200;
+        int gap = 10;
+        int wF = Math.Max(32, (int)Math.Round((double)f.Width * (double)panelH / (double)Math.Max(1, f.Height)));
+        int wS = Math.Max(32, (int)Math.Round((double)s.Width * (double)panelH / (double)Math.Max(1, s.Height)));
+        int wB = b != null ? Math.Max(32, (int)Math.Round((double)b.Width * (double)panelH / (double)Math.Max(1, b.Height))) : 0;
+        int wT = t != null ? Math.Max(32, (int)Math.Round((double)t.Width * (double)panelH / (double)Math.Max(1, t.Height))) : 0;
+
+        int totalW = wF + gap + wS + (wB > 0 ? gap + wB : 0) + (wT > 0 ? gap + wT : 0);
+        byte[] rgba = new byte[totalW * panelH * 4];
+        for (int i = 0; i < totalW * panelH; i = i + 1) {
+            rgba[i * 4 + 0] = 28; rgba[i * 4 + 1] = 32; rgba[i * 4 + 2] = 40; rgba[i * 4 + 3] = 255;
+        }
+        int cursor = 0;
+        MultiViewSdfReconstructor.BlitDiffPanel(rgba, totalW, cursor, wF, panelH, f.Width, f.Height, f.FgMask, pF);
+        cursor = cursor + wF + gap;
+        MultiViewSdfReconstructor.BlitDiffPanel(rgba, totalW, cursor, wS, panelH, s.Width, s.Height, s.FgMask, pS);
+        cursor = cursor + wS + gap;
+        if (wB > 0) {
+            MultiViewSdfReconstructor.BlitDiffPanel(rgba, totalW, cursor, wB, panelH, b.Width, b.Height, b.FgMask, pB);
+            cursor = cursor + wB + gap;
+        }
+        if (wT > 0) {
+            MultiViewSdfReconstructor.BlitDiffPanel(rgba, totalW, cursor, wT, panelH, t.Width, t.Height, t.FgMask, pT);
+        }
+        return Png.Encode(totalW, panelH, rgba);
+    }
+
+    private static void BlitDiffPanel(byte[] rgba, int strideW, int ox, int pw, int ph,
+                                      int rw, int rh, bool[] refMask, bool[] predMask) {
+        for (int y = 0; y < ph; y = y + 1) {
+            int sy = Math.Clamp((y * rh) / ph, 0, rh - 1);
+            for (int x = 0; x < pw; x = x + 1) {
+                int sx = Math.Clamp((x * rw) / pw, 0, rw - 1);
+                bool r = refMask[sy * rw + sx];
+                bool p = predMask != null && predMask[sy * rw + sx];
+                int off = (y * strideW + (ox + x)) * 4;
+                if (r && p) {
+                    rgba[off] = 232; rgba[off + 1] = 238; rgba[off + 2] = 248;
+                } else if (r) {
+                    rgba[off] = 56; rgba[off + 1] = 198; rgba[off + 2] = 112;
+                } else if (p) {
+                    rgba[off] = 232; rgba[off + 1] = 76; rgba[off + 2] = 76;
+                } else {
+                    rgba[off] = 18; rgba[off + 1] = 22; rgba[off + 2] = 28;
+                }
+                rgba[off + 3] = 255;
+            }
+        }
+    }
+}

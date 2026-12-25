@@ -1,0 +1,25 @@
+using Zan.Game.Render3D;
+using Zan.Modeling.Textures;
+
+namespace Zan.Modeling.Reconstruction;
+
+// Per-semantic-part output produced by MultiViewSdfReconstructor.
+public sealed class MultiViewPartResult {
+    public string PartName;
+    public int LabelRgb;
+    public int DominantSrgb;
+    public float Roughness;
+    public float Metallic;
+    public Mesh3D HighPoly;
+    public Mesh3D LowPoly;
+    public PbrTextureSet Textures;
+    public MeshBakedMaps BakedMaps;
+    public int HighPolyTriangles;
+    public int LowPolyTriangles;
+    public float UvCoverage;
+    public float FrontIoU;
+    public float SideIoU;
+    public float BackIoU;
+    public float TopIoU;
+    public float MeanIoU;
+}
