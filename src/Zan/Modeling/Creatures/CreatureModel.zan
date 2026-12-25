@@ -1,0 +1,110 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Animation;
+using Zan.Game.Render3D;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.Textures;
+
+namespace Zan.Modeling.Creatures;
+
+// Game-ready creature/monster asset containing multi-material high-precision parts,
+// hierarchical named Skeleton, smoothly bound SkinnedMesh3D, semantic Socket Mounts,
+// and QEM multi-LOD generation capability.
+public sealed class CreatureModel {
+    public string Name = "Creature";
+    public CreatureArchetype Archetype = CreatureArchetype.QuadrupedBeast;
+    public List<Mesh3D> Parts = new List<Mesh3D>();
+    public List<string> PartNames = new List<string>();
+    public List<int> PartColors = new List<int>();
+    public List<float> PartRoughness = new List<float>();
+    public List<float> PartMetallic = new List<float>();
+    public List<PbrTextureSet> PartTextures = new List<PbrTextureSet>();
+    public List<bool> PartDoubleSided = new List<bool>();
+    public Dictionary<string, Vector3> Sockets = new Dictionary<string, Vector3>();
+    public Skeleton Rig;
+    public SkinnedMesh3D SkinnedBody;
+
+    public void AddPart(string name, Mesh3D mesh, int srgb, float roughness, float metallic,
+                        PbrTextureSet textures = null, bool doubleSided = false) {
+        if (mesh == null || mesh.IndexCount() == 0) { return; }
+        this.Parts.Add(mesh);
+        this.PartNames.Add(name != null && name != "" ? name : "Part");
+        this.PartColors.Add(srgb);
+        this.PartRoughness.Add(roughness);
+        this.PartMetallic.Add(metallic);
+        this.PartTextures.Add(textures);
+        this.PartDoubleSided.Add(doubleSided);
+    }
+
+    public void SetSocket(string socketName, Vector3 position) {
+        if (socketName == null || socketName == "") { return; }
+        this.Sockets[socketName] = position;
+    }
+
+    public bool TryGetSocket(string socketName, out Vector3 position) {
+        position = Vector3.Zero;
+        if (socketName == null || socketName == "") { return false; }
+        return this.Sockets.TryGetValue(socketName, out position);
+    }
+
+    public int TotalVertices() {
+        int sum = 0;
+        for (int i = 0; i < this.Parts.Count; i = i + 1) {
+            sum = sum + this.Parts[i].VertexCount();
+        }
+        return sum;
+    }
+
+    public int TotalTriangles() {
+        int sum = 0;
+        for (int i = 0; i < this.Parts.Count; i = i + 1) {
+            sum = sum + this.Parts[i].IndexCount() / 3;
+        }
+        return sum;
+    }
+
+    // Combines all static parts into a single Mesh3D (useful for voxel fusion, skinning, or baking).
+    public Mesh3D CombineParts() {
+        Mesh3D merged = new Mesh3D();
+        for (int p = 0; p < this.Parts.Count; p = p + 1) {
+            Mesh3D src = this.Parts[p];
+            if (src == null || src.VertexCount() == 0) { continue; }
+            if (merged.VertexCount() + src.VertexCount() >= 65500) { break; }
+            float[] v = src.VertexArray();
+            ushort[] ix = src.IndexArray();
+            int step = src.StrideFloats();
+            int vc = src.VertexCount();
+            int baseV = merged.VertexCount();
+            for (int i = 0; i < vc; i = i + 1) {
+                int o = i * step;
+                merged.Vertex(v[o], v[o + 1], v[o + 2], v[o + 3], v[o + 4], v[o + 5], v[o + 6], v[o + 7]);
+            }
+            for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+                merged.Triangle(baseV + (int)ix[t], baseV + (int)ix[t + 1], baseV + (int)ix[t + 2]);
+            }
+        }
+        return merged;
+    }
+
+    // Generates a QEM-decimated LOD clone preserving Skeleton, sockets, and skinned body weights.
+    public CreatureModel BuildLod(float triangleRatio) {
+        float r = Math.Clamp(triangleRatio, 0.05f, 1.0f);
+        CreatureModel lod = new CreatureModel();
+        lod.Name = this.Name + "_LOD";
+        lod.Archetype = this.Archetype;
+        lod.Rig = this.Rig;
+        lod.SkinnedBody = (this.SkinnedBody == null || r >= 0.999f)
+            ? this.SkinnedBody
+            : SkinnedMeshSimplifier.SimplifyRatio(this.SkinnedBody, r, 45.0f);
+        foreach (KeyValuePair<string, Vector3> kv in this.Sockets) {
+            lod.Sockets[kv.Key] = kv.Value;
+        }
+        for (int i = 0; i < this.Parts.Count; i = i + 1) {
+            Mesh3D m = r >= 0.999f ? this.Parts[i] : MeshSimplifier.SimplifyRatio(this.Parts[i], r, 45.0f);
+            lod.AddPart(this.PartNames[i], m, this.PartColors[i], this.PartRoughness[i],
+                        this.PartMetallic[i], this.PartTextures[i], this.PartDoubleSided[i]);
+        }
+        return lod;
+    }
+}

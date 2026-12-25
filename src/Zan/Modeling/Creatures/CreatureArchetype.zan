@@ -1,0 +1,9 @@
+namespace Zan.Modeling.Creatures;
+
+// Supported parametric creature & monster rigging/modeling archetypes.
+public enum CreatureArchetype {
+    QuadrupedBeast = 0,
+    WingedDragon = 1,
+    BipedMonster = 2,
+    SerpentineSpirit = 3
+}

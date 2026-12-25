@@ -1,0 +1,48 @@
+using System;
+using System.Numerics;
+using Zan.Modeling.Creatures;
+
+namespace ModelingCreaturesTest;
+
+public static class Program {
+    private static void Assert(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Environment.Exit(1);
+        }
+    }
+
+    public static void Main() {
+        // 1. QuadrupedBeast
+        CreatureModel wolf = CreatureBuilder.BuildQuadrupedBeast("DireWolf", 1.1f);
+        Assert(wolf.Parts.Count == 3, "wolf has body, horns, eyes");
+        Assert(wolf.Rig != null && wolf.Rig.Count() == 21, "wolf 21-bone quadruped rig");
+        Assert(wolf.SkinnedBody != null && wolf.SkinnedBody.VertexCount() > 500, "wolf auto-skinned");
+        Vector3 saddle;
+        Assert(wolf.TryGetSocket("BackSaddle", out saddle) && saddle.Y > 0.8f, "wolf saddle socket");
+        CreatureModel wolfLod = wolf.BuildLod(0.45f);
+        Assert(wolfLod.TotalTriangles() < wolf.TotalTriangles(), "wolf LOD decimated");
+
+        // 2. WingedDragon
+        CreatureModel dragon = CreatureBuilder.BuildWingedDragon("CrimsonWyvern", 1.2f);
+        Assert(dragon.Parts.Count == 4, "dragon has body, wing membranes, horns, eyes");
+        Assert(dragon.Rig != null && dragon.Rig.Count() == 17, "dragon 17-bone winged rig");
+        Assert(dragon.SkinnedBody != null && dragon.SkinnedBody.VertexCount() > 500, "dragon auto-skinned");
+
+        // 3. BipedMonster
+        CreatureModel brute = CreatureBuilder.BuildBipedMonster("StoneBrute", 1.0f);
+        Assert(brute.Rig != null && brute.Rig.Count() == 15, "biped monster 15-bone humanoid-compatible rig");
+        Vector3 rHand;
+        Assert(brute.TryGetSocket("RightHand", out rHand) && rHand.X > 0.3f, "brute weapon socket");
+
+        // 4. SerpentineSpirit
+        CreatureModel serpent = CreatureBuilder.BuildSerpentineSpirit("AzureLoong", 1.0f);
+        Assert(serpent.Rig != null && serpent.Rig.Count() == 10, "serpent 10-bone spine rig");
+        Assert(serpent.SkinnedBody != null && serpent.SkinnedBody.VertexCount() > 300, "serpent auto-skinned");
+
+        Console.WriteLine("CREATURES_OK wolf=" + wolf.TotalTriangles().ToString()
+            + " dragon=" + dragon.TotalTriangles().ToString()
+            + " brute=" + brute.TotalTriangles().ToString()
+            + " serpent=" + serpent.TotalTriangles().ToString());
+    }
+}
