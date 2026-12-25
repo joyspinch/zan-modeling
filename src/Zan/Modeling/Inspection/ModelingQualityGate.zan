@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Numerics;
 using Zan.Game.Render3D;
+using Zan.Modeling.Creatures;
 using Zan.Modeling.MeshOps;
 using Zan.Modeling.Textures;
 
@@ -163,6 +164,7 @@ public static class ModelingQualityGate {
 
         report.HasBakedNormalMap = bodyTextures != null && bodyTextures.HasNormal();
         report.HasBakedOrmMap = bodyTextures != null && bodyTextures.HasOrm();
+        report.TextureResolution = bodyTextures != null ? Math.Min(bodyTextures.Width, bodyTextures.Height) : 0;
         if (requireBakedPbrMaps) {
             if (!report.HasBakedNormalMap) {
                 report.AddIssue("Missing baked tangent-space Normal map on primary organic body.");
@@ -175,6 +177,54 @@ public static class ModelingQualityGate {
             report.AddIssue("Hero organic creature should have >= 2 distinct material layers (e.g. scales + horns/eyes/wings).");
         }
 
+        return report;
+    }
+
+    // AAA Hero / Boss Creature Quality Gate:
+    // Enforces production AAA standards: seamless SDF body (>= 4000 tris, >= 90% dominant component),
+    // 2x packed UV atlas (>= 35% coverage), 1024+ baked PBR maps (Albedo + Normal + ORM),
+    // rich multi-material anatomical layering (>= 6 parts), and articulated rig + semantic sockets.
+    public static ModelingQualityReport CheckHeroCreature(
+        CreatureModel creature,
+        int minTriangles = 4000,
+        float minDominantComponentRatio = 0.90f,
+        float minUvCoverage = 0.35f,
+        int minParts = 6,
+        int minTextureDim = 1024,
+        bool requireBakedPbrMaps = true) {
+        if (creature == null || creature.Parts == null || creature.Parts.Count == 0) {
+            ModelingQualityReport empty = new ModelingQualityReport();
+            empty.AssetName = creature != null && creature.Name != "" ? creature.Name : "HeroCreature";
+            empty.AddIssue("CreatureModel is null or contains no mesh parts.");
+            return empty;
+        }
+        Mesh3D primaryMesh = creature.Parts[0];
+        PbrTextureSet primaryTex = (creature.PartTextures != null && creature.PartTextures.Count > 0)
+            ? creature.PartTextures[0] : null;
+        int sockCount = creature.Sockets != null ? creature.Sockets.Count : 0;
+        ModelingQualityReport report = ModelingQualityGate.CheckOrganicCreature(
+            creature.Name, primaryMesh, primaryTex,
+            creature.Parts.Count, sockCount,
+            minTriangles, minDominantComponentRatio, minUvCoverage, requireBakedPbrMaps);
+        if (creature.Parts.Count < minParts) {
+            report.AddIssue("Hero creature part count (" + creature.Parts.Count.ToString()
+                + ") is below AAA layering floor (" + minParts.ToString() + ").");
+        }
+        if (requireBakedPbrMaps) {
+            if (primaryTex == null || !primaryTex.HasAlbedo()) {
+                report.AddIssue("Hero creature primary body is missing baked Albedo map.");
+            }
+            if (report.TextureResolution < minTextureDim) {
+                report.AddIssue("Hero creature PBR texture resolution (" + report.TextureResolution.ToString()
+                    + ") is below AAA floor (" + minTextureDim.ToString() + ").");
+            }
+        }
+        if (creature.Rig == null || creature.Rig.Count() < 8) {
+            report.AddIssue("Hero creature is missing an articulated skeleton (>= 8 bones).");
+        }
+        if (sockCount < 2) {
+            report.AddIssue("Hero creature should define >= 2 semantic attachment sockets.");
+        }
         return report;
     }
 

@@ -4,6 +4,7 @@ using System.Numerics;
 using Zan.Game.Animation;
 using Zan.Game.Render3D;
 using Zan.Modeling.Characters;
+using Zan.Modeling.Creatures;
 using Zan.Modeling.Textures;
 
 namespace Zan.Modeling.Scene;
@@ -449,6 +450,66 @@ public sealed class SceneBuilder {
             int skinMat = this.AddMaterial(rigSkinMat);
             this.AddSkinnedCharacter(character.Name + "_Rigged", character.SkinnedBody, character.Rig,
                                      Transform3D.Identity, skinMat, rootIdx);
+        }
+        return rootIdx;
+    }
+
+    // Places a multi-material PBR CreatureModel into the scene, automatically wiring baked PartTextures,
+    // PartDoubleSided, HDR PartEmissiveStrength, wing-membrane subsurface translucency, wet eye clearcoat,
+    // and moist oral tissue response.
+    public int AddCreature(CreatureModel creature, Vector3 position, float yawDeg = 0.0f,
+                           float scale = 1.0f, int parentIndex = -1) {
+        if (creature == null) { throw new ArgumentNullException("creature"); }
+        if (!float.IsFinite(scale) || scale <= 0.0f) {
+            throw new ArgumentException("scale must be positive and finite.");
+        }
+
+        Transform3D rootTr = new Transform3D(
+            position,
+            Quaternion.FromEulerDegrees(0.0f, yawDeg, 0.0f),
+            new Vector3(scale, scale, scale));
+        int rootIdx = this.AddEmptyNode(creature.Name, rootTr, parentIndex);
+        this.TagEquipment(rootIdx, creature.Name, "Creature", "");
+
+        for (int i = 0; i < creature.Parts.Count; i = i + 1) {
+            Mesh3D partMesh = creature.Parts[i];
+            if (partMesh == null || partMesh.IndexCount() < 3) { continue; }
+            string partName = i < creature.PartNames.Count ? creature.PartNames[i] : ("Part_" + i.ToString());
+            int rgb = i < creature.PartColors.Count ? creature.PartColors[i] : 0xCCCCCC;
+            float rough = i < creature.PartRoughness.Count ? creature.PartRoughness[i] : 0.55f;
+            float metal = i < creature.PartMetallic.Count ? creature.PartMetallic[i] : 0.05f;
+            PbrTextureSet tex = (creature.PartTextures != null && i < creature.PartTextures.Count)
+                ? creature.PartTextures[i] : null;
+            bool doubleSided = (creature.PartDoubleSided != null && i < creature.PartDoubleSided.Count)
+                && creature.PartDoubleSided[i];
+            float emissive = (creature.PartEmissiveStrength != null && i < creature.PartEmissiveStrength.Count)
+                ? creature.PartEmissiveStrength[i] : 0.0f;
+
+            int matRgb = (tex != null && tex.HasAlbedo()) ? 0xFFFFFF : rgb;
+            ScenePbrMaterial mat = ScenePbrMaterial.FromSrgb(
+                creature.Name + "_" + partName + "_Mat", matRgb, rough, metal, doubleSided);
+            if (tex != null) {
+                mat.Textures = tex;
+                mat.NormalScale = 1.15f;
+                mat.ScaleOrmWithFactors = !tex.HasOrm();
+            }
+            if (emissive > 0.0f) {
+                mat.EmissiveR = ScenePbrMaterial.SrgbChannelToLinear((rgb >> 16) & 255) * emissive;
+                mat.EmissiveG = ScenePbrMaterial.SrgbChannelToLinear((rgb >> 8) & 255) * emissive;
+                mat.EmissiveB = ScenePbrMaterial.SrgbChannelToLinear(rgb & 255) * emissive;
+            }
+            if (partName.Contains("Wing") || partName.Contains("Membrane")) {
+                mat.Subsurface = 0.38f;
+            } else if (partName.Contains("Eye") && !partName.Contains("Eyelid")) {
+                mat.Clearcoat = 0.72f;
+                mat.ClearcoatRoughness = 0.04f;
+            } else if (partName.Contains("Oral") || partName.Contains("Tongue")) {
+                mat.Clearcoat = 0.45f;
+                mat.ClearcoatRoughness = 0.14f;
+                mat.Subsurface = 0.25f;
+            }
+            int matIdx = this.AddMaterial(mat);
+            this.AddMesh(creature.Name + "_" + partName, partMesh, Transform3D.Identity, matIdx, rootIdx);
         }
         return rootIdx;
     }

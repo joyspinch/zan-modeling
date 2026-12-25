@@ -1,0 +1,106 @@
+using System;
+using System.Numerics;
+using Zan.Drawing.Imaging;
+using Zan.Modeling.Creatures;
+using Zan.Modeling.Scene;
+
+namespace Zan.Modeling.Preview;
+
+// Pure-Zan Standardized 3-Panel Dark-Studio Visual Audit Renderer:
+// Renders Left (3/4 Hero Silhouette) + Center (Close-Up Detail Inspection) + Right (Rear 3/4 Rim & Back Check)
+// using GpuPbrSceneRenderer.RenderSceneArgb and stitches them directly into a single PNG with zero external tools.
+public static class StudioAuditRenderer {
+    public static byte[] RenderThreePanelSheet(
+        SceneBuilder scene,
+        Vector3 closeUpCenter,
+        float closeUpRadius,
+        int panelSize = 640,
+        float heroYawDeg = 34.0f,
+        float heroPitchDeg = 14.0f,
+        float closeUpYawDeg = 22.0f,
+        float closeUpPitchDeg = 8.0f,
+        float rearYawDeg = -132.0f,
+        float rearPitchDeg = 18.0f) {
+        if (scene == null) { throw new ArgumentNullException("scene"); }
+        int ps = Math.Clamp(panelSize, 128, 1024);
+
+        ModelViewOptions optHero = new ModelViewOptions();
+        optHero.Width = ps;
+        optHero.Height = ps;
+        optHero.YawDeg = heroYawDeg;
+        optHero.PitchDeg = heroPitchDeg;
+        optHero.FrameFill = 0.84f;
+        optHero.DarkStudioBackdrop = true;
+        int[] pHero = GpuPbrSceneRenderer.RenderSceneArgb(scene, optHero, null);
+
+        ModelViewOptions optClose = new ModelViewOptions();
+        optClose.Width = ps;
+        optClose.Height = ps;
+        optClose.YawDeg = closeUpYawDeg;
+        optClose.PitchDeg = closeUpPitchDeg;
+        optClose.HasFocus = true;
+        optClose.FocusCenter = closeUpCenter;
+        optClose.FocusRadius = Math.Max(0.05f, closeUpRadius);
+        optClose.FrameFill = 0.86f;
+        optClose.DarkStudioBackdrop = true;
+        int[] pClose = GpuPbrSceneRenderer.RenderSceneArgb(scene, optClose, null);
+
+        ModelViewOptions optRear = new ModelViewOptions();
+        optRear.Width = ps;
+        optRear.Height = ps;
+        optRear.YawDeg = rearYawDeg;
+        optRear.PitchDeg = rearPitchDeg;
+        optRear.FrameFill = 0.84f;
+        optRear.DarkStudioBackdrop = true;
+        int[] pRear = GpuPbrSceneRenderer.RenderSceneArgb(scene, optRear, null);
+
+        int sep = 2;
+        int totalW = ps * 3 + sep * 2;
+        int totalH = ps;
+        byte[] rgba = new byte[totalW * totalH * 4];
+
+        // Fill subtle dark studio divider lines
+        for (int y = 0; y < totalH; y = y + 1) {
+            int rowBase = y * totalW;
+            for (int d = 0; d < sep; d = d + 1) {
+                int o1 = (rowBase + ps + d) * 4;
+                rgba[o1 + 0] = 36; rgba[o1 + 1] = 44; rgba[o1 + 2] = 58; rgba[o1 + 3] = 255;
+                int o2 = (rowBase + ps * 2 + sep + d) * 4;
+                rgba[o2 + 0] = 36; rgba[o2 + 1] = 44; rgba[o2 + 2] = 58; rgba[o2 + 3] = 255;
+            }
+        }
+
+        StudioAuditRenderer.BlitPanel(pHero, ps, ps, rgba, totalW, 0);
+        StudioAuditRenderer.BlitPanel(pClose, ps, ps, rgba, totalW, ps + sep);
+        StudioAuditRenderer.BlitPanel(pRear, ps, ps, rgba, totalW, ps * 2 + sep * 2);
+
+        return Png.Encode(totalW, totalH, rgba);
+    }
+
+    // One-call convenience visual audit sheet for any CreatureModel (auto-wires PBR via SceneBuilder.AddCreature).
+    public static byte[] RenderCreatureAuditSheet(
+        CreatureModel creature,
+        Vector3 closeUpCenter,
+        float closeUpRadius,
+        int panelSize = 640) {
+        if (creature == null) { throw new ArgumentNullException("creature"); }
+        SceneBuilder scene = new SceneBuilder(creature.Name + "_Audit");
+        scene.AddCreature(creature, Vector3.Zero, 0.0f, 1.0f, -1);
+        return StudioAuditRenderer.RenderThreePanelSheet(scene, closeUpCenter, closeUpRadius, panelSize);
+    }
+
+    private static void BlitPanel(int[] srcArgb, int w, int h, byte[] dstRgba, int dstStrideW, int dstOffsetX) {
+        for (int y = 0; y < h; y = y + 1) {
+            int sRow = y * w;
+            int dRow = y * dstStrideW + dstOffsetX;
+            for (int x = 0; x < w; x = x + 1) {
+                int argb = srcArgb[sRow + x];
+                int o = (dRow + x) * 4;
+                dstRgba[o + 0] = (byte)((argb >> 16) & 255);
+                dstRgba[o + 1] = (byte)((argb >> 8) & 255);
+                dstRgba[o + 2] = (byte)(argb & 255);
+                dstRgba[o + 3] = 255;
+            }
+        }
+    }
+}

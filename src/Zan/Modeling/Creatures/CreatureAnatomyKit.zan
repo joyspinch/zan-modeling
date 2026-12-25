@@ -1,0 +1,199 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.Characters;
+using Zan.Modeling.MeshOps;
+
+namespace Zan.Modeling.Creatures;
+
+// Reusable AAA Organic Creature Anatomy & 3D Silhouette Kitbash Library:
+// Provides production-ready anatomical building blocks (curved horns, talons/fangs,
+// dorsal blade spines, keeled 3D osteoderm armor stamps, and multi-frequency 3D-rippled
+// scalloped wing membranes) for bosses, mounts, beasts, and fantasy creatures.
+public static class CreatureAnatomyKit {
+    public static Mesh3D MergeMeshes(List<Mesh3D> list) {
+        Mesh3D dst = new Mesh3D();
+        if (list == null) { return dst; }
+        for (int m = 0; m < list.Count; m = m + 1) {
+            Mesh3D src = list[m];
+            if (src == null || src.VertexCount() == 0) { continue; }
+            if (dst.VertexCount() + src.VertexCount() >= 65500) { break; }
+            float[] v = src.VertexArray();
+            ushort[] ix = src.IndexArray();
+            int step = src.StrideFloats();
+            int vc = src.VertexCount();
+            int baseV = dst.VertexCount();
+            for (int i = 0; i < vc; i = i + 1) {
+                int o = i * step;
+                dst.Vertex(v[o], v[o + 1], v[o + 2], v[o + 3], v[o + 4], v[o + 5], v[o + 6], v[o + 7]);
+            }
+            for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+                dst.Triangle(baseV + (int)ix[t], baseV + (int)ix[t + 1], baseV + (int)ix[t + 2]);
+            }
+        }
+        return dst;
+    }
+
+    public static Mesh3D BuildSphereAt(Vector3 center, float radius, int latSegs = 8, int lonSegs = 12) {
+        int lat = Math.Max(4, latSegs);
+        int lon = Math.Max(6, lonSegs);
+        float rad = Math.Max(0.001f, radius);
+        Vector2[] prof = new Vector2[lat + 1];
+        for (int i = 0; i <= lat; i = i + 1) {
+            double ang = -Math.PI * 0.5 + Math.PI * (double)i / (double)lat;
+            float r = (i == 0 || i == lat) ? 0.0f : (float)(Math.Cos(ang) * (double)rad);
+            float y = (float)(Math.Sin(ang) * (double)rad);
+            prof[i] = new Vector2(r, y);
+        }
+        Mesh3D raw = Shapes.Revolve(prof, lon, false);
+        float[] v = raw.VertexArray();
+        ushort[] ix = raw.IndexArray();
+        int step = raw.StrideFloats();
+        int vc = raw.VertexCount();
+        Mesh3D dst = new Mesh3D();
+        for (int i = 0; i < vc; i = i + 1) {
+            int o = i * step;
+            dst.Vertex(v[o] + center.X, v[o + 1] + center.Y, v[o + 2] + center.Z,
+                       v[o + 3], v[o + 4], v[o + 5], v[o + 6], v[o + 7]);
+        }
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            dst.Triangle((int)ix[t], (int)ix[t + 1], (int)ix[t + 2]);
+        }
+        return dst;
+    }
+
+    // Symmetrical ridged keratin horn pair mirrored across X=0.
+    public static Mesh3D BuildHornPair(Vector3 rootR, Vector3 midR, Vector3 tipR,
+                                       float baseRad, float ridgeFreq = 7.0f) {
+        Vector3[] pts = new Vector3[] { rootR, midR, tipR };
+        float[] rads = new float[] { baseRad, baseRad * 0.58f, Math.Max(0.002f, baseRad * 0.14f) };
+        Mesh3D rightHorn = OrganicStructureBuilder.BuildZSphereChain(pts, rads, 10, 4, true, 0.08f, ridgeFreq, 40.0f);
+        return ImageGuidedSculptor.MirrorSymmetryX(rightHorn, true);
+    }
+
+    // Curved tapered talon, fang, elbow spur, or wing-wrist hook.
+    public static Mesh3D BuildCurvedTalon(Vector3 root, Vector3 mid, Vector3 tip, float rootRad) {
+        Vector3[] pts = new Vector3[] { root, mid, tip };
+        float[] rads = new float[] { rootRad, rootRad * 0.56f, Math.Max(0.002f, rootRad * 0.10f) };
+        return OrganicStructureBuilder.BuildZSphereChain(pts, rads, 7, 3, true, 0.0f, 0.0f, 34.0f);
+    }
+
+    // Swept dorsal blade spine stamp for SurfaceDetailTransfer.ScatterAlongCurveOnSurface.
+    public static Mesh3D BuildDorsalSpineStamp(float scale = 1.0f) {
+        float s = Math.Max(0.05f, scale);
+        Vector3[] pts = new Vector3[] {
+            new Vector3(0.0f, -0.018f * s,  0.000f * s),
+            new Vector3(0.0f,  0.056f * s, -0.020f * s),
+            new Vector3(0.0f,  0.138f * s, -0.068f * s)
+        };
+        float[] rads = new float[] { 0.026f * s, 0.017f * s, 0.003f * s };
+        Mesh3D raw = OrganicStructureBuilder.BuildZSphereChain(pts, rads, 8, 3, true, 0.0f, 0.0f, 38.0f);
+        float[] v = raw.VertexArray();
+        ushort[] ix = raw.IndexArray();
+        int step = raw.StrideFloats();
+        int vc = raw.VertexCount();
+        Mesh3D blade = new Mesh3D();
+        for (int i = 0; i < vc; i = i + 1) {
+            int o = i * step;
+            blade.Vertex(v[o] * 0.42f, v[o + 1], v[o + 2] * 1.32f,
+                         v[o + 3], v[o + 4], v[o + 5], v[o + 6], v[o + 7]);
+        }
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            blade.Triangle((int)ix[t], (int)ix[t + 1], (int)ix[t + 2]);
+        }
+        return MeshRefiner.RecomputeNormals(blade, 36.0f);
+    }
+
+    // 3D diamond-keeled osteoderm armor scale stamp for real silhouette breakup on brow, shoulders & flanks.
+    public static Mesh3D BuildArmorOsteodermStamp(float scale = 1.0f) {
+        float s = Math.Max(0.05f, scale);
+        Vector3[] pts = new Vector3[] {
+            new Vector3(0.0f, -0.008f * s,  0.022f * s),
+            new Vector3(0.0f,  0.022f * s,  0.000f * s),
+            new Vector3(0.0f,  0.036f * s, -0.042f * s)
+        };
+        float[] rads = new float[] { 0.024f * s, 0.028f * s, 0.005f * s };
+        Mesh3D raw = OrganicStructureBuilder.BuildZSphereChain(pts, rads, 7, 3, true, 0.0f, 0.0f, 34.0f);
+        float[] v = raw.VertexArray();
+        ushort[] ix = raw.IndexArray();
+        int step = raw.StrideFloats();
+        int vc = raw.VertexCount();
+        Mesh3D plate = new Mesh3D();
+        for (int i = 0; i < vc; i = i + 1) {
+            int o = i * step;
+            plate.Vertex(v[o] * 1.15f, v[o + 1] * 0.72f, v[o + 2] * 1.35f,
+                         v[o + 3], v[o + 4], v[o + 5], v[o + 6], v[o + 7]);
+        }
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            plate.Triangle((int)ix[t], (int)ix[t + 1], (int)ix[t + 2]);
+        }
+        return MeshRefiner.RecomputeNormals(plate, 34.0f);
+    }
+
+    // Appends a scalloped aerodynamic wing membrane panel with multi-frequency 3D elastic tension ripples.
+    public static void AppendScallopedWingPanel(
+        Mesh3D dst,
+        Vector3 rootA, Vector3 tipA,
+        Vector3 rootB, Vector3 tipB,
+        float scallopDepth,
+        float camberLift,
+        int uSteps = 12,
+        int vSteps = 9) {
+        int us = Math.Max(2, uSteps);
+        int vs = Math.Max(2, vSteps);
+        int cols = us + 1;
+        int rows = vs + 1;
+        int baseV = dst.VertexCount();
+        Vector3 spanDir = Vector3.Subtract(tipB, tipA);
+        Vector3 panelUp = MeshRefiner.SafeUnit(Vector3.Cross(spanDir, Vector3.Subtract(tipA, rootA)));
+        if (panelUp.Y < 0.0f) { panelUp = Vector3.Multiply(panelUp, -1.0f); }
+
+        for (int iv = 0; iv < rows; iv = iv + 1) {
+            float v = (float)iv / (float)vs;
+            for (int iu = 0; iu < cols; iu = iu + 1) {
+                float u = (float)iu / (float)us;
+                Vector3 pRoot = Vector3.Lerp(rootA, rootB, u);
+                Vector3 pTip = Vector3.Lerp(tipA, tipB, u);
+                float arch = 4.0f * u * (1.0f - u);
+                float pull = scallopDepth * arch * v * v;
+                Vector3 chord = Vector3.Subtract(pTip, pRoot);
+                Vector3 p = Vector3.Add(pRoot, Vector3.Multiply(chord, Math.Max(0.05f, v - pull)));
+                float vEnv = MathF.Sin(v * 3.14159265f);
+                float camber = camberLift * arch * vEnv;
+                // Multi-frequency 3D elastic membrane tension ripples & skin folds (zero at bone seams)
+                float rippleA = MathF.Sin(u * 9.424778f + v * 4.2f) * 0.28f;
+                float rippleB = MathF.Sin(u * 18.849556f - v * 7.5f) * 0.11f;
+                float fold = camberLift * (rippleA + rippleB) * arch * vEnv;
+                p = Vector3.Add(p, Vector3.Multiply(panelUp, camber + fold));
+                dst.Vertex(p.X, p.Y, p.Z, panelUp.X, panelUp.Y, panelUp.Z, u, v);
+            }
+        }
+        for (int iv = 0; iv < vs; iv = iv + 1) {
+            for (int iu = 0; iu < us; iu = iu + 1) {
+                int a = baseV + iv * cols + iu;
+                int b = a + 1;
+                int c = a + cols;
+                int d = c + 1;
+                dst.Triangle(a, c, b);
+                dst.Triangle(b, c, d);
+            }
+        }
+    }
+
+    // Builds a mirrored 4-panel thickened scalloped wing membrane pair between wing bones & body flank.
+    public static Mesh3D BuildScallopedWingWebPair(
+        Vector3 wSh, Vector3 wEl, Vector3 wWr,
+        Vector3 f1Tip, Vector3 f2Tip, Vector3 f3Tip, Vector3 f4Tip, Vector3 flank,
+        float thick, float scale = 1.0f) {
+        float s = Math.Max(0.05f, scale);
+        Mesh3D raw = new Mesh3D();
+        CreatureAnatomyKit.AppendScallopedWingPanel(raw, wWr, f1Tip, wWr, f2Tip, 0.24f, 0.038f * s, 12, 9);
+        CreatureAnatomyKit.AppendScallopedWingPanel(raw, wWr, f2Tip, wWr, f3Tip, 0.26f, 0.044f * s, 12, 9);
+        CreatureAnatomyKit.AppendScallopedWingPanel(raw, wWr, f3Tip, wEl, f4Tip, 0.27f, 0.040f * s, 12, 9);
+        CreatureAnatomyKit.AppendScallopedWingPanel(raw, wEl, f4Tip, wSh, flank, 0.30f, 0.034f * s, 12, 9);
+        Mesh3D rightWeb = HardSurfaceDetailer.ThickenOpenSurface(raw, thick, 0.0f, 38.0f);
+        return ImageGuidedSculptor.MirrorSymmetryX(rightWeb, true);
+    }
+}

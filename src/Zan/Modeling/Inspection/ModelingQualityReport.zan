@@ -17,6 +17,7 @@ public sealed class ModelingQualityReport {
     public float UvCoverage;
     public bool HasBakedNormalMap;
     public bool HasBakedOrmMap;
+    public int TextureResolution;
     public bool AllFiniteGeometry = true;
     public List<string> Issues = new List<string>();
 
@@ -36,6 +37,9 @@ public sealed class ModelingQualityReport {
             + " | uvCov=" + ((int)(this.UvCoverage * 100.0f)).ToString() + "%"
             + " | bakedNorm=" + (this.HasBakedNormalMap ? "yes" : "no")
             + " | bakedOrm=" + (this.HasBakedOrmMap ? "yes" : "no");
+        if (this.TextureResolution > 0) {
+            s = s + " | tex=" + this.TextureResolution.ToString();
+        }
         if (this.Issues.Count > 0) {
             s = s + " | issues=" + this.Issues.Count.ToString() + " (" + this.Issues[0] + ")";
         }
