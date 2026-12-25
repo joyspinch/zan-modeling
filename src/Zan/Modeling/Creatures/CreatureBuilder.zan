@@ -1279,91 +1279,540 @@ public static class CreatureBuilder {
         return model;
     }
 
-    // 3. Hulking Biped Monster (Orc Warlord / Demon Brute / Stone Golem)
+    private static Mesh3D BuildBruteTusksAndFangs(float s) {
+        List<Mesh3D> teeth = new List<Mesh3D>(14);
+        // Iconic massive upward-curving lower warlord tusks jutting outside the snarling jaw
+        teeth.Add(CreatureAnatomyKit.BuildCurvedTalon(
+            new Vector3(0.056f * s, 1.592f * s, 0.405f * s),
+            new Vector3(0.072f * s, 1.648f * s, 0.448f * s),
+            new Vector3(0.082f * s, 1.712f * s, 0.456f * s), 0.022f * s));
+        // Secondary lower side fangs
+        teeth.Add(CreatureAnatomyKit.BuildCurvedTalon(
+            new Vector3(0.028f * s, 1.595f * s, 0.422f * s),
+            new Vector3(0.030f * s, 1.622f * s, 0.432f * s),
+            new Vector3(0.032f * s, 1.646f * s, 0.434f * s), 0.011f * s));
+        // Upper snarling canines & incisors
+        teeth.Add(CreatureAnatomyKit.BuildCurvedTalon(
+            new Vector3(0.044f * s, 1.662f * s, 0.414f * s),
+            new Vector3(0.044f * s, 1.638f * s, 0.418f * s),
+            new Vector3(0.042f * s, 1.616f * s, 0.415f * s), 0.012f * s));
+        teeth.Add(CreatureAnatomyKit.BuildCurvedTalon(
+            new Vector3(0.018f * s, 1.664f * s, 0.422f * s),
+            new Vector3(0.018f * s, 1.646f * s, 0.425f * s),
+            new Vector3(0.018f * s, 1.632f * s, 0.422f * s), 0.009f * s));
+        return ImageGuidedSculptor.MirrorSymmetryX(CreatureAnatomyKit.MergeMeshes(teeth), true);
+    }
+
+    private static Mesh3D BuildBruteOralTissue(float s) {
+        List<Mesh3D> parts = new List<Mesh3D>(3);
+        Vector3[] tonguePts = new Vector3[] {
+            new Vector3(0.0f, 1.620f * s, 0.345f * s),
+            new Vector3(0.0f, 1.615f * s, 0.378f * s),
+            new Vector3(0.0f, 1.610f * s, 0.402f * s)
+        };
+        float[] tongueRads = new float[] { 0.024f * s, 0.018f * s, 0.010f * s };
+        parts.Add(OrganicStructureBuilder.BuildZSphereChain(tonguePts, tongueRads, 7, 3, true, 0.0f, 0.0f, 36.0f));
+
+        Vector3[] lGum = new Vector3[] {
+            new Vector3(0.062f * s, 1.608f * s, 0.358f * s),
+            new Vector3(0.048f * s, 1.596f * s, 0.388f * s),
+            new Vector3(0.016f * s, 1.595f * s, 0.402f * s)
+        };
+        float[] gR = new float[] { 0.011f * s, 0.011f * s, 0.009f * s };
+        parts.Add(ImageGuidedSculptor.MirrorSymmetryX(
+            OrganicStructureBuilder.BuildZSphereChain(lGum, gR, 7, 3, true, 0.0f, 0.0f, 36.0f), true));
+
+        Vector3[] uGum = new Vector3[] {
+            new Vector3(0.056f * s, 1.662f * s, 0.358f * s),
+            new Vector3(0.040f * s, 1.662f * s, 0.388f * s),
+            new Vector3(0.014f * s, 1.663f * s, 0.398f * s)
+        };
+        parts.Add(ImageGuidedSculptor.MirrorSymmetryX(
+            OrganicStructureBuilder.BuildZSphereChain(uGum, gR, 7, 3, true, 0.0f, 0.0f, 36.0f), true));
+        return CreatureAnatomyKit.MergeMeshes(parts);
+    }
+
+    private static Mesh3D BuildBruteEyelids(float s) {
+        List<Mesh3D> lids = new List<Mesh3D>(2);
+        // Heavy scowling brow-hooded upper eyelids
+        Vector3[] upper = new Vector3[] {
+            new Vector3(0.044f * s, 1.758f * s, 0.398f * s),
+            new Vector3(0.068f * s, 1.772f * s, 0.395f * s),
+            new Vector3(0.094f * s, 1.770f * s, 0.376f * s)
+        };
+        float[] uR = new float[] { 0.011f * s, 0.014f * s, 0.011f * s };
+        lids.Add(OrganicStructureBuilder.BuildZSphereChain(upper, uR, 7, 3, true, 0.0f, 0.0f, 36.0f));
+
+        Vector3[] lower = new Vector3[] {
+            new Vector3(0.046f * s, 1.738f * s, 0.396f * s),
+            new Vector3(0.068f * s, 1.734f * s, 0.394f * s),
+            new Vector3(0.090f * s, 1.742f * s, 0.378f * s)
+        };
+        float[] lR = new float[] { 0.008f * s, 0.010f * s, 0.008f * s };
+        lids.Add(OrganicStructureBuilder.BuildZSphereChain(lower, lR, 7, 3, true, 0.0f, 0.0f, 36.0f));
+        return ImageGuidedSculptor.MirrorSymmetryX(CreatureAnatomyKit.MergeMeshes(lids), true);
+    }
+
+    private static Mesh3D BuildBruteClaws(float s) {
+        List<Mesh3D> list = new List<Mesh3D>(14);
+        // Left clenched brawler fist (-X) knuckle claws
+        for (int i = 0; i < 3; i = i + 1) {
+            float off = ((float)i - 1.0f) * 0.042f * s;
+            list.Add(CreatureAnatomyKit.BuildCurvedTalon(
+                new Vector3((-0.56f + off * 0.45f) * s, (0.72f + off * 0.35f) * s, 0.34f * s),
+                new Vector3((-0.57f + off * 0.55f) * s, (0.68f + off * 0.30f) * s, 0.39f * s),
+                new Vector3((-0.55f + off * 0.45f) * s, (0.64f + off * 0.25f) * s, 0.36f * s), 0.017f * s));
+        }
+        // Right coiled weapon-hand (+X) gripping claws
+        for (int i = 0; i < 3; i = i + 1) {
+            float off = ((float)i - 1.0f) * 0.042f * s;
+            list.Add(CreatureAnatomyKit.BuildCurvedTalon(
+                new Vector3((0.66f + off * 0.45f) * s, (0.86f + off * 0.35f) * s, 0.40f * s),
+                new Vector3((0.67f + off * 0.55f) * s, (0.83f + off * 0.30f) * s, 0.45f * s),
+                new Vector3((0.64f + off * 0.45f) * s, (0.80f + off * 0.25f) * s, 0.42f * s), 0.017f * s));
+        }
+        // Planted Left Foot (-X, forward) 3 heavy toenails
+        for (int i = 0; i < 3; i = i + 1) {
+            float tx = (-0.25f + ((float)i - 1.0f) * 0.056f) * s;
+            list.Add(CreatureAnatomyKit.BuildCurvedTalon(
+                new Vector3(tx, 0.048f * s, 0.30f * s),
+                new Vector3(tx, 0.040f * s, 0.35f * s),
+                new Vector3(tx, 0.008f * s, 0.38f * s), 0.020f * s));
+        }
+        // Braced Right Foot (+X, back) 3 heavy toenails
+        for (int i = 0; i < 3; i = i + 1) {
+            float tx = (0.27f + ((float)i - 1.0f) * 0.056f) * s;
+            list.Add(CreatureAnatomyKit.BuildCurvedTalon(
+                new Vector3(tx, 0.048f * s, 0.06f * s),
+                new Vector3(tx, 0.040f * s, 0.11f * s),
+                new Vector3(tx, 0.008f * s, 0.14f * s), 0.020f * s));
+        }
+        return CreatureAnatomyKit.MergeMeshes(list);
+    }
+
+    private static Mesh3D BuildBruteArmorPlates(Mesh3D bodyMesh, float s) {
+        List<Mesh3D> all = new List<Mesh3D>(12);
+        Mesh3D plateStamp = CreatureAnatomyKit.BuildArmorOsteodermStamp(s * 1.45f);
+
+        // Asymmetric heavy warlord left shoulder pauldron (-X: layered overlapping iron plates)
+        Vector3[] leftPauldronA = new Vector3[] {
+            new Vector3(-0.34f * s, 1.62f * s,  0.14f * s),
+            new Vector3(-0.46f * s, 1.56f * s,  0.08f * s),
+            new Vector3(-0.54f * s, 1.44f * s,  0.04f * s),
+            new Vector3(-0.52f * s, 1.34f * s,  0.05f * s)
+        };
+        all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
+            bodyMesh, plateStamp, leftPauldronA, 5, 1.55f, 1.25f, -0.016f * s));
+
+        Vector3[] leftPauldronB = new Vector3[] {
+            new Vector3(-0.36f * s, 1.60f * s, -0.02f * s),
+            new Vector3(-0.48f * s, 1.52f * s, -0.06f * s),
+            new Vector3(-0.54f * s, 1.40f * s, -0.04f * s)
+        };
+        all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
+            bodyMesh, plateStamp, leftPauldronB, 4, 1.40f, 1.10f, -0.016f * s));
+
+        // Lighter rugged right shoulder guard (+X: leaves weapon-swing arm agile)
+        Vector3[] rightPauldron = new Vector3[] {
+            new Vector3(0.36f * s, 1.62f * s,  0.10f * s),
+            new Vector3(0.48f * s, 1.56f * s,  0.06f * s),
+            new Vector3(0.54f * s, 1.45f * s,  0.04f * s)
+        };
+        all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
+            bodyMesh, plateStamp, rightPauldron, 4, 1.30f, 1.05f, -0.016f * s));
+
+        // Heavy armored forearm bracers on both arms
+        Vector3[] leftBracer = new Vector3[] {
+            new Vector3(-0.58f * s, 1.06f * s, 0.10f * s),
+            new Vector3(-0.58f * s, 0.94f * s, 0.18f * s),
+            new Vector3(-0.56f * s, 0.84f * s, 0.24f * s)
+        };
+        all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
+            bodyMesh, plateStamp, leftBracer, 4, 1.05f, 0.95f, -0.012f * s));
+
+        Vector3[] rightBracer = new Vector3[] {
+            new Vector3(0.64f * s, 1.16f * s, 0.12f * s),
+            new Vector3(0.66f * s, 1.04f * s, 0.22f * s),
+            new Vector3(0.66f * s, 0.96f * s, 0.30f * s)
+        };
+        all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
+            bodyMesh, plateStamp, rightBracer, 4, 1.05f, 0.95f, -0.012f * s));
+
+        // Armored knee guards matching asymmetric stance
+        Vector3[] leftKnee = new Vector3[] {
+            new Vector3(-0.26f * s, 0.54f * s, 0.24f * s),
+            new Vector3(-0.26f * s, 0.44f * s, 0.24f * s)
+        };
+        all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
+            bodyMesh, plateStamp, leftKnee, 2, 1.15f, 1.00f, -0.012f * s));
+
+        Vector3[] rightKnee = new Vector3[] {
+            new Vector3(0.28f * s, 0.54f * s, 0.05f * s),
+            new Vector3(0.28f * s, 0.44f * s, 0.04f * s)
+        };
+        all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
+            bodyMesh, plateStamp, rightKnee, 2, 1.15f, 1.00f, -0.012f * s));
+
+        return CreatureAnatomyKit.MergeMeshes(all);
+    }
+
+    private static Mesh3D BuildBruteShoulderSpikes(Mesh3D bodyMesh, float s) {
+        List<Mesh3D> list = new List<Mesh3D>(12);
+        // Fierce war-pauldron iron spikes jutting outward/upward from left heavy pauldron
+        list.Add(CreatureAnatomyKit.BuildCurvedTalon(
+            new Vector3(-0.44f * s, 1.58f * s, 0.06f * s),
+            new Vector3(-0.54f * s, 1.70f * s, 0.04f * s),
+            new Vector3(-0.62f * s, 1.84f * s, 0.00f * s), 0.036f * s));
+        list.Add(CreatureAnatomyKit.BuildCurvedTalon(
+            new Vector3(-0.52f * s, 1.50f * s, 0.14f * s),
+            new Vector3(-0.62f * s, 1.58f * s, 0.18f * s),
+            new Vector3(-0.70f * s, 1.66f * s, 0.20f * s), 0.030f * s));
+        list.Add(CreatureAnatomyKit.BuildCurvedTalon(
+            new Vector3(-0.50f * s, 1.50f * s, -0.05f * s),
+            new Vector3(-0.60f * s, 1.58f * s, -0.10f * s),
+            new Vector3(-0.68f * s, 1.66f * s, -0.14f * s), 0.030f * s));
+
+        // Right shoulder twin spikes
+        list.Add(CreatureAnatomyKit.BuildCurvedTalon(
+            new Vector3(0.46f * s, 1.58f * s, 0.06f * s),
+            new Vector3(0.56f * s, 1.68f * s, 0.04f * s),
+            new Vector3(0.64f * s, 1.80f * s, 0.00f * s), 0.032f * s));
+        list.Add(CreatureAnatomyKit.BuildCurvedTalon(
+            new Vector3(0.52f * s, 1.50f * s, -0.02f * s),
+            new Vector3(0.62f * s, 1.56f * s, -0.06f * s),
+            new Vector3(0.70f * s, 1.62f * s, -0.10f * s), 0.026f * s));
+
+        // Dorsal vertebral bone spikes running down the hunched back ridge
+        Vector3[] backCurve = new Vector3[] {
+            new Vector3(0.0f, 1.64f * s, -0.12f * s),
+            new Vector3(0.0f, 1.48f * s, -0.20f * s),
+            new Vector3(0.0f, 1.30f * s, -0.22f * s),
+            new Vector3(0.0f, 1.12f * s, -0.18f * s)
+        };
+        Mesh3D spineStamp = CreatureAnatomyKit.BuildDorsalSpineStamp(s * 0.92f);
+        list.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
+            bodyMesh, spineStamp, backCurve, 6, 1.05f, 0.65f, -0.014f * s));
+
+        return CreatureAnatomyKit.MergeMeshes(list);
+    }
+
+    private static Mesh3D BuildBruteWarBelt(float s) {
+        List<Mesh3D> parts = new List<Mesh3D>(10);
+        // Thick armored waist girdle wrapping cleanly outside pelvis & obliques (y = 0.845..0.990)
+        int segs = 22;
+        Mesh3D beltRaw = new Mesh3D();
+        float rx = 0.312f * s;
+        float rz = 0.246f * s;
+        float yBot = 0.845f * s;
+        float yTop = 0.990f * s;
+        float zOff = -0.025f * s;
+        for (int r = 0; r <= 2; r = r + 1) {
+            float v = (float)r / 2.0f;
+            float y = yBot + (yTop - yBot) * v;
+            float flare = (r == 1) ? 1.05f : 0.99f;
+            for (int i = 0; i <= segs; i = i + 1) {
+                float u = (float)i / (float)segs;
+                float ang = u * 6.2831853f;
+                float cx = MathF.Cos(ang);
+                float sz = MathF.Sin(ang);
+                beltRaw.Vertex(cx * rx * flare, y, zOff + sz * rz * flare, cx, 0.0f, sz, u * 3.0f, v);
+            }
+        }
+        int cols = segs + 1;
+        for (int r = 0; r < 2; r = r + 1) {
+            for (int i = 0; i < segs; i = i + 1) {
+                int a = r * cols + i;
+                int b = a + 1;
+                int c = a + cols;
+                int d = c + 1;
+                beltRaw.Triangle(a, b, c);
+                beltRaw.Triangle(b, d, c);
+            }
+        }
+        parts.Add(HardSurfaceDetailer.ThickenOpenSurface(beltRaw, 0.028f * s, 0.0f, 34.0f));
+
+        // Heavy front iron war-buckle boss plate + flanking hip-stud bosses
+        parts.Add(CreatureAnatomyKit.BuildSphereAt(new Vector3(0.0f, 0.918f * s, 0.224f * s), 0.074f * s, 8, 12));
+        parts.Add(ImageGuidedSculptor.MirrorSymmetryX(
+            CreatureAnatomyKit.BuildSphereAt(new Vector3(0.318f * s, 0.918f * s, -0.01f * s), 0.044f * s, 7, 10), true));
+
+        // Front & rear armored loincloth / tasset flaps hanging from belt
+        for (int f = -1; f <= 1; f = f + 2) {
+            float fz = (float)f;
+            Mesh3D flap = new Mesh3D();
+            float zBase = zOff + fz * (rz * 0.96f);
+            float zTip = zOff + fz * (rz * 1.12f);
+            float hwTop = 0.148f * s;
+            float hwBot = 0.108f * s;
+            flap.Vertex(-hwTop, 0.87f * s, zBase, 0.0f, 0.0f, fz, 0.0f, 0.0f);
+            flap.Vertex( hwTop, 0.87f * s, zBase, 0.0f, 0.0f, fz, 1.0f, 0.0f);
+            flap.Vertex(-hwBot, 0.56f * s, zTip,  0.0f, 0.0f, fz, 0.0f, 1.0f);
+            flap.Vertex( hwBot, 0.56f * s, zTip,  0.0f, 0.0f, fz, 1.0f, 1.0f);
+            if (f > 0) {
+                flap.Triangle(0, 2, 1);
+                flap.Triangle(1, 2, 3);
+            } else {
+                flap.Triangle(0, 1, 2);
+                flap.Triangle(1, 3, 2);
+            }
+            parts.Add(HardSurfaceDetailer.ThickenOpenSurface(flap, 0.020f * s, 0.0f, 34.0f));
+        }
+        return CreatureAnatomyKit.MergeMeshes(parts);
+    }
+
+    // 3. AAA High-Precision Hulking Biped Monster (Orc Warlord / Demon Brute / Stone Golem Boss):
+    //    Seamless SDF Muscular Fusion + Asymmetric Battle Stance + Sculpted Brow/Snarling Underbite +
+    //    Craggy Hide Relief + 1024x1024 High-to-Low PBR + 10 Multi-Material Layers (Armor/Spikes/WarBelt/Tusks/Claws/Eyes)
     public static CreatureModel BuildBipedMonster(
         string name = "ObsidianBrute",
         float scale = 1.0f,
         int skinColor = 0x3C4A3B,
         int hornColor = 0xB89862,
         int eyeColor = 0xFF3322,
-        bool bindSkin = true) {
+        bool bindSkin = true,
+        bool bakePbr = true) {
         float s = Math.Clamp(scale, 0.4f, 5.0f);
         CreatureModel model = new CreatureModel();
         model.Name = name != null && name != "" ? name : "BipedMonster";
         model.Archetype = CreatureArchetype.BipedMonster;
 
-        // Hunched broad torso & head
-        Vector3[] torsoPts = new Vector3[] {
-            new Vector3(0.0f, 0.88f * s, -0.04f * s),
-            new Vector3(0.0f, 1.20f * s,  0.02f * s),
-            new Vector3(0.0f, 1.54f * s,  0.14f * s),
-            new Vector3(0.0f, 1.72f * s,  0.26f * s)
-        };
-        float[] torsoRads = new float[] { 0.25f * s, 0.30f * s, 0.36f * s, 0.18f * s };
-        Mesh3D torso = OrganicStructureBuilder.BuildZSphereChain(torsoPts, torsoRads, 14, 4, true, 0.0f, 0.0f, 44.0f);
+        // Layer 1: Seamless SDF Voxel-Fused Hulking Warlord Body in Dynamic Asymmetric Battle Stance
+        SdfVolume vol = new SdfVolume();
+        Quaternion hunchTorso = CreatureBuilder.RotX(0.16f);
 
-        // Massive arms
-        Vector3[] armR = new Vector3[] {
-            new Vector3(0.38f * s, 1.50f * s, 0.10f * s),
-            new Vector3(0.54f * s, 1.12f * s, 0.14f * s),
-            new Vector3(0.60f * s, 0.72f * s, 0.22f * s)
-        };
-        float[] armRads = new float[] { 0.16f * s, 0.13f * s, 0.14f * s };
-        Mesh3D arms = ImageGuidedSculptor.MirrorSymmetryX(
-            OrganicStructureBuilder.BuildZSphereChain(armR, armRads, 12, 4, true, 0.0f, 0.0f, 42.0f), true);
+        // Broad heavy pelvis & glutes
+        vol.AddEllipsoid(new Vector3(0.0f, 0.90f * s, -0.04f * s),
+                         new Vector3(0.27f * s, 0.19f * s, 0.21f * s), Quaternion.Identity, 0.060f * s, skinColor);
+        // Thick muscular core & rectus abdominis blocks
+        vol.AddCapsule(new Vector3(0.0f, 0.92f * s, -0.02f * s),
+                       new Vector3(0.0f, 1.38f * s,  0.06f * s), 0.23f * s, 0.30f * s, 0.065f * s, skinColor);
+        CreatureBuilder.AddSymEllipsoid(vol, new Vector3(0.09f * s, 1.14f * s, 0.16f * s),
+                                        new Vector3(0.10f * s, 0.13f * s, 0.09f * s), Quaternion.Identity, 0.045f * s, skinColor);
+        // Massive vaulted ribcage, broad pectorals & flared latissimus dorsi (V-taper brute silhouette)
+        vol.AddEllipsoid(new Vector3(0.0f, 1.42f * s, 0.08f * s),
+                         new Vector3(0.36f * s, 0.27f * s, 0.26f * s), hunchTorso, 0.065f * s, skinColor);
+        CreatureBuilder.AddSymEllipsoid(vol, new Vector3(0.18f * s, 1.41f * s, 0.22f * s),
+                                        new Vector3(0.18f * s, 0.15f * s, 0.13f * s), Quaternion.Identity, 0.055f * s, skinColor);
+        CreatureBuilder.AddSymCapsule(vol,
+            new Vector3(0.28f * s, 1.44f * s, -0.04f * s),
+            new Vector3(0.20f * s, 1.08f * s, -0.06f * s),
+            0.145f * s, 0.105f * s, 0.058f * s, skinColor);
 
-        // Thick pillar legs
-        Vector3[] legR = new Vector3[] {
-            new Vector3(0.20f * s, 0.86f * s, -0.02f * s),
-            new Vector3(0.23f * s, 0.46f * s,  0.04f * s),
-            new Vector3(0.22f * s, 0.08f * s,  0.02f * s)
-        };
-        float[] legRads = new float[] { 0.15f * s, 0.12f * s, 0.13f * s };
-        Mesh3D legs = ImageGuidedSculptor.MirrorSymmetryX(
-            OrganicStructureBuilder.BuildZSphereChain(legR, legRads, 12, 4, true, 0.0f, 0.0f, 42.0f), true);
+        // Hunched bull-neck & towering trapezius ridge
+        vol.AddEllipsoid(new Vector3(0.0f, 1.62f * s, -0.04f * s),
+                         new Vector3(0.28f * s, 0.19f * s, 0.21f * s), CreatureBuilder.RotX(0.32f), 0.062f * s, skinColor);
+        vol.AddCapsule(new Vector3(0.0f, 1.56f * s, 0.08f * s),
+                       new Vector3(0.0f, 1.72f * s, 0.22f * s), 0.165f * s, 0.132f * s, 0.052f * s, skinColor);
+        CreatureBuilder.AddSymCapsule(vol,
+            new Vector3(0.16f * s, 1.58f * s, 0.02f * s),
+            new Vector3(0.09f * s, 1.72f * s, 0.20f * s),
+            0.105f * s, 0.072f * s, 0.045f * s, skinColor);
 
-        List<Mesh3D> bodyList = new List<Mesh3D>(3);
-        bodyList.Add(torso); bodyList.Add(arms); bodyList.Add(legs);
-        Mesh3D bodyMesh = CreatureBuilder.MergeMeshes(bodyList);
-        model.AddPart("MonsterBody", bodyMesh, skinColor, 0.68f, 0.06f, null, false);
+        // Fierce chiseled warlord head: cranium, heavy overhanging brow, cheekbones, wide nose,
+        // prognathic underbite snarling jaw, and pointed swept-back orc/demon ears
+        vol.AddEllipsoid(new Vector3(0.0f, 1.76f * s, 0.25f * s),
+                         new Vector3(0.145f * s, 0.152f * s, 0.165f * s), Quaternion.Identity, 0.042f * s, skinColor);
+        CreatureBuilder.AddSymCapsule(vol,
+            new Vector3(0.020f * s, 1.790f * s, 0.395f * s),
+            new Vector3(0.118f * s, 1.805f * s, 0.355f * s),
+            0.038f * s, 0.032f * s, 0.022f * s, skinColor);
+        CreatureBuilder.AddSymEllipsoid(vol, new Vector3(0.112f * s, 1.705f * s, 0.335f * s),
+                                        new Vector3(0.058f * s, 0.052f * s, 0.064f * s), Quaternion.Identity, 0.026f * s, skinColor);
+        vol.AddCapsule(new Vector3(0.0f, 1.755f * s, 0.380f * s),
+                       new Vector3(0.0f, 1.710f * s, 0.432f * s), 0.034f * s, 0.038f * s, 0.018f * s, skinColor);
+        // Heavy jutting underbite lower jaw & square chin
+        vol.AddCapsule(new Vector3(0.0f, 1.615f * s, 0.305f * s),
+                       new Vector3(0.0f, 1.565f * s, 0.405f * s), 0.102f * s, 0.072f * s, 0.030f * s, skinColor);
+        vol.AddEllipsoid(new Vector3(0.0f, 1.565f * s, 0.402f * s),
+                         new Vector3(0.092f * s, 0.056f * s, 0.068f * s), Quaternion.Identity, 0.024f * s, skinColor);
+        // Pointed swept-back warlord ears
+        vol.AddCone(new Vector3( 0.135f * s, 1.74f * s, 0.22f * s),
+                    new Vector3( 0.245f * s, 1.82f * s, 0.13f * s), 0.044f * s, 0.009f * s, 0.020f * s, skinColor);
+        vol.AddCone(new Vector3(-0.135f * s, 1.74f * s, 0.22f * s),
+                    new Vector3(-0.245f * s, 1.82f * s, 0.13f * s), 0.044f * s, 0.009f * s, 0.020f * s, skinColor);
 
-        Mesh3D horns = CreatureBuilder.BuildHornPair(
-            new Vector3(0.11f * s, 1.80f * s, 0.24f * s),
-            new Vector3(0.26f * s, 1.94f * s, 0.22f * s),
-            new Vector3(0.32f * s, 2.12f * s, 0.30f * s),
-            0.050f * s, 6.0f);
-        model.AddPart("Horns", horns, hornColor, 0.40f, 0.15f, null, false);
+        // Carve recessed eye sockets, snarling mouth cavity & nostrils
+        vol.SubtractEllipsoid(new Vector3(0.0f, 1.635f * s, 0.408f * s),
+                              new Vector3(0.062f * s, 0.034f * s, 0.075f * s), Quaternion.Identity, 0.014f * s);
+        vol.SubtractSphere(new Vector3( 0.068f * s, 1.754f * s, 0.386f * s), 0.032f * s, 0.014f * s);
+        vol.SubtractSphere(new Vector3(-0.068f * s, 1.754f * s, 0.386f * s), 0.032f * s, 0.014f * s);
+        vol.SubtractSphere(new Vector3( 0.022f * s, 1.705f * s, 0.440f * s), 0.014f * s, 0.005f * s);
+        vol.SubtractSphere(new Vector3(-0.022f * s, 1.705f * s, 0.440f * s), 0.014f * s, 0.005f * s);
 
+        // Left Arm (-X): massive lowered brawler arm with clenched clawed fist
+        vol.AddEllipsoid(new Vector3(-0.43f * s, 1.50f * s, 0.06f * s),
+                         new Vector3(0.175f * s, 0.165f * s, 0.170f * s), Quaternion.Identity, 0.056f * s, skinColor);
+        vol.AddCapsule(new Vector3(-0.44f * s, 1.48f * s, 0.06f * s),
+                       new Vector3(-0.56f * s, 1.14f * s, 0.06f * s), 0.140f * s, 0.114f * s, 0.045f * s, skinColor);
+        vol.AddCapsule(new Vector3(-0.56f * s, 1.14f * s, 0.06f * s),
+                       new Vector3(-0.54f * s, 0.80f * s, 0.24f * s), 0.122f * s, 0.095f * s, 0.040f * s, skinColor);
+        vol.AddEllipsoid(new Vector3(-0.54f * s, 0.74f * s, 0.28f * s),
+                         new Vector3(0.096f * s, 0.092f * s, 0.098f * s), Quaternion.Identity, 0.028f * s, skinColor);
+
+        // Right Arm (+X): coiled outward & raised ready to swing a heavy war-cleaver
+        vol.AddEllipsoid(new Vector3(0.43f * s, 1.52f * s, 0.08f * s),
+                         new Vector3(0.178f * s, 0.168f * s, 0.172f * s), Quaternion.Identity, 0.056f * s, skinColor);
+        vol.AddCapsule(new Vector3(0.44f * s, 1.50f * s, 0.08f * s),
+                       new Vector3(0.62f * s, 1.22f * s, 0.04f * s), 0.142f * s, 0.116f * s, 0.045f * s, skinColor);
+        vol.AddCapsule(new Vector3(0.62f * s, 1.22f * s, 0.04f * s),
+                       new Vector3(0.64f * s, 0.92f * s, 0.30f * s), 0.124f * s, 0.096f * s, 0.040f * s, skinColor);
+        vol.AddEllipsoid(new Vector3(0.64f * s, 0.88f * s, 0.34f * s),
+                         new Vector3(0.098f * s, 0.092f * s, 0.100f * s), Quaternion.Identity, 0.028f * s, skinColor);
+
+        // Asymmetric Planted Pillar Legs:
+        // Left Leg (-X): planted forward
+        vol.AddCapsule(new Vector3(-0.21f * s, 0.88f * s, -0.02f * s),
+                       new Vector3(-0.26f * s, 0.48f * s,  0.14f * s), 0.168f * s, 0.126f * s, 0.052f * s, skinColor);
+        vol.AddCapsule(new Vector3(-0.26f * s, 0.48f * s,  0.14f * s),
+                       new Vector3(-0.25f * s, 0.10f * s,  0.10f * s), 0.128f * s, 0.094f * s, 0.042f * s, skinColor);
+        vol.AddEllipsoid(new Vector3(-0.25f * s, 0.058f * s, 0.18f * s),
+                         new Vector3(0.110f * s, 0.060f * s, 0.155f * s), Quaternion.Identity, 0.028f * s, skinColor);
+
+        // Right Leg (+X): braced wide & back
+        vol.AddCapsule(new Vector3(0.21f * s, 0.88f * s, -0.04f * s),
+                       new Vector3(0.28f * s, 0.48f * s, -0.06f * s), 0.168f * s, 0.126f * s, 0.052f * s, skinColor);
+        vol.AddCapsule(new Vector3(0.28f * s, 0.48f * s, -0.06f * s),
+                       new Vector3(0.27f * s, 0.10f * s, -0.14f * s), 0.128f * s, 0.094f * s, 0.042f * s, skinColor);
+        vol.AddEllipsoid(new Vector3(0.27f * s, 0.058f * s, -0.06f * s),
+                         new Vector3(0.110f * s, 0.060f * s, 0.155f * s), Quaternion.Identity, 0.028f * s, skinColor);
+
+        // Layer 3A: Volumetric muscular striations & rugged hide relief
+        vol.SetOrganicRelief(-0.32f * s, 0.36f * s, 0.85f * s, 1.65f * s, 0.0024f * s, 0.0046f * s, 0.0058f * s);
+        vol.SetCarvedRelief(44.0f / s, 0.0036f * s, 20.0f / s, 0.0016f * s);
+
+        float vox = 0.029f * s;
+        List<Mesh3D> highParts = vol.BuildHighResParts(vox, 0.58f, 2, false, 1.0f, 64000);
+        if (highParts.Count > 1) {
+            highParts = vol.BuildHighResParts(vox * 1.15f, 0.58f, 2, false, 1.0f, 64000);
+        }
+        Mesh3D highBody = highParts[0];
+
+        // Layer 3B: Craggy monster hide relief + 1024x1024 High-to-Low PBR Smart Material Baking
+        Mesh3D bodyMesh;
+        PbrTextureSet bodyTextures = null;
+        if (bakePbr) {
+            Mesh3D sculptedHigh = SurfaceReliefSculptor.ApplyTriplanarAlphaRelief(
+                highBody, SurfaceReliefSculptor.PatternReptileHex, 0.0038f * s, 0.065f * s, 40.0f);
+            ScanMaterialLibrary scanLib = new ScanMaterialLibrary();
+            SmartMaterialRecipe recipe = SmartMaterialRecipe.WornWarLeather();
+            recipe.Name = "ObsidianBruteHideHQ";
+            recipe.NormalStrength = 1.62f;
+            recipe.TintR = Math.Min(1.0f, ((float)((skinColor >> 16) & 255) / 255.0f) * 1.85f);
+            recipe.TintG = Math.Min(1.0f, ((float)((skinColor >> 8) & 255) / 255.0f) * 1.95f);
+            recipe.TintB = Math.Min(1.0f, ((float)(skinColor & 255) / 255.0f) * 1.75f);
+            recipe.CavityStrength = 0.78f;
+            recipe.EdgeWearStrength = 0.58f;
+            recipe.EdgeWearR = 0.68f;
+            recipe.EdgeWearG = 0.74f;
+            recipe.EdgeWearB = 0.60f;
+            recipe.EdgeWearRoughness = 0.76f;
+            recipe.EdgeWearMetallic = 0.03f;
+            recipe.MicroDetailStrength = 0.76f;
+            recipe.AoContrast = 1.56f;
+            // Subtle dark battle-weathered shoulder/back patina + dusty ground grime on shins/feet
+            recipe.TopWeatheringStrength = 0.28f;
+            recipe.TopWeatheringThreshold = 0.34f;
+            recipe.TopWeatheringMaterial = "";
+            recipe.TopTintR = 0.14f;
+            recipe.TopTintG = 0.17f;
+            recipe.TopTintB = 0.13f;
+            recipe.GroundGrimeStrength = 0.42f;
+            recipe.GroundGrimeHeight = 0.20f;
+            recipe.GroundGrimeMaterial = "";
+            recipe.GroundDampness = 0.05f;
+
+            GameAssetPackage pkg = GameAssetPipeline.BuildFromHighPoly(
+                sculptedHigh, model.Name, 9000, new float[] { 0.50f, 0.25f },
+                1024, 48.0f, 0.65f, 0.0f, 10, 0.78f, 0.03f, recipe, scanLib);
+            bodyMesh = pkg.Lod0;
+            bodyTextures = pkg.PbrTextures;
+            model.BakedPackage = pkg;
+        } else {
+            bodyMesh = MeshSimplifier.Simplify(highBody, 5600, 1.0e9f, 42.0f);
+        }
+        model.AddPart("MonsterBody", bodyMesh, skinColor, 0.78f, 0.03f, bodyTextures, false);
+
+        PbrTextureSet hornTex = bakePbr
+            ? CreatureTextureFactory.BuildHornBonePbr(0x261E16, hornColor, 512)
+            : null;
+        PbrTextureSet ironTex = bakePbr
+            ? CreatureTextureFactory.BuildHornBonePbr(0x1B1D22, 0x626A74, 512)
+            : null;
+        PbrTextureSet beltTex = bakePbr
+            ? CreatureTextureFactory.BuildBellyScutePbr(0x5A3A24, 0x221610, 512)
+            : null;
+        PbrTextureSet eyeTex = bakePbr
+            ? CreatureTextureFactory.BuildReptileEyePbr(eyeColor, 256)
+            : null;
+
+        // Layer 2A: Asymmetric Warlord Shoulder Pauldrons, Forearm Bracers & Knee Guards
+        Mesh3D armorPlates = CreatureBuilder.BuildBruteArmorPlates(bodyMesh, s);
+        model.AddPart("BruteArmorPlates", armorPlates, 0x3A3F48, 0.38f, 0.62f, ironTex, false);
+
+        // Layer 2B: Iron Pauldron Spikes & Dorsal Vertebral Back Spines
+        Mesh3D spikes = CreatureBuilder.BuildBruteShoulderSpikes(bodyMesh, s);
+        model.AddPart("BruteShoulderSpikes", spikes, 0x2B2F36, 0.32f, 0.72f, ironTex, false);
+
+        // Layer 2C: Heavy Armored War-Belt, Front Boss Buckle & Loin Tassets
+        Mesh3D warBelt = CreatureBuilder.BuildBruteWarBelt(s);
+        model.AddPart("BruteWarBelt", warBelt, 0x4A301F, 0.56f, 0.24f, beltTex, false);
+
+        // Layer 2D: Sweeping Ridged Warlord Bull/Demon Horns
+        Mesh3D horns = CreatureAnatomyKit.BuildHornPair(
+            new Vector3(0.108f * s, 1.83f * s, 0.25f * s),
+            new Vector3(0.26f * s, 1.94f * s, 0.24f * s),
+            new Vector3(0.30f * s, 2.16f * s, 0.34f * s),
+            0.052f * s, 8.0f);
+        model.AddPart("Horns", horns, hornColor, 0.36f, 0.16f, hornTex, false);
+
+        // Layer 2E: Upward-Curving Lower War-Tusks & Snarling Fangs
+        Mesh3D tusks = CreatureBuilder.BuildBruteTusksAndFangs(s);
+        model.AddPart("BruteTusksAndFangs", tusks, 0xEDE2C8, 0.22f, 0.06f, null, false);
+
+        // Layer 2F: Moist Snarling Oral Tissue (tongue & gums)
+        Mesh3D oral = CreatureBuilder.BuildBruteOralTissue(s);
+        model.AddPart("BruteOralTissue", oral, 0x7A1E24, 0.24f, 0.02f, null, false);
+
+        // Layer 2G: Heavy Knuckle Claws & Grounded Foot Toenails
+        Mesh3D claws = CreatureBuilder.BuildBruteClaws(s);
+        model.AddPart("BruteClaws", claws, 0x28211A, 0.30f, 0.18f, hornTex, false);
+
+        // Layer 2H: Heavy Scowling Eyelids Framing Recessed Eyes
+        Mesh3D eyelids = CreatureBuilder.BuildBruteEyelids(s);
+        model.AddPart("BruteEyelids", eyelids, 0x283328, 0.58f, 0.04f, null, false);
+
+        // Layer 2I: Fiery Glowing Warlord Eyes (HDR Emissive)
         Mesh3D eyes = ImageGuidedSculptor.MirrorSymmetryX(
-            CreatureBuilder.BuildSphereAt(new Vector3(0.075f * s, 1.74f * s, 0.40f * s), 0.026f * s, 6, 8), true);
-        model.AddPart("Eyes", eyes, eyeColor, 0.10f, 0.05f, null, false);
+            CreatureAnatomyKit.BuildSphereAt(new Vector3(0.066f * s, 1.754f * s, 0.386f * s), 0.023f * s, 10, 14), true);
+        model.AddPart("Eyes", eyes, eyeColor, 0.06f, 0.04f, eyeTex, false, 0.65f);
 
         // Humanoid-compatible 15-bone Biped Monster Skeleton
         Skeleton rig = new Skeleton();
-        int hips = 0;   rig.AddBone("Hips", -1, CreatureBuilder.LocalT(0.0f, 0.88f * s, 0.0f));
-        int sp = 1;     rig.AddBone("Spine", hips, CreatureBuilder.LocalT(0.0f, 0.32f * s, 0.04f * s));
-        int chest = 2;  rig.AddBone("Spine2", sp, CreatureBuilder.LocalT(0.0f, 0.34f * s, 0.10f * s));
-        int neck = 3;   rig.AddBone("Neck", chest, CreatureBuilder.LocalT(0.0f, 0.14f * s, 0.08f * s));
-        rig.AddBone("Head", neck, CreatureBuilder.LocalT(0.0f, 0.08f * s, 0.06f * s));
+        int hips = 0;   rig.AddBone("Hips", -1, CreatureBuilder.LocalT(0.0f, 0.90f * s, -0.04f * s));
+        int sp = 1;     rig.AddBone("Spine", hips, CreatureBuilder.LocalT(0.0f, 0.28f * s, 0.04f * s));
+        int chest = 2;  rig.AddBone("Spine2", sp, CreatureBuilder.LocalT(0.0f, 0.30f * s, 0.08f * s));
+        int neck = 3;   rig.AddBone("Neck", chest, CreatureBuilder.LocalT(0.0f, 0.18f * s, 0.08f * s));
+        rig.AddBone("Head", neck, CreatureBuilder.LocalT(0.0f, 0.10f * s, 0.10f * s));
 
-        int la = 5;     rig.AddBone("LeftArm", chest, CreatureBuilder.LocalT(-0.38f * s, -0.02f * s, 0.0f));
-        int lfa = 6;    rig.AddBone("LeftForeArm", la, CreatureBuilder.LocalT(-0.16f * s, -0.38f * s, 0.04f * s));
-        rig.AddBone("LeftHand", lfa, CreatureBuilder.LocalT(-0.06f * s, -0.38f * s, 0.08f * s));
+        int la = 5;     rig.AddBone("LeftArm", chest, CreatureBuilder.LocalT(-0.44f * s, 0.02f * s, -0.02f * s));
+        int lfa = 6;    rig.AddBone("LeftForeArm", la, CreatureBuilder.LocalT(-0.12f * s, -0.34f * s, 0.00f * s));
+        rig.AddBone("LeftHand", lfa, CreatureBuilder.LocalT(0.02f * s, -0.36f * s, 0.20f * s));
 
-        int ra = 8;     rig.AddBone("RightArm", chest, CreatureBuilder.LocalT(0.38f * s, -0.02f * s, 0.0f));
-        int rfa = 9;    rig.AddBone("RightForeArm", ra, CreatureBuilder.LocalT(0.16f * s, -0.38f * s, 0.04f * s));
-        rig.AddBone("RightHand", rfa, CreatureBuilder.LocalT(0.06f * s, -0.38f * s, 0.08f * s));
+        int ra = 8;     rig.AddBone("RightArm", chest, CreatureBuilder.LocalT(0.44f * s, 0.04f * s, 0.00f * s));
+        int rfa = 9;    rig.AddBone("RightForeArm", ra, CreatureBuilder.LocalT(0.18f * s, -0.28f * s, -0.04f * s));
+        rig.AddBone("RightHand", rfa, CreatureBuilder.LocalT(0.02f * s, -0.32f * s, 0.28f * s));
 
-        int ll = 11;    rig.AddBone("LeftUpLeg", hips, CreatureBuilder.LocalT(-0.20f * s, -0.02f * s, 0.0f));
-        rig.AddBone("LeftLeg", ll, CreatureBuilder.LocalT(0.0f, -0.40f * s, 0.04f * s));
-        int rl = 13;    rig.AddBone("RightUpLeg", hips, CreatureBuilder.LocalT(0.20f * s, -0.02f * s, 0.0f));
-        rig.AddBone("RightLeg", rl, CreatureBuilder.LocalT(0.0f, -0.40f * s, 0.04f * s));
+        int ll = 11;    rig.AddBone("LeftUpLeg", hips, CreatureBuilder.LocalT(-0.21f * s, -0.02f * s, 0.02f * s));
+        rig.AddBone("LeftLeg", ll, CreatureBuilder.LocalT(-0.05f * s, -0.40f * s, 0.16f * s));
+        int rl = 13;    rig.AddBone("RightUpLeg", hips, CreatureBuilder.LocalT(0.21f * s, -0.02f * s, 0.00f * s));
+        rig.AddBone("RightLeg", rl, CreatureBuilder.LocalT(0.07f * s, -0.40f * s, -0.02f * s));
 
         rig.RefreshBind();
         model.Rig = rig;
-        model.SetSocket("RightHand", new Vector3(0.60f * s, 0.72f * s, 0.22f * s));
-        model.SetSocket("LeftHand", new Vector3(-0.60f * s, 0.72f * s, 0.22f * s));
-        model.SetSocket("Crown", new Vector3(0.0f, 1.88f * s, 0.26f * s));
+        model.SetSocket("RightHand", new Vector3(0.64f * s, 0.88f * s, 0.34f * s));
+        model.SetSocket("LeftHand", new Vector3(-0.54f * s, 0.74f * s, 0.28f * s));
+        model.SetSocket("Crown", new Vector3(0.0f, 1.92f * s, 0.25f * s));
+        model.SetSocket("BackWeapon", new Vector3(0.0f, 1.44f * s, -0.24f * s));
 
         if (bindSkin) {
             model.SkinnedBody = AutoRigger.BindSkeleton(bodyMesh, rig, 2.2f, 6, true);

@@ -31,8 +31,10 @@ public static class Program {
         Assert(dragon.Rig != null && dragon.Rig.Count() == 17, "dragon 17-bone winged rig");
         Assert(dragon.SkinnedBody != null && dragon.SkinnedBody.VertexCount() > 500, "dragon auto-skinned");
 
-        // 3. BipedMonster
+        // 3. BipedMonster (AAA SDF-fused + 1024x1024 baked)
         CreatureModel brute = CreatureBuilder.BuildBipedMonster("StoneBrute", 1.0f);
+        Assert(brute.Parts.Count >= 8, "brute has AAA multi-material layers (body, armor, spikes, belt, horns, tusks, oral, claws, eyelids, eyes)");
+        Assert(brute.BakedPackage != null, "brute includes high-to-low baked PBR package");
         Assert(brute.Rig != null && brute.Rig.Count() == 15, "biped monster 15-bone humanoid-compatible rig");
         Vector3 rHand;
         Assert(brute.TryGetSocket("RightHand", out rHand) && rHand.X > 0.3f, "brute weapon socket");

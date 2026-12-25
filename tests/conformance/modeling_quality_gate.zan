@@ -101,7 +101,16 @@ public static class ModelingQualityGateConformance {
         Require(wolfReport.TextureResolution >= 1024, "ShadowWolf PBR texture must be >= 1024");
         Require(wolfReport.UvCoverage >= 0.35f, "ShadowWolf UV coverage must be >= 35%");
 
-        // 6. Hero Prop check
+        // 6. AAA BipedMonster (ObsidianBrute) Hero Gate check
+        CreatureModel brute = CreatureBuilder.BuildBipedMonster(
+            "ObsidianBruteHQ", 1.0f, 0x3C4A3B, 0xB89862, 0xFF3322, true, true);
+        ModelingQualityReport bruteReport = ModelingQualityGate.CheckHeroCreature(brute);
+        Console.WriteLine(bruteReport.Summary());
+        Require(bruteReport.Passed, "ObsidianBrute must pass AAA CheckHeroCreature: " + bruteReport.Summary());
+        Require(bruteReport.TextureResolution >= 1024, "ObsidianBrute PBR texture must be >= 1024");
+        Require(bruteReport.UvCoverage >= 0.35f, "ObsidianBrute UV coverage must be >= 35%");
+
+        // 7. Hero Prop check
         GamePropModel blade = WeaponBuilder.BuildGreatblade("SunforgedBlade");
         ModelingQualityReport propReport = ModelingQualityGate.CheckHeroProp(
             blade.Name, blade.CombineParts(), blade.Parts.Count, blade.Sockets.Count, 2, 200, 1);
