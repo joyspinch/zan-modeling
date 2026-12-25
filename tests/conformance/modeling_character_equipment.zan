@@ -1,0 +1,43 @@
+using System;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling.Characters;
+using Zan.Modeling.Creatures;
+using Zan.Modeling.Props;
+
+namespace ModelingCharacterEquipmentTest;
+
+public static class Program {
+    private static void Assert(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Environment.Exit(1);
+        }
+    }
+
+    public static void Main() {
+        // 1. Equip a BipedMonster with a Greatblade on RightHand and a WarShield on LeftHand
+        CreatureModel brute = CreatureBuilder.BuildBipedMonster("IronWarlord", 1.0f, 0x3C4A3B, 0xB89862, 0xFF3322, false);
+        int baseParts = brute.Parts.Count;
+
+        GamePropModel blade = WeaponBuilder.BuildGreatblade("WarlordBlade", 1.35f);
+        GamePropModel shield = WeaponBuilder.BuildWarShield("WarlordShield", 0.80f);
+
+        int swordAdded = CharacterEquipmentAssembler.AttachPropToCreature(
+            brute, blade, "RightHand", "Grip", Vector3.Zero, new Vector3(15.0f, 0.0f, -10.0f), 1.0f);
+        int shieldAdded = CharacterEquipmentAssembler.AttachPropToCreature(
+            brute, shield, "LeftHand", "Grip", new Vector3(-0.04f, 0.0f, 0.04f), new Vector3(0.0f, -25.0f, 0.0f), 1.0f);
+
+        Assert(swordAdded == 5, "all 5 greatblade parts attached to RightHand");
+        Assert(shieldAdded == 2, "all 2 war shield parts attached to LeftHand");
+        Assert(brute.Parts.Count == baseParts + 7, "creature parts count updated");
+
+        // 2. Extract a form-fitting shoulder pauldron armor shell around RightArm
+        Mesh3D pauldron = CharacterEquipmentAssembler.ExtractFittedArmorShell(
+            brute.Parts[0], brute.Rig, "RightArm", 0.24f, 0.016f, 0.004f);
+        Assert(pauldron.IndexCount() >= 60, "form-fitting pauldron shell extracted");
+
+        Console.WriteLine("CHARACTER_EQUIPMENT_OK totalParts=" + brute.Parts.Count.ToString()
+            + " pauldronTris=" + (pauldron.IndexCount() / 3).ToString());
+    }
+}

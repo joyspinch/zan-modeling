@@ -1,0 +1,208 @@
+using System;
+using System.Numerics;
+using Zan.Game.Animation;
+using Zan.Game.Render3D;
+using Zan.Modeling.Creatures;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.Props;
+using Zan.Modeling.Scene;
+
+namespace Zan.Modeling.Characters;
+
+// Pure-Zan Character & Creature Equipment Socket Assembler + Form-Fitting Armor Extractor:
+// - Resolves semantic bone sockets on any HumanoidModel or CreatureModel Skeleton (live pose or bind pose)
+// - Snaps any GamePropModel (weapons, shields, staves, crowns, saddles, ornaments) cleanly by socket
+// - Extracts form-fitting watertight armor shells (pauldrons, breastplates, helms) directly from body topology
+public static class CharacterEquipmentAssembler {
+    private static Quaternion FromEulerDeg(Vector3 eulerDeg) {
+        double rx = (double)eulerDeg.X * (Math.PI / 180.0) * 0.5;
+        double ry = (double)eulerDeg.Y * (Math.PI / 180.0) * 0.5;
+        double rz = (double)eulerDeg.Z * (Math.PI / 180.0) * 0.5;
+        float cx = (float)Math.Cos(rx); float sx = (float)Math.Sin(rx);
+        float cy = (float)Math.Cos(ry); float sy = (float)Math.Sin(ry);
+        float cz = (float)Math.Cos(rz); float sz = (float)Math.Sin(rz);
+        // Y * X * Z intrinsic order
+        float w = cy * cx * cz + sy * sx * sz;
+        float x = cy * sx * cz + sy * cx * sz;
+        float y = sy * cx * cz - cy * sx * sz;
+        float z = cy * cx * sz - sy * sx * cz;
+        return new Quaternion(x, y, z, w);
+    }
+
+    private static Vector3 RotateByQuat(Quaternion q, Vector3 v) {
+        Vector3 u = new Vector3(q.X, q.Y, q.Z);
+        float s = q.W;
+        Vector3 uv = Vector3.Cross(u, v);
+        Vector3 uuv = Vector3.Cross(u, uv);
+        return Vector3.Add(v, Vector3.Multiply(Vector3.Add(Vector3.Multiply(uv, s), uuv), 2.0f));
+    }
+
+    // Finds a bone index by exact name, or case-insensitive suffix match (handles "mixamorig:RightHand" etc.).
+    public static int ResolveBoneIndex(Skeleton rig, string boneName) {
+        if (rig == null || boneName == null || boneName == "") { return -1; }
+        int exact = rig.IndexOf(boneName);
+        if (exact >= 0) { return exact; }
+        string low = boneName.ToLower();
+        int count = rig.Count();
+        for (int i = 0; i < count; i = i + 1) {
+            Bone b = rig.At(i);
+            if (b != null && b.Name != null) {
+                string bn = b.Name.ToLower();
+                if (bn == low || bn.EndsWith(":" + low) || bn.EndsWith("_" + low) || bn.EndsWith(low)) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static Mesh3D TransformMesh(Mesh3D src, Vector3 socketOrigin, Transform3D boneWorld,
+                                        Vector3 localOffset, Quaternion localRot, float scale) {
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vc = src.VertexCount();
+        Quaternion totalRot = Quaternion.Multiply(boneWorld.Rotation, localRot);
+
+        Mesh3D dst = new Mesh3D();
+        for (int i = 0; i < vc; i = i + 1) {
+            int o = i * step;
+            Vector3 lp = Vector3.Multiply(new Vector3(v[o] - socketOrigin.X, v[o + 1] - socketOrigin.Y, v[o + 2] - socketOrigin.Z), scale);
+            Vector3 rp = CharacterEquipmentAssembler.RotateByQuat(localRot, lp);
+            rp = Vector3.Add(rp, localOffset);
+            Vector3 wp = Vector3.Add(boneWorld.Position, CharacterEquipmentAssembler.RotateByQuat(boneWorld.Rotation, rp));
+            Vector3 wn = MeshRefiner.SafeUnit(CharacterEquipmentAssembler.RotateByQuat(totalRot, new Vector3(v[o + 3], v[o + 4], v[o + 5])));
+            dst.Vertex(wp.X, wp.Y, wp.Z, wn.X, wn.Y, wn.Z, v[o + 6], v[o + 7]);
+        }
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            dst.Triangle((int)ix[t], (int)ix[t + 1], (int)ix[t + 2]);
+        }
+        return dst;
+    }
+
+    // Attaches a GamePropModel onto a HumanoidModel's named bone socket (uses live Skeleton world pose).
+    public static int AttachPropToHumanoid(
+        HumanoidModel character,
+        GamePropModel prop,
+        string boneName,
+        string propSocketName = "Grip",
+        Vector3 localOffset = default(Vector3),
+        Vector3 eulerDeg = default(Vector3),
+        float scale = 1.0f) {
+        if (character == null || prop == null || character.Rig == null) { return 0; }
+        int bIdx = CharacterEquipmentAssembler.ResolveBoneIndex(character.Rig, boneName);
+        if (bIdx < 0) { return 0; }
+
+        character.Rig.ComputeWorldPoses();
+        Transform3D boneWorld = character.Rig.WorldPose(bIdx);
+        Vector3 sockOrigin;
+        if (!prop.TryGetSocket(propSocketName, out sockOrigin)) { sockOrigin = Vector3.Zero; }
+        Quaternion qLocal = CharacterEquipmentAssembler.FromEulerDeg(eulerDeg);
+        float sc = Math.Clamp(scale, 0.05f, 10.0f);
+
+        int added = 0;
+        for (int i = 0; i < prop.Parts.Count; i = i + 1) {
+            Mesh3D xformed = CharacterEquipmentAssembler.TransformMesh(
+                prop.Parts[i], sockOrigin, boneWorld, localOffset, qLocal, sc);
+            character.EmitTexturedPart(
+                prop.Name + "_" + prop.PartNames[i], xformed,
+                prop.PartColors[i], prop.PartRoughness[i], prop.PartMetallic[i],
+                prop.PartTextures[i], false, false);
+            added = added + 1;
+        }
+        return added;
+    }
+
+    // Attaches a GamePropModel onto a CreatureModel's named bone socket (e.g., BipedMonster weapon or Dragon crown/saddle).
+    public static int AttachPropToCreature(
+        CreatureModel creature,
+        GamePropModel prop,
+        string boneName,
+        string propSocketName = "Grip",
+        Vector3 localOffset = default(Vector3),
+        Vector3 eulerDeg = default(Vector3),
+        float scale = 1.0f) {
+        if (creature == null || prop == null || creature.Rig == null) { return 0; }
+        int bIdx = CharacterEquipmentAssembler.ResolveBoneIndex(creature.Rig, boneName);
+        if (bIdx < 0) { return 0; }
+
+        creature.Rig.ComputeWorldPoses();
+        Transform3D boneWorld = creature.Rig.WorldPose(bIdx);
+        Vector3 sockOrigin;
+        if (!prop.TryGetSocket(propSocketName, out sockOrigin)) { sockOrigin = Vector3.Zero; }
+        Quaternion qLocal = CharacterEquipmentAssembler.FromEulerDeg(eulerDeg);
+        float sc = Math.Clamp(scale, 0.05f, 10.0f);
+
+        int added = 0;
+        for (int i = 0; i < prop.Parts.Count; i = i + 1) {
+            Mesh3D xformed = CharacterEquipmentAssembler.TransformMesh(
+                prop.Parts[i], sockOrigin, boneWorld, localOffset, qLocal, sc);
+            creature.AddPart(
+                prop.Name + "_" + prop.PartNames[i], xformed,
+                prop.PartColors[i], prop.PartRoughness[i], prop.PartMetallic[i],
+                prop.PartTextures[i], false);
+            added = added + 1;
+        }
+        return added;
+    }
+
+    // Adds a GamePropModel directly into a SceneBuilder aligned to a live Skeleton bone pose.
+    public static int AddEquippedPropToScene(
+        SceneBuilder scene,
+        Skeleton rig,
+        Vector3 characterWorldPos,
+        GamePropModel prop,
+        string boneName,
+        string propSocketName = "Grip",
+        Vector3 localOffset = default(Vector3),
+        Vector3 eulerDeg = default(Vector3),
+        float scale = 1.0f) {
+        if (scene == null || rig == null || prop == null) { return 0; }
+        int bIdx = CharacterEquipmentAssembler.ResolveBoneIndex(rig, boneName);
+        if (bIdx < 0) { return 0; }
+
+        rig.ComputeWorldPoses();
+        Transform3D boneWorld = rig.WorldPose(bIdx);
+        Transform3D shiftedBone = new Transform3D(
+            Vector3.Add(boneWorld.Position, characterWorldPos), boneWorld.Rotation, boneWorld.Scale);
+        Vector3 sockOrigin;
+        if (!prop.TryGetSocket(propSocketName, out sockOrigin)) { sockOrigin = Vector3.Zero; }
+        Quaternion qLocal = CharacterEquipmentAssembler.FromEulerDeg(eulerDeg);
+        float sc = Math.Clamp(scale, 0.05f, 10.0f);
+
+        int added = 0;
+        for (int i = 0; i < prop.Parts.Count; i = i + 1) {
+            Mesh3D xformed = CharacterEquipmentAssembler.TransformMesh(
+                prop.Parts[i], sockOrigin, shiftedBone, localOffset, qLocal, sc);
+            ScenePbrMaterial mat = ScenePbrMaterial.FromSrgb(
+                prop.Name + "_" + prop.PartNames[i],
+                prop.PartTextures[i] != null ? 0xFFFFFF : prop.PartColors[i],
+                prop.PartRoughness[i], prop.PartMetallic[i], false);
+            Vector3 em = prop.PartEmissive[i];
+            mat.EmissiveR = em.X; mat.EmissiveG = em.Y; mat.EmissiveB = em.Z;
+            mat.Textures = prop.PartTextures[i];
+            int matIdx = scene.AddMaterial(mat);
+            scene.AddMeshAt(prop.Name + "_" + prop.PartNames[i], xformed, Vector3.Zero, 0.0f, 1.0f, matIdx, -1);
+            added = added + 1;
+        }
+        return added;
+    }
+
+    // Extracts a form-fitting watertight armor plate (pauldron, breastplate, helm) directly from a source mesh
+    // centered on a named Skeleton bone using SurfaceDetailTransfer.ExtractShellByMask.
+    public static Mesh3D ExtractFittedArmorShell(
+        Mesh3D bodyMesh,
+        Skeleton rig,
+        string boneName,
+        float regionRadius,
+        float thickness = 0.012f,
+        float innerOffset = 0.003f,
+        Vector3 centerShift = default(Vector3)) {
+        if (bodyMesh == null || rig == null) { return new Mesh3D(); }
+        int bIdx = CharacterEquipmentAssembler.ResolveBoneIndex(rig, boneName);
+        if (bIdx < 0) { return new Mesh3D(); }
+        rig.ComputeWorldPoses();
+        Vector3 center = Vector3.Add(rig.WorldPosition(bIdx), centerShift);
+        return SurfaceDetailTransfer.ExtractShellByMask(bodyMesh, center, regionRadius, thickness, innerOffset, 34.0f);
+    }
+}
