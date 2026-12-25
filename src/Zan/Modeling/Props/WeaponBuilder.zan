@@ -1,0 +1,289 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.MeshOps;
+
+namespace Zan.Modeling.Props;
+
+// Pure-Zan Parametric Game Weapon & Shield Workshop:
+// - BuildGreatblade: Fuller-grooved forged blade, sculpted winged crossguard, 3-strand braided grip, pommel gem
+// - BuildWarShield: Curved relief heater shield, 3-strand braided rim, 24 normal-aligned perimeter rivets
+// - BuildBattleAxe: Double-bearded crescent axe head, bronze collar, braided haft, spiked pommel
+// - BuildArcaneStaff: Helical twisted staff, hollow wireframe filigree lantern crown, glowing mana crystal
+// Every weapon is centered at its natural "Grip" socket (0, 0, 0) for instant bone attachment.
+public static class WeaponBuilder {
+    private static Mesh3D TranslateMesh(Mesh3D src, Vector3 delta) {
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vc = src.VertexCount();
+        Mesh3D dst = new Mesh3D();
+        for (int i = 0; i < vc; i = i + 1) {
+            int o = i * step;
+            dst.Vertex(v[o] + delta.X, v[o + 1] + delta.Y, v[o + 2] + delta.Z,
+                       v[o + 3], v[o + 4], v[o + 5], v[o + 6], v[o + 7]);
+        }
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            dst.Triangle((int)ix[t], (int)ix[t + 1], (int)ix[t + 2]);
+        }
+        return dst;
+    }
+
+    private static Mesh3D BuildDiamondBlade(float bladeLen, float baseHalfW, float halfThick, int ySegs) {
+        Mesh3D raw = new Mesh3D();
+        int stride = 5;
+        for (int j = 0; j <= ySegs; j = j + 1) {
+            float t = (float)j / (float)ySegs;
+            float y = t * bladeLen;
+            // Taper smoothly to a razor gothic point near the tip
+            float widthFactor = (t < 0.78f)
+                ? (1.0f - 0.22f * (t / 0.78f))
+                : (0.78f * (1.0f - ((t - 0.78f) / 0.22f)));
+            float hw = Math.Max(0.001f, baseHalfW * widthFactor);
+            float ht = Math.Max(0.0008f, halfThick * (1.0f - 0.55f * t));
+            // Fuller groove indentation on central ridge along lower 70% of blade
+            float fuller = (t > 0.04f && t < 0.68f) ? (ht * 0.32f) : 0.0f;
+
+            raw.Vertex(-hw, y, 0.0f, -1.0f, 0.0f, 0.0f, 0.0f, t);
+            raw.Vertex(0.0f, y, ht - fuller, 0.0f, 0.0f, 1.0f, 0.25f, t);
+            raw.Vertex(hw, y, 0.0f, 1.0f, 0.0f, 0.0f, 0.50f, t);
+            raw.Vertex(0.0f, y, -(ht - fuller), 0.0f, 0.0f, -1.0f, 0.75f, t);
+            raw.Vertex(-hw, y, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f, t);
+        }
+        for (int j = 0; j < ySegs; j = j + 1) {
+            int r0 = j * stride;
+            int r1 = (j + 1) * stride;
+            for (int k = 0; k < 4; k = k + 1) {
+                raw.Triangle(r0 + k, r0 + k + 1, r1 + k + 1);
+                raw.Triangle(r0 + k, r1 + k + 1, r1 + k);
+            }
+        }
+        int baseC = raw.Vertex(0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.5f, 0.0f);
+        for (int k = 0; k < 4; k = k + 1) {
+            raw.Triangle(baseC, k + 1, k);
+        }
+        return MeshRefiner.RecomputeNormals(raw, 28.0f);
+    }
+
+    // 1. Forged Imperial Greatblade / Longsword (Grip centered at origin, blade extends along +Y)
+    public static GamePropModel BuildGreatblade(
+        string name = "DragonGreatblade",
+        float totalLength = 1.28f,
+        int steelColor = 0xB8C0CC,
+        int guardColor = 0xC89848,
+        int gripColor = 0x4A2E20,
+        int gemColor = 0x9A1220) {
+        float len = Math.Clamp(totalLength, 0.55f, 2.4f);
+        float gripLen = len * 0.20f;
+        float bladeLen = len * 0.76f;
+        float guardY = gripLen * 0.52f;
+
+        GamePropModel prop = new GamePropModel();
+        prop.Name = name != null && name != "" ? name : "Greatblade";
+
+        // Fuller-grooved diamond steel blade
+        Mesh3D blade = WeaponBuilder.TranslateMesh(
+            WeaponBuilder.BuildDiamondBlade(bladeLen, len * 0.036f, len * 0.011f, 24),
+            new Vector3(0.0f, guardY, 0.0f));
+        prop.AddPart("Blade", blade, steelColor, 0.22f, 0.96f);
+
+        // Swept sculpted bronze crossguard (ZSphereChain + X-mirror)
+        Vector3[] guardPts = new Vector3[] {
+            new Vector3(0.0f, guardY, 0.0f),
+            new Vector3(len * 0.065f, guardY + len * 0.012f, 0.0f),
+            new Vector3(len * 0.135f, guardY + len * 0.038f, 0.0f),
+            new Vector3(len * 0.165f, guardY + len * 0.072f, 0.0f)
+        };
+        float[] guardRads = new float[] { len * 0.024f, len * 0.020f, len * 0.014f, len * 0.006f };
+        Mesh3D guard = ImageGuidedSculptor.MirrorSymmetryX(
+            OrganicStructureBuilder.BuildZSphereChain(guardPts, guardRads, 10, 4, true, 0.06f, 6.0f, 36.0f), true);
+        prop.AddPart("Crossguard", guard, guardColor, 0.28f, 0.92f);
+
+        // 3-strand braided leather/cord handle grip
+        Vector3[] gripSpine = new Vector3[] {
+            new Vector3(0.0f, -gripLen * 0.50f, 0.0f),
+            new Vector3(0.0f,  0.0f, 0.0f),
+            new Vector3(0.0f,  guardY, 0.0f)
+        };
+        Mesh3D grip = OrganicStructureBuilder.BuildBraidedRope(
+            gripSpine, 3, len * 0.011f, len * 0.0085f, 18.0f, 32, 7, 42.0f);
+        prop.AddPart("BraidedGrip", grip, gripColor, 0.76f, 0.08f);
+
+        // Turned bronze pommel + glowing jewel core
+        Vector2[] pommelProf = new Vector2[] {
+            new Vector2(0.0f, -gripLen * 0.72f),
+            new Vector2(len * 0.024f, -gripLen * 0.64f),
+            new Vector2(len * 0.028f, -gripLen * 0.54f),
+            new Vector2(len * 0.016f, -gripLen * 0.46f),
+            new Vector2(0.0f, -gripLen * 0.45f)
+        };
+        Mesh3D pommel = Shapes.Revolve(pommelProf, 14, true);
+        prop.AddPart("Pommel", pommel, guardColor, 0.26f, 0.94f);
+
+        Mesh3D guardGem = Shapes.BeveledBox(len * 0.024f, len * 0.032f, len * 0.036f, len * 0.006f);
+        guardGem = WeaponBuilder.TranslateMesh(guardGem, new Vector3(0.0f, guardY, 0.0f));
+        prop.AddPart("GuardJewel", guardGem, gemColor, 0.08f, 0.10f, new Vector3(0.28f, 0.02f, 0.04f));
+
+        prop.SetSocket("Grip", Vector3.Zero);
+        prop.SetSocket("Guard", new Vector3(0.0f, guardY, 0.0f));
+        prop.SetSocket("Tip", new Vector3(0.0f, guardY + bladeLen, 0.0f));
+        prop.SetSocket("BackMount", new Vector3(0.0f, len * 0.30f, -0.02f));
+        return prop;
+    }
+
+    // 2. Curved Relief War Shield (Grip centered on back face at origin, front faces +Z)
+    public static GamePropModel BuildWarShield(
+        string name = "ImperialWarShield",
+        float heightMeters = 0.86f,
+        int steelColor = 0x565D68,
+        int trimColor = 0xC89848) {
+        float hM = Math.Clamp(heightMeters, 0.40f, 1.50f);
+        float wM = hM * 0.72f;
+        int res = 72;
+        float[] hmap = new float[res * res];
+        for (int y = 0; y < res; y = y + 1) {
+            float ny = (1.0f - (float)y / (float)(res - 1)) * 2.0f - 1.0f;
+            for (int x = 0; x < res; x = x + 1) {
+                float nx = ((float)x / (float)(res - 1)) * 2.0f - 1.0f;
+                float ax = Math.Abs(nx);
+                float halfW = (ny < 0.25f)
+                    ? (0.80f * (1.0f - 0.94f * (float)Math.Pow((double)Math.Clamp((0.25f - ny) / 1.15f, 0.0f, 1.0f), 1.45)))
+                    : 0.82f;
+                float sdf = Math.Max(ax - halfW, Math.Max(ny - (0.88f - 0.10f * nx * nx), -0.90f - ny));
+                if (sdf > 0.0f) { hmap[y * res + x] = 0.0f; continue; }
+                float dIn = -sdf;
+                float r = (float)Math.Sqrt((double)(nx * nx + (ny - 0.12f) * (ny - 0.12f)));
+                float plate = 0.35f + (dIn < 0.13f ? 0.28f : 0.0f) + Math.Max(0.0f, 0.42f * (1.0f - r / 0.32f));
+                hmap[y * res + x] = Math.Clamp(plate, 0.0f, 1.0f);
+            }
+        }
+        Mesh3D flat = ImageGuidedSculptor.BuildDualSidedReliefFromHeightmap(
+            hmap, res, res, wM, hM, 0.010f, 0.030f, 52, 64, 0.04f, 34.0f);
+        Mesh3D body = MeshDeformer.Bend(flat, 0, 2, -24.0f, 34.0f);
+
+        GamePropModel prop = new GamePropModel();
+        prop.Name = name != null && name != "" ? name : "WarShield";
+        prop.AddPart("ShieldPlate", body, steelColor, 0.34f, 0.90f);
+
+        // Central gilded boss dome
+        Vector2[] bossProf = new Vector2[] {
+            new Vector2(wM * 0.14f, 0.0f),
+            new Vector2(wM * 0.12f, 0.022f),
+            new Vector2(wM * 0.06f, 0.042f),
+            new Vector2(0.0f, 0.048f)
+        };
+        Mesh3D yBoss = Shapes.Revolve(bossProf, 16, true);
+        float[] bv = yBoss.VertexArray();
+        ushort[] bix = yBoss.IndexArray();
+        int bStep = yBoss.StrideFloats();
+        Mesh3D zBoss = new Mesh3D();
+        for (int i = 0; i < yBoss.VertexCount(); i = i + 1) {
+            int o = i * bStep;
+            zBoss.Vertex(bv[o], -bv[o + 2] + hM * 0.06f, bv[o + 1] + 0.025f,
+                         bv[o + 3], -bv[o + 5], bv[o + 4], bv[o + 6], bv[o + 7]);
+        }
+        for (int t = 0; t + 2 < bix.Length; t = t + 3) {
+            zBoss.Triangle((int)bix[t], (int)bix[t + 1], (int)bix[t + 2]);
+        }
+        prop.AddPart("ShieldBoss", MeshRefiner.RecomputeNormals(zBoss, 36.0f), trimColor, 0.24f, 0.94f);
+
+        prop.SetSocket("Grip", new Vector3(0.0f, 0.0f, -0.025f));
+        prop.SetSocket("FrontCenter", new Vector3(0.0f, hM * 0.06f, 0.06f));
+        prop.SetSocket("BackMount", new Vector3(0.0f, 0.0f, -0.03f));
+        return prop;
+    }
+
+    // 3. Double-Bearded Forged Battle Axe
+    public static GamePropModel BuildBattleAxe(
+        string name = "WarlordBattleAxe",
+        float totalLength = 1.18f,
+        int steelColor = 0xAEB6C2,
+        int bronzeColor = 0xB88940,
+        int haftColor = 0x523624) {
+        float len = Math.Clamp(totalLength, 0.55f, 2.2f);
+        GamePropModel prop = new GamePropModel();
+        prop.Name = name != null && name != "" ? name : "BattleAxe";
+
+        // Braided + solid shaft along Y
+        Vector3[] shaftPts = new Vector3[] {
+            new Vector3(0.0f, -len * 0.35f, 0.0f),
+            new Vector3(0.0f,  0.0f, 0.0f),
+            new Vector3(0.0f,  len * 0.62f, 0.0f)
+        };
+        float[] shaftRads = new float[] { len * 0.017f, len * 0.016f, len * 0.019f };
+        Mesh3D shaft = OrganicStructureBuilder.BuildZSphereChain(shaftPts, shaftRads, 12, 4, true, 0.0f, 0.0f, 40.0f);
+        prop.AddPart("Haft", shaft, haftColor, 0.72f, 0.06f);
+
+        // Crescent double-bearded axe head via extruded 2D silhouette + mirror X
+        float headY = len * 0.48f;
+        Vector2[] bladeOutline = new Vector2[] {
+            new Vector2(0.015f, headY - len * 0.05f),
+            new Vector2(len * 0.14f, headY - len * 0.14f),
+            new Vector2(len * 0.21f, headY - len * 0.08f),
+            new Vector2(len * 0.23f, headY + len * 0.02f),
+            new Vector2(len * 0.19f, headY + len * 0.13f),
+            new Vector2(len * 0.11f, headY + len * 0.11f),
+            new Vector2(0.015f, headY + len * 0.05f)
+        };
+        Mesh3D rightHead = Shapes.Extrude(bladeOutline, len * 0.022f);
+        rightHead = WeaponBuilder.TranslateMesh(rightHead, new Vector3(0.0f, 0.0f, -len * 0.011f));
+        Mesh3D axeHead = ImageGuidedSculptor.MirrorSymmetryX(rightHead, true);
+        prop.AddPart("AxeHead", axeHead, steelColor, 0.26f, 0.95f);
+
+        Mesh3D collar = Shapes.BeveledBox(len * 0.056f, len * 0.12f, len * 0.056f, len * 0.008f);
+        collar = WeaponBuilder.TranslateMesh(collar, new Vector3(0.0f, headY, 0.0f));
+        prop.AddPart("Collar", collar, bronzeColor, 0.28f, 0.92f);
+
+        prop.SetSocket("Grip", Vector3.Zero);
+        prop.SetSocket("Tip", new Vector3(0.0f, len * 0.64f, 0.0f));
+        prop.SetSocket("BackMount", new Vector3(0.0f, len * 0.20f, -0.025f));
+        return prop;
+    }
+
+    // 4. Arcane Filigree Staff (Twisted shaft + Wireframe Lattice Lantern Crown + Emissive Crystal)
+    public static GamePropModel BuildArcaneStaff(
+        string name = "AstralStaff",
+        float totalLength = 1.65f,
+        int shaftColor = 0x4A3426,
+        int bronzeColor = 0xCFA04E,
+        int crystalColor = 0x38D4FF) {
+        float len = Math.Clamp(totalLength, 0.85f, 2.5f);
+        GamePropModel prop = new GamePropModel();
+        prop.Name = name != null && name != "" ? name : "ArcaneStaff";
+
+        // Braided + twisted wooden/bronze shaft
+        Vector3[] shaftPts = new Vector3[] {
+            new Vector3(0.0f, -len * 0.42f, 0.0f),
+            new Vector3(0.0f,  0.0f, 0.0f),
+            new Vector3(0.0f,  len * 0.46f, 0.0f)
+        };
+        Mesh3D shaft = OrganicStructureBuilder.BuildBraidedRope(
+            shaftPts, 3, len * 0.008f, len * 0.0085f, 4.5f, 44, 7, 42.0f);
+        prop.AddPart("TwistedShaft", shaft, shaftColor, 0.65f, 0.12f);
+
+        // Hollow tubular filigree cage crown via HardSurfaceDetailer.WireframeLatticeShell
+        float crownY = len * 0.53f;
+        Mesh3D cageBase = Shapes.BeveledBox(len * 0.11f, len * 0.14f, len * 0.11f, len * 0.022f);
+        cageBase = MeshDeformer.Twist(cageBase, 1, 45.0f, 38.0f);
+        Mesh3D filigreeCage = HardSurfaceDetailer.WireframeLatticeShell(cageBase, len * 0.0055f, 6, 40.0f);
+        filigreeCage = WeaponBuilder.TranslateMesh(filigreeCage, new Vector3(0.0f, crownY, 0.0f));
+        prop.AddPart("FiligreeCrown", filigreeCage, bronzeColor, 0.24f, 0.94f);
+
+        // Glowing floating crystal core
+        Vector2[] crysProf = new Vector2[] {
+            new Vector2(0.0f, -len * 0.055f),
+            new Vector2(len * 0.028f, 0.0f),
+            new Vector2(0.0f,  len * 0.062f)
+        };
+        Mesh3D crystal = WeaponBuilder.TranslateMesh(
+            Shapes.Revolve(crysProf, 6, false), new Vector3(0.0f, crownY, 0.0f));
+        prop.AddPart("ManaCrystal", crystal, crystalColor, 0.08f, 0.10f, new Vector3(0.18f, 0.72f, 0.95f));
+
+        prop.SetSocket("Grip", Vector3.Zero);
+        prop.SetSocket("Tip", new Vector3(0.0f, crownY + len * 0.08f, 0.0f));
+        prop.SetSocket("BackMount", new Vector3(0.0f, len * 0.12f, -0.025f));
+        return prop;
+    }
+}

@@ -1,0 +1,49 @@
+using System;
+using System.Numerics;
+using Zan.Modeling.Props;
+
+namespace ModelingPropsAndWeaponsTest;
+
+public static class Program {
+    private static void Assert(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Environment.Exit(1);
+        }
+    }
+
+    public static void Main() {
+        GamePropModel blade = WeaponBuilder.BuildGreatblade("EmberBlade", 1.32f);
+        Assert(blade.Parts.Count == 5, "greatblade has 5 parts");
+        Vector3 tip;
+        Assert(blade.TryGetSocket("Tip", out tip) && tip.Y > 0.9f, "greatblade tip socket");
+        GamePropModel bladeLod = blade.BuildLod(0.45f);
+        Assert(bladeLod.TotalTriangles() < blade.TotalTriangles(), "greatblade LOD decimated");
+
+        GamePropModel shield = WeaponBuilder.BuildWarShield("ImperialShield", 0.86f);
+        Assert(shield.Parts.Count == 2 && shield.TotalTriangles() > 800, "war shield curved relief");
+
+        GamePropModel axe = WeaponBuilder.BuildBattleAxe("WarAxe", 1.18f);
+        Assert(axe.Parts.Count == 3 && axe.TotalTriangles() > 200, "battle axe parts");
+
+        GamePropModel staff = WeaponBuilder.BuildArcaneStaff("AstralStaff", 1.65f);
+        Assert(staff.Parts.Count == 3 && staff.TotalTriangles() > 600, "arcane staff wireframe crown");
+
+        GamePropModel chest = OrnamentPropBuilder.BuildTreasureChest("GoldChest", 0.84f);
+        Assert(chest.Parts.Count == 4 && chest.TotalTriangles() > 200, "treasure chest panels & bands");
+
+        GamePropModel lantern = OrnamentPropBuilder.BuildShrineLantern("TempleLantern", 1.65f);
+        Assert(lantern.Parts.Count == 4 && lantern.TotalTriangles() > 400, "shrine lantern filigree");
+
+        GamePropModel chalice = OrnamentPropBuilder.BuildRelicChalice("ElixirCup", 0.34f);
+        Assert(chalice.Parts.Count == 3 && chalice.TotalTriangles() > 300, "relic chalice");
+
+        GamePropModel obelisk = OrnamentPropBuilder.BuildRuneObelisk("RuneStone", 2.2f);
+        Assert(obelisk.Parts.Count == 3 && obelisk.TotalTriangles() >= 60, "rune obelisk");
+
+        Console.WriteLine("PROPS_AND_WEAPONS_OK blade=" + blade.TotalTriangles().ToString()
+            + " shield=" + shield.TotalTriangles().ToString()
+            + " lantern=" + lantern.TotalTriangles().ToString()
+            + " chest=" + chest.TotalTriangles().ToString());
+    }
+}

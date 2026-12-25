@@ -1,0 +1,124 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.Scene;
+using Zan.Modeling.Textures;
+
+namespace Zan.Modeling.Props;
+
+// Reusable multi-material game prop / weapon / ornament model with named attachment sockets
+// (e.g. "Grip", "Tip", "BackMount", "Base"), optional emissive channels, SceneBuilder integration,
+// and automatic QEM multi-LOD generation.
+public sealed class GamePropModel {
+    public string Name = "GameProp";
+    public List<Mesh3D> Parts = new List<Mesh3D>();
+    public List<string> PartNames = new List<string>();
+    public List<int> PartColors = new List<int>();
+    public List<float> PartRoughness = new List<float>();
+    public List<float> PartMetallic = new List<float>();
+    public List<Vector3> PartEmissive = new List<Vector3>();
+    public List<PbrTextureSet> PartTextures = new List<PbrTextureSet>();
+    public Dictionary<string, Vector3> Sockets = new Dictionary<string, Vector3>();
+
+    public void AddPart(string name, Mesh3D mesh, int srgb, float roughness, float metallic,
+                        Vector3 emissive = default(Vector3), PbrTextureSet textures = null) {
+        if (mesh == null || mesh.IndexCount() == 0) { return; }
+        this.Parts.Add(mesh);
+        this.PartNames.Add(name != null && name != "" ? name : "Part");
+        this.PartColors.Add(srgb);
+        this.PartRoughness.Add(roughness);
+        this.PartMetallic.Add(metallic);
+        this.PartEmissive.Add(emissive);
+        this.PartTextures.Add(textures);
+    }
+
+    public void SetSocket(string socketName, Vector3 localPos) {
+        if (socketName == null || socketName == "") { return; }
+        this.Sockets[socketName] = localPos;
+    }
+
+    public bool TryGetSocket(string socketName, out Vector3 localPos) {
+        localPos = Vector3.Zero;
+        if (socketName == null || socketName == "") { return false; }
+        return this.Sockets.TryGetValue(socketName, out localPos);
+    }
+
+    public int TotalVertices() {
+        int sum = 0;
+        for (int i = 0; i < this.Parts.Count; i = i + 1) {
+            sum = sum + this.Parts[i].VertexCount();
+        }
+        return sum;
+    }
+
+    public int TotalTriangles() {
+        int sum = 0;
+        for (int i = 0; i < this.Parts.Count; i = i + 1) {
+            sum = sum + this.Parts[i].IndexCount() / 3;
+        }
+        return sum;
+    }
+
+    public Mesh3D CombineParts() {
+        Mesh3D merged = new Mesh3D();
+        for (int p = 0; p < this.Parts.Count; p = p + 1) {
+            Mesh3D src = this.Parts[p];
+            if (src == null || src.VertexCount() == 0) { continue; }
+            if (merged.VertexCount() + src.VertexCount() >= 65500) { break; }
+            float[] v = src.VertexArray();
+            ushort[] ix = src.IndexArray();
+            int step = src.StrideFloats();
+            int vc = src.VertexCount();
+            int baseV = merged.VertexCount();
+            for (int i = 0; i < vc; i = i + 1) {
+                int o = i * step;
+                merged.Vertex(v[o], v[o + 1], v[o + 2], v[o + 3], v[o + 4], v[o + 5], v[o + 6], v[o + 7]);
+            }
+            for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+                merged.Triangle(baseV + (int)ix[t], baseV + (int)ix[t + 1], baseV + (int)ix[t + 2]);
+            }
+        }
+        return merged;
+    }
+
+    // Adds all parts of this prop cleanly into a SceneBuilder at world (position, yawDeg, scale).
+    public void AddToScene(SceneBuilder scene, Vector3 position, float yawDeg = 0.0f, float scale = 1.0f) {
+        if (scene == null) { return; }
+        for (int i = 0; i < this.Parts.Count; i = i + 1) {
+            ScenePbrMaterial mat = ScenePbrMaterial.FromSrgb(
+                this.Name + "_" + this.PartNames[i],
+                this.PartTextures[i] != null ? 0xFFFFFF : this.PartColors[i],
+                this.PartRoughness[i],
+                this.PartMetallic[i],
+                false);
+            Vector3 em = this.PartEmissive[i];
+            mat.EmissiveR = em.X;
+            mat.EmissiveG = em.Y;
+            mat.EmissiveB = em.Z;
+            mat.Textures = this.PartTextures[i];
+            if (em.LengthSquared() > 1.0e-4f) {
+                mat.Clearcoat = 0.85f;
+                mat.ClearcoatRoughness = 0.05f;
+            }
+            int matIdx = scene.AddMaterial(mat);
+            scene.AddMeshAt(this.Name + "_" + this.PartNames[i], this.Parts[i], position, yawDeg, scale, matIdx, -1);
+        }
+    }
+
+    public GamePropModel BuildLod(float triangleRatio) {
+        float r = Math.Clamp(triangleRatio, 0.05f, 1.0f);
+        GamePropModel lod = new GamePropModel();
+        lod.Name = this.Name + "_LOD";
+        foreach (KeyValuePair<string, Vector3> kv in this.Sockets) {
+            lod.Sockets[kv.Key] = kv.Value;
+        }
+        for (int i = 0; i < this.Parts.Count; i = i + 1) {
+            Mesh3D m = r >= 0.999f ? this.Parts[i] : MeshSimplifier.SimplifyRatio(this.Parts[i], r, 40.0f);
+            lod.AddPart(this.PartNames[i], m, this.PartColors[i], this.PartRoughness[i],
+                        this.PartMetallic[i], this.PartEmissive[i], this.PartTextures[i]);
+        }
+        return lod;
+    }
+}

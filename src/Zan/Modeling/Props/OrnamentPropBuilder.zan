@@ -1,0 +1,220 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.MeshOps;
+
+namespace Zan.Modeling.Props;
+
+// Pure-Zan Parametric Game Items, Loot & World Ornaments Builder:
+// - BuildTreasureChest: Beveled chest body, arched iron-banded lid, inset panels, bronze lock & handles
+// - BuildShrineLantern: Fluted stone plinth, wireframe filigree lantern cage, emissive core, pagoda roof
+// - BuildRelicChalice: Turned ceremonial vessel, twin ZSphere handles, glowing elixir core
+// - BuildRuneObelisk: Tapered carved rune monolith, stepped plinth, floating arcane crystal
+public static class OrnamentPropBuilder {
+    private static Mesh3D TranslateMesh(Mesh3D src, Vector3 delta) {
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vc = src.VertexCount();
+        Mesh3D dst = new Mesh3D();
+        for (int i = 0; i < vc; i = i + 1) {
+            int o = i * step;
+            dst.Vertex(v[o] + delta.X, v[o + 1] + delta.Y, v[o + 2] + delta.Z,
+                       v[o + 3], v[o + 4], v[o + 5], v[o + 6], v[o + 7]);
+        }
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            dst.Triangle((int)ix[t], (int)ix[t + 1], (int)ix[t + 2]);
+        }
+        return dst;
+    }
+
+    // 1. Forged Iron-Banded Treasure Chest (Base sits at Y = 0)
+    public static GamePropModel BuildTreasureChest(
+        string name = "RelicTreasureChest",
+        float width = 0.84f,
+        int woodColor = 0x5C3A22,
+        int ironColor = 0x3D424C,
+        int goldColor = 0xD2A046) {
+        float w = Math.Clamp(width, 0.35f, 2.0f);
+        float d = w * 0.62f;
+        float baseH = w * 0.44f;
+        float lidH = w * 0.22f;
+
+        GamePropModel prop = new GamePropModel();
+        prop.Name = name != null && name != "" ? name : "TreasureChest";
+
+        // Lower timber chest box with inset beveled armor panels
+        Mesh3D box = Shapes.BeveledBox(w, baseH, d, w * 0.025f);
+        box = HardSurfaceDetailer.InsetBevelPanels(box, 0.14f, -w * 0.008f, 1.0e-5f, 30.0f);
+        box = OrnamentPropBuilder.TranslateMesh(box, new Vector3(0.0f, baseH * 0.5f, 0.0f));
+        prop.AddPart("ChestBase", box, woodColor, 0.72f, 0.05f);
+
+        // Arched vaulted lid
+        Mesh3D lidRaw = Shapes.BeveledBox(w * 1.02f, lidH, d * 1.02f, w * 0.06f);
+        lidRaw = MeshDeformer.Taper(lidRaw, 1, 1.0f, 0.84f, 1.3f, 34.0f);
+        lidRaw = OrnamentPropBuilder.TranslateMesh(lidRaw, new Vector3(0.0f, baseH + lidH * 0.46f, 0.0f));
+        prop.AddPart("ChestLid", lidRaw, woodColor, 0.68f, 0.08f);
+
+        // Twin forged iron bands wrapping the chest
+        Mesh3D bandR = Shapes.BeveledBox(w * 0.08f, baseH + lidH * 0.96f, d * 1.08f, w * 0.012f);
+        bandR = OrnamentPropBuilder.TranslateMesh(bandR, new Vector3(w * 0.30f, (baseH + lidH) * 0.48f, 0.0f));
+        Mesh3D bands = ImageGuidedSculptor.MirrorSymmetryX(bandR, true);
+        prop.AddPart("IronBands", bands, ironColor, 0.36f, 0.90f);
+
+        // Gilded front clasp lock
+        Mesh3D lockPlate = Shapes.BeveledBox(w * 0.16f, w * 0.18f, w * 0.05f, w * 0.014f);
+        lockPlate = OrnamentPropBuilder.TranslateMesh(lockPlate, new Vector3(0.0f, baseH * 0.92f, d * 0.52f));
+        prop.AddPart("GoldLock", lockPlate, goldColor, 0.22f, 0.95f);
+
+        prop.SetSocket("Base", Vector3.Zero);
+        prop.SetSocket("LidTop", new Vector3(0.0f, baseH + lidH, 0.0f));
+        return prop;
+    }
+
+    // 2. Temple / Shrine Filigree Lantern (Base sits at Y = 0)
+    public static GamePropModel BuildShrineLantern(
+        string name = "ShrineLantern",
+        float height = 1.65f,
+        int stoneColor = 0x6E7278,
+        int bronzeColor = 0xB88E46,
+        int flameColor = 0xFFAA33) {
+        float h = Math.Clamp(height, 0.6f, 3.5f);
+        GamePropModel prop = new GamePropModel();
+        prop.Name = name != null && name != "" ? name : "ShrineLantern";
+
+        // Turned stone pedestal + column
+        Vector2[] pedProf = new Vector2[] {
+            new Vector2(h * 0.18f, 0.0f),
+            new Vector2(h * 0.17f, h * 0.08f),
+            new Vector2(h * 0.11f, h * 0.14f),
+            new Vector2(h * 0.085f, h * 0.52f),
+            new Vector2(h * 0.14f, h * 0.58f),
+            new Vector2(h * 0.14f, h * 0.62f)
+        };
+        Mesh3D pedestal = Shapes.Revolve(pedProf, 12, true);
+        prop.AddPart("StonePedestal", pedestal, stoneColor, 0.82f, 0.04f);
+
+        // Hollow wireframe filigree bronze lantern chamber
+        float chamberY = h * 0.72f;
+        Mesh3D cageSrc = Shapes.BeveledBox(h * 0.20f, h * 0.20f, h * 0.20f, h * 0.015f);
+        Mesh3D cage = HardSurfaceDetailer.WireframeLatticeShell(cageSrc, h * 0.0085f, 6, 38.0f);
+        cage = OrnamentPropBuilder.TranslateMesh(cage, new Vector3(0.0f, chamberY, 0.0f));
+        prop.AddPart("FiligreeCage", cage, bronzeColor, 0.28f, 0.92f);
+
+        // Warm glowing lantern core
+        Vector2[] coreProf = new Vector2[] {
+            new Vector2(0.0f, -h * 0.065f),
+            new Vector2(h * 0.055f, -h * 0.02f),
+            new Vector2(h * 0.045f,  h * 0.045f),
+            new Vector2(0.0f,  h * 0.070f)
+        };
+        Mesh3D flameCore = OrnamentPropBuilder.TranslateMesh(
+            Shapes.Revolve(coreProf, 10, false), new Vector3(0.0f, chamberY, 0.0f));
+        prop.AddPart("LanternFlame", flameCore, flameColor, 0.10f, 0.05f, new Vector3(1.15f, 0.62f, 0.15f));
+
+        // Upturned tiered pagoda stone/bronze roof
+        Vector2[] roofProf = new Vector2[] {
+            new Vector2(h * 0.25f, h * 0.82f),
+            new Vector2(h * 0.19f, h * 0.87f),
+            new Vector2(h * 0.10f, h * 0.94f),
+            new Vector2(h * 0.03f, h * 0.98f),
+            new Vector2(0.0f, h * 1.02f)
+        };
+        Mesh3D roof = Shapes.Revolve(roofProf, 8, true);
+        prop.AddPart("LanternRoof", roof, stoneColor, 0.74f, 0.12f);
+
+        prop.SetSocket("Base", Vector3.Zero);
+        prop.SetSocket("LightOrigin", new Vector3(0.0f, chamberY, 0.0f));
+        return prop;
+    }
+
+    // 3. Ornamental Relic Chalice / Potion Vessel (Base sits at Y = 0)
+    public static GamePropModel BuildRelicChalice(
+        string name = "ImperialChalice",
+        float height = 0.34f,
+        int goldColor = 0xD8A84E,
+        int elixirColor = 0x2CE8A2) {
+        float h = Math.Clamp(height, 0.12f, 1.2f);
+        GamePropModel prop = new GamePropModel();
+        prop.Name = name != null && name != "" ? name : "RelicChalice";
+
+        Vector2[] cupProf = new Vector2[] {
+            new Vector2(h * 0.24f, 0.0f),
+            new Vector2(h * 0.22f, h * 0.08f),
+            new Vector2(h * 0.075f, h * 0.20f),
+            new Vector2(h * 0.105f, h * 0.36f),
+            new Vector2(h * 0.070f, h * 0.48f),
+            new Vector2(h * 0.26f, h * 0.66f),
+            new Vector2(h * 0.30f, h * 0.88f),
+            new Vector2(h * 0.33f, h * 0.98f),
+            new Vector2(h * 0.28f, h * 1.00f)
+        };
+        Mesh3D vessel = Shapes.Revolve(cupProf, 24, true);
+        prop.AddPart("ChaliceBody", vessel, goldColor, 0.20f, 0.96f);
+
+        // Twin graceful curved handles
+        Vector3[] handleR = new Vector3[] {
+            new Vector3(h * 0.26f, h * 0.90f, 0.0f),
+            new Vector3(h * 0.42f, h * 0.86f, 0.0f),
+            new Vector3(h * 0.40f, h * 0.66f, 0.0f),
+            new Vector3(h * 0.20f, h * 0.60f, 0.0f)
+        };
+        float[] handleRads = new float[] { h * 0.028f, h * 0.024f, h * 0.022f, h * 0.026f };
+        Mesh3D handles = ImageGuidedSculptor.MirrorSymmetryX(
+            OrganicStructureBuilder.BuildZSphereChain(handleR, handleRads, 8, 4, true, 0.0f, 0.0f, 40.0f), true);
+        prop.AddPart("Handles", handles, goldColor, 0.22f, 0.94f);
+
+        // Glowing elixir crown meniscus inside rim
+        Vector2[] liqProf = new Vector2[] {
+            new Vector2(0.0f, h * 0.985f),
+            new Vector2(h * 0.25f, h * 0.995f),
+            new Vector2(h * 0.24f, h * 1.015f),
+            new Vector2(0.0f, h * 1.030f)
+        };
+        Mesh3D elixir = Shapes.Revolve(liqProf, 18, false);
+        prop.AddPart("Elixir", elixir, elixirColor, 0.06f, 0.05f, new Vector3(0.08f, 0.78f, 0.52f));
+
+        prop.SetSocket("Base", Vector3.Zero);
+        prop.SetSocket("Grip", new Vector3(0.0f, h * 0.36f, 0.0f));
+        return prop;
+    }
+
+    // 4. Carved Rune Obelisk / Waypoint Monument (Base sits at Y = 0)
+    public static GamePropModel BuildRuneObelisk(
+        string name = "ArcaneObelisk",
+        float height = 2.20f,
+        int stoneColor = 0x4A4E58,
+        int runeColor = 0x44C8FF) {
+        float h = Math.Clamp(height, 0.8f, 6.0f);
+        GamePropModel prop = new GamePropModel();
+        prop.Name = name != null && name != "" ? name : "RuneObelisk";
+
+        Mesh3D plinth = Shapes.BeveledBox(h * 0.34f, h * 0.14f, h * 0.34f, h * 0.02f);
+        plinth = OrnamentPropBuilder.TranslateMesh(plinth, new Vector3(0.0f, h * 0.07f, 0.0f));
+        prop.AddPart("Plinth", plinth, stoneColor, 0.84f, 0.05f);
+
+        Mesh3D pillar = Shapes.BeveledBox(h * 0.22f, h * 0.74f, h * 0.22f, h * 0.018f);
+        pillar = MeshDeformer.Taper(pillar, 1, 1.0f, 0.58f, 1.1f, 32.0f);
+        pillar = OrnamentPropBuilder.TranslateMesh(pillar, new Vector3(0.0f, h * 0.50f, 0.0f));
+        Vector3[] runeSeam = new Vector3[] {
+            new Vector3(0.0f, h * 0.24f, h * 0.11f),
+            new Vector3(0.0f, h * 0.76f, h * 0.07f)
+        };
+        pillar = HardSurfaceDetailer.CarvePanelSeams(pillar, runeSeam, h * 0.014f, h * 0.010f, h * 0.008f, 28.0f);
+        prop.AddPart("ObeliskShaft", pillar, stoneColor, 0.78f, 0.08f);
+
+        Vector2[] capProf = new Vector2[] {
+            new Vector2(0.0f, h * 0.88f),
+            new Vector2(h * 0.075f, h * 0.96f),
+            new Vector2(0.0f, h * 1.08f)
+        };
+        Mesh3D crystal = Shapes.Revolve(capProf, 6, false);
+        prop.AddPart("RuneCrystal", crystal, runeColor, 0.08f, 0.12f, new Vector3(0.16f, 0.68f, 0.96f));
+
+        prop.SetSocket("Base", Vector3.Zero);
+        prop.SetSocket("Crown", new Vector3(0.0f, h * 1.08f, 0.0f));
+        return prop;
+    }
+}
