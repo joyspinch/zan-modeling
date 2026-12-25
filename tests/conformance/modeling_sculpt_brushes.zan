@@ -103,6 +103,24 @@ public static class Program {
         MeasureRadii(uvDisp, out uMin, out uMax);
         Assert(uMax > 0.106f, "ApplyUvHeightmapDisplacement displaced UV surface outward");
 
+        // 7. InflateStroke (ZBrush Inflate brush along 3D polyline)
+        Mesh3D inflated = SculptBrushEngine.InflateStroke(sub, clayStroke, 0.032f, 0.012f, 40.0f);
+        float infMin; float infMax;
+        MeasureRadii(inflated, out infMin, out infMax);
+        Assert(infMax > 0.108f, "InflateStroke expanded local surface outward");
+
+        // 8. PinchStroke (ZBrush Pinch brush with ridge lift)
+        Mesh3D pinched = SculptBrushEngine.PinchStroke(sub, creaseStroke, 0.030f, 0.55f, 0.008f, 32.0f);
+        float pMin; float pMax;
+        MeasureRadii(pinched, out pMin, out pMax);
+        Assert(pMax > 0.105f, "PinchStroke pinched & lifted ridge cleanly");
+
+        // 9. FlattenPolishStroke (ZBrush TrimDynamic / hPolish hard-surface bevel brush)
+        Mesh3D polished = SculptBrushEngine.FlattenPolishStroke(sub, new Vector3(0.0f, 0.0f, 0.10f), 0.045f, 0.85f, 0.0f, 32.0f);
+        float polMin; float polMax;
+        MeasureRadii(polished, out polMin, out polMax);
+        Assert(polMin < 0.098f, "FlattenPolishStroke flattened spherical dome into plane");
+
         Console.WriteLine("SCULPT_BRUSHES_OK");
     }
 }

@@ -67,6 +67,45 @@ public static class Program {
         Assert(sym.VertexCount() == relief.VertexCount() * 2, "mirror doubles vertices");
         Assert(sym.IndexCount() == relief.IndexCount() * 2, "mirror doubles triangles");
 
+        // 5. CarveVisualHullFromViews (ZBrush ShadowBox 3-view orthographic visual-hull carving)
+        int vw = 48; int vh = 48;
+        float[] frontM = new float[vw * vh];
+        float[] sideM = new float[vw * vh];
+        float[] topM = new float[vw * vh];
+        for (int y = 0; y < vh; y = y + 1) {
+            for (int x = 0; x < vw; x = x + 1) {
+                float u = ((float)x / (float)(vw - 1)) * 2.0f - 1.0f;
+                float vv = ((float)y / (float)(vh - 1)) * 2.0f - 1.0f;
+                float rF = (u * u) / (0.68f * 0.68f) + (vv * vv) / (0.82f * 0.82f);
+                frontM[y * vw + x] = (rF <= 1.0f) ? 1.0f : 0.0f;
+                float rS = (u * u) / (0.76f * 0.76f) + (vv * vv) / (0.78f * 0.78f);
+                sideM[y * vw + x] = (rS <= 1.0f) ? 1.0f : 0.0f;
+                float rT = (u * u) / (0.70f * 0.70f) + (vv * vv) / (0.76f * 0.76f);
+                topM[y * vw + x] = (rT <= 1.0f) ? 1.0f : 0.0f;
+            }
+        }
+        Mesh3D hull = ImageGuidedSculptor.CarveVisualHullFromViews(
+            frontM, vw, vh, sideM, vw, vh, topM, vw, vh,
+            0.20f, 0.24f, 0.22f, 28, 28, 28, 0.008f, 0.15f, 2, 42.0f);
+        Assert(hull.VertexCount() > 500, "visual hull vertex count");
+        Assert(hull.IndexCount() > 2500, "visual hull triangle count");
+
+        // 6. ProjectOrthographicRelief onto carved 3D hull
+        Mesh3D hullRelief = ImageGuidedSculptor.ProjectOrthographicRelief(
+            hull, hmap, dw, dh, hmap, dw, dh, 0.012f, 0.45f, 38.0f);
+        Assert(hullRelief.IndexCount() == hull.IndexCount(), "orthographic relief preserves topology");
+        float[] hrv = hullRelief.VertexArray();
+        int hrStep = hullRelief.StrideFloats();
+        for (int i = 0; i < hullRelief.VertexCount(); i = i + 1) {
+            Assert(float.IsFinite(hrv[i * hrStep + 0]) && float.IsFinite(hrv[i * hrStep + 1]) && float.IsFinite(hrv[i * hrStep + 2]), "finite hull relief vertex");
+        }
+
+        // 7. BuildRevolvedProfileFromMask (single-image silhouette lathe + optional radial relief)
+        Mesh3D vase = ImageGuidedSculptor.BuildRevolvedProfileFromMask(
+            frontM, vw, vh, 0.28f, 0.08f, 36, 32, 0.15f, hmap, dw, dh, 0.006f, 42.0f);
+        Assert(vase.VertexCount() > 800, "revolved lathe vertex count");
+        Assert(vase.IndexCount() > 4000, "revolved lathe triangle count");
+
         Console.WriteLine("IMAGE_SCULPTOR_OK");
     }
 }
