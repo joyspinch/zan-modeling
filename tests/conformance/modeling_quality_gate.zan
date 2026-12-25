@@ -92,7 +92,16 @@ public static class ModelingQualityGateConformance {
         Require(auditPng[0] == 137 && auditPng[1] == 80 && auditPng[2] == 78 && auditPng[3] == 71,
                 "StudioAuditRenderer output must have valid PNG signature");
 
-        // 5. Hero Prop check
+        // 5. AAA QuadrupedBeast (ShadowWolf) Hero Gate check
+        CreatureModel wolf = CreatureBuilder.BuildQuadrupedBeast(
+            "ShadowWolfHQ", 1.0f, 0x3A3F4B, 0xC89B54, 0xFF6A1A, true, true, true);
+        ModelingQualityReport wolfReport = ModelingQualityGate.CheckHeroCreature(wolf);
+        Console.WriteLine(wolfReport.Summary());
+        Require(wolfReport.Passed, "ShadowWolf must pass AAA CheckHeroCreature: " + wolfReport.Summary());
+        Require(wolfReport.TextureResolution >= 1024, "ShadowWolf PBR texture must be >= 1024");
+        Require(wolfReport.UvCoverage >= 0.35f, "ShadowWolf UV coverage must be >= 35%");
+
+        // 6. Hero Prop check
         GamePropModel blade = WeaponBuilder.BuildGreatblade("SunforgedBlade");
         ModelingQualityReport propReport = ModelingQualityGate.CheckHeroProp(
             blade.Name, blade.CombineParts(), blade.Parts.Count, blade.Sockets.Count, 2, 200, 1);

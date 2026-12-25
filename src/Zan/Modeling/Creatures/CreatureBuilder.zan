@@ -35,135 +35,482 @@ public static class CreatureBuilder {
         return CreatureAnatomyKit.BuildHornPair(rootR, midR, tipR, baseRad, ridgeFreq);
     }
 
-    private static Mesh3D BuildWingMembranePair(Vector3 shoulderR, Vector3 elbowR, Vector3 wristR,
-                                                Vector3 tipOuterR, Vector3 tipMidR, Vector3 flankR, float thick) {
-        Mesh3D raw = new Mesh3D();
-        int vSh = raw.Vertex(shoulderR.X, shoulderR.Y, shoulderR.Z, 0.0f, 1.0f, 0.0f, 0.0f, 0.5f);
-        int vEl = raw.Vertex(elbowR.X, elbowR.Y, elbowR.Z, 0.0f, 1.0f, 0.0f, 0.35f, 0.85f);
-        int vWr = raw.Vertex(wristR.X, wristR.Y, wristR.Z, 0.0f, 1.0f, 0.0f, 0.65f, 1.0f);
-        int vTo = raw.Vertex(tipOuterR.X, tipOuterR.Y, tipOuterR.Z, 0.0f, 1.0f, 0.0f, 1.0f, 0.72f);
-        int vTm = raw.Vertex(tipMidR.X, tipMidR.Y, tipMidR.Z, 0.0f, 1.0f, 0.0f, 0.68f, 0.25f);
-        int vFl = raw.Vertex(flankR.X, flankR.Y, flankR.Z, 0.0f, 1.0f, 0.0f, 0.05f, 0.05f);
-        raw.Triangle(vSh, vEl, vFl);
-        raw.Triangle(vEl, vTm, vFl);
-        raw.Triangle(vEl, vWr, vTm);
-        raw.Triangle(vWr, vTo, vTm);
-        Mesh3D rightWeb = HardSurfaceDetailer.ThickenOpenSurface(raw, thick, 0.0f, 36.0f);
-        return ImageGuidedSculptor.MirrorSymmetryX(rightWeb, true);
+    private static Mesh3D BuildWolfClaws(float s) {
+        List<Mesh3D> list = new List<Mesh3D>(12);
+        // Right Forepaw (-X, planted heavy stance): 3 splayed talons
+        list.Add(CreatureAnatomyKit.BuildCurvedTalon(
+            new Vector3(-0.15f * s, 0.048f * s, 0.45f * s),
+            new Vector3(-0.14f * s, 0.040f * s, 0.52f * s),
+            new Vector3(-0.13f * s, 0.005f * s, 0.56f * s), 0.019f * s));
+        list.Add(CreatureAnatomyKit.BuildCurvedTalon(
+            new Vector3(-0.21f * s, 0.048f * s, 0.47f * s),
+            new Vector3(-0.21f * s, 0.042f * s, 0.55f * s),
+            new Vector3(-0.21f * s, 0.005f * s, 0.60f * s), 0.022f * s));
+        list.Add(CreatureAnatomyKit.BuildCurvedTalon(
+            new Vector3(-0.27f * s, 0.048f * s, 0.44f * s),
+            new Vector3(-0.30f * s, 0.040f * s, 0.51f * s),
+            new Vector3(-0.32f * s, 0.005f * s, 0.55f * s), 0.019f * s));
+
+        // Left Forepaw (+X, raised forward predatory lunge): 3 hooked claws
+        list.Add(CreatureAnatomyKit.BuildCurvedTalon(
+            new Vector3(0.16f * s, 0.255f * s, 0.68f * s),
+            new Vector3(0.15f * s, 0.210f * s, 0.75f * s),
+            new Vector3(0.14f * s, 0.145f * s, 0.76f * s), 0.019f * s));
+        list.Add(CreatureAnatomyKit.BuildCurvedTalon(
+            new Vector3(0.22f * s, 0.262f * s, 0.70f * s),
+            new Vector3(0.22f * s, 0.215f * s, 0.78f * s),
+            new Vector3(0.22f * s, 0.145f * s, 0.79f * s), 0.022f * s));
+        list.Add(CreatureAnatomyKit.BuildCurvedTalon(
+            new Vector3(0.28f * s, 0.255f * s, 0.67f * s),
+            new Vector3(0.31f * s, 0.210f * s, 0.73f * s),
+            new Vector3(0.33f * s, 0.145f * s, 0.74f * s), 0.019f * s));
+
+        // Both Hind Paws (+/-X): 3 gripping talons each
+        for (int side = -1; side <= 1; side = side + 2) {
+            float sx = (float)side;
+            list.Add(CreatureAnatomyKit.BuildCurvedTalon(
+                new Vector3(sx * 0.15f * s, 0.048f * s, -0.32f * s),
+                new Vector3(sx * 0.14f * s, 0.040f * s, -0.25f * s),
+                new Vector3(sx * 0.13f * s, 0.005f * s, -0.21f * s), 0.019f * s));
+            list.Add(CreatureAnatomyKit.BuildCurvedTalon(
+                new Vector3(sx * 0.21f * s, 0.048f * s, -0.30f * s),
+                new Vector3(sx * 0.21f * s, 0.042f * s, -0.22f * s),
+                new Vector3(sx * 0.21f * s, 0.005f * s, -0.17f * s), 0.022f * s));
+            list.Add(CreatureAnatomyKit.BuildCurvedTalon(
+                new Vector3(sx * 0.27f * s, 0.048f * s, -0.33f * s),
+                new Vector3(sx * 0.30f * s, 0.040f * s, -0.26f * s),
+                new Vector3(sx * 0.32f * s, 0.005f * s, -0.22f * s), 0.019f * s));
+        }
+        return CreatureAnatomyKit.MergeMeshes(list);
     }
 
-    // 1. Quadruped Beast (Wolf / Panther / Horned War-Steed / Fel-Hound)
+    private static Mesh3D BuildWolfFangs(float s) {
+        List<Mesh3D> teeth = new List<Mesh3D>(18);
+        // Upper canines & carnassial teeth seated inside the broader dire-wolf muzzle
+        float[] uZ = new float[] { 1.13f, 1.08f, 1.03f, 0.98f, 0.93f };
+        float[] uX = new float[] { 0.040f, 0.050f, 0.058f, 0.064f, 0.068f };
+        float[] uLen = new float[] { 0.062f, 0.028f, 0.038f, 0.026f, 0.022f };
+        float[] uRad = new float[] { 0.014f, 0.009f, 0.011f, 0.009f, 0.008f };
+        for (int i = 0; i < 5; i = i + 1) {
+            Vector3 root = new Vector3(uX[i] * s, 1.018f * s, uZ[i] * s);
+            Vector3 mid = new Vector3(uX[i] * 0.94f * s, (1.018f - uLen[i] * 0.55f) * s, (uZ[i] - 0.005f) * s);
+            Vector3 tip = new Vector3(uX[i] * 0.88f * s, (1.018f - uLen[i]) * s, (uZ[i] - 0.012f) * s);
+            teeth.Add(CreatureAnatomyKit.BuildCurvedTalon(root, mid, tip, uRad[i] * s));
+        }
+        // Lower interlocking canines & incisors
+        float[] lZ = new float[] { 1.08f, 1.03f, 0.98f, 0.93f };
+        float[] lX = new float[] { 0.034f, 0.044f, 0.052f, 0.058f };
+        float[] lY = new float[] { 0.902f, 0.918f, 0.935f, 0.950f };
+        float[] lLen = new float[] { 0.050f, 0.024f, 0.032f, 0.020f };
+        float[] lRad = new float[] { 0.012f, 0.008f, 0.010f, 0.008f };
+        for (int i = 0; i < 4; i = i + 1) {
+            Vector3 root = new Vector3(lX[i] * s, lY[i] * s, lZ[i] * s);
+            Vector3 mid = new Vector3(lX[i] * 0.94f * s, (lY[i] + lLen[i] * 0.55f) * s, (lZ[i] + 0.004f) * s);
+            Vector3 tip = new Vector3(lX[i] * 0.90f * s, (lY[i] + lLen[i]) * s, (lZ[i] + 0.008f) * s);
+            teeth.Add(CreatureAnatomyKit.BuildCurvedTalon(root, mid, tip, lRad[i] * s));
+        }
+        return ImageGuidedSculptor.MirrorSymmetryX(CreatureAnatomyKit.MergeMeshes(teeth), true);
+    }
+
+    private static Mesh3D BuildWolfOralTissue(float s) {
+        List<Mesh3D> parts = new List<Mesh3D>(4);
+        // Sculpted wolf tongue recessed cleanly inside lower jaw
+        Vector3[] tPts = new Vector3[] {
+            new Vector3(0.0f, 0.948f * s, 0.89f * s),
+            new Vector3(0.0f, 0.936f * s, 1.00f * s),
+            new Vector3(0.0f, 0.922f * s, 1.09f * s)
+        };
+        float[] tRads = new float[] { 0.026f * s, 0.020f * s, 0.011f * s };
+        parts.Add(OrganicStructureBuilder.BuildZSphereChain(tPts, tRads, 8, 3, true, 0.0f, 0.0f, 38.0f));
+
+        // Upper & lower fleshy gum lines
+        Vector3[] uGum = new Vector3[] {
+            new Vector3(0.068f * s, 1.018f * s, 0.92f * s),
+            new Vector3(0.056f * s, 1.020f * s, 1.03f * s),
+            new Vector3(0.038f * s, 1.020f * s, 1.13f * s)
+        };
+        float[] uR = new float[] { 0.012f * s, 0.011f * s, 0.010f * s };
+        parts.Add(ImageGuidedSculptor.MirrorSymmetryX(
+            OrganicStructureBuilder.BuildZSphereChain(uGum, uR, 7, 3, true, 0.0f, 0.0f, 36.0f), true));
+
+        Vector3[] lGum = new Vector3[] {
+            new Vector3(0.058f * s, 0.952f * s, 0.92f * s),
+            new Vector3(0.048f * s, 0.926f * s, 1.01f * s),
+            new Vector3(0.034f * s, 0.902f * s, 1.08f * s)
+        };
+        float[] lR = new float[] { 0.011f * s, 0.010f * s, 0.009f * s };
+        parts.Add(ImageGuidedSculptor.MirrorSymmetryX(
+            OrganicStructureBuilder.BuildZSphereChain(lGum, lR, 7, 3, true, 0.0f, 0.0f, 36.0f), true));
+
+        return CreatureAnatomyKit.MergeMeshes(parts);
+    }
+
+    private static Mesh3D BuildWolfEyelids(float s) {
+        List<Mesh3D> lids = new List<Mesh3D>(2);
+        // Snug fierce angled eyelids framing the recessed eye cleanly without floating
+        Vector3[] upper = new Vector3[] {
+            new Vector3(0.088f * s, 1.124f * s, 0.896f * s),
+            new Vector3(0.100f * s, 1.120f * s, 0.924f * s),
+            new Vector3(0.084f * s, 1.106f * s, 0.952f * s)
+        };
+        float[] uR = new float[] { 0.011f * s, 0.013f * s, 0.009f * s };
+        lids.Add(OrganicStructureBuilder.BuildZSphereChain(upper, uR, 8, 3, true, 0.0f, 0.0f, 36.0f));
+
+        Vector3[] lower = new Vector3[] {
+            new Vector3(0.086f * s, 1.086f * s, 0.898f * s),
+            new Vector3(0.097f * s, 1.082f * s, 0.926f * s),
+            new Vector3(0.082f * s, 1.092f * s, 0.950f * s)
+        };
+        float[] lR = new float[] { 0.008f * s, 0.010f * s, 0.007f * s };
+        lids.Add(OrganicStructureBuilder.BuildZSphereChain(lower, lR, 8, 3, true, 0.0f, 0.0f, 36.0f));
+
+        return ImageGuidedSculptor.MirrorSymmetryX(CreatureAnatomyKit.MergeMeshes(lids), true);
+    }
+
+    private static Mesh3D BuildWolfManeAndSpines(Mesh3D bodyMesh, float s) {
+        List<Mesh3D> all = new List<Mesh3D>(6);
+        // Swept-back feral fur-crest stamp (wider, lower-profile, sharply swept back along spine)
+        Vector3[] crestPts = new Vector3[] {
+            new Vector3(0.0f, 0.0f, 0.0f),
+            new Vector3(0.0f, 0.036f * s, -0.042f * s),
+            new Vector3(0.0f, 0.052f * s, -0.105f * s)
+        };
+        float[] crestRads = new float[] { 0.030f * s, 0.018f * s, 0.003f * s };
+        Mesh3D maneTuftStamp = OrganicStructureBuilder.BuildZSphereChain(crestPts, crestRads, 7, 3, true, 0.0f, 0.0f, 34.0f);
+
+        // Swept-back alpha mane ridge from nape -> broad muscular shoulders -> mid-back
+        Vector3[] centerMane = new Vector3[] {
+            new Vector3(0.0f, 1.16f * s,  0.66f * s),
+            new Vector3(0.0f, 1.10f * s,  0.46f * s),
+            new Vector3(0.0f, 1.04f * s,  0.22f * s),
+            new Vector3(0.0f, 0.96f * s, -0.06f * s),
+            new Vector3(0.0f, 0.90f * s, -0.34f * s)
+        };
+        all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
+            bodyMesh, maneTuftStamp, centerMane, 12, 1.15f, 0.55f, -0.016f * s));
+
+        // Flanking layered neck ruff & shoulder hackles for lush alpha-wolf silhouette
+        for (int side = -1; side <= 1; side = side + 2) {
+            float sx = (float)side;
+            Vector3[] ruffRow = new Vector3[] {
+                new Vector3(sx * 0.13f * s, 1.08f * s, 0.62f * s),
+                new Vector3(sx * 0.19f * s, 1.00f * s, 0.42f * s),
+                new Vector3(sx * 0.24f * s, 0.92f * s, 0.18f * s)
+            };
+            all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
+                bodyMesh, maneTuftStamp, ruffRow, 6, 1.05f, 0.72f, -0.014f * s));
+        }
+        return CreatureAnatomyKit.MergeMeshes(all);
+    }
+
+    private static Mesh3D BuildWolfArmorAndSpurs(Mesh3D bodyMesh, float s) {
+        List<Mesh3D> all = new List<Mesh3D>(10);
+        Mesh3D plateStamp = CreatureAnatomyKit.BuildArmorOsteodermStamp(s);
+
+        // Fitted war-beast shoulder pauldrons & flank plates (recessed cleanly into deltoid & ribs)
+        for (int side = -1; side <= 1; side = side + 2) {
+            float sx = (float)side;
+            Vector3[] shoulderRow = new Vector3[] {
+                new Vector3(sx * 0.25f * s, 0.92f * s, 0.36f * s),
+                new Vector3(sx * 0.28f * s, 0.87f * s, 0.22f * s),
+                new Vector3(sx * 0.26f * s, 0.80f * s, 0.06f * s)
+            };
+            all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
+                bodyMesh, plateStamp, shoulderRow, 4, 1.15f, 0.85f, -0.016f * s));
+        }
+
+        // Sharp elbow & hock spurs matching asymmetric predatory pose
+        all.Add(CreatureAnatomyKit.BuildCurvedTalon(
+            new Vector3(-0.24f * s, 0.46f * s, 0.17f * s),
+            new Vector3(-0.27f * s, 0.49f * s, 0.09f * s),
+            new Vector3(-0.29f * s, 0.55f * s, 0.02f * s), 0.019f * s));
+        all.Add(CreatureAnatomyKit.BuildCurvedTalon(
+            new Vector3(0.26f * s, 0.58f * s, 0.32f * s),
+            new Vector3(0.30f * s, 0.60f * s, 0.23f * s),
+            new Vector3(0.32f * s, 0.65f * s, 0.15f * s), 0.019f * s));
+        for (int side = -1; side <= 1; side = side + 2) {
+            float sx = (float)side;
+            all.Add(CreatureAnatomyKit.BuildCurvedTalon(
+                new Vector3(sx * 0.22f * s, 0.21f * s, -0.56f * s),
+                new Vector3(sx * 0.24f * s, 0.24f * s, -0.63f * s),
+                new Vector3(sx * 0.25f * s, 0.30f * s, -0.69f * s), 0.018f * s));
+        }
+        return CreatureAnatomyKit.MergeMeshes(all);
+    }
+
+    // 1. AAA High-Precision Quadruped Beast (Shadow Wolf / Dread War-Steed / Fel-Hound Boss):
+    //    Seamless SDF Muscular Fusion + Asymmetric Predatory Pounce Pose + Sculpted Snarling Head & Ears +
+    //    Chiseled Fur Relief + 1024x1024 High-to-Low PBR + 3D Mane/Armor/Claws/Fangs/Oral/Eyelids/HDR Eyes
     public static CreatureModel BuildQuadrupedBeast(
         string name = "ShadowWolf",
         float scale = 1.0f,
-        int bodyColor = 0x3A3F4B,
+        int bodyColor = 0x3C4554,
         int accentColor = 0xC89B54,
         int eyeColor = 0xFF6A1A,
         bool withHorns = true,
-        bool bindSkin = true) {
+        bool bindSkin = true,
+        bool bakePbr = true) {
         float s = Math.Clamp(scale, 0.25f, 5.0f);
         CreatureModel model = new CreatureModel();
         model.Name = name != null && name != "" ? name : "QuadrupedBeast";
         model.Archetype = CreatureArchetype.QuadrupedBeast;
 
-        // Torso + Neck + Snout via ZSphereChain along +Z forward
-        Vector3[] torsoPts = new Vector3[] {
-            new Vector3(0.0f, 0.72f * s, -0.58f * s), // Rump
-            new Vector3(0.0f, 0.76f * s, -0.22f * s), // Waist
-            new Vector3(0.0f, 0.80f * s,  0.24f * s), // Deep Chest
-            new Vector3(0.0f, 0.96f * s,  0.54f * s), // Neck
-            new Vector3(0.0f, 1.04f * s,  0.76f * s), // Cranium
-            new Vector3(0.0f, 0.97f * s,  1.00f * s)  // Snout tip
-        };
-        float[] torsoRads = new float[] { 0.19f * s, 0.16f * s, 0.24f * s, 0.14f * s, 0.15f * s, 0.075f * s };
-        Mesh3D torso = OrganicStructureBuilder.BuildZSphereChain(torsoPts, torsoRads, 14, 4, true, 0.0f, 0.0f, 44.0f);
+        // Layer 1: Seamless SDF Voxel-Fused Muscular Quadruped Body in Dynamic Stalking/Lunge Stance
+        SdfVolume vol = new SdfVolume();
+        Quaternion tiltChest = CreatureBuilder.RotX(-0.20f);
+        Quaternion tiltPelvis = CreatureBuilder.RotX(0.22f);
 
-        // Articulated 3-segment Front & Hind Legs (mirrored symmetrically)
-        Vector3[] frontLegR = new Vector3[] {
-            new Vector3(0.18f * s, 0.74f * s, 0.28f * s),
-            new Vector3(0.20f * s, 0.44f * s, 0.24f * s),
-            new Vector3(0.19f * s, 0.16f * s, 0.30f * s),
-            new Vector3(0.19f * s, 0.04f * s, 0.37f * s)
-        };
-        float[] frontLegRads = new float[] { 0.095f * s, 0.068f * s, 0.052f * s, 0.062f * s };
-        Mesh3D frontLegs = ImageGuidedSculptor.MirrorSymmetryX(
-            OrganicStructureBuilder.BuildZSphereChain(frontLegR, frontLegRads, 10, 3, true, 0.0f, 0.0f, 42.0f), true);
+        // Deep muscular ribcage, broad alpha-wolf chest ruff, tucked athletic waist, coiled hindquarters
+        vol.AddEllipsoid(new Vector3(0.0f, 0.81f * s, 0.26f * s),
+                         new Vector3(0.27f * s, 0.28f * s, 0.36f * s), tiltChest, 0.065f * s, bodyColor);
+        CreatureBuilder.AddSymEllipsoid(vol, new Vector3(0.16f * s, 0.79f * s, 0.36f * s),
+                                        new Vector3(0.15f * s, 0.16f * s, 0.20f * s), Quaternion.Identity, 0.060f * s, bodyColor);
+        // Sculpted chest mane / shoulder cape volume
+        vol.AddEllipsoid(new Vector3(0.0f, 0.90f * s, 0.44f * s),
+                         new Vector3(0.24f * s, 0.22f * s, 0.24f * s), CreatureBuilder.RotX(-0.35f), 0.065f * s, bodyColor);
+        vol.AddCapsule(new Vector3(0.0f, 0.78f * s,  0.04f * s),
+                       new Vector3(0.0f, 0.75f * s, -0.36f * s), 0.185f * s, 0.168f * s, 0.065f * s, bodyColor);
+        CreatureBuilder.AddSymCapsule(vol,
+            new Vector3(0.08f * s, 0.90f * s,  0.04f * s),
+            new Vector3(0.08f * s, 0.85f * s, -0.40f * s),
+            0.082f * s, 0.072f * s, 0.052f * s, bodyColor);
+        vol.AddEllipsoid(new Vector3(0.0f, 0.75f * s, -0.48f * s),
+                         new Vector3(0.22f * s, 0.21f * s, 0.26f * s), tiltPelvis, 0.065f * s, bodyColor);
 
-        Vector3[] hindLegR = new Vector3[] {
-            new Vector3(0.17f * s, 0.72f * s, -0.46f * s),
-            new Vector3(0.20f * s, 0.44f * s, -0.36f * s),
-            new Vector3(0.19f * s, 0.18f * s, -0.52f * s),
-            new Vector3(0.19f * s, 0.04f * s, -0.44f * s)
-        };
-        float[] hindLegRads = new float[] { 0.105f * s, 0.072f * s, 0.052f * s, 0.062f * s };
-        Mesh3D hindLegs = ImageGuidedSculptor.MirrorSymmetryX(
-            OrganicStructureBuilder.BuildZSphereChain(hindLegR, hindLegRads, 10, 3, true, 0.0f, 0.0f, 42.0f), true);
+        // Thick muscular wolf neck & throat ruff
+        vol.AddBezierTube(
+            new Vector3(0.0f, 0.88f * s, 0.42f * s),
+            new Vector3(0.0f, 1.02f * s, 0.62f * s),
+            new Vector3(0.0f, 1.06f * s, 0.79f * s),
+            0.200f * s, 0.145f * s, 10, 0.058f * s, bodyColor);
+        CreatureBuilder.AddSymCapsule(vol,
+            new Vector3(0.13f * s, 0.89f * s, 0.42f * s),
+            new Vector3(0.09f * s, 1.04f * s, 0.74f * s),
+            0.095f * s, 0.068f * s, 0.048f * s, bodyColor);
 
-        // Sweeping Tail
-        Vector3[] tailPts = new Vector3[] {
-            new Vector3(0.0f, 0.74f * s, -0.62f * s),
-            new Vector3(0.0f, 0.68f * s, -0.92f * s),
-            new Vector3(0.0f, 0.56f * s, -1.24f * s),
-            new Vector3(0.0f, 0.62f * s, -1.48f * s)
-        };
-        float[] tailRads = new float[] { 0.075f * s, 0.058f * s, 0.038f * s, 0.018f * s };
-        Mesh3D tail = OrganicStructureBuilder.BuildZSphereChain(tailPts, tailRads, 10, 3, true, 0.0f, 0.0f, 42.0f);
+        // Broad predatory dire-wolf skull: fuller cranium, flared cheek ruffs, powerful shorter muzzle,
+        // snarling lower jaw, and pointed erect wolf ears seamlessly fused into skull
+        vol.AddEllipsoid(new Vector3(0.0f, 1.08f * s, 0.80f * s),
+                         new Vector3(0.162f * s, 0.142f * s, 0.172f * s), Quaternion.Identity, 0.045f * s, bodyColor);
+        CreatureBuilder.AddSymCapsule(vol,
+            new Vector3(0.078f * s, 1.155f * s, 0.80f * s),
+            new Vector3(0.105f * s, 1.132f * s, 0.94f * s),
+            0.046f * s, 0.032f * s, 0.025f * s, bodyColor);
+        // Full tufted wolf cheek ruffs framing the face
+        CreatureBuilder.AddSymCapsule(vol,
+            new Vector3(0.125f * s, 1.035f * s, 0.84f * s),
+            new Vector3(0.195f * s, 0.995f * s, 0.66f * s),
+            0.060f * s, 0.030f * s, 0.030f * s, bodyColor);
+        vol.AddCapsule(new Vector3(0.0f, 1.068f * s, 0.88f * s),
+                       new Vector3(0.0f, 1.042f * s, 1.175f * s), 0.112f * s, 0.056f * s, 0.032f * s, bodyColor);
+        CreatureBuilder.AddSymCapsule(vol,
+            new Vector3(0.030f * s, 1.106f * s, 0.92f * s),
+            new Vector3(0.024f * s, 1.078f * s, 1.15f * s),
+            0.032f * s, 0.020f * s, 0.018f * s, bodyColor);
+        vol.AddCapsule(new Vector3(0.0f, 0.975f * s, 0.85f * s),
+                       new Vector3(0.0f, 0.885f * s, 1.11f * s), 0.086f * s, 0.042f * s, 0.026f * s, bodyColor);
 
-        List<Mesh3D> bodyParts = new List<Mesh3D>(4);
-        bodyParts.Add(torso);
-        bodyParts.Add(frontLegs);
-        bodyParts.Add(hindLegs);
-        bodyParts.Add(tail);
-        Mesh3D bodyMesh = CreatureBuilder.MergeMeshes(bodyParts);
-        model.AddPart("Body", bodyMesh, bodyColor, 0.64f, 0.08f, null, false);
+        // Pointed erect wolf ears
+        vol.AddCone(new Vector3( 0.098f * s, 1.16f * s, 0.75f * s),
+                    new Vector3( 0.142f * s, 1.35f * s, 0.71f * s), 0.058f * s, 0.012f * s, 0.024f * s, bodyColor);
+        vol.AddCone(new Vector3(-0.098f * s, 1.16f * s, 0.75f * s),
+                    new Vector3(-0.142f * s, 1.35f * s, 0.71f * s), 0.058f * s, 0.012f * s, 0.024f * s, bodyColor);
 
+        // Carve smooth recessed eye sockets, snarling mouth cavity & ear hollows
+        vol.SubtractEllipsoid(new Vector3(0.0f, 0.972f * s, 1.02f * s),
+                              new Vector3(0.056f * s, 0.054f * s, 0.145f * s),
+                              CreatureBuilder.RotX(0.24f), 0.018f * s);
+        vol.SubtractSphere(new Vector3( 0.094f * s, 1.104f * s, 0.924f * s), 0.030f * s, 0.016f * s);
+        vol.SubtractSphere(new Vector3(-0.094f * s, 1.104f * s, 0.924f * s), 0.030f * s, 0.016f * s);
+        vol.SubtractSphere(new Vector3( 0.118f * s, 1.24f * s, 0.775f * s), 0.025f * s, 0.010f * s);
+        vol.SubtractSphere(new Vector3(-0.118f * s, 1.24f * s, 0.775f * s), 0.025f * s, 0.010f * s);
+
+        // Asymmetric Predatory Front Legs:
+        // Right Foreleg (-X): planted heavy ground support
+        vol.AddEllipsoid(new Vector3(-0.21f * s, 0.80f * s, 0.28f * s),
+                         new Vector3(0.135f * s, 0.155f * s, 0.155f * s), Quaternion.Identity, 0.055f * s, bodyColor);
+        vol.AddCapsule(new Vector3(-0.21f * s, 0.78f * s, 0.28f * s),
+                       new Vector3(-0.23f * s, 0.46f * s, 0.20f * s), 0.116f * s, 0.082f * s, 0.042f * s, bodyColor);
+        vol.AddCapsule(new Vector3(-0.23f * s, 0.46f * s, 0.20f * s),
+                       new Vector3(-0.21f * s, 0.14f * s, 0.34f * s), 0.080f * s, 0.056f * s, 0.032f * s, bodyColor);
+        vol.AddEllipsoid(new Vector3(-0.21f * s, 0.060f * s, 0.40f * s),
+                         new Vector3(0.084f * s, 0.048f * s, 0.092f * s), Quaternion.Identity, 0.024f * s, bodyColor);
+
+        // Left Foreleg (+X): raised forward stalking / pounce lunge
+        vol.AddEllipsoid(new Vector3(0.21f * s, 0.82f * s, 0.32f * s),
+                         new Vector3(0.135f * s, 0.155f * s, 0.155f * s), Quaternion.Identity, 0.055f * s, bodyColor);
+        vol.AddCapsule(new Vector3(0.21f * s, 0.80f * s, 0.32f * s),
+                       new Vector3(0.25f * s, 0.58f * s, 0.36f * s), 0.116f * s, 0.082f * s, 0.042f * s, bodyColor);
+        vol.AddCapsule(new Vector3(0.25f * s, 0.58f * s, 0.36f * s),
+                       new Vector3(0.22f * s, 0.33f * s, 0.58f * s), 0.080f * s, 0.056f * s, 0.032f * s, bodyColor);
+        vol.AddEllipsoid(new Vector3(0.22f * s, 0.27f * s, 0.64f * s),
+                         new Vector3(0.082f * s, 0.050f * s, 0.086f * s), CreatureBuilder.RotX(0.48f), 0.024f * s, bodyColor);
+
+        // Muscular Hind Legs (+/-X): powerful thighs with smooth hip blend, reverse-bent hocks & grounded paws
+        CreatureBuilder.AddSymEllipsoid(vol, new Vector3(0.20f * s, 0.74f * s, -0.46f * s),
+                                        new Vector3(0.15f * s, 0.18f * s, 0.19f * s), Quaternion.Identity, 0.062f * s, bodyColor);
+        CreatureBuilder.AddSymCapsule(vol, new Vector3(0.20f * s, 0.72f * s, -0.45f * s),
+                                      new Vector3(0.23f * s, 0.46f * s, -0.26f * s), 0.132f * s, 0.088f * s, 0.046f * s, bodyColor);
+        CreatureBuilder.AddSymCapsule(vol, new Vector3(0.23f * s, 0.46f * s, -0.26f * s),
+                                      new Vector3(0.21f * s, 0.20f * s, -0.54f * s), 0.086f * s, 0.056f * s, 0.034f * s, bodyColor);
+        CreatureBuilder.AddSymCapsule(vol, new Vector3(0.21f * s, 0.20f * s, -0.54f * s),
+                                      new Vector3(0.21f * s, 0.060f * s, -0.38f * s), 0.056f * s, 0.064f * s, 0.026f * s, bodyColor);
+
+        // Natural Lush Arching Bushy Wolf Tail (droops naturally from rump, sweeps in S-curve with full brush)
+        vol.AddBezierTube(
+            new Vector3(0.0f, 0.74f * s, -0.60f * s),
+            new Vector3(0.14f * s, 0.46f * s, -0.96f * s),
+            new Vector3(0.34f * s, 0.24f * s, -1.24f * s),
+            0.085f * s, 0.132f * s, 10, 0.048f * s, bodyColor);
+        vol.AddBezierTube(
+            new Vector3(0.34f * s, 0.24f * s, -1.24f * s),
+            new Vector3(0.46f * s, 0.22f * s, -1.42f * s),
+            new Vector3(0.52f * s, 0.34f * s, -1.56f * s),
+            0.128f * s, 0.022f * s, 8, 0.028f * s, bodyColor);
+
+        // Layer 3A: Volumetric muscular striations & fur-tuft relief in SDF
+        vol.SetOrganicRelief(-0.55f * s, 0.48f * s, 0.52f * s, 1.05f * s, 0.0024f * s, 0.0046f * s, 0.0058f * s);
+        vol.SetCarvedRelief(48.0f / s, 0.0040f * s, 22.0f / s, 0.0018f * s);
+
+        float vox = 0.027f * s;
+        List<Mesh3D> highParts = vol.BuildHighResParts(vox, 0.58f, 2, false, 1.0f, 64000);
+        if (highParts.Count > 1) {
+            highParts = vol.BuildHighResParts(vox * 1.15f, 0.58f, 2, false, 1.0f, 64000);
+        }
+        Mesh3D highBody = highParts[0];
+
+        // Layer 3B: Chiseled fur displacement + 1024x1024 High-to-Low PBR Smart Material Baking (matte velvety fur)
+        Mesh3D bodyMesh;
+        PbrTextureSet bodyTextures = null;
+        if (bakePbr) {
+            Mesh3D sculptedHigh = SurfaceReliefSculptor.ApplyTriplanarAlphaRelief(
+                highBody, SurfaceReliefSculptor.PatternChiseledFur, 0.0048f * s, 0.056f * s, 40.0f);
+            ScanMaterialLibrary scanLib = new ScanMaterialLibrary();
+            SmartMaterialRecipe recipe = SmartMaterialRecipe.WornWarLeather();
+            recipe.Name = "DireWolfFurSmartHQ";
+            recipe.NormalStrength = 1.65f;
+            recipe.TintR = Math.Min(1.0f, ((float)((bodyColor >> 16) & 255) / 255.0f) * 1.45f);
+            recipe.TintG = Math.Min(1.0f, ((float)((bodyColor >> 8) & 255) / 255.0f) * 1.50f);
+            recipe.TintB = Math.Min(1.0f, ((float)(bodyColor & 255) / 255.0f) * 1.62f);
+            recipe.CavityStrength = 0.80f;
+            recipe.EdgeWearStrength = 0.58f;
+            recipe.EdgeWearR = 0.82f;
+            recipe.EdgeWearG = 0.86f;
+            recipe.EdgeWearB = 0.94f;
+            recipe.EdgeWearRoughness = 0.78f;
+            recipe.EdgeWearMetallic = 0.02f;
+            recipe.MicroDetailStrength = 0.76f;
+            recipe.AoContrast = 1.58f;
+            // Biological dorsal-to-ventral coat gradient: deep midnight-slate dorsal pelt -> silver-frost flanks
+            recipe.TopWeatheringStrength = 0.76f;
+            recipe.TopWeatheringThreshold = 0.22f;
+            recipe.TopWeatheringMaterial = "";
+            recipe.TopTintR = 0.065f;
+            recipe.TopTintG = 0.080f;
+            recipe.TopTintB = 0.115f;
+            recipe.GroundGrimeStrength = 0.42f;
+            recipe.GroundGrimeHeight = 0.20f;
+            recipe.GroundGrimeMaterial = "";
+            recipe.GroundDampness = 0.06f;
+
+            GameAssetPackage pkg = GameAssetPipeline.BuildFromHighPoly(
+                sculptedHigh, model.Name, 8500, new float[] { 0.50f, 0.25f },
+                1024, 48.0f, 0.65f, 0.0f, 10, 0.78f, 0.02f, recipe, scanLib);
+            bodyMesh = pkg.Lod0;
+            bodyTextures = pkg.PbrTextures;
+            model.BakedPackage = pkg;
+        } else {
+            bodyMesh = MeshSimplifier.Simplify(highBody, 5200, 1.0e9f, 42.0f);
+        }
+        model.AddPart("Body", bodyMesh, bodyColor, 0.78f, 0.02f, bodyTextures, false);
+
+        PbrTextureSet hornTex = bakePbr
+            ? CreatureTextureFactory.BuildHornBonePbr(0x231E1A, accentColor, 512)
+            : null;
+        PbrTextureSet armorTex = bakePbr
+            ? CreatureTextureFactory.BuildHornBonePbr(0x161922, 0x5D6678, 512)
+            : null;
+        PbrTextureSet eyeTex = bakePbr
+            ? CreatureTextureFactory.BuildReptileEyePbr(eyeColor, 256)
+            : null;
+
+        // Layer 2A: Wild 3D Layered Swept-Back Neck Ruff & Dorsal Mane Crest
+        Mesh3D maneSpikes = CreatureBuilder.BuildWolfManeAndSpines(bodyMesh, s);
+        model.AddPart("WolfManeSpikes", maneSpikes, 0x262D3B, 0.78f, 0.02f, armorTex, false);
+
+        // Layer 2B: 3D War-Beast Osteoderm Shoulder Armor Plates & Limb Spurs
+        Mesh3D armorPlates = CreatureBuilder.BuildWolfArmorAndSpurs(bodyMesh, s);
+        model.AddPart("WolfArmorPlates", armorPlates, 0x2E3442, 0.42f, 0.24f, armorTex, false);
+
+        // Layer 2C: Swept Ridged War-Beast Horns (optional)
         if (withHorns) {
-            Mesh3D horns = CreatureBuilder.BuildHornPair(
-                new Vector3(0.075f * s, 1.12f * s, 0.72f * s),
-                new Vector3(0.18f * s, 1.24f * s, 0.58f * s),
-                new Vector3(0.24f * s, 1.38f * s, 0.42f * s),
-                0.036f * s, 6.0f);
-            model.AddPart("Horns", horns, accentColor, 0.42f, 0.18f, null, false);
+            Mesh3D horns = CreatureAnatomyKit.BuildHornPair(
+                new Vector3(0.072f * s, 1.15f * s, 0.76f * s),
+                new Vector3(0.18f * s, 1.28f * s, 0.58f * s),
+                new Vector3(0.24f * s, 1.44f * s, 0.40f * s),
+                0.038f * s, 8.0f);
+            model.AddPart("Horns", horns, accentColor, 0.36f, 0.18f, hornTex, false);
         }
 
+        // Layer 2D: 12 Independent Razor-Sharp Claws matching asymmetric paws
+        Mesh3D claws = CreatureBuilder.BuildWolfClaws(s);
+        model.AddPart("WolfClaws", claws, 0x241F1B, 0.26f, 0.20f, hornTex, false);
+
+        // Layer 2E: Upper & Lower Snarling Predatory Fangs
+        Mesh3D fangs = CreatureBuilder.BuildWolfFangs(s);
+        model.AddPart("WolfFangs", fangs, 0xEFE7D6, 0.20f, 0.05f, null, false);
+
+        // Layer 2F: Moist Sculpted Oral Tissue (tongue & gum ridges)
+        Mesh3D oral = CreatureBuilder.BuildWolfOralTissue(s);
+        model.AddPart("WolfOralTissue", oral, 0x7A1C26, 0.22f, 0.02f, null, false);
+
+        // Layer 2G: Glossy Wet Obsidian Wolf Nose
+        Mesh3D nose = CreatureAnatomyKit.BuildSphereAt(new Vector3(0.0f, 1.055f * s, 1.188f * s), 0.034f * s, 8, 12);
+        model.AddPart("WolfNose", nose, 0x141518, 0.14f, 0.04f, null, false);
+
+        // Layer 2H: Sculpted Fierce Eyelids framing recessed eyes
+        Mesh3D eyelids = CreatureBuilder.BuildWolfEyelids(s);
+        model.AddPart("WolfEyelids", eyelids, 0x1E222B, 0.56f, 0.04f, armorTex, false);
+
+        // Layer 2I: Glowing Slit-Pupil Predator Eyes (HDR emissive)
         Mesh3D eyes = ImageGuidedSculptor.MirrorSymmetryX(
-            CreatureBuilder.BuildSphereAt(new Vector3(0.085f * s, 1.07f * s, 0.85f * s), 0.028f * s, 6, 8), true);
-        model.AddPart("Eyes", eyes, eyeColor, 0.12f, 0.05f, null, false);
+            CreatureAnatomyKit.BuildSphereAt(new Vector3(0.084f * s, 1.104f * s, 0.928f * s), 0.025f * s, 10, 14), true);
+        model.AddPart("Eyes", eyes, eyeColor, 0.06f, 0.04f, eyeTex, false, 0.55f);
 
         // Hierarchical 21-bone Quadruped Skeleton
         Skeleton rig = new Skeleton();
-        int root = 0;   rig.AddBone("Pelvis", -1, CreatureBuilder.LocalT(0.0f, 0.74f * s, -0.45f * s));
-        int sp1 = 1;    rig.AddBone("Spine", root, CreatureBuilder.LocalT(0.0f, 0.04f * s, 0.35f * s));
-        int chest = 2;  rig.AddBone("Chest", sp1, CreatureBuilder.LocalT(0.0f, 0.04f * s, 0.35f * s));
-        int neck = 3;   rig.AddBone("Neck", chest, CreatureBuilder.LocalT(0.0f, 0.14f * s, 0.28f * s));
-        int head = 4;   rig.AddBone("Head", neck, CreatureBuilder.LocalT(0.0f, 0.08f * s, 0.22f * s));
-        rig.AddBone("Jaw", head, CreatureBuilder.LocalT(0.0f, -0.05f * s, 0.18f * s));
-        int t1 = 6;     rig.AddBone("Tail1", root, CreatureBuilder.LocalT(0.0f, -0.02f * s, -0.25f * s));
-        int t2 = 7;     rig.AddBone("Tail2", t1, CreatureBuilder.LocalT(0.0f, -0.08f * s, -0.32f * s));
-        rig.AddBone("Tail3", t2, CreatureBuilder.LocalT(0.0f, 0.02f * s, -0.32f * s));
+        int root = 0;   rig.AddBone("Pelvis", -1, CreatureBuilder.LocalT(0.0f, 0.75f * s, -0.48f * s));
+        int sp1 = 1;    rig.AddBone("Spine", root, CreatureBuilder.LocalT(0.0f, 0.03f * s, 0.36f * s));
+        int chest = 2;  rig.AddBone("Chest", sp1, CreatureBuilder.LocalT(0.0f, 0.03f * s, 0.36f * s));
+        int neck = 3;   rig.AddBone("Neck", chest, CreatureBuilder.LocalT(0.0f, 0.18f * s, 0.32f * s));
+        int head = 4;   rig.AddBone("Head", neck, CreatureBuilder.LocalT(0.0f, 0.09f * s, 0.26f * s));
+        rig.AddBone("Jaw", head, CreatureBuilder.LocalT(0.0f, -0.08f * s, 0.16f * s));
+        int t1 = 6;     rig.AddBone("Tail1", root, CreatureBuilder.LocalT(0.08f * s, -0.05f * s, -0.28f * s));
+        int t2 = 7;     rig.AddBone("Tail2", t1, CreatureBuilder.LocalT(0.20f * s, -0.14f * s, -0.36f * s));
+        rig.AddBone("Tail3", t2, CreatureBuilder.LocalT(0.24f * s, -0.04f * s, -0.40f * s));
 
         // Front legs
-        int flU = 9;    rig.AddBone("FrontLeftUpper", chest, CreatureBuilder.LocalT(-0.18f * s, -0.06f * s, 0.03f * s));
-        int flL = 10;   rig.AddBone("FrontLeftLower", flU, CreatureBuilder.LocalT(0.0f, -0.30f * s, -0.04f * s));
-        rig.AddBone("FrontLeftPaw", flL, CreatureBuilder.LocalT(0.0f, -0.34f * s, 0.08f * s));
-        int frU = 12;   rig.AddBone("FrontRightUpper", chest, CreatureBuilder.LocalT(0.18f * s, -0.06f * s, 0.03f * s));
-        int frL = 13;   rig.AddBone("FrontRightLower", frU, CreatureBuilder.LocalT(0.0f, -0.30f * s, -0.04f * s));
-        rig.AddBone("FrontRightPaw", frL, CreatureBuilder.LocalT(0.0f, -0.34f * s, 0.08f * s));
+        int flU = 9;    rig.AddBone("FrontLeftUpper", chest, CreatureBuilder.LocalT(-0.21f * s, -0.02f * s, 0.04f * s));
+        int flL = 10;   rig.AddBone("FrontLeftLower", flU, CreatureBuilder.LocalT(-0.02f * s, -0.32f * s, -0.08f * s));
+        rig.AddBone("FrontLeftPaw", flL, CreatureBuilder.LocalT(0.02f * s, -0.36f * s, 0.18f * s));
+        int frU = 12;   rig.AddBone("FrontRightUpper", chest, CreatureBuilder.LocalT(0.21f * s, 0.00f * s, 0.08f * s));
+        int frL = 13;   rig.AddBone("FrontRightLower", frU, CreatureBuilder.LocalT(0.04f * s, -0.24f * s, 0.04f * s));
+        rig.AddBone("FrontRightPaw", frL, CreatureBuilder.LocalT(-0.03f * s, -0.32f * s, 0.26f * s));
 
         // Hind legs
-        int hlU = 15;   rig.AddBone("HindLeftUpper", root, CreatureBuilder.LocalT(-0.18f * s, -0.02f * s, -0.02f * s));
-        int hlL = 16;   rig.AddBone("HindLeftLower", hlU, CreatureBuilder.LocalT(0.0f, -0.30f * s, 0.08f * s));
-        rig.AddBone("HindLeftPaw", hlL, CreatureBuilder.LocalT(0.0f, -0.34f * s, -0.10f * s));
-        int hrU = 18;   rig.AddBone("HindRightUpper", root, CreatureBuilder.LocalT(0.18f * s, -0.02f * s, -0.02f * s));
-        int hrL = 19;   rig.AddBone("HindRightLower", hrU, CreatureBuilder.LocalT(0.0f, -0.30f * s, 0.08f * s));
-        rig.AddBone("HindRightPaw", hrL, CreatureBuilder.LocalT(0.0f, -0.34f * s, -0.10f * s));
+        int hlU = 15;   rig.AddBone("HindLeftUpper", root, CreatureBuilder.LocalT(-0.20f * s, -0.02f * s, 0.02f * s));
+        int hlL = 16;   rig.AddBone("HindLeftLower", hlU, CreatureBuilder.LocalT(-0.03f * s, -0.27f * s, 0.20f * s));
+        rig.AddBone("HindLeftPaw", hlL, CreatureBuilder.LocalT(0.02f * s, -0.34f * s, -0.22f * s));
+        int hrU = 18;   rig.AddBone("HindRightUpper", root, CreatureBuilder.LocalT(0.20f * s, -0.02f * s, 0.02f * s));
+        int hrL = 19;   rig.AddBone("HindRightLower", hrU, CreatureBuilder.LocalT(0.03f * s, -0.27f * s, 0.20f * s));
+        rig.AddBone("HindRightPaw", hrL, CreatureBuilder.LocalT(-0.02f * s, -0.34f * s, -0.22f * s));
 
         rig.RefreshBind();
         model.Rig = rig;
-        model.SetSocket("BackSaddle", new Vector3(0.0f, 0.98f * s, 0.02f * s));
-        model.SetSocket("Jaw", new Vector3(0.0f, 0.96f * s, 1.02f * s));
-        model.SetSocket("Crown", new Vector3(0.0f, 1.16f * s, 0.76f * s));
-        model.SetSocket("TailTip", new Vector3(0.0f, 0.62f * s, -1.48f * s));
+        model.SetSocket("BackSaddle", new Vector3(0.0f, 1.00f * s, 0.04f * s));
+        model.SetSocket("Jaw", new Vector3(0.0f, 0.96f * s, 1.20f * s));
+        model.SetSocket("Crown", new Vector3(0.0f, 1.22f * s, 0.80f * s));
+        model.SetSocket("TailTip", new Vector3(0.58f * s, 0.58f * s, -1.66f * s));
 
         if (bindSkin) {
             model.SkinnedBody = AutoRigger.BindSkeleton(bodyMesh, rig, 2.3f, 6, true);
