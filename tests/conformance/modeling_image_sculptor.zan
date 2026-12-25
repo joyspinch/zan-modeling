@@ -1,0 +1,72 @@
+using System;
+using System.Numerics;
+using Zan.Drawing.Imaging;
+using Zan.Drawing.Imaging.Codecs;
+using Zan.Game.Render3D;
+using Zan.Modeling.MeshOps;
+
+namespace ModelingImageSculptorTest;
+
+public static class Program {
+    private static void Assert(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Environment.Exit(1);
+        }
+    }
+
+    public static void Main() {
+        // 1. Synthesize an in-memory 48x48 PNG circular emblem with raised inner ring & transparent border
+        int w = 48; int h = 48;
+        byte[] rgba = new byte[w * h * 4];
+        for (int y = 0; y < h; y = y + 1) {
+            for (int x = 0; x < w; x = x + 1) {
+                float dx = ((float)x / (float)(w - 1)) * 2.0f - 1.0f;
+                float dy = ((float)y / (float)(h - 1)) * 2.0f - 1.0f;
+                float r = (float)Math.Sqrt((double)(dx * dx + dy * dy));
+                int o = (y * w + x) * 4;
+                if (r <= 0.78f) {
+                    float lum = (r > 0.42f && r < 0.62f) ? 0.95f : 0.45f;
+                    byte c = (byte)(lum * 255.0f);
+                    rgba[o + 0] = c; rgba[o + 1] = c; rgba[o + 2] = c; rgba[o + 3] = 255;
+                } else {
+                    rgba[o + 0] = 0; rgba[o + 1] = 0; rgba[o + 2] = 0; rgba[o + 3] = 0;
+                }
+            }
+        }
+        DecodedImage srcImg = new DecodedImage(w, h, rgba, false);
+        byte[] pngBytes = PngCodec.Encode(srcImg);
+        int dw; int dh;
+        float[] hmap = ImageGuidedSculptor.DecodeGrayscaleHeightmap(pngBytes, out dw, out dh, false, 1);
+        Assert(dw == w && dh == h && hmap.Length == w * h, "PNG heightmap decode dimensions");
+        Assert(hmap[0] < 0.01f, "transparent corner reads 0");
+        Assert(hmap[(h / 2) * w + (w / 2)] > 0.30f, "center reads positive height");
+
+        // 2. BuildDualSidedReliefFromHeightmap (silhouette-trimmed double-sided bas-relief)
+        Mesh3D relief = ImageGuidedSculptor.BuildDualSidedReliefFromHeightmap(
+            hmap, dw, dh, 0.16f, 0.16f, 0.004f, 0.010f, 40, 40, 0.08f, 36.0f);
+        Assert(relief.VertexCount() > 600, "relief vertex count");
+        Assert(relief.IndexCount() > 3000, "relief triangle count");
+
+        // 3. BuildInflatedSilhouetteMesh (distance-transform organic silhouette inflation + luminance relief)
+        Mesh3D inflated = ImageGuidedSculptor.BuildInflatedSilhouetteMesh(
+            rgba, w, h, 0.16f, 0.16f, 0.018f, 0.004f, 40, 40, 0.25f, 38.0f);
+        Assert(inflated.VertexCount() > 600, "inflated silhouette vertex count");
+        float[] iv = inflated.VertexArray();
+        int step = inflated.StrideFloats();
+        float maxZ = 0.0f;
+        for (int i = 0; i < inflated.VertexCount(); i = i + 1) {
+            float az = Math.Abs(iv[i * step + 2]);
+            Assert(float.IsFinite(az), "finite Z");
+            if (az > maxZ) { maxZ = az; }
+        }
+        Assert(maxZ > 0.014f, "silhouette inflated organically along Z");
+
+        // 4. MirrorSymmetryX
+        Mesh3D sym = ImageGuidedSculptor.MirrorSymmetryX(relief, true);
+        Assert(sym.VertexCount() == relief.VertexCount() * 2, "mirror doubles vertices");
+        Assert(sym.IndexCount() == relief.IndexCount() * 2, "mirror doubles triangles");
+
+        Console.WriteLine("IMAGE_SCULPTOR_OK");
+    }
+}

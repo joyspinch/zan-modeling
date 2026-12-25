@@ -1,0 +1,431 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Numerics;
+using Zan.Drawing.Imaging;
+using Zan.Drawing.Imaging.Codecs;
+using Zan.Game.Render3D;
+
+namespace Zan.Modeling.MeshOps;
+
+// Pure-Zan Image-Guided 3D Reconstruction & Bas-Relief Sculpting Engine:
+// - Direct PNG grayscale Alpha / heightmap loading (LoadGrayscaleHeightmapFromPng / DecodeGrayscaleHeightmap)
+// - Double-sided sculpted bas-relief & silhouette-trimmed medallion builder (BuildDualSidedReliefFromHeightmap)
+// - 2D Distance-Transform organic silhouette inflation + luminance relief (BuildInflatedSilhouetteMesh)
+// - Bilateral X-axis symmetry mirroring with corrected outward winding (MirrorSymmetryX)
+public static class ImageGuidedSculptor {
+    private static float Clamp01(float x) {
+        if (x < 0.0f) { return 0.0f; }
+        if (x > 1.0f) { return 1.0f; }
+        return x;
+    }
+
+    // Loads a PNG file from disk into a normalized [0..1] row-major grayscale heightmap ready for
+    // SculptBrushEngine.StampHeightmapBrush, ApplyUvHeightmapDisplacement, or BuildDualSidedReliefFromHeightmap.
+    public static float[] LoadGrayscaleHeightmapFromPng(
+        string pngPath,
+        out int width,
+        out int height,
+        bool invert = false,
+        int smoothPasses = 0) {
+        if (pngPath == null || pngPath == "") { throw new ArgumentException("pngPath cannot be empty."); }
+        byte[] raw = File.ReadAllBytes(pngPath);
+        return ImageGuidedSculptor.DecodeGrayscaleHeightmap(raw, out width, out height, invert, smoothPasses);
+    }
+
+    // Decodes in-memory PNG bytes into a normalized [0..1] row-major grayscale heightmap.
+    // Premultiplies luminance by alpha so transparent margins cleanly read as 0.0.
+    public static float[] DecodeGrayscaleHeightmap(
+        byte[] pngBytes,
+        out int width,
+        out int height,
+        bool invert = false,
+        int smoothPasses = 0) {
+        if (pngBytes == null || pngBytes.Length == 0) { throw new ArgumentException("pngBytes cannot be empty."); }
+        DecodedImage img = PngCodec.Decode(pngBytes);
+        if (img == null || img.Pixels == null || img.Width <= 0 || img.Height <= 0) {
+            throw new InvalidOperationException("Failed to decode PNG heightmap.");
+        }
+        width = img.Width;
+        height = img.Height;
+        int n = width * height;
+        float[] hmap = new float[n];
+        byte[] px = img.Pixels;
+        float inv255 = 1.0f / 255.0f;
+        for (int i = 0; i < n; i = i + 1) {
+            int o = i * 4;
+            float r = (float)px[o + 0] * inv255;
+            float g = (float)px[o + 1] * inv255;
+            float b = (float)px[o + 2] * inv255;
+            float a = (float)px[o + 3] * inv255;
+            float lum = 0.299f * r + 0.587f * g + 0.114f * b;
+            float val = invert ? (1.0f - lum) : lum;
+            hmap[i] = ImageGuidedSculptor.Clamp01(val * a);
+        }
+
+        int passes = Math.Clamp(smoothPasses, 0, 12);
+        if (passes > 0) {
+            float[] tmp = new float[n];
+            for (int p = 0; p < passes; p = p + 1) {
+                ImageGuidedSculptor.BoxSmoothOnce(hmap, tmp, width, height);
+                float[] swap = hmap;
+                hmap = tmp;
+                tmp = swap;
+            }
+        }
+        return hmap;
+    }
+
+    // Builds a watertight, double-sided 3D bas-relief mesh from ANY [0..1] grayscale heightmap
+    // (medallions, dragon crests, jade pendants, weapon guards, plaques).
+    // Grid cells whose sampled height is below maskThreshold are trimmed away and stitched cleanly
+    // along the silhouette perimeter walls so the result has a crisp contoured silhouette.
+    public static Mesh3D BuildDualSidedReliefFromHeightmap(
+        float[] heightMap,
+        int mapW,
+        int mapH,
+        float widthMeters,
+        float heightMeters,
+        float baseHalfThick,
+        float reliefDepth,
+        int gridX = 80,
+        int gridY = 80,
+        float maskThreshold = 0.04f,
+        float creaseAngleDeg = 36.0f) {
+        if (heightMap == null || mapW <= 0 || mapH <= 0 || heightMap.Length != mapW * mapH) {
+            throw new ArgumentException("Invalid heightMap dimensions.");
+        }
+        int nx = Math.Clamp(gridX, 8, 128);
+        int ny = Math.Clamp(gridY, 8, 128);
+        float wM = Math.Max(0.005f, widthMeters);
+        float hM = Math.Max(0.005f, heightMeters);
+        float halfBase = Math.Max(0.0005f, baseHalfThick);
+        float rDepth = Math.Max(0.0f, reliefDepth);
+        float thresh = Math.Clamp(maskThreshold, 0.0f, 0.95f);
+
+        int stride = nx + 1;
+        float[] gridH = new float[stride * (ny + 1)];
+        for (int j = 0; j <= ny; j = j + 1) {
+            float v = (float)j / (float)ny;
+            for (int i = 0; i <= nx; i = i + 1) {
+                float u = (float)i / (float)nx;
+                gridH[j * stride + i] = ImageGuidedSculptor.SampleClampBilinear(heightMap, mapW, mapH, u, 1.0f - v);
+            }
+        }
+
+        // Determine active solid cells (quad is active if average corner height >= maskThreshold)
+        bool[] cellActive = new bool[nx * ny];
+        for (int j = 0; j < ny; j = j + 1) {
+            for (int i = 0; i < nx; i = i + 1) {
+                float hAvg = 0.25f * (
+                    gridH[j * stride + i] + gridH[j * stride + i + 1] +
+                    gridH[(j + 1) * stride + i] + gridH[(j + 1) * stride + i + 1]);
+                cellActive[j * nx + i] = (hAvg >= thresh);
+            }
+        }
+
+        return ImageGuidedSculptor.BuildDoubleSidedExtrudedGrid(
+            gridH, cellActive, nx, ny, wM, hM, halfBase, rDepth, creaseAngleDeg);
+    }
+
+    // Teddy / ZBrush-ShadowBox style Silhouette-to-3D Organic Inflation:
+    // Extracts a foreground silhouette from RGBA pixels (alpha >= alphaThreshold), computes the 2D
+    // Euclidean/Chamfer Distance Transform inside the shape, inflates +Z/-Z organically as
+    // maxHalfThick * sqrt(dist / maxDist), and optionally layers grayscale luminance relief on top!
+    public static Mesh3D BuildInflatedSilhouetteMesh(
+        byte[] rgba,
+        int imgW,
+        int imgH,
+        float widthMeters,
+        float heightMeters,
+        float maxHalfThick,
+        float luminanceReliefDepth = 0.0f,
+        int gridX = 80,
+        int gridY = 80,
+        float alphaThreshold = 0.25f,
+        float creaseAngleDeg = 38.0f) {
+        if (rgba == null || imgW <= 0 || imgH <= 0 || rgba.Length < imgW * imgH * 4) {
+            throw new ArgumentException("Invalid RGBA buffer.");
+        }
+        int nx = Math.Clamp(gridX, 8, 128);
+        int ny = Math.Clamp(gridY, 8, 128);
+        int stride = nx + 1;
+        int vTotal = stride * (ny + 1);
+        float aThresh = Math.Clamp(alphaThreshold, 0.01f, 0.99f);
+
+        bool[] mask = new bool[vTotal];
+        float[] lum = new float[vTotal];
+        float inv255 = 1.0f / 255.0f;
+
+        for (int j = 0; j <= ny; j = j + 1) {
+            float v = 1.0f - (float)j / (float)ny;
+            int sy = Math.Clamp((int)Math.Round((double)(v * (float)(imgH - 1))), 0, imgH - 1);
+            for (int i = 0; i <= nx; i = i + 1) {
+                float u = (float)i / (float)nx;
+                int sx = Math.Clamp((int)Math.Round((double)(u * (float)(imgW - 1))), 0, imgW - 1);
+                int o = (sy * imgW + sx) * 4;
+                float a = (float)rgba[o + 3] * inv255;
+                int idx = j * stride + i;
+                mask[idx] = (a >= aThresh);
+                lum[idx] = (0.299f * (float)rgba[o + 0] + 0.587f * (float)rgba[o + 1] + 0.114f * (float)rgba[o + 2]) * inv255;
+            }
+        }
+
+        // Two-pass 2D Chamfer Distance Transform (weights 1.0 orthogonal, 1.414 diagonal)
+        float[] dist = new float[vTotal];
+        float big = 1.0e6f;
+        for (int idx = 0; idx < vTotal; idx = idx + 1) {
+            dist[idx] = mask[idx] ? big : 0.0f;
+        }
+        // Boundary pixels on the grid border also act as outside boundary
+        for (int i = 0; i <= nx; i = i + 1) {
+            if (mask[i]) { dist[i] = 1.0f; }
+            if (mask[ny * stride + i]) { dist[ny * stride + i] = 1.0f; }
+        }
+        for (int j = 0; j <= ny; j = j + 1) {
+            if (mask[j * stride]) { dist[j * stride] = 1.0f; }
+            if (mask[j * stride + nx]) { dist[j * stride + nx] = 1.0f; }
+        }
+
+        // Forward pass
+        for (int j = 1; j <= ny; j = j + 1) {
+            for (int i = 1; i <= nx; i = i + 1) {
+                int idx = j * stride + i;
+                if (!mask[idx]) { continue; }
+                float d = dist[idx];
+                float dL = dist[idx - 1] + 1.0f;
+                float dU = dist[idx - stride] + 1.0f;
+                float dUL = dist[idx - stride - 1] + 1.4142135f;
+                if (dL < d) { d = dL; }
+                if (dU < d) { d = dU; }
+                if (dUL < d) { d = dUL; }
+                if (i < nx) {
+                    float dUR = dist[idx - stride + 1] + 1.4142135f;
+                    if (dUR < d) { d = dUR; }
+                }
+                dist[idx] = d;
+            }
+        }
+        // Backward pass
+        for (int j = ny - 1; j >= 0; j = j - 1) {
+            for (int i = nx - 1; i >= 0; i = i - 1) {
+                int idx = j * stride + i;
+                if (!mask[idx]) { continue; }
+                float d = dist[idx];
+                float dR = dist[idx + 1] + 1.0f;
+                float dD = dist[idx + stride] + 1.0f;
+                float dDR = dist[idx + stride + 1] + 1.4142135f;
+                if (dR < d) { d = dR; }
+                if (dD < d) { d = dD; }
+                if (dDR < d) { d = dDR; }
+                if (i > 0) {
+                    float dDL = dist[idx + stride - 1] + 1.4142135f;
+                    if (dDL < d) { d = dDL; }
+                }
+                dist[idx] = d;
+            }
+        }
+
+        float maxD = 1.0f;
+        for (int idx = 0; idx < vTotal; idx = idx + 1) {
+            if (mask[idx] && dist[idx] < big * 0.5f && dist[idx] > maxD) {
+                maxD = dist[idx];
+            }
+        }
+
+        float[] zProfile = new float[vTotal];
+        float halfT = Math.Max(0.001f, maxHalfThick);
+        float lumD = Math.Max(0.0f, luminanceReliefDepth);
+        float invMaxD = 1.0f / maxD;
+        for (int idx = 0; idx < vTotal; idx = idx + 1) {
+            if (!mask[idx]) {
+                zProfile[idx] = 0.0f;
+            } else {
+                float normD = ImageGuidedSculptor.Clamp01(dist[idx] * invMaxD);
+                // Organic elliptical pillow cross-section: sqrt(normD)
+                float dome = (float)Math.Sqrt((double)normD);
+                zProfile[idx] = dome + (lum[idx] * lumD / halfT) * dome;
+            }
+        }
+
+        bool[] cellActive = new bool[nx * ny];
+        for (int j = 0; j < ny; j = j + 1) {
+            for (int i = 0; i < nx; i = i + 1) {
+                int c = (mask[j * stride + i] ? 1 : 0) + (mask[j * stride + i + 1] ? 1 : 0)
+                      + (mask[(j + 1) * stride + i] ? 1 : 0) + (mask[(j + 1) * stride + i + 1] ? 1 : 0);
+                cellActive[j * nx + i] = (c >= 3);
+            }
+        }
+
+        return ImageGuidedSculptor.BuildDoubleSidedExtrudedGrid(
+            zProfile, cellActive, nx, ny,
+            Math.Max(0.005f, widthMeters), Math.Max(0.005f, heightMeters),
+            0.0004f, halfT, creaseAngleDeg);
+    }
+
+    // Mirrors a Mesh3D across the YZ plane (X -> -X) with reversed triangle winding so normals
+    // remain outward-facing, returning a single combined symmetric mesh.
+    public static Mesh3D MirrorSymmetryX(Mesh3D src, bool includeOriginal = true) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        bool colored = src.Colored();
+        int triCount = ix.Length / 3;
+
+        Mesh3D dst = new Mesh3D();
+        if (includeOriginal) {
+            for (int i = 0; i < vCount; i = i + 1) {
+                int o = i * step;
+                if (colored) {
+                    dst.VertexC(v[o], v[o + 1], v[o + 2], v[o + 3], v[o + 4], v[o + 5],
+                                v[o + 6], v[o + 7], v[o + 8], v[o + 9], v[o + 10], v[o + 11]);
+                } else {
+                    dst.Vertex(v[o], v[o + 1], v[o + 2], v[o + 3], v[o + 4], v[o + 5],
+                               v[o + 6], v[o + 7]);
+                }
+            }
+            for (int t = 0; t < triCount; t = t + 1) {
+                dst.Triangle((int)ix[t * 3 + 0], (int)ix[t * 3 + 1], (int)ix[t * 3 + 2]);
+            }
+        }
+
+        int mirBase = dst.VertexCount();
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            if (colored) {
+                dst.VertexC(-v[o], v[o + 1], v[o + 2], -v[o + 3], v[o + 4], v[o + 5],
+                            1.0f - v[o + 6], v[o + 7], v[o + 8], v[o + 9], v[o + 10], v[o + 11]);
+            } else {
+                dst.Vertex(-v[o], v[o + 1], v[o + 2], -v[o + 3], v[o + 4], v[o + 5],
+                           1.0f - v[o + 6], v[o + 7]);
+            }
+        }
+        // Reverse winding on mirrored half so outward normals stay consistent
+        for (int t = 0; t < triCount; t = t + 1) {
+            dst.Triangle(mirBase + (int)ix[t * 3 + 0], mirBase + (int)ix[t * 3 + 2], mirBase + (int)ix[t * 3 + 1]);
+        }
+        return dst;
+    }
+
+    private static Mesh3D BuildDoubleSidedExtrudedGrid(
+        float[] gridH,
+        bool[] cellActive,
+        int nx,
+        int ny,
+        float wM,
+        float hM,
+        float halfBase,
+        float rDepth,
+        float creaseAngleDeg) {
+        int stride = nx + 1;
+        int vGridCount = stride * (ny + 1);
+        int[] frontVid = new int[vGridCount];
+        int[] backVid = new int[vGridCount];
+        for (int k = 0; k < vGridCount; k = k + 1) {
+            frontVid[k] = -1;
+            backVid[k] = -1;
+        }
+
+        Mesh3D raw = new Mesh3D();
+        // Emit only vertices belonging to at least one active cell
+        for (int j = 0; j < ny; j = j + 1) {
+            for (int i = 0; i < nx; i = i + 1) {
+                if (!cellActive[j * nx + i]) { continue; }
+                int[] corners = new int[] {
+                    j * stride + i,
+                    j * stride + i + 1,
+                    (j + 1) * stride + i,
+                    (j + 1) * stride + i + 1
+                };
+                for (int c = 0; c < 4; c = c + 1) {
+                    int idx = corners[c];
+                    if (frontVid[idx] >= 0) { continue; }
+                    int ci = idx % stride;
+                    int cj = idx / stride;
+                    float u = (float)ci / (float)nx;
+                    float v = (float)cj / (float)ny;
+                    float px = (u - 0.5f) * wM;
+                    float py = (v - 0.5f) * hM;
+                    float pz = halfBase + gridH[idx] * rDepth;
+                    frontVid[idx] = raw.Vertex(px, py, pz, 0.0f, 0.0f, 1.0f, u, v);
+                    backVid[idx] = raw.Vertex(px, py, -pz, 0.0f, 0.0f, -1.0f, u, v);
+                }
+            }
+        }
+
+        // Front (+Z), Back (-Z), and silhouette boundary perimeter walls
+        for (int j = 0; j < ny; j = j + 1) {
+            for (int i = 0; i < nx; i = i + 1) {
+                if (!cellActive[j * nx + i]) { continue; }
+                int k00 = j * stride + i;
+                int k10 = k00 + 1;
+                int k01 = k00 + stride;
+                int k11 = k01 + 1;
+
+                // Front (+Z)
+                raw.Triangle(frontVid[k00], frontVid[k10], frontVid[k11]);
+                raw.Triangle(frontVid[k00], frontVid[k11], frontVid[k01]);
+                // Back (-Z)
+                raw.Triangle(backVid[k00], backVid[k11], backVid[k10]);
+                raw.Triangle(backVid[k00], backVid[k01], backVid[k11]);
+
+                // Perimeter stitching along inactive/border edges
+                if (j == 0 || !cellActive[(j - 1) * nx + i]) {
+                    raw.Triangle(backVid[k00], backVid[k10], frontVid[k10]);
+                    raw.Triangle(backVid[k00], frontVid[k10], frontVid[k00]);
+                }
+                if (j == ny - 1 || !cellActive[(j + 1) * nx + i]) {
+                    raw.Triangle(backVid[k01], frontVid[k11], backVid[k11]);
+                    raw.Triangle(backVid[k01], frontVid[k01], frontVid[k11]);
+                }
+                if (i == 0 || !cellActive[j * nx + (i - 1)]) {
+                    raw.Triangle(backVid[k00], frontVid[k01], backVid[k01]);
+                    raw.Triangle(backVid[k00], frontVid[k00], frontVid[k01]);
+                }
+                if (i == nx - 1 || !cellActive[j * nx + (i + 1)]) {
+                    raw.Triangle(backVid[k10], backVid[k11], frontVid[k11]);
+                    raw.Triangle(backVid[k10], frontVid[k11], frontVid[k10]);
+                }
+            }
+        }
+
+        return MeshRefiner.RecomputeNormals(raw, creaseAngleDeg);
+    }
+
+    private static void BoxSmoothOnce(float[] src, float[] dst, int w, int h) {
+        for (int y = 0; y < h; y = y + 1) {
+            int ym = Math.Max(0, y - 1);
+            int yp = Math.Min(h - 1, y + 1);
+            for (int x = 0; x < w; x = x + 1) {
+                int xm = Math.Max(0, x - 1);
+                int xp = Math.Min(w - 1, x + 1);
+                float s = src[ym * w + xm] + src[ym * w + x] + src[ym * w + xp]
+                        + src[y * w + xm]  + src[y * w + x]  + src[y * w + xp]
+                        + src[yp * w + xm] + src[yp * w + x] + src[yp * w + xp];
+                dst[y * w + x] = s * (1.0f / 9.0f);
+            }
+        }
+    }
+
+    private static float SampleClampBilinear(float[] map, int w, int h, float u, float v) {
+        float cu = ImageGuidedSculptor.Clamp01(u);
+        float cv = ImageGuidedSculptor.Clamp01(v);
+        float fx = cu * (float)(w - 1);
+        float fy = cv * (float)(h - 1);
+        int x0 = (int)Math.Floor((double)fx);
+        int y0 = (int)Math.Floor((double)fy);
+        int x1 = Math.Min(w - 1, x0 + 1);
+        int y1 = Math.Min(h - 1, y0 + 1);
+        float tx = fx - (float)x0;
+        float ty = fy - (float)y0;
+        float h00 = map[y0 * w + x0];
+        float h10 = map[y0 * w + x1];
+        float h01 = map[y1 * w + x0];
+        float h11 = map[y1 * w + x1];
+        float top = h00 + (h10 - h00) * tx;
+        float bot = h01 + (h11 - h01) * tx;
+        return top + (bot - top) * ty;
+    }
+}
