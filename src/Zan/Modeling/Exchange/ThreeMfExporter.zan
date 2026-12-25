@@ -543,10 +543,12 @@ public static class ThreeMfExporter {
     }
 
     private static string ByteHex(int v) {
-        string digits = "0123456789ABCDEF";
         int hi = (v >> 4) & 15;
         int lo = v & 15;
-        return digits.Substring(hi, 1) + digits.Substring(lo, 1);
+        byte[] b = new byte[2];
+        b[0] = (byte)(hi < 10 ? hi + 48 : hi + 55);
+        b[1] = (byte)(lo < 10 ? lo + 48 : lo + 55);
+        return b.ToStr(0, 2);
     }
 
     private static string ToThreeMfUnitName(string unit) {
