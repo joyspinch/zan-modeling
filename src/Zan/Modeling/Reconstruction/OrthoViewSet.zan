@@ -43,6 +43,7 @@ public sealed class OrthoViewSet {
     internal List<int> PartLabelRgbs;
     internal List<float> PartRoughness;
     internal List<float> PartMetallic;
+    internal List<bool> PartFillHoles;
 
     public OrthoViewSet() {
         this.TargetSize = Vector3.Zero;
@@ -61,6 +62,7 @@ public sealed class OrthoViewSet {
         this.PartLabelRgbs = new List<int>();
         this.PartRoughness = new List<float>();
         this.PartMetallic = new List<float>();
+        this.PartFillHoles = new List<bool>();
     }
 
     public static OrthoViewSet FromPngBytes(byte[] frontPng, byte[] sidePng,
@@ -103,12 +105,14 @@ public sealed class OrthoViewSet {
     }
 
     public OrthoViewSet RegisterSemanticPart(string name, int labelRgb,
-                                             float roughness = 0.52f, float metallic = 0.25f) {
+                                             float roughness = 0.52f, float metallic = 0.25f,
+                                             bool fillInteriorHoles = false) {
         string cleanName = (name != null && name.Length > 0) ? name : ("Part" + this.PartNames.Count.ToString());
         this.PartNames.Add(cleanName);
         this.PartLabelRgbs.Add(labelRgb & 0xFFFFFF);
         this.PartRoughness.Add(Math.Clamp(roughness, 0.04f, 0.98f));
         this.PartMetallic.Add(Math.Clamp(metallic, 0.0f, 1.0f));
+        this.PartFillHoles.Add(fillInteriorHoles);
         return this;
     }
 
