@@ -1,0 +1,106 @@
+using System;
+using System.Collections.Generic;
+using Zan.Game.Render3D;
+using Zan.Modeling.Textures;
+
+namespace Zan.Modeling.MeshOps;
+
+// Pure-Zan One-Click AAA High-Poly Sculpt -> Production Game-Ready Asset Pipeline:
+// 1. Optional multi-part Dynamesh fusion (VoxelRemesher.FuseParts)
+// 2. QEM silhouette-preserving decimation to target LOD0 triangle budget (MeshSimplifier.Simplify)
+// 3. Closest-surface high-poly silhouette re-projection (SurfaceDetailTransfer.ShrinkwrapProject)
+// 4. Automatic seam-clean UV unwrapping & atlas packing (UvUnwrapper.AutoUnwrap)
+// 5. Parallel BVH high-to-low baking of Tangent Normal, High-Poly AO, Curvature & ORM (MeshTextureBaker.BakeFromHighPoly)
+// 6. Optional Smart Material composition (SmartMaterialComposer.Compose) or baked PBR conversion
+// 7. Automatic multi-level LOD chain generation (MeshSimplifier.BuildLodChain)
+public static class GameAssetPipeline {
+    public static GameAssetPackage BuildFromHighPoly(
+        Mesh3D highPoly,
+        string assetName = "GameAsset",
+        int targetLod0Triangles = 2400,
+        float[] extraLodRatios = null,
+        int textureSize = 512,
+        float uvAngleDeg = 62.0f,
+        float shrinkwrapBlend = 0.65f,
+        float cageDistance = 0.0f,
+        int aoRays = 12,
+        float defaultRoughness = 0.55f,
+        float defaultMetallic = 0.15f,
+        SmartMaterialRecipe smartRecipe = null,
+        ScanMaterialLibrary scanLib = null) {
+        if (highPoly == null) { throw new ArgumentNullException("highPoly"); }
+        if (highPoly.VertexCount() < 3 || highPoly.IndexCount() < 3) {
+            throw new ArgumentException("highPoly mesh is empty.");
+        }
+
+        int hiTris = highPoly.IndexCount() / 3;
+        int lod0Target = Math.Clamp(targetLod0Triangles, 64, Math.Max(64, hiTris));
+        int texDim = Math.Clamp(textureSize, 64, 2048);
+
+        // Step 1: QEM decimation to LOD0 triangle budget
+        Mesh3D decimated = (hiTris > lod0Target)
+            ? MeshSimplifier.Simplify(highPoly, lod0Target, 1.0e9f, 42.0f)
+            : highPoly;
+
+        // Step 2: Re-project decimated vertices cleanly back onto high-poly silhouette
+        Mesh3D snapped = (shrinkwrapBlend > 0.01f && hiTris > lod0Target)
+            ? SurfaceDetailTransfer.ShrinkwrapProject(decimated, highPoly, shrinkwrapBlend, 0.0f, 1.0e6f, 42.0f)
+            : decimated;
+
+        // Step 3: Automatic UV unwrapping & atlas packing
+        Mesh3D lod0 = UvUnwrapper.AutoUnwrap(snapped, uvAngleDeg);
+        float coverage = UvUnwrapper.ComputeAtlasCoverage(lod0);
+
+        // Step 4: Parallel BVH High-Poly -> Low-Poly baking (Normal, AO, Curvature, Albedo, ORM)
+        MeshBakedMaps baked = MeshTextureBaker.BakeFromHighPoly(
+            lod0, highPoly, texDim, texDim, cageDistance, aoRays, 0.0f, 4, null,
+            defaultRoughness, defaultMetallic);
+
+        // Step 5: Smart Material synthesis or direct baked PBR texture set
+        PbrTextureSet pbr;
+        if (smartRecipe != null && scanLib != null) {
+            pbr = SmartMaterialComposer.Compose(baked, smartRecipe, scanLib);
+        } else {
+            pbr = baked.ToPbrTextureSet(assetName + "_PBR", defaultRoughness, defaultMetallic);
+        }
+
+        // Step 6: Build full LOD chain (LOD0 + LOD1/LOD2/...)
+        List<Mesh3D> lodChain = new List<Mesh3D>(4);
+        lodChain.Add(lod0);
+        float[] ratios = extraLodRatios != null ? extraLodRatios : new float[] { 0.50f, 0.25f };
+        if (ratios.Length > 0) {
+            List<Mesh3D> subLods = MeshSimplifier.BuildLodChain(lod0, ratios, 42.0f);
+            for (int i = 0; i < subLods.Count; i = i + 1) {
+                lodChain.Add(subLods[i]);
+            }
+        }
+
+        return new GameAssetPackage(assetName, highPoly, lod0, lodChain, baked, pbr, coverage);
+    }
+
+    // One-click Kitbash / Multi-Part Sculpt -> Seamless Voxel Fusion -> Full Game-Ready Asset Package.
+    public static GameAssetPackage BuildFromSculptParts(
+        Mesh3D[] parts,
+        string assetName = "SculptAsset",
+        int remeshRes = 44,
+        float smoothBlendRadius = 0.008f,
+        int targetLod0Triangles = 2400,
+        float[] extraLodRatios = null,
+        int textureSize = 512,
+        float uvAngleDeg = 62.0f,
+        float shrinkwrapBlend = 0.65f,
+        int aoRays = 12,
+        float defaultRoughness = 0.50f,
+        float defaultMetallic = 0.20f,
+        SmartMaterialRecipe smartRecipe = null,
+        ScanMaterialLibrary scanLib = null) {
+        if (parts == null || parts.Length == 0) {
+            throw new ArgumentException("parts cannot be empty.");
+        }
+        Mesh3D fusedHigh = VoxelRemesher.FuseParts(parts, remeshRes, smoothBlendRadius, 0.0f, 2, 42.0f);
+        return GameAssetPipeline.BuildFromHighPoly(
+            fusedHigh, assetName, targetLod0Triangles, extraLodRatios,
+            textureSize, uvAngleDeg, shrinkwrapBlend, 0.0f, aoRays,
+            defaultRoughness, defaultMetallic, smartRecipe, scanLib);
+    }
+}

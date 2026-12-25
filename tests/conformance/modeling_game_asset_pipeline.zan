@@ -1,0 +1,56 @@
+using System;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.MeshOps;
+
+namespace ModelingGameAssetPipelineTest;
+
+public static class Program {
+    private static void Assert(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Environment.Exit(1);
+        }
+    }
+
+    private static Mesh3D BuildSphere(float radius, int latSegs, int lonSegs) {
+        Vector2[] prof = new Vector2[latSegs + 1];
+        for (int i = 0; i <= latSegs; i = i + 1) {
+            double ang = -Math.PI * 0.5 + Math.PI * (double)i / (double)latSegs;
+            float r = (i == 0 || i == latSegs) ? 0.0f : (float)(Math.Cos(ang) * (double)radius);
+            float y = (float)(Math.Sin(ang) * (double)radius);
+            prof[i] = new Vector2(r, y);
+        }
+        return Shapes.Revolve(prof, lonSegs, false);
+    }
+
+    public static void Main() {
+        // 1. Build a multi-part sculpted kitbash (core orb + carved crest + ZSphere horn)
+        Mesh3D core = BuildSphere(0.10f, 16, 22);
+        Vector3[] hornJoints = new Vector3[] {
+            new Vector3(0.05f, 0.04f, 0.00f),
+            new Vector3(0.12f, 0.11f, 0.02f),
+            new Vector3(0.18f, 0.19f, -0.02f)
+        };
+        float[] hornRadii = new float[] { 0.036f, 0.024f, 0.008f };
+        Mesh3D horn = OrganicStructureBuilder.BuildZSphereChain(hornJoints, hornRadii, 12, 4, true, 0.08f, 6.0f, 42.0f);
+
+        // 2. Run one-click BuildFromSculptParts -> FuseParts -> QEM -> Shrinkwrap -> AutoUV -> High-to-Low Bake -> LOD0/1/2
+        Mesh3D[] parts = new Mesh3D[] { core, horn };
+        GameAssetPackage pkg = GameAssetPipeline.BuildFromSculptParts(
+            parts, "DragonRelic", 28, 0.012f, 600, new float[] { 0.50f, 0.25f },
+            128, 62.0f, 0.65f, 8, 0.42f, 0.75f, null, null);
+
+        Assert(pkg.HighPolyTriangles > 1000, "fused high-poly triangle count");
+        Assert(pkg.Lod0Triangles > 100 && pkg.Lod0Triangles <= 750, "LOD0 hit target triangle budget");
+        Assert(pkg.LodChain.Count == 3, "LOD0 + LOD1 + LOD2 chain generated");
+        Assert(pkg.LodChain[1].IndexCount() < pkg.LodChain[0].IndexCount(), "LOD1 lighter than LOD0");
+        Assert(pkg.LodChain[2].IndexCount() < pkg.LodChain[1].IndexCount(), "LOD2 lighter than LOD1");
+        Assert(pkg.UvCoverage > 0.10f, "AutoUnwrap achieved valid UV atlas coverage");
+        Assert(pkg.BakedMaps != null && pkg.BakedMaps.NormalRgba != null && pkg.BakedMaps.NormalRgba.Length == 128 * 128 * 4, "Baked normal map populated");
+        Assert(pkg.PbrTextures != null && pkg.PbrTextures.AlbedoRgba != null && pkg.PbrTextures.OrmRgba != null, "Baked PBR texture set ready");
+
+        Console.WriteLine("GAME_ASSET_PIPELINE_OK");
+    }
+}

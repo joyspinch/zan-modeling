@@ -1,0 +1,40 @@
+using System;
+using System.Collections.Generic;
+using Zan.Game.Render3D;
+using Zan.Modeling.Textures;
+
+namespace Zan.Modeling.MeshOps;
+
+// Complete production game-ready 3D asset bundle emitted by GameAssetPipeline:
+// High-poly sculpt reference, UV-unwrapped & shrinkwrap-snapped LOD0, full LOD chain (LOD0/1/2...),
+// high-to-low baked Normal/AO/Curvature maps, composed PBR Albedo+Normal+ORM texture set, and metrics.
+public sealed class GameAssetPackage {
+    public string Name;
+    public Mesh3D HighPoly;
+    public Mesh3D Lod0;
+    public List<Mesh3D> LodChain;
+    public MeshBakedMaps BakedMaps;
+    public PbrTextureSet PbrTextures;
+    public float UvCoverage;
+    public int HighPolyTriangles;
+    public int Lod0Triangles;
+
+    public GameAssetPackage(
+        string name,
+        Mesh3D highPoly,
+        Mesh3D lod0,
+        List<Mesh3D> lodChain,
+        MeshBakedMaps bakedMaps,
+        PbrTextureSet pbrTextures,
+        float uvCoverage) {
+        this.Name = name != null ? name : "GameAsset";
+        this.HighPoly = highPoly;
+        this.Lod0 = lod0;
+        this.LodChain = lodChain != null ? lodChain : new List<Mesh3D>();
+        this.BakedMaps = bakedMaps;
+        this.PbrTextures = pbrTextures;
+        this.UvCoverage = uvCoverage;
+        this.HighPolyTriangles = highPoly != null ? (highPoly.IndexCount() / 3) : 0;
+        this.Lod0Triangles = lod0 != null ? (lod0.IndexCount() / 3) : 0;
+    }
+}
