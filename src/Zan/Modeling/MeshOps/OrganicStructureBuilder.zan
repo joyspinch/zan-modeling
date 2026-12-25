@@ -1,0 +1,507 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+
+namespace Zan.Modeling.MeshOps;
+
+// Pure-Zan ZBrush ZSpheres / Houdini Procedural Organic & Ornamental Structure Builder:
+// - BuildZSphereChain: Smooth Catmull-Rom variable-radius organic tubes with zero-flip Bishop framing,
+//   optional annular growth rings/muscle ridges, hemisphere caps, and clean arc-length UVs
+// - BuildBraidedRope: Multi-strand intertwined 3D braided ropes, sword-grip wrappings, and hair braids
+// - BuildLinkChain: Interlocking alternating-90-degree 3D metal link chains along arbitrary 3D curves
+// - BuildBranchingTendrils: Recursive organic branching (antlers, horns, roots, vines, bone tendrils)
+public static class OrganicStructureBuilder {
+    private const int MaxUshortVertices = 65535;
+
+    private static float Clamp01(float x) {
+        if (x < 0.0f) { return 0.0f; }
+        if (x > 1.0f) { return 1.0f; }
+        return x;
+    }
+
+    // ZBrush ZSpheres / CurveTube:
+    // Interpolates joints[] and radii[] via smooth Catmull-Rom splines with zero-flip Bishop
+    // parallel-transport framing, optional annular ridge modulation, hemisphere end caps, and arc-length UVs.
+    public static Mesh3D BuildZSphereChain(
+        Vector3[] joints,
+        float[] radii,
+        int radialSegs = 16,
+        int stepsPerSegment = 6,
+        bool capEnds = true,
+        float ridgeAmp = 0.0f,
+        float ridgeFreq = 0.0f,
+        float creaseAngleDeg = 42.0f) {
+        if (joints == null || radii == null || joints.Length < 2 || radii.Length != joints.Length) {
+            throw new ArgumentException("joints and radii must have matching length >= 2.");
+        }
+        int rSeg = Math.Clamp(radialSegs, 6, 48);
+        int sub = Math.Clamp(stepsPerSegment, 1, 24);
+
+        List<Vector3> pts = new List<Vector3>((joints.Length - 1) * sub + 1);
+        List<float> rads = new List<float>((joints.Length - 1) * sub + 1);
+        int n = joints.Length;
+        for (int seg = 0; seg < n - 1; seg = seg + 1) {
+            Vector3 p0 = joints[Math.Max(0, seg - 1)];
+            Vector3 p1 = joints[seg];
+            Vector3 p2 = joints[seg + 1];
+            Vector3 p3 = joints[Math.Min(n - 1, seg + 2)];
+            float r0 = radii[Math.Max(0, seg - 1)];
+            float r1 = radii[seg];
+            float r2 = radii[seg + 1];
+            float r3 = radii[Math.Min(n - 1, seg + 2)];
+
+            int sEnd = (seg == n - 2) ? sub : (sub - 1);
+            for (int s = 0; s <= sEnd; s = s + 1) {
+                float t = (float)s / (float)sub;
+                pts.Add(OrganicStructureBuilder.CatmullRomVec3(p0, p1, p2, p3, t));
+                float rVal = OrganicStructureBuilder.CatmullRomFloat(r0, r1, r2, r3, t);
+                rads.Add(Math.Max(0.0005f, rVal));
+            }
+        }
+
+        Mesh3D raw = new Mesh3D();
+        OrganicStructureBuilder.AppendBishopTube(
+            raw, pts.ToArray(), rads.ToArray(), rSeg, capEnds, ridgeAmp, ridgeFreq);
+        return MeshRefiner.RecomputeNormals(raw, creaseAngleDeg);
+    }
+
+    // Multi-strand intertwined 3D braided rope / cord / grip-wrap / hair braid along any 3D spine.
+    public static Mesh3D BuildBraidedRope(
+        Vector3[] spine,
+        int strandCount = 3,
+        float bundleRadius = 0.008f,
+        float strandRadius = 0.0045f,
+        float twistsPerMeter = 12.0f,
+        int spineSamples = 64,
+        int radialSegs = 8,
+        float creaseAngleDeg = 42.0f) {
+        if (spine == null || spine.Length < 2) {
+            throw new ArgumentException("spine must have at least 2 points.");
+        }
+        int strands = Math.Clamp(strandCount, 2, 6);
+        int samples = Math.Clamp(spineSamples, 12, 160);
+        int rSeg = Math.Clamp(radialSegs, 5, 16);
+        float bRad = Math.Max(0.0005f, bundleRadius);
+        float sRad = Math.Max(0.0004f, strandRadius);
+
+        Vector3[] cPos;
+        Vector3[] cTan;
+        Vector3[] cNrm;
+        Vector3[] cBin;
+        float[] arcLen;
+        OrganicStructureBuilder.SampleSplineBishopFrames(spine, samples, out cPos, out cTan, out cNrm, out cBin, out arcLen);
+
+        Mesh3D raw = new Mesh3D();
+        float twoPi = 6.283185307f;
+        Vector3[] sPts = new Vector3[samples + 1];
+        float[] sRads = new float[samples + 1];
+        for (int i = 0; i <= samples; i = i + 1) { sRads[i] = sRad; }
+
+        for (int st = 0; st < strands; st = st + 1) {
+            float phase = ((float)st / (float)strands) * twoPi;
+            for (int i = 0; i <= samples; i = i + 1) {
+                float ang = arcLen[i] * twistsPerMeter * twoPi + phase;
+                // Subtle radial weave undulation for realistic braid overlap
+                float weave = (strands >= 3) ? (1.0f + 0.16f * (float)Math.Sin((double)(ang * 2.0f))) : 1.0f;
+                float r = bRad * weave;
+                float ca = (float)Math.Cos((double)ang);
+                float sa = (float)Math.Sin((double)ang);
+                Vector3 offset = Vector3.Add(Vector3.Multiply(cNrm[i], r * ca), Vector3.Multiply(cBin[i], r * sa));
+                sPts[i] = Vector3.Add(cPos[i], offset);
+            }
+            if (raw.VertexCount() + (samples + 3) * (rSeg + 1) >= MaxUshortVertices) { break; }
+            OrganicStructureBuilder.AppendBishopTube(raw, sPts, sRads, rSeg, true, 0.0f, 0.0f);
+        }
+
+        return MeshRefiner.RecomputeNormals(raw, creaseAngleDeg);
+    }
+
+    // Generates an interlocking alternating-90-degree 3D metal link chain along any 3D curve.
+    public static Mesh3D BuildLinkChain(
+        Vector3[] spine,
+        float linkLength = 0.032f,
+        float linkWidth = 0.018f,
+        float wireRadius = 0.0038f,
+        int linkPathSegs = 16,
+        int wireRadialSegs = 8,
+        float creaseAngleDeg = 42.0f) {
+        if (spine == null || spine.Length < 2) {
+            throw new ArgumentException("spine must have at least 2 points.");
+        }
+        float lLen = Math.Max(0.006f, linkLength);
+        float lWid = Math.Max(0.004f, linkWidth);
+        float wRad = Math.Max(0.0005f, wireRadius);
+        int pSeg = Math.Clamp(linkPathSegs, 10, 32);
+        int rSeg = Math.Clamp(wireRadialSegs, 5, 16);
+
+        Vector3[] cPos;
+        Vector3[] cTan;
+        Vector3[] cNrm;
+        Vector3[] cBin;
+        float[] arcLen;
+        int samples = 96;
+        OrganicStructureBuilder.SampleSplineBishopFrames(spine, samples, out cPos, out cTan, out cNrm, out cBin, out arcLen);
+
+        float totalLen = arcLen[samples];
+        float pitch = Math.Max(wRad * 2.4f, lLen - wRad * 2.8f);
+        int linkCount = Math.Max(1, (int)Math.Floor((double)(totalLen / pitch)));
+        float halfA = Math.Max(wRad * 1.2f, lLen * 0.5f - wRad);
+        float halfB = Math.Max(wRad * 0.8f, lWid * 0.5f - wRad);
+        float twoPi = 6.283185307f;
+
+        Mesh3D raw = new Mesh3D();
+        int vertsPerLink = (pSeg + 1) * (rSeg + 1);
+
+        for (int lk = 0; lk < linkCount; lk = lk + 1) {
+            if (raw.VertexCount() + vertsPerLink >= MaxUshortVertices) { break; }
+            float sTarget = ((float)lk + 0.5f) * pitch;
+            if (sTarget > totalLen) { break; }
+
+            // Binary search frame at sTarget
+            int lo = 0;
+            int hi = samples;
+            while (lo + 1 < hi) {
+                int mid = (lo + hi) >> 1;
+                if (arcLen[mid] <= sTarget) { lo = mid; } else { hi = mid; }
+            }
+            float segSpan = Math.Max(1.0e-6f, arcLen[hi] - arcLen[lo]);
+            float f = OrganicStructureBuilder.Clamp01((sTarget - arcLen[lo]) / segSpan);
+            Vector3 center = Vector3.Lerp(cPos[lo], cPos[hi], f);
+            Vector3 tan = MeshRefiner.SafeUnit(Vector3.Lerp(cTan[lo], cTan[hi], f));
+            Vector3 nrm = MeshRefiner.SafeUnit(Vector3.Lerp(cNrm[lo], cNrm[hi], f));
+            Vector3 bin = MeshRefiner.SafeUnit(Vector3.Cross(tan, nrm));
+            nrm = MeshRefiner.SafeUnit(Vector3.Cross(bin, tan));
+
+            // Alternate link orientation by 90 degrees around spine tangent so links interlock
+            Vector3 planeU = (lk % 2 == 0) ? nrm : bin;
+            Vector3 planeW = (lk % 2 == 0) ? bin : Vector3.Negate(nrm);
+
+            int baseV = raw.VertexCount();
+            int stride = rSeg + 1;
+            for (int i = 0; i <= pSeg; i = i + 1) {
+                float uLoop = (float)i / (float)pSeg;
+                float ang = uLoop * twoPi;
+                float ca = (float)Math.Cos((double)ang);
+                float sa = (float)Math.Sin((double)ang);
+                // Stadium/superellipse-like oval link ring in (tan, planeU) plane
+                float lx = halfA * ca;
+                float ly = halfB * sa;
+                Vector3 ringPos = Vector3.Add(center,
+                    Vector3.Add(Vector3.Multiply(tan, lx), Vector3.Multiply(planeU, ly)));
+                Vector3 radialOut = MeshRefiner.SafeUnit(
+                    Vector3.Add(Vector3.Multiply(tan, ca / Math.Max(1.0e-4f, halfA)),
+                                Vector3.Multiply(planeU, sa / Math.Max(1.0e-4f, halfB))));
+                for (int j = 0; j <= rSeg; j = j + 1) {
+                    float vRing = (float)j / (float)rSeg;
+                    float phi = vRing * twoPi;
+                    float cp = (float)Math.Cos((double)phi);
+                    float sp = (float)Math.Sin((double)phi);
+                    Vector3 n = Vector3.Add(Vector3.Multiply(radialOut, cp), Vector3.Multiply(planeW, sp));
+                    Vector3 wp = Vector3.Add(ringPos, Vector3.Multiply(n, wRad));
+                    raw.Vertex(wp.X, wp.Y, wp.Z, n.X, n.Y, n.Z, uLoop, vRing);
+                }
+            }
+            for (int i = 0; i < pSeg; i = i + 1) {
+                int r0 = baseV + i * stride;
+                int r1 = baseV + (i + 1) * stride;
+                for (int j = 0; j < rSeg; j = j + 1) {
+                    raw.Triangle(r0 + j, r1 + j, r1 + j + 1);
+                    raw.Triangle(r0 + j, r1 + j + 1, r0 + j + 1);
+                }
+            }
+        }
+
+        return MeshRefiner.RecomputeNormals(raw, creaseAngleDeg);
+    }
+
+    // Recursive procedural organic branching (antlers, horns, roots, vines, coral, bone tendrils).
+    public static Mesh3D BuildBranchingTendrils(
+        Vector3 root,
+        Vector3 mainDir,
+        float length,
+        float baseRadius,
+        int levels = 3,
+        int branchesPerLevel = 2,
+        int seed = 1337,
+        float spreadAngleDeg = 34.0f,
+        float droop = 0.08f,
+        int radialSegs = 10,
+        float creaseAngleDeg = 42.0f) {
+        int maxLvl = Math.Clamp(levels, 1, 5);
+        int childCnt = Math.Clamp(branchesPerLevel, 1, 4);
+        int rSeg = Math.Clamp(radialSegs, 5, 24);
+        float len0 = Math.Max(0.01f, length);
+        float rad0 = Math.Max(0.001f, baseRadius);
+        uint rng = (uint)(seed == 0 ? 1337 : seed);
+        float spreadRad = (float)((double)Math.Clamp(spreadAngleDeg, 8.0f, 75.0f) * (Math.PI / 180.0));
+
+        Mesh3D raw = new Mesh3D();
+        OrganicStructureBuilder.EmitBranchRecursive(
+            raw, root, MeshRefiner.SafeUnit(mainDir), len0, rad0,
+            maxLvl, childCnt, spreadRad, droop, rSeg, ref rng);
+        return MeshRefiner.RecomputeNormals(raw, creaseAngleDeg);
+    }
+
+    private static void EmitBranchRecursive(
+        Mesh3D dst,
+        Vector3 start,
+        Vector3 dir,
+        float len,
+        float rad,
+        int level,
+        int childCount,
+        float spreadRad,
+        float droop,
+        int rSeg,
+        ref uint rng) {
+        if (level <= 0 || len < 0.004f || rad < 0.0005f) { return; }
+        int segs = 6;
+        if (dst.VertexCount() + (segs + 3) * (rSeg + 1) >= MaxUshortVertices) { return; }
+
+        Vector3[] pts = new Vector3[segs + 1];
+        float[] rads = new float[segs + 1];
+        Vector3 curPos = start;
+        Vector3 curDir = MeshRefiner.SafeUnit(dir);
+        float stepLen = len / (float)segs;
+
+        Vector3 refUp = (Math.Abs(curDir.Y) < 0.92f) ? Vector3.UnitY : Vector3.UnitX;
+        Vector3 sideA = MeshRefiner.SafeUnit(Vector3.Cross(curDir, refUp));
+        Vector3 sideB = MeshRefiner.SafeUnit(Vector3.Cross(curDir, sideA));
+        float curveYaw = (OrganicStructureBuilder.NextFloat01(ref rng) - 0.5f) * 0.28f;
+        float curvePitch = (OrganicStructureBuilder.NextFloat01(ref rng) - 0.5f) * 0.28f;
+
+        for (int i = 0; i <= segs; i = i + 1) {
+            float t = (float)i / (float)segs;
+            pts[i] = curPos;
+            rads[i] = Math.Max(0.0005f, rad * (1.0f - t * 0.52f));
+            if (i < segs) {
+                Vector3 bend = Vector3.Add(
+                    Vector3.Multiply(sideA, curveYaw * t),
+                    Vector3.Add(Vector3.Multiply(sideB, curvePitch * t), new Vector3(0.0f, -droop * t, 0.0f)));
+                curDir = MeshRefiner.SafeUnit(Vector3.Add(curDir, Vector3.Multiply(bend, 0.35f)));
+                curPos = Vector3.Add(curPos, Vector3.Multiply(curDir, stepLen));
+            }
+        }
+
+        OrganicStructureBuilder.AppendBishopTube(dst, pts, rads, rSeg, true, 0.0f, 0.0f);
+
+        if (level > 1) {
+            Vector3 endPos = pts[segs];
+            float endRad = rads[segs];
+            Vector3 tipRef = (Math.Abs(curDir.Y) < 0.92f) ? Vector3.UnitY : Vector3.UnitX;
+            Vector3 tU = MeshRefiner.SafeUnit(Vector3.Cross(curDir, tipRef));
+            Vector3 tV = MeshRefiner.SafeUnit(Vector3.Cross(curDir, tU));
+            float baseAz = OrganicStructureBuilder.NextFloat01(ref rng) * 6.283185307f;
+
+            for (int c = 0; c < childCount; c = c + 1) {
+                float az = baseAz + ((float)c / (float)childCount) * 6.283185307f
+                         + (OrganicStructureBuilder.NextFloat01(ref rng) - 0.5f) * 0.45f;
+                float tilt = spreadRad * (0.75f + 0.50f * OrganicStructureBuilder.NextFloat01(ref rng));
+                Vector3 radial = Vector3.Add(
+                    Vector3.Multiply(tU, (float)Math.Cos((double)az)),
+                    Vector3.Multiply(tV, (float)Math.Sin((double)az)));
+                Vector3 childDir = MeshRefiner.SafeUnit(Vector3.Add(
+                    Vector3.Multiply(curDir, (float)Math.Cos((double)tilt)),
+                    Vector3.Multiply(radial, (float)Math.Sin((double)tilt))));
+
+                int spawnIdx = (c == 0) ? segs : Math.Max(2, segs - 1);
+                Vector3 spawnPos = pts[spawnIdx];
+                float childLen = len * (0.64f + 0.14f * OrganicStructureBuilder.NextFloat01(ref rng));
+                float childRad = endRad * 0.88f;
+                OrganicStructureBuilder.EmitBranchRecursive(
+                    dst, spawnPos, childDir, childLen, childRad,
+                    level - 1, childCount, spreadRad, droop, rSeg, ref rng);
+            }
+        }
+    }
+
+    private static void AppendBishopTube(
+        Mesh3D dst,
+        Vector3[] pts,
+        float[] rads,
+        int rSeg,
+        bool capEnds,
+        float ridgeAmp,
+        float ridgeFreq) {
+        int n = pts.Length;
+        if (n < 2) { return; }
+
+        Vector3[] tan = new Vector3[n];
+        Vector3[] nrm = new Vector3[n];
+        Vector3[] bin = new Vector3[n];
+        float[] arc = new float[n];
+
+        for (int i = 0; i < n; i = i + 1) {
+            if (i == 0) {
+                tan[0] = MeshRefiner.SafeUnit(Vector3.Subtract(pts[1], pts[0]));
+                arc[0] = 0.0f;
+            } else if (i == n - 1) {
+                tan[i] = MeshRefiner.SafeUnit(Vector3.Subtract(pts[i], pts[i - 1]));
+                arc[i] = arc[i - 1] + Vector3.Subtract(pts[i], pts[i - 1]).Length();
+            } else {
+                tan[i] = MeshRefiner.SafeUnit(Vector3.Subtract(pts[i + 1], pts[i - 1]));
+                arc[i] = arc[i - 1] + Vector3.Subtract(pts[i], pts[i - 1]).Length();
+            }
+        }
+        float totalLen = Math.Max(1.0e-5f, arc[n - 1]);
+
+        Vector3 refUp = (Math.Abs(tan[0].Y) < 0.92f) ? Vector3.UnitY : Vector3.UnitX;
+        bin[0] = MeshRefiner.SafeUnit(Vector3.Cross(tan[0], refUp));
+        nrm[0] = MeshRefiner.SafeUnit(Vector3.Cross(bin[0], tan[0]));
+
+        for (int i = 1; i < n; i = i + 1) {
+            Vector3 prevT = tan[i - 1];
+            Vector3 curT = tan[i];
+            Vector3 rotAxis = Vector3.Cross(prevT, curT);
+            float sinA = rotAxis.Length();
+            if (sinA > 1.0e-6f) {
+                Vector3 uAxis = Vector3.Multiply(rotAxis, 1.0f / sinA);
+                float cosA = Math.Clamp(Vector3.Dot(prevT, curT), -1.0f, 1.0f);
+                Vector3 pn = nrm[i - 1];
+                Vector3 kxp = Vector3.Cross(uAxis, pn);
+                float kdp = Vector3.Dot(uAxis, pn);
+                nrm[i] = MeshRefiner.SafeUnit(Vector3.Add(
+                    Vector3.Add(Vector3.Multiply(pn, cosA), Vector3.Multiply(kxp, sinA)),
+                    Vector3.Multiply(uAxis, kdp * (1.0f - cosA))));
+            } else {
+                nrm[i] = nrm[i - 1];
+            }
+            bin[i] = MeshRefiner.SafeUnit(Vector3.Cross(curT, nrm[i]));
+            nrm[i] = MeshRefiner.SafeUnit(Vector3.Cross(bin[i], curT));
+        }
+
+        int baseV = dst.VertexCount();
+        int stride = rSeg + 1;
+        float twoPi = 6.283185307f;
+
+        for (int i = 0; i < n; i = i + 1) {
+            float vf = arc[i] / totalLen;
+            float r = rads[i];
+            if (Math.Abs(ridgeAmp) > 1.0e-6f && ridgeFreq > 0.0f) {
+                r = Math.Max(0.0004f, r * (1.0f + ridgeAmp * (float)Math.Sin((double)(vf * ridgeFreq * twoPi))));
+            }
+            for (int j = 0; j <= rSeg; j = j + 1) {
+                float uf = (float)j / (float)rSeg;
+                float ang = uf * twoPi;
+                float ca = (float)Math.Cos((double)ang);
+                float sa = (float)Math.Sin((double)ang);
+                Vector3 radialN = Vector3.Add(Vector3.Multiply(nrm[i], ca), Vector3.Multiply(bin[i], sa));
+                Vector3 wp = Vector3.Add(pts[i], Vector3.Multiply(radialN, r));
+                dst.Vertex(wp.X, wp.Y, wp.Z, radialN.X, radialN.Y, radialN.Z, uf, vf);
+            }
+        }
+
+        for (int i = 0; i + 1 < n; i = i + 1) {
+            int rowA = baseV + i * stride;
+            int rowB = baseV + (i + 1) * stride;
+            for (int j = 0; j < rSeg; j = j + 1) {
+                dst.Triangle(rowA + j, rowA + j + 1, rowB + j + 1);
+                dst.Triangle(rowA + j, rowB + j + 1, rowB + j);
+            }
+        }
+
+        if (capEnds) {
+            Vector3 startTip = Vector3.Subtract(pts[0], Vector3.Multiply(tan[0], rads[0] * 0.65f));
+            Vector3 endTip = Vector3.Add(pts[n - 1], Vector3.Multiply(tan[n - 1], rads[n - 1] * 0.65f));
+            int capStart = dst.Vertex(startTip.X, startTip.Y, startTip.Z, -tan[0].X, -tan[0].Y, -tan[0].Z, 0.5f, 0.0f);
+            int capEnd = dst.Vertex(endTip.X, endTip.Y, endTip.Z, tan[n - 1].X, tan[n - 1].Y, tan[n - 1].Z, 0.5f, 1.0f);
+            int lastRow = baseV + (n - 1) * stride;
+            for (int j = 0; j < rSeg; j = j + 1) {
+                dst.Triangle(capStart, baseV + j + 1, baseV + j);
+                dst.Triangle(capEnd, lastRow + j, lastRow + j + 1);
+            }
+        }
+    }
+
+    private static void SampleSplineBishopFrames(
+        Vector3[] ctrl,
+        int samples,
+        out Vector3[] cPos,
+        out Vector3[] cTan,
+        out Vector3[] cNrm,
+        out Vector3[] cBin,
+        out float[] arcLen) {
+        cPos = new Vector3[samples + 1];
+        cTan = new Vector3[samples + 1];
+        cNrm = new Vector3[samples + 1];
+        cBin = new Vector3[samples + 1];
+        arcLen = new float[samples + 1];
+
+        int segs = ctrl.Length - 1;
+        for (int s = 0; s <= samples; s = s + 1) {
+            float u = ((float)s / (float)samples) * (float)segs;
+            int seg = Math.Min(segs - 1, (int)Math.Floor((double)u));
+            float t = u - (float)seg;
+            Vector3 p0 = ctrl[Math.Max(0, seg - 1)];
+            Vector3 p1 = ctrl[seg];
+            Vector3 p2 = ctrl[seg + 1];
+            Vector3 p3 = ctrl[Math.Min(ctrl.Length - 1, seg + 2)];
+            cPos[s] = OrganicStructureBuilder.CatmullRomVec3(p0, p1, p2, p3, t);
+            arcLen[s] = (s == 0) ? 0.0f : (arcLen[s - 1] + Vector3.Subtract(cPos[s], cPos[s - 1]).Length());
+        }
+
+        for (int s = 0; s <= samples; s = s + 1) {
+            if (s == 0) { cTan[s] = MeshRefiner.SafeUnit(Vector3.Subtract(cPos[1], cPos[0])); }
+            else if (s == samples) { cTan[s] = MeshRefiner.SafeUnit(Vector3.Subtract(cPos[s], cPos[s - 1])); }
+            else { cTan[s] = MeshRefiner.SafeUnit(Vector3.Subtract(cPos[s + 1], cPos[s - 1])); }
+        }
+
+        Vector3 refUp = (Math.Abs(cTan[0].Y) < 0.92f) ? Vector3.UnitY : Vector3.UnitX;
+        cBin[0] = MeshRefiner.SafeUnit(Vector3.Cross(cTan[0], refUp));
+        cNrm[0] = MeshRefiner.SafeUnit(Vector3.Cross(cBin[0], cTan[0]));
+
+        for (int s = 1; s <= samples; s = s + 1) {
+            Vector3 prevT = cTan[s - 1];
+            Vector3 curT = cTan[s];
+            Vector3 rotAxis = Vector3.Cross(prevT, curT);
+            float sinA = rotAxis.Length();
+            if (sinA > 1.0e-6f) {
+                Vector3 uAxis = Vector3.Multiply(rotAxis, 1.0f / sinA);
+                float cosA = Math.Clamp(Vector3.Dot(prevT, curT), -1.0f, 1.0f);
+                Vector3 pn = cNrm[s - 1];
+                Vector3 kxp = Vector3.Cross(uAxis, pn);
+                float kdp = Vector3.Dot(uAxis, pn);
+                cNrm[s] = MeshRefiner.SafeUnit(Vector3.Add(
+                    Vector3.Add(Vector3.Multiply(pn, cosA), Vector3.Multiply(kxp, sinA)),
+                    Vector3.Multiply(uAxis, kdp * (1.0f - cosA))));
+            } else {
+                cNrm[s] = cNrm[s - 1];
+            }
+            cBin[s] = MeshRefiner.SafeUnit(Vector3.Cross(curT, cNrm[s]));
+            cNrm[s] = MeshRefiner.SafeUnit(Vector3.Cross(cBin[s], curT));
+        }
+    }
+
+    private static Vector3 CatmullRomVec3(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3, float t) {
+        float t2 = t * t;
+        float t3 = t2 * t;
+        float x = 0.5f * ((2.0f * p1.X) + (-p0.X + p2.X) * t
+            + (2.0f * p0.X - 5.0f * p1.X + 4.0f * p2.X - p3.X) * t2
+            + (-p0.X + 3.0f * p1.X - 3.0f * p2.X + p3.X) * t3);
+        float y = 0.5f * ((2.0f * p1.Y) + (-p0.Y + p2.Y) * t
+            + (2.0f * p0.Y - 5.0f * p1.Y + 4.0f * p2.Y - p3.Y) * t2
+            + (-p0.Y + 3.0f * p1.Y - 3.0f * p2.Y + p3.Y) * t3);
+        float z = 0.5f * ((2.0f * p1.Z) + (-p0.Z + p2.Z) * t
+            + (2.0f * p0.Z - 5.0f * p1.Z + 4.0f * p2.Z - p3.Z) * t2
+            + (-p0.Z + 3.0f * p1.Z - 3.0f * p2.Z + p3.Z) * t3);
+        return new Vector3(x, y, z);
+    }
+
+    private static float CatmullRomFloat(float a, float b, float c, float d, float t) {
+        float t2 = t * t;
+        float t3 = t2 * t;
+        return 0.5f * ((2.0f * b) + (-a + c) * t
+            + (2.0f * a - 5.0f * b + 4.0f * c - d) * t2
+            + (-a + 3.0f * b - 3.0f * c + d) * t3);
+    }
+
+    private static float NextFloat01(ref uint state) {
+        uint x = state;
+        x = x ^ (x << 13);
+        x = x ^ (x >> 17);
+        x = x ^ (x << 5);
+        state = x;
+        return (float)(x & 0x00FFFFFFu) / 16777216.0f;
+    }
+}

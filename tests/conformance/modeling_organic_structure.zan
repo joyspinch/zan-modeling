@@ -1,0 +1,60 @@
+using System;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling.MeshOps;
+
+namespace ModelingOrganicStructureTest;
+
+public static class Program {
+    private static void Assert(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Environment.Exit(1);
+        }
+    }
+
+    private static void CheckFinite(Mesh3D m) {
+        float[] v = m.VertexArray();
+        int step = m.StrideFloats();
+        for (int i = 0; i < m.VertexCount(); i = i + 1) {
+            int o = i * step;
+            Assert(float.IsFinite(v[o]) && float.IsFinite(v[o + 1]) && float.IsFinite(v[o + 2]), "finite vertex");
+        }
+    }
+
+    public static void Main() {
+        // 1. BuildZSphereChain (organic variable-radius dragon horn / tail with annular ridges)
+        Vector3[] joints = new Vector3[] {
+            new Vector3(0.00f, 0.00f, 0.00f),
+            new Vector3(0.06f, 0.12f, 0.04f),
+            new Vector3(0.14f, 0.22f, -0.03f),
+            new Vector3(0.24f, 0.30f, -0.10f)
+        };
+        float[] radii = new float[] { 0.032f, 0.024f, 0.014f, 0.004f };
+        Mesh3D horn = OrganicStructureBuilder.BuildZSphereChain(joints, radii, 16, 6, true, 0.10f, 9.0f, 42.0f);
+        Assert(horn.VertexCount() > 300, "ZSphere chain vertex count");
+        Assert(horn.IndexCount() > 1500, "ZSphere chain triangle count");
+        CheckFinite(horn);
+
+        // 2. BuildBraidedRope (3-strand braided cord along 3D curve)
+        Mesh3D braid = OrganicStructureBuilder.BuildBraidedRope(joints, 3, 0.008f, 0.0045f, 12.0f, 48, 8, 42.0f);
+        Assert(braid.VertexCount() > 1000, "Braided rope vertex count");
+        Assert(braid.IndexCount() > 5000, "Braided rope triangle count");
+        CheckFinite(braid);
+
+        // 3. BuildLinkChain (interlocking alternating-90deg metal link chain)
+        Mesh3D chain = OrganicStructureBuilder.BuildLinkChain(joints, 0.038f, 0.022f, 0.0042f, 14, 8, 42.0f);
+        Assert(chain.VertexCount() > 1000, "Link chain vertex count");
+        Assert(chain.IndexCount() > 5000, "Link chain triangle count");
+        CheckFinite(chain);
+
+        // 4. BuildBranchingTendrils (procedural antlers / bone tendrils)
+        Mesh3D antler = OrganicStructureBuilder.BuildBranchingTendrils(
+            Vector3.Zero, new Vector3(0.15f, 1.0f, 0.05f), 0.22f, 0.020f, 3, 2, 777, 36.0f, 0.06f, 10, 42.0f);
+        Assert(antler.VertexCount() > 500, "Branching tendrils vertex count");
+        Assert(antler.IndexCount() > 2500, "Branching tendrils triangle count");
+        CheckFinite(antler);
+
+        Console.WriteLine("ORGANIC_STRUCTURE_OK");
+    }
+}
