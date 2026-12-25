@@ -1,0 +1,75 @@
+using System;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.Creatures;
+using Zan.Modeling.Inspection;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.Props;
+
+// Conformance test for ModelingQualityGate:
+// 1. Verifies that crude disconnected tube-kitbash bodies are REJECTED by ModelingQualityGate.
+// 2. Verifies that the refactored SDF-fused + 512x512 baked WingedDragon PASSES every gate check.
+// 3. Verifies Hero Prop quality gate on WeaponBuilder.BuildGreatblade.
+public static class ModelingQualityGateConformance {
+    private static void Require(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("ModelingQualityGate conformance failed: " + msg);
+            Environment.Exit(1);
+        }
+    }
+
+    public static void Main() {
+        // 1. Negative test: disconnected tube-kitbash MUST FAIL the gate
+        Mesh3D pipeA = OrganicStructureBuilder.BuildZSphereChain(
+            new Vector3[] { new Vector3(0.0f, 0.5f, -0.4f), new Vector3(0.0f, 0.5f, 0.4f) },
+            new float[] { 0.12f, 0.12f }, 10, 3, true, 0.0f, 0.0f, 40.0f);
+        Mesh3D pipeB = OrganicStructureBuilder.BuildZSphereChain(
+            new Vector3[] { new Vector3(0.35f, 0.0f, 0.0f), new Vector3(0.35f, 0.8f, 0.0f) },
+            new float[] { 0.08f, 0.08f }, 10, 3, true, 0.0f, 0.0f, 40.0f);
+        Mesh3D kitbash = new Mesh3D();
+        float[] va = pipeA.VertexArray(); ushort[] ia = pipeA.IndexArray(); int sa = pipeA.StrideFloats();
+        for (int i = 0; i < pipeA.VertexCount(); i = i + 1) {
+            int o = i * sa;
+            kitbash.Vertex(va[o], va[o + 1], va[o + 2], va[o + 3], va[o + 4], va[o + 5], va[o + 6], va[o + 7]);
+        }
+        for (int t = 0; t + 2 < ia.Length; t = t + 3) { kitbash.Triangle((int)ia[t], (int)ia[t + 1], (int)ia[t + 2]); }
+        int baseV = kitbash.VertexCount();
+        float[] vb = pipeB.VertexArray(); ushort[] ib = pipeB.IndexArray(); int sb = pipeB.StrideFloats();
+        for (int i = 0; i < pipeB.VertexCount(); i = i + 1) {
+            int o = i * sb;
+            kitbash.Vertex(vb[o], vb[o + 1], vb[o + 2], vb[o + 3], vb[o + 4], vb[o + 5], vb[o + 6], vb[o + 7]);
+        }
+        for (int t = 0; t + 2 < ib.Length; t = t + 3) {
+            kitbash.Triangle(baseV + (int)ib[t], baseV + (int)ib[t + 1], baseV + (int)ib[t + 2]);
+        }
+
+        ModelingQualityReport badReport = ModelingQualityGate.CheckOrganicCreature(
+            "CrudeTubeToy", kitbash, null, 1, 0, 1800, 0.85f, 0.18f, true);
+        Console.WriteLine(badReport.Summary());
+        Require(!badReport.Passed, "Disconnected tube-kitbash must be rejected by ModelingQualityGate");
+        Require(badReport.ConnectedComponents >= 2, "Kitbash must detect >= 2 disconnected components");
+        Require(badReport.DominantComponentRatio < 0.85f, "Kitbash dominant ratio must be < 0.85");
+
+        // 2. Positive test: High-Precision SDF-fused + High-to-Low PBR Baked WingedDragon MUST PASS
+        CreatureModel dragon = CreatureBuilder.BuildWingedDragon(
+            "EmberWyvernHQ", 1.0f, 0x6A1B1A, 0x261214, 0xCFA861, 0xFFC024, true, true);
+        ModelingQualityReport dragonReport = ModelingQualityGate.CheckOrganicCreature(
+            dragon.Name, dragon.Parts[0], dragon.PartTextures[0],
+            dragon.Parts.Count, dragon.Sockets.Count,
+            1800, 0.85f, 0.18f, true);
+        Console.WriteLine(dragonReport.Summary());
+        Require(dragonReport.Passed, "Refactored WingedDragon must pass ModelingQualityGate: " + dragonReport.Summary());
+        Require(dragon.Parts.Count >= 6, "WingedDragon should have >= 6 material layers (body, wings, horns, spines, fangs, eyes)");
+        Require(dragon.BakedPackage != null && dragon.BakedPackage.LodChain.Count >= 3, "WingedDragon should include 3-level LOD chain");
+
+        // 3. Hero Prop check
+        GamePropModel blade = WeaponBuilder.BuildGreatblade("SunforgedBlade");
+        ModelingQualityReport propReport = ModelingQualityGate.CheckHeroProp(
+            blade.Name, blade.CombineParts(), blade.Parts.Count, blade.Sockets.Count, 2, 200, 1);
+        Console.WriteLine(propReport.Summary());
+        Require(propReport.Passed, "Greatblade must pass hero prop quality gate");
+
+        Console.WriteLine("PASS modeling_quality_gate");
+    }
+}

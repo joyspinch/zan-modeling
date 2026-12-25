@@ -1,0 +1,229 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.Textures;
+
+namespace Zan.Modeling.Inspection;
+
+// Programmatic High-Precision 3D Modeling Quality Gate:
+// Enforces non-negotiable production quality standards on organic creatures, characters, and hero props:
+// 1. Anti-Tube-Kitbash Gate: welded Union-Find connected component analysis verifies that organic bodies
+//    are seamlessly fused (via SdfVolume SmoothMin or VoxelRemesher.FuseParts), not disconnected pipes.
+// 2. Geometric & Detail Budget Gate: checks triangle count, finite vertices/normals, and multi-part/socket richness.
+// 3. PBR Baking & UV Coverage Gate: checks AutoUV atlas coverage and baked Tangent Normal / ORM texture presence.
+public static class ModelingQualityGate {
+    private static int FindRoot(int[] parent, int x) {
+        int r = x;
+        while (parent[r] != r) {
+            r = parent[r];
+        }
+        int cur = x;
+        while (parent[cur] != r) {
+            int next = parent[cur];
+            parent[cur] = r;
+            cur = next;
+        }
+        return r;
+    }
+
+    private static void UnionSets(int[] parent, int[] rank, int a, int b) {
+        int ra = ModelingQualityGate.FindRoot(parent, a);
+        int rb = ModelingQualityGate.FindRoot(parent, b);
+        if (ra == rb) { return; }
+        if (rank[ra] < rank[rb]) {
+            parent[ra] = rb;
+        } else if (rank[ra] > rank[rb]) {
+            parent[rb] = ra;
+        } else {
+            parent[rb] = ra;
+            rank[ra] = rank[ra] + 1;
+        }
+    }
+
+    // Welds coincident vertices (tolerance ~1mm) and computes connected components & dominant triangle share.
+    public static void AnalyzeConnectivity(
+        Mesh3D mesh,
+        out int componentCount,
+        out float dominantTriRatio,
+        out bool allFinite) {
+        componentCount = 0;
+        dominantTriRatio = 0.0f;
+        allFinite = true;
+        if (mesh == null || mesh.VertexCount() < 3 || mesh.IndexCount() < 3) {
+            return;
+        }
+
+        float[] v = mesh.VertexArray();
+        ushort[] ix = mesh.IndexArray();
+        int step = mesh.StrideFloats();
+        int vc = mesh.VertexCount();
+        int triCount = ix.Length / 3;
+
+        for (int i = 0; i < vc; i = i + 1) {
+            int o = i * step;
+            if (!float.IsFinite(v[o]) || !float.IsFinite(v[o + 1]) || !float.IsFinite(v[o + 2])
+                || !float.IsFinite(v[o + 3]) || !float.IsFinite(v[o + 4]) || !float.IsFinite(v[o + 5])) {
+                allFinite = false;
+                break;
+            }
+        }
+
+        int[] vToW;
+        List<Vector3> welded = MeshRefiner.WeldPositions(v, step, vc, out vToW);
+        int wCount = welded.Count;
+        if (wCount <= 0) { return; }
+
+        int[] parent = new int[wCount];
+        int[] rank = new int[wCount];
+        for (int i = 0; i < wCount; i = i + 1) {
+            parent[i] = i;
+        }
+
+        for (int t = 0; t < triCount; t = t + 1) {
+            int a = vToW[(int)ix[t * 3 + 0]];
+            int b = vToW[(int)ix[t * 3 + 1]];
+            int c = vToW[(int)ix[t * 3 + 2]];
+            ModelingQualityGate.UnionSets(parent, rank, a, b);
+            ModelingQualityGate.UnionSets(parent, rank, b, c);
+        }
+
+        Dictionary<int, int> compTris = new Dictionary<int, int>();
+        int maxTris = 0;
+        for (int t = 0; t < triCount; t = t + 1) {
+            int root = ModelingQualityGate.FindRoot(parent, vToW[(int)ix[t * 3 + 0]]);
+            int cnt = 0;
+            if (compTris.TryGetValue(root, out cnt)) {
+                cnt = cnt + 1;
+            } else {
+                cnt = 1;
+            }
+            compTris[root] = cnt;
+            if (cnt > maxTris) { maxTris = cnt; }
+        }
+
+        componentCount = compTris.Count;
+        dominantTriRatio = (triCount > 0) ? ((float)maxTris / (float)triCount) : 0.0f;
+    }
+
+    // Audits an organic creature / character primary body mesh + optional baked PBR texture set.
+    public static ModelingQualityReport CheckOrganicCreature(
+        string assetName,
+        Mesh3D bodyMesh,
+        PbrTextureSet bodyTextures,
+        int partCount = 1,
+        int socketCount = 1,
+        int minTriangles = 1800,
+        float minDominantComponentRatio = 0.85f,
+        float minUvCoverage = 0.18f,
+        bool requireBakedPbrMaps = true) {
+        ModelingQualityReport report = new ModelingQualityReport();
+        report.AssetName = assetName != null && assetName != "" ? assetName : "OrganicCreature";
+        report.PartCount = partCount;
+        report.SocketCount = socketCount;
+
+        if (bodyMesh == null || bodyMesh.VertexCount() < 3 || bodyMesh.IndexCount() < 3) {
+            report.AddIssue("Body mesh is null or empty.");
+            return report;
+        }
+
+        report.VertexCount = bodyMesh.VertexCount();
+        report.TriangleCount = bodyMesh.IndexCount() / 3;
+
+        int comps;
+        float domRatio;
+        bool finite;
+        ModelingQualityGate.AnalyzeConnectivity(bodyMesh, out comps, out domRatio, out finite);
+        report.ConnectedComponents = comps;
+        report.DominantComponentRatio = domRatio;
+        report.AllFiniteGeometry = finite;
+
+        if (!finite) {
+            report.AddIssue("Body mesh contains non-finite vertex positions or normals.");
+        }
+        if (report.TriangleCount < minTriangles) {
+            report.AddIssue("Body triangle count (" + report.TriangleCount.ToString()
+                + ") is below high-precision floor (" + minTriangles.ToString() + ").");
+        }
+        if (domRatio < minDominantComponentRatio) {
+            report.AddIssue("Body mesh appears kitbashed from disconnected tubes/primitives: dominant component ratio="
+                + ((int)(domRatio * 100.0f)).ToString() + "% across " + comps.ToString()
+                + " components (required >= " + ((int)(minDominantComponentRatio * 100.0f)).ToString()
+                + "% via SdfVolume or VoxelRemesher.FuseParts).");
+        }
+
+        float uvCov = UvUnwrapper.ComputeAtlasCoverage(bodyMesh);
+        report.UvCoverage = uvCov;
+        if (minUvCoverage > 0.0f && uvCov < minUvCoverage) {
+            report.AddIssue("Body UV atlas coverage (" + ((int)(uvCov * 100.0f)).ToString()
+                + "%) is below threshold (" + ((int)(minUvCoverage * 100.0f)).ToString()
+                + "%); run UvUnwrapper.AutoUnwrap or GameAssetPipeline.BuildFromHighPoly.");
+        }
+
+        report.HasBakedNormalMap = bodyTextures != null && bodyTextures.HasNormal();
+        report.HasBakedOrmMap = bodyTextures != null && bodyTextures.HasOrm();
+        if (requireBakedPbrMaps) {
+            if (!report.HasBakedNormalMap) {
+                report.AddIssue("Missing baked tangent-space Normal map on primary organic body.");
+            }
+            if (!report.HasBakedOrmMap) {
+                report.AddIssue("Missing baked ORM (AO/Roughness/Metallic) map on primary organic body.");
+            }
+        }
+        if (partCount < 2) {
+            report.AddIssue("Hero organic creature should have >= 2 distinct material layers (e.g. scales + horns/eyes/wings).");
+        }
+
+        return report;
+    }
+
+    // Audits a hero weapon, armor piece, or decorative game prop.
+    public static ModelingQualityReport CheckHeroProp(
+        string assetName,
+        Mesh3D combinedMesh,
+        int partCount,
+        int socketCount,
+        int minParts = 2,
+        int minTriangles = 300,
+        int minSockets = 1) {
+        ModelingQualityReport report = new ModelingQualityReport();
+        report.AssetName = assetName != null && assetName != "" ? assetName : "HeroProp";
+        report.PartCount = partCount;
+        report.SocketCount = socketCount;
+
+        if (combinedMesh == null || combinedMesh.VertexCount() < 3 || combinedMesh.IndexCount() < 3) {
+            report.AddIssue("Prop mesh is null or empty.");
+            return report;
+        }
+
+        report.VertexCount = combinedMesh.VertexCount();
+        report.TriangleCount = combinedMesh.IndexCount() / 3;
+
+        int comps;
+        float domRatio;
+        bool finite;
+        ModelingQualityGate.AnalyzeConnectivity(combinedMesh, out comps, out domRatio, out finite);
+        report.ConnectedComponents = comps;
+        report.DominantComponentRatio = domRatio;
+        report.AllFiniteGeometry = finite;
+
+        if (!finite) {
+            report.AddIssue("Prop mesh contains non-finite vertex positions or normals.");
+        }
+        if (partCount < minParts) {
+            report.AddIssue("Prop has too few material layers (" + partCount.ToString()
+                + " < " + minParts.ToString() + ").");
+        }
+        if (report.TriangleCount < minTriangles) {
+            report.AddIssue("Prop triangle count (" + report.TriangleCount.ToString()
+                + ") is below hero-prop floor (" + minTriangles.ToString() + ").");
+        }
+        if (socketCount < minSockets) {
+            report.AddIssue("Prop is missing semantic attachment sockets (" + socketCount.ToString()
+                + " < " + minSockets.ToString() + ").");
+        }
+
+        return report;
+    }
+}

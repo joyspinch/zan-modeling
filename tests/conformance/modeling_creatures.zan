@@ -25,7 +25,8 @@ public static class Program {
 
         // 2. WingedDragon
         CreatureModel dragon = CreatureBuilder.BuildWingedDragon("CrimsonWyvern", 1.2f);
-        Assert(dragon.Parts.Count == 4, "dragon has body, wing membranes, horns, eyes");
+        Assert(dragon.Parts.Count >= 6, "dragon has body, wing membranes, horns, dorsal spines, fangs, eyes");
+        Assert(dragon.BakedPackage != null, "dragon includes high-to-low baked PBR package");
         Assert(dragon.Rig != null && dragon.Rig.Count() == 17, "dragon 17-bone winged rig");
         Assert(dragon.SkinnedBody != null && dragon.SkinnedBody.VertexCount() > 500, "dragon auto-skinned");
 

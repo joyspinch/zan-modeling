@@ -24,6 +24,7 @@ public sealed class CreatureModel {
     public Dictionary<string, Vector3> Sockets = new Dictionary<string, Vector3>();
     public Skeleton Rig;
     public SkinnedMesh3D SkinnedBody;
+    public GameAssetPackage BakedPackage;
 
     public void AddPart(string name, Mesh3D mesh, int srgb, float roughness, float metallic,
                         PbrTextureSet textures = null, bool doubleSided = false) {

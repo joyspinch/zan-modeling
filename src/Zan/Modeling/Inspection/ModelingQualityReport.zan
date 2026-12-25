@@ -1,0 +1,44 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Modeling.Inspection;
+
+// Structured quality-gate audit report for high-precision 3D game assets
+// (organic creatures, characters, hero weapons, and sculpted props).
+public sealed class ModelingQualityReport {
+    public string AssetName = "Asset";
+    public bool Passed = true;
+    public int PartCount;
+    public int SocketCount;
+    public int VertexCount;
+    public int TriangleCount;
+    public int ConnectedComponents;
+    public float DominantComponentRatio;
+    public float UvCoverage;
+    public bool HasBakedNormalMap;
+    public bool HasBakedOrmMap;
+    public bool AllFiniteGeometry = true;
+    public List<string> Issues = new List<string>();
+
+    public void AddIssue(string msg) {
+        if (msg == null || msg == "") { return; }
+        this.Issues.Add(msg);
+        this.Passed = false;
+    }
+
+    public string Summary() {
+        string status = this.Passed ? "PASS" : "FAIL";
+        string s = "[" + status + "] " + this.AssetName
+            + " | parts=" + this.PartCount.ToString()
+            + " | tris=" + this.TriangleCount.ToString()
+            + " | comps=" + this.ConnectedComponents.ToString()
+            + " (dominant=" + ((int)(this.DominantComponentRatio * 100.0f)).ToString() + "%)"
+            + " | uvCov=" + ((int)(this.UvCoverage * 100.0f)).ToString() + "%"
+            + " | bakedNorm=" + (this.HasBakedNormalMap ? "yes" : "no")
+            + " | bakedOrm=" + (this.HasBakedOrmMap ? "yes" : "no");
+        if (this.Issues.Count > 0) {
+            s = s + " | issues=" + this.Issues.Count.ToString() + " (" + this.Issues[0] + ")";
+        }
+        return s;
+    }
+}
