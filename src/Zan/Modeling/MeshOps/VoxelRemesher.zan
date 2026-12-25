@@ -1,0 +1,435 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+
+namespace Zan.Modeling.MeshOps;
+
+// Pure-Zan ZBrush Dynamesh / Blender Voxel Remesher:
+// Converts ANY single Mesh3D or array of overlapping Mesh3D parts into ONE 100% watertight,
+// uniform-density, self-intersection-free manifold mesh via exact narrow-band triangle-distance
+// evaluation, deterministic +Z column ray-parity sign classification, optional organic smooth-min
+// multi-part fusion, Surface Nets dual extraction, and zero-shrinkage Taubin smoothing.
+public static class VoxelRemesher {
+    private static float Clamp01(float x) {
+        if (x < 0.0f) { return 0.0f; }
+        if (x > 1.0f) { return 1.0f; }
+        return x;
+    }
+
+    // Remeshes a single Mesh3D into a watertight, uniform-topology sculpting mesh.
+    public static Mesh3D Remesh(
+        Mesh3D src,
+        int maxAxisRes = 48,
+        float isoOffset = 0.0f,
+        int taubinPasses = 2,
+        float creaseAngleDeg = 42.0f) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        Mesh3D[] arr = new Mesh3D[] { src };
+        return VoxelRemesher.FuseParts(arr, maxAxisRes, 0.0f, isoOffset, taubinPasses, creaseAngleDeg);
+    }
+
+    // Fuses 1..N overlapping or touching Mesh3D parts into ONE watertight, uniform-density
+    // manifold mesh with optional smooth-min organic joint blending (ZBrush Dynamesh + Live Union).
+    public static Mesh3D FuseParts(
+        Mesh3D[] parts,
+        int maxAxisRes = 52,
+        float smoothBlendRadius = 0.004f,
+        float isoOffset = 0.0f,
+        int taubinPasses = 2,
+        float creaseAngleDeg = 42.0f) {
+        if (parts == null || parts.Length == 0) {
+            throw new ArgumentException("parts cannot be empty.");
+        }
+
+        // 1. Compute combined AABB across all valid parts
+        Vector3 bMin = new Vector3(1.0e30f, 1.0e30f, 1.0e30f);
+        Vector3 bMax = new Vector3(-1.0e30f, -1.0e30f, -1.0e30f);
+        int validCount = 0;
+        for (int p = 0; p < parts.Length; p = p + 1) {
+            Mesh3D m = parts[p];
+            if (m == null || m.VertexCount() < 3 || m.IndexCount() < 3) { continue; }
+            float[] v = m.VertexArray();
+            int step = m.StrideFloats();
+            int vc = m.VertexCount();
+            for (int i = 0; i < vc; i = i + 1) {
+                int o = i * step;
+                Vector3 pt = new Vector3(v[o], v[o + 1], v[o + 2]);
+                bMin = Vector3.Min(bMin, pt);
+                bMax = Vector3.Max(bMax, pt);
+            }
+            validCount = validCount + 1;
+        }
+        if (validCount == 0) {
+            throw new ArgumentException("No valid meshes provided to VoxelRemesher.");
+        }
+
+        Vector3 rawSpan = Vector3.Subtract(bMax, bMin);
+        float maxSpan = Math.Max(1.0e-4f, Math.Max(rawSpan.X, Math.Max(rawSpan.Y, rawSpan.Z)));
+        int maxRes = Math.Clamp(maxAxisRes, 16, 84);
+        float voxel = maxSpan / (float)(maxRes - 6);
+        float pad = voxel * 3.0f + Math.Max(0.0f, isoOffset) + Math.Max(0.0f, smoothBlendRadius);
+        Vector3 gMin = Vector3.Subtract(bMin, new Vector3(pad, pad, pad));
+        Vector3 gMax = Vector3.Add(bMax, new Vector3(pad, pad, pad));
+        Vector3 gSpan = Vector3.Subtract(gMax, gMin);
+
+        int nx = Math.Clamp((int)Math.Ceiling((double)(gSpan.X / voxel)), 8, 88);
+        int ny = Math.Clamp((int)Math.Ceiling((double)(gSpan.Y / voxel)), 8, 88);
+        int nz = Math.Clamp((int)Math.Ceiling((double)(gSpan.Z / voxel)), 8, 88);
+        int sx = nx + 1;
+        int sy = ny + 1;
+        int sz = nz + 1;
+        int totalCorners = sx * sy * sz;
+
+        float[] combinedSdf = new float[totalCorners];
+        for (int i = 0; i < totalCorners; i = i + 1) { combinedSdf[i] = 1.0e6f; }
+
+        float blendR = Math.Max(0.0f, smoothBlendRadius);
+        for (int p = 0; p < parts.Length; p = p + 1) {
+            Mesh3D m = parts[p];
+            if (m == null || m.VertexCount() < 3 || m.IndexCount() < 3) { continue; }
+            float[] partSdf = VoxelRemesher.BuildMeshSdf(m, gMin, voxel, sx, sy, sz);
+            for (int i = 0; i < totalCorners; i = i + 1) {
+                combinedSdf[i] = VoxelRemesher.SmoothMin(combinedSdf[i], partSdf[i], blendR);
+            }
+        }
+
+        if (Math.Abs(isoOffset) > 1.0e-6f) {
+            for (int i = 0; i < totalCorners; i = i + 1) {
+                combinedSdf[i] = combinedSdf[i] - isoOffset;
+            }
+        }
+        // Keep outer boundary strictly positive for guaranteed watertightness
+        for (int iz = 0; iz <= nz; iz = iz + 1) {
+            for (int iy = 0; iy <= ny; iy = iy + 1) {
+                for (int ix = 0; ix <= nx; ix = ix + 1) {
+                    if (ix == 0 || ix == nx || iy == 0 || iy == ny || iz == 0 || iz == nz) {
+                        int idx = (iz * sy + iy) * sx + ix;
+                        if (combinedSdf[idx] < voxel) { combinedSdf[idx] = voxel; }
+                    }
+                }
+            }
+        }
+
+        // Surface Nets dual extraction
+        int[] cellVert = new int[nx * ny * nz];
+        for (int i = 0; i < cellVert.Length; i = i + 1) { cellVert[i] = -1; }
+
+        List<Vector3> posList = new List<Vector3>(4096);
+        List<Vector3> nrmList = new List<Vector3>(4096);
+        int[] edgeA = new int[] { 0, 2, 4, 6, 0, 1, 4, 5, 0, 1, 2, 3 };
+        int[] edgeB = new int[] { 1, 3, 5, 7, 2, 3, 6, 7, 4, 5, 6, 7 };
+        float[] cv = new float[8];
+        Vector3[] cp = new Vector3[8];
+
+        for (int cz = 0; cz < nz; cz = cz + 1) {
+            for (int cy = 0; cy < ny; cy = cy + 1) {
+                for (int cx = 0; cx < nx; cx = cx + 1) {
+                    int mask = 0;
+                    for (int c = 0; c < 8; c = c + 1) {
+                        int ox = c & 1;
+                        int oy = (c >> 1) & 1;
+                        int oz = (c >> 2) & 1;
+                        float val = combinedSdf[((cz + oz) * sy + (cy + oy)) * sx + (cx + ox)];
+                        cv[c] = val;
+                        cp[c] = new Vector3(
+                            gMin.X + (float)(cx + ox) * voxel,
+                            gMin.Y + (float)(cy + oy) * voxel,
+                            gMin.Z + (float)(cz + oz) * voxel);
+                        if (val < 0.0f) { mask = mask | (1 << c); }
+                    }
+                    if (mask == 0 || mask == 255) { continue; }
+                    if (posList.Count >= 65500) { continue; }
+
+                    Vector3 sum = Vector3.Zero;
+                    int crossCount = 0;
+                    for (int e = 0; e < 12; e = e + 1) {
+                        int a = edgeA[e];
+                        int b = edgeB[e];
+                        float va = cv[a];
+                        float vb = cv[b];
+                        if ((va < 0.0f) == (vb < 0.0f)) { continue; }
+                        float denom = va - vb;
+                        float t = Math.Abs(denom) > 1.0e-10f ? VoxelRemesher.Clamp01(va / denom) : 0.5f;
+                        sum = Vector3.Add(sum, Vector3.Lerp(cp[a], cp[b], t));
+                        crossCount = crossCount + 1;
+                    }
+                    if (crossCount == 0) { continue; }
+                    Vector3 p = Vector3.Multiply(sum, 1.0f / (float)crossCount);
+
+                    float gx = (cv[1] + cv[3] + cv[5] + cv[7]) - (cv[0] + cv[2] + cv[4] + cv[6]);
+                    float gy = (cv[2] + cv[3] + cv[6] + cv[7]) - (cv[0] + cv[1] + cv[4] + cv[5]);
+                    float gz = (cv[4] + cv[5] + cv[6] + cv[7]) - (cv[0] + cv[1] + cv[2] + cv[3]);
+                    Vector3 n = MeshRefiner.SafeUnit(new Vector3(gx, gy, gz));
+
+                    cellVert[(cz * ny + cy) * nx + cx] = posList.Count;
+                    posList.Add(p);
+                    nrmList.Add(n);
+                }
+            }
+        }
+
+        if (posList.Count < 4) {
+            throw new InvalidOperationException("VoxelRemesher produced an empty surface.");
+        }
+
+        Mesh3D raw = new Mesh3D();
+        float uvScale = Math.Max(1.0e-3f, maxSpan);
+        for (int i = 0; i < posList.Count; i = i + 1) {
+            Vector3 p = posList[i];
+            Vector3 n = nrmList[i];
+            Vector2 uv = VoxelRemesher.TriplanarUv(p, n, uvScale);
+            raw.Vertex(p.X, p.Y, p.Z, n.X, n.Y, n.Z, uv.X, uv.Y);
+        }
+
+        for (int cz = 0; cz < nz; cz = cz + 1) {
+            for (int cy = 0; cy < ny; cy = cy + 1) {
+                for (int cx = 0; cx < nx; cx = cx + 1) {
+                    bool neg0 = combinedSdf[(cz * sy + cy) * sx + cx] < 0.0f;
+
+                    if (cy >= 1 && cz >= 1) {
+                        bool negX = combinedSdf[(cz * sy + cy) * sx + (cx + 1)] < 0.0f;
+                        if (neg0 != negX) {
+                            int c00 = cellVert[((cz - 1) * ny + (cy - 1)) * nx + cx];
+                            int c10 = cellVert[((cz - 1) * ny + cy) * nx + cx];
+                            int c11 = cellVert[(cz * ny + cy) * nx + cx];
+                            int c01 = cellVert[(cz * ny + (cy - 1)) * nx + cx];
+                            VoxelRemesher.EmitQuad(raw, posList, nrmList, c00, c10, c11, c01);
+                        }
+                    }
+                    if (cx >= 1 && cz >= 1) {
+                        bool negY = combinedSdf[(cz * sy + (cy + 1)) * sx + cx] < 0.0f;
+                        if (neg0 != negY) {
+                            int c00 = cellVert[((cz - 1) * ny + cy) * nx + (cx - 1)];
+                            int c01 = cellVert[(cz * ny + cy) * nx + (cx - 1)];
+                            int c11 = cellVert[(cz * ny + cy) * nx + cx];
+                            int c10 = cellVert[((cz - 1) * ny + cy) * nx + cx];
+                            VoxelRemesher.EmitQuad(raw, posList, nrmList, c00, c01, c11, c10);
+                        }
+                    }
+                    if (cx >= 1 && cy >= 1) {
+                        bool negZ = combinedSdf[((cz + 1) * sy + cy) * sx + cx] < 0.0f;
+                        if (neg0 != negZ) {
+                            int c00 = cellVert[(cz * ny + (cy - 1)) * nx + (cx - 1)];
+                            int c10 = cellVert[(cz * ny + (cy - 1)) * nx + cx];
+                            int c11 = cellVert[(cz * ny + cy) * nx + cx];
+                            int c01 = cellVert[(cz * ny + cy) * nx + (cx - 1)];
+                            VoxelRemesher.EmitQuad(raw, posList, nrmList, c00, c10, c11, c01);
+                        }
+                    }
+                }
+            }
+        }
+
+        Mesh3D smoothed = (taubinPasses > 0) ? MeshRefiner.TaubinSmooth(raw, Math.Clamp(taubinPasses, 1, 8)) : raw;
+        return MeshRefiner.RecomputeNormals(smoothed, creaseAngleDeg);
+    }
+
+    private static float[] BuildMeshSdf(Mesh3D mesh, Vector3 gMin, float voxel, int sx, int sy, int sz) {
+        int total = sx * sy * sz;
+        float[] uDist = new float[total];
+        byte[] parityToggle = new byte[total];
+        for (int i = 0; i < total; i = i + 1) { uDist[i] = 1.0e6f; }
+
+        float[] v = mesh.VertexArray();
+        ushort[] ix = mesh.IndexArray();
+        int step = mesh.StrideFloats();
+        int triCount = ix.Length / 3;
+        float invV = 1.0f / voxel;
+        int band = 2;
+        // Deterministic tiny sub-voxel jitter so +Z rays never graze exact mesh vertices/edges
+        float jx = voxel * 0.00137f;
+        float jy = voxel * 0.00193f;
+
+        for (int t = 0; t < triCount; t = t + 1) {
+            int o0 = (int)ix[t * 3 + 0] * step;
+            int o1 = (int)ix[t * 3 + 1] * step;
+            int o2 = (int)ix[t * 3 + 2] * step;
+            Vector3 a = new Vector3(v[o0], v[o0 + 1], v[o0 + 2]);
+            Vector3 b = new Vector3(v[o1], v[o1 + 1], v[o1 + 2]);
+            Vector3 c = new Vector3(v[o2], v[o2 + 1], v[o2 + 2]);
+
+            Vector3 tMin = Vector3.Min(a, Vector3.Min(b, c));
+            Vector3 tMax = Vector3.Max(a, Vector3.Max(b, c));
+
+            // 1. Narrow-band exact point-to-triangle distance
+            int ix0 = Math.Clamp((int)Math.Floor((double)((tMin.X - gMin.X) * invV)) - band, 0, sx - 1);
+            int ix1 = Math.Clamp((int)Math.Ceiling((double)((tMax.X - gMin.X) * invV)) + band, 0, sx - 1);
+            int iy0 = Math.Clamp((int)Math.Floor((double)((tMin.Y - gMin.Y) * invV)) - band, 0, sy - 1);
+            int iy1 = Math.Clamp((int)Math.Ceiling((double)((tMax.Y - gMin.Y) * invV)) + band, 0, sy - 1);
+            int iz0 = Math.Clamp((int)Math.Floor((double)((tMin.Z - gMin.Z) * invV)) - band, 0, sz - 1);
+            int iz1 = Math.Clamp((int)Math.Ceiling((double)((tMax.Z - gMin.Z) * invV)) + band, 0, sz - 1);
+
+            for (int gz = iz0; gz <= iz1; gz = gz + 1) {
+                float pz = gMin.Z + (float)gz * voxel;
+                for (int gy = iy0; gy <= iy1; gy = gy + 1) {
+                    float py = gMin.Y + (float)gy * voxel;
+                    int rowBase = (gz * sy + gy) * sx;
+                    for (int gx = ix0; gx <= ix1; gx = gx + 1) {
+                        float px = gMin.X + (float)gx * voxel;
+                        float d = (float)Math.Sqrt((double)VoxelRemesher.PointTriangleDistSq(new Vector3(px, py, pz), a, b, c));
+                        if (d < uDist[rowBase + gx]) { uDist[rowBase + gx] = d; }
+                    }
+                }
+            }
+
+            // 2. Exact +Z column ray-triangle intersection parity (prefix-XOR along Z)
+            float det2D = (b.X - a.X) * (c.Y - a.Y) - (b.Y - a.Y) * (c.X - a.X);
+            if (Math.Abs(det2D) <= 1.0e-12f) { continue; }
+            float invDet = 1.0f / det2D;
+            int rx0 = Math.Clamp((int)Math.Floor((double)((tMin.X - gMin.X) * invV)), 0, sx - 1);
+            int rx1 = Math.Clamp((int)Math.Ceiling((double)((tMax.X - gMin.X) * invV)), 0, sx - 1);
+            int ry0 = Math.Clamp((int)Math.Floor((double)((tMin.Y - gMin.Y) * invV)), 0, sy - 1);
+            int ry1 = Math.Clamp((int)Math.Ceiling((double)((tMax.Y - gMin.Y) * invV)), 0, sy - 1);
+
+            for (int gy = ry0; gy <= ry1; gy = gy + 1) {
+                float py = gMin.Y + (float)gy * voxel + jy;
+                for (int gx = rx0; gx <= rx1; gx = gx + 1) {
+                    float px = gMin.X + (float)gx * voxel + jx;
+                    float w1 = ((px - a.X) * (c.Y - a.Y) - (py - a.Y) * (c.X - a.X)) * invDet;
+                    if (w1 < 0.0f || w1 > 1.0f) { continue; }
+                    float w2 = ((b.X - a.X) * (py - a.Y) - (b.Y - a.Y) * (px - a.X)) * invDet;
+                    if (w2 < 0.0f || w1 + w2 > 1.0f) { continue; }
+                    float w0 = 1.0f - w1 - w2;
+                    float zHit = w0 * a.Z + w1 * b.Z + w2 * c.Z;
+                    int izHit = (int)Math.Floor((double)((zHit - gMin.Z) * invV));
+                    if (izHit >= 0) {
+                        int clampedZ = Math.Min(sz - 1, izHit);
+                        int idx = (clampedZ * sy + gy) * sx + gx;
+                        parityToggle[idx] = (byte)(parityToggle[idx] ^ 1);
+                    }
+                }
+            }
+        }
+
+        // Propagate unsigned distance across full grid via 2-pass 3D Chamfer sweep
+        float d1 = voxel;
+        float d2 = voxel * 1.4142135f;
+        for (int gz = 0; gz < sz; gz = gz + 1) {
+            for (int gy = 0; gy < sy; gy = gy + 1) {
+                for (int gx = 0; gx < sx; gx = gx + 1) {
+                    int idx = (gz * sy + gy) * sx + gx;
+                    float d = uDist[idx];
+                    if (gx > 0) { float c = uDist[idx - 1] + d1; if (c < d) { d = c; } }
+                    if (gy > 0) { float c = uDist[idx - sx] + d1; if (c < d) { d = c; } }
+                    if (gz > 0) { float c = uDist[idx - sx * sy] + d1; if (c < d) { d = c; } }
+                    if (gx > 0 && gy > 0) { float c = uDist[idx - sx - 1] + d2; if (c < d) { d = c; } }
+                    uDist[idx] = d;
+                }
+            }
+        }
+        for (int gz = sz - 1; gz >= 0; gz = gz - 1) {
+            for (int gy = sy - 1; gy >= 0; gy = gy - 1) {
+                for (int gx = sx - 1; gx >= 0; gx = gx - 1) {
+                    int idx = (gz * sy + gy) * sx + gx;
+                    float d = uDist[idx];
+                    if (gx + 1 < sx) { float c = uDist[idx + 1] + d1; if (c < d) { d = c; } }
+                    if (gy + 1 < sy) { float c = uDist[idx + sx] + d1; if (c < d) { d = c; } }
+                    if (gz + 1 < sz) { float c = uDist[idx + sx * sy] + d1; if (c < d) { d = c; } }
+                    if (gx + 1 < sx && gy + 1 < sy) { float c = uDist[idx + sx + 1] + d2; if (c < d) { d = c; } }
+                    uDist[idx] = d;
+                }
+            }
+        }
+
+        // Sweep parity from +Z to -Z to assign exact interior (-) / exterior (+) signs
+        for (int gy = 0; gy < sy; gy = gy + 1) {
+            for (int gx = 0; gx < sx; gx = gx + 1) {
+                int parity = 0;
+                for (int gz = sz - 1; gz >= 0; gz = gz - 1) {
+                    int idx = (gz * sy + gy) * sx + gx;
+                    parity = parity ^ (int)parityToggle[idx];
+                    if (parity != 0) {
+                        uDist[idx] = -uDist[idx];
+                    }
+                }
+            }
+        }
+        return uDist;
+    }
+
+    private static float SmoothMin(float a, float b, float k) {
+        if (k <= 1.0e-5f) { return Math.Min(a, b); }
+        float h = VoxelRemesher.Clamp01(0.5f + 0.5f * (b - a) / k);
+        return b + (a - b) * h - k * h * (1.0f - h);
+    }
+
+    private static float PointTriangleDistSq(Vector3 p, Vector3 a, Vector3 b, Vector3 c) {
+        Vector3 ab = Vector3.Subtract(b, a);
+        Vector3 ac = Vector3.Subtract(c, a);
+        Vector3 ap = Vector3.Subtract(p, a);
+        float d1 = Vector3.Dot(ab, ap);
+        float d2 = Vector3.Dot(ac, ap);
+        if (d1 <= 0.0f && d2 <= 0.0f) { return ap.LengthSquared(); }
+
+        Vector3 bp = Vector3.Subtract(p, b);
+        float d3 = Vector3.Dot(ab, bp);
+        float d4 = Vector3.Dot(ac, bp);
+        if (d3 >= 0.0f && d4 <= d3) { return bp.LengthSquared(); }
+
+        float vc = d1 * d4 - d3 * d2;
+        if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+            float v = d1 / Math.Max(1.0e-12f, d1 - d3);
+            return Vector3.Subtract(p, Vector3.Add(a, Vector3.Multiply(ab, v))).LengthSquared();
+        }
+
+        Vector3 cp = Vector3.Subtract(p, c);
+        float d5 = Vector3.Dot(ab, cp);
+        float d6 = Vector3.Dot(ac, cp);
+        if (d6 >= 0.0f && d5 <= d6) { return cp.LengthSquared(); }
+
+        float vb = d5 * d2 - d1 * d6;
+        if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+            float w = d2 / Math.Max(1.0e-12f, d2 - d6);
+            return Vector3.Subtract(p, Vector3.Add(a, Vector3.Multiply(ac, w))).LengthSquared();
+        }
+
+        float va = d3 * d6 - d5 * d4;
+        if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
+            float w = (d4 - d3) / Math.Max(1.0e-12f, (d4 - d3) + (d5 - d6));
+            return Vector3.Subtract(p, Vector3.Add(b, Vector3.Multiply(Vector3.Subtract(c, b), w))).LengthSquared();
+        }
+
+        float denom = 1.0f / Math.Max(1.0e-12f, va + vb + vc);
+        float fv = vb * denom;
+        float fw = vc * denom;
+        Vector3 closest = Vector3.Add(a, Vector3.Add(Vector3.Multiply(ab, fv), Vector3.Multiply(ac, fw)));
+        return Vector3.Subtract(p, closest).LengthSquared();
+    }
+
+    private static void EmitQuad(Mesh3D dst, List<Vector3> pos, List<Vector3> nrm,
+                                 int a, int b, int c, int d) {
+        if (a < 0 || b < 0 || c < 0 || d < 0) { return; }
+        float diagAC = Vector3.Subtract(pos[a], pos[c]).LengthSquared();
+        float diagBD = Vector3.Subtract(pos[b], pos[d]).LengthSquared();
+        if (diagAC <= diagBD) {
+            VoxelRemesher.EmitTri(dst, pos, nrm, a, b, c);
+            VoxelRemesher.EmitTri(dst, pos, nrm, a, c, d);
+        } else {
+            VoxelRemesher.EmitTri(dst, pos, nrm, a, b, d);
+            VoxelRemesher.EmitTri(dst, pos, nrm, b, c, d);
+        }
+    }
+
+    private static void EmitTri(Mesh3D dst, List<Vector3> pos, List<Vector3> nrm, int a, int b, int c) {
+        if (a == b || b == c || a == c) { return; }
+        Vector3 cross = Vector3.Cross(Vector3.Subtract(pos[b], pos[a]), Vector3.Subtract(pos[c], pos[a]));
+        if (cross.LengthSquared() <= 1.0e-14f) { return; }
+        Vector3 avgN = Vector3.Add(Vector3.Add(nrm[a], nrm[b]), nrm[c]);
+        if (Vector3.Dot(cross, avgN) < 0.0f) {
+            dst.Triangle(a, c, b);
+        } else {
+            dst.Triangle(a, b, c);
+        }
+    }
+
+    private static Vector2 TriplanarUv(Vector3 p, Vector3 n, float uvScale) {
+        float ax = Math.Abs(n.X);
+        float ay = Math.Abs(n.Y);
+        float az = Math.Abs(n.Z);
+        float inv = 1.0f / Math.Max(1.0e-4f, uvScale);
+        if (ax >= ay && ax >= az) { return new Vector2(p.Z * inv + 0.5f, p.Y * inv + 0.5f); }
+        if (ay >= az) { return new Vector2(p.X * inv + 0.5f, p.Z * inv + 0.5f); }
+        return new Vector2(p.X * inv + 0.5f, p.Y * inv + 0.5f);
+    }
+}

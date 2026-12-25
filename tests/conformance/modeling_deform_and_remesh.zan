@@ -1,0 +1,109 @@
+using System;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.MeshOps;
+
+namespace ModelingDeformAndRemeshTest;
+
+public static class Program {
+    private static void Assert(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Environment.Exit(1);
+        }
+    }
+
+    private static void Bounds(Mesh3D m, out Vector3 bMin, out Vector3 bMax) {
+        float[] v = m.VertexArray();
+        int step = m.StrideFloats();
+        bMin = new Vector3(1.0e30f, 1.0e30f, 1.0e30f);
+        bMax = new Vector3(-1.0e30f, -1.0e30f, -1.0e30f);
+        for (int i = 0; i < m.VertexCount(); i = i + 1) {
+            int o = i * step;
+            Vector3 p = new Vector3(v[o], v[o + 1], v[o + 2]);
+            Assert(float.IsFinite(p.X) && float.IsFinite(p.Y) && float.IsFinite(p.Z), "finite vertex");
+            bMin = Vector3.Min(bMin, p);
+            bMax = Vector3.Max(bMax, p);
+        }
+    }
+
+    public static void Main() {
+        // Build a subdivided bar along X: 0.40m x 0.06m x 0.04m
+        Mesh3D bar = MeshRefiner.SubdivideLoop(Shapes.BeveledBox(0.40f, 0.06f, 0.04f, 0.004f), 2, 42.0f);
+        int origTris = bar.IndexCount();
+
+        // 1. Bend (90 deg arc around Z)
+        Mesh3D bent = MeshDeformer.Bend(bar, 0, 2, 90.0f, 42.0f);
+        Assert(bent.IndexCount() == origTris, "Bend preserves triangle count");
+        Vector3 bMin; Vector3 bMax;
+        Bounds(bent, out bMin, out bMax);
+        Assert((bMax.Z - bMin.Z) > 0.08f, "Bend curved bar into Z arc");
+
+        // 2. Twist (180 deg along X)
+        Mesh3D twisted = MeshDeformer.Twist(bar, 0, 180.0f, 42.0f);
+        Assert(twisted.IndexCount() == origTris, "Twist preserves triangle count");
+        Vector3 tMin; Vector3 tMax;
+        Bounds(twisted, out tMin, out tMax);
+        Assert((tMax.Z - tMin.Z) > 0.05f, "Twist rotated cross-section into Z");
+
+        // 3. Taper (1.0 -> 0.25 along X)
+        Mesh3D tapered = MeshDeformer.Taper(bar, 0, 1.0f, 0.25f, 1.2f, 42.0f);
+        Assert(tapered.IndexCount() == origTris, "Taper preserves triangle count");
+
+        // 4. CurveDeform along a 3D S-curve cubic Bezier with scale taper & roll
+        Mesh3D curved = MeshDeformer.CurveDeform(
+            bar, 0,
+            new Vector3(0.0f, 0.0f, 0.0f),
+            new Vector3(0.15f, 0.14f, 0.08f),
+            new Vector3(0.28f, -0.10f, 0.16f),
+            new Vector3(0.42f, 0.06f, 0.24f),
+            1.1f, 0.45f, 0.0f, 90.0f, 42.0f);
+        Assert(curved.IndexCount() == origTris, "CurveDeform preserves triangle count");
+        Vector3 cMin; Vector3 cMax;
+        Bounds(curved, out cMin, out cMax);
+        Assert(cMax.Z > 0.20f && cMax.X > 0.38f, "CurveDeform followed 3D Bezier trajectory");
+
+        // 5. LatticeFfd (2x2x2 control grid stretching +Y crown upward)
+        int nx = 2; int ny = 2; int nz = 2;
+        Vector3[] offsets = new Vector3[(nx + 1) * (ny + 1) * (nz + 1)];
+        for (int z = 0; z <= nz; z = z + 1) {
+            for (int y = 0; y <= ny; y = y + 1) {
+                for (int x = 0; x <= nx; x = x + 1) {
+                    int idx = (z * (ny + 1) + y) * (nx + 1) + x;
+                    offsets[idx] = (y == ny && x == 1) ? new Vector3(0.0f, 0.08f, 0.0f) : Vector3.Zero;
+                }
+            }
+        }
+        Mesh3D ffd = MeshDeformer.LatticeFfd(bar, nx, ny, nz, offsets, 42.0f);
+        Assert(ffd.IndexCount() == origTris, "LatticeFfd preserves triangle count");
+        Vector3 fMin; Vector3 fMax;
+        Bounds(ffd, out fMin, out fMax);
+        Assert(fMax.Y > 0.08f, "LatticeFfd displaced crown upward");
+
+        // 6. VoxelRemesher.Remesh on a single sphere
+        Vector2[] prof = new Vector2[17];
+        for (int i = 0; i <= 16; i = i + 1) {
+            double ang = -Math.PI * 0.5 + Math.PI * (double)i / 16.0;
+            float r = (i == 0 || i == 16) ? 0.0f : (float)(Math.Cos(ang) * 0.10);
+            float y = (float)(Math.Sin(ang) * 0.10);
+            prof[i] = new Vector2(r, y);
+        }
+        Mesh3D sphereA = Shapes.Revolve(prof, 24, false);
+        Mesh3D remeshed = VoxelRemesher.Remesh(sphereA, 28, 0.0f, 2, 42.0f);
+        Assert(remeshed.VertexCount() > 500, "VoxelRemesher.Remesh vertex count");
+        Assert(remeshed.IndexCount() > 2500, "VoxelRemesher.Remesh triangle count");
+
+        // 7. VoxelRemesher.FuseParts (ZBrush Dynamesh multi-part seamless union)
+        Mesh3D sphereB = MeshRefiner.TransformMesh(sphereA, new Vector3(0.11f, 0.03f, 0.0f), Quaternion.Identity, new Vector3(0.85f, 0.85f, 0.85f));
+        Mesh3D[] parts = new Mesh3D[] { sphereA, sphereB };
+        Mesh3D fused = VoxelRemesher.FuseParts(parts, 32, 0.014f, 0.0f, 2, 42.0f);
+        Assert(fused.VertexCount() > 700, "VoxelRemesher.FuseParts vertex count");
+        Assert(fused.IndexCount() > 3500, "VoxelRemesher.FuseParts triangle count");
+        Vector3 uMin; Vector3 uMax;
+        Bounds(fused, out uMin, out uMax);
+        Assert(uMin.X < -0.08f && uMax.X > 0.17f, "FuseParts spans both fused parts cleanly");
+
+        Console.WriteLine("DEFORM_AND_REMESH_OK");
+    }
+}

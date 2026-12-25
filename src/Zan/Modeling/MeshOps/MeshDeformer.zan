@@ -1,0 +1,424 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+
+namespace Zan.Modeling.MeshOps;
+
+// Pure-Zan Non-Destructive 3D Mesh Deformer Suite (Blender / ZBrush Gizmo 3D Deformers):
+// - Arc-length preserving Bend (wrap flat bas-reliefs around helmets, bracers, pillars, guards)
+// - Helical Twist (fluted columns, twisted sword grips, spiral horns)
+// - Linear / non-linear Taper (blade tips, limbs, armor gauntlets)
+// - 3D Cubic Bezier CurveDeform with zero-flip Bishop parallel-transport framing (dragon spines, ornate trims)
+// - 3D Trilinear Lattice Free-Form Deformation (LatticeFfd)
+public static class MeshDeformer {
+    private static float Clamp01(float x) {
+        if (x < 0.0f) { return 0.0f; }
+        if (x > 1.0f) { return 1.0f; }
+        return x;
+    }
+
+    private static float GetAxis(Vector3 v, int axis) {
+        if (axis == 0) { return v.X; }
+        if (axis == 1) { return v.Y; }
+        return v.Z;
+    }
+
+    private static Vector3 SetAxis(Vector3 v, int axis, float val) {
+        if (axis == 0) { return new Vector3(val, v.Y, v.Z); }
+        if (axis == 1) { return new Vector3(v.X, val, v.Z); }
+        return new Vector3(v.X, v.Y, val);
+    }
+
+    // Arc-length preserving smooth Bend along bendAxis (0=X, 1=Y, 2=Z) curving toward towardAxis.
+    // Ideal for wrapping flat bas-relief plaques cleanly around curved armor, helmets, or cylinders.
+    public static Mesh3D Bend(
+        Mesh3D src,
+        int bendAxis,
+        int towardAxis,
+        float angleDeg,
+        float creaseAngleDeg = 42.0f) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        if (bendAxis < 0 || bendAxis > 2 || towardAxis < 0 || towardAxis > 2 || bendAxis == towardAxis) {
+            throw new ArgumentException("bendAxis and towardAxis must be distinct axes in 0..2.");
+        }
+        if (!float.IsFinite(angleDeg) || Math.Abs(angleDeg) <= 1.0e-3f || src.VertexCount() < 3) {
+            return src;
+        }
+
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        bool colored = src.Colored();
+
+        Vector3 bMin;
+        Vector3 bMax;
+        MeshDeformer.ComputeBounds(v, step, vCount, out bMin, out bMax);
+        Vector3 center = Vector3.Multiply(Vector3.Add(bMin, bMax), 0.5f);
+        float span = Math.Max(1.0e-4f, MeshDeformer.GetAxis(bMax, bendAxis) - MeshDeformer.GetAxis(bMin, bendAxis));
+        float angleRad = (float)((double)angleDeg * (Math.PI / 180.0));
+        float radius = span / angleRad; // signed radius
+
+        Mesh3D dst = new Mesh3D();
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            Vector3 p = new Vector3(v[o], v[o + 1], v[o + 2]);
+            float uAlong = MeshDeformer.GetAxis(p, bendAxis) - MeshDeformer.GetAxis(center, bendAxis);
+            float vToward = MeshDeformer.GetAxis(p, towardAxis) - MeshDeformer.GetAxis(center, towardAxis);
+            float theta = uAlong / radius;
+            float rLocal = radius - vToward;
+            float newAlong = rLocal * (float)Math.Sin((double)theta) + MeshDeformer.GetAxis(center, bendAxis);
+            float newToward = (radius - rLocal * (float)Math.Cos((double)theta)) + MeshDeformer.GetAxis(center, towardAxis);
+
+            Vector3 q = MeshDeformer.SetAxis(p, bendAxis, newAlong);
+            q = MeshDeformer.SetAxis(q, towardAxis, newToward);
+            MeshDeformer.CopyVertexWithPos(dst, v, o, colored, q);
+        }
+        MeshDeformer.CopyTriangles(dst, ix);
+        return MeshRefiner.RecomputeNormals(dst, creaseAngleDeg);
+    }
+
+    // Helical Twist around axis (0=X, 1=Y, 2=Z) from -totalAngleDeg/2 at min to +totalAngleDeg/2 at max.
+    public static Mesh3D Twist(
+        Mesh3D src,
+        int axis,
+        float totalAngleDeg,
+        float creaseAngleDeg = 42.0f) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        if (axis < 0 || axis > 2) { throw new ArgumentException("axis must be in 0..2."); }
+        if (!float.IsFinite(totalAngleDeg) || Math.Abs(totalAngleDeg) <= 1.0e-3f || src.VertexCount() < 3) {
+            return src;
+        }
+
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        bool colored = src.Colored();
+
+        Vector3 bMin;
+        Vector3 bMax;
+        MeshDeformer.ComputeBounds(v, step, vCount, out bMin, out bMax);
+        Vector3 center = Vector3.Multiply(Vector3.Add(bMin, bMax), 0.5f);
+        float aMin = MeshDeformer.GetAxis(bMin, axis);
+        float invSpan = 1.0f / Math.Max(1.0e-4f, MeshDeformer.GetAxis(bMax, axis) - aMin);
+        float totalRad = (float)((double)totalAngleDeg * (Math.PI / 180.0));
+
+        int ax1 = (axis + 1) % 3;
+        int ax2 = (axis + 2) % 3;
+
+        Mesh3D dst = new Mesh3D();
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            Vector3 p = new Vector3(v[o], v[o + 1], v[o + 2]);
+            float t = MeshDeformer.Clamp01((MeshDeformer.GetAxis(p, axis) - aMin) * invSpan);
+            float ang = (t - 0.5f) * totalRad;
+            float ca = (float)Math.Cos((double)ang);
+            float sa = (float)Math.Sin((double)ang);
+
+            float c1 = MeshDeformer.GetAxis(p, ax1) - MeshDeformer.GetAxis(center, ax1);
+            float c2 = MeshDeformer.GetAxis(p, ax2) - MeshDeformer.GetAxis(center, ax2);
+            float r1 = c1 * ca - c2 * sa + MeshDeformer.GetAxis(center, ax1);
+            float r2 = c1 * sa + c2 * ca + MeshDeformer.GetAxis(center, ax2);
+
+            Vector3 q = MeshDeformer.SetAxis(p, ax1, r1);
+            q = MeshDeformer.SetAxis(q, ax2, r2);
+            MeshDeformer.CopyVertexWithPos(dst, v, o, colored, q);
+        }
+        MeshDeformer.CopyTriangles(dst, ix);
+        return MeshRefiner.RecomputeNormals(dst, creaseAngleDeg);
+    }
+
+    // Smoothly tapers cross-sectional dimensions perpendicular to axis from scaleMin to scaleMax.
+    public static Mesh3D Taper(
+        Mesh3D src,
+        int axis,
+        float scaleMin,
+        float scaleMax,
+        float curvePower = 1.0f,
+        float creaseAngleDeg = 42.0f) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        if (axis < 0 || axis > 2) { throw new ArgumentException("axis must be in 0..2."); }
+        if (src.VertexCount() < 3) { return src; }
+
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        bool colored = src.Colored();
+
+        Vector3 bMin;
+        Vector3 bMax;
+        MeshDeformer.ComputeBounds(v, step, vCount, out bMin, out bMax);
+        Vector3 center = Vector3.Multiply(Vector3.Add(bMin, bMax), 0.5f);
+        float aMin = MeshDeformer.GetAxis(bMin, axis);
+        float invSpan = 1.0f / Math.Max(1.0e-4f, MeshDeformer.GetAxis(bMax, axis) - aMin);
+        float pwr = Math.Clamp(curvePower, 0.2f, 5.0f);
+
+        int ax1 = (axis + 1) % 3;
+        int ax2 = (axis + 2) % 3;
+
+        Mesh3D dst = new Mesh3D();
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            Vector3 p = new Vector3(v[o], v[o + 1], v[o + 2]);
+            float t = MeshDeformer.Clamp01((MeshDeformer.GetAxis(p, axis) - aMin) * invSpan);
+            float u = (float)Math.Pow((double)t, (double)pwr);
+            float s = scaleMin + (scaleMax - scaleMin) * u;
+
+            float n1 = (MeshDeformer.GetAxis(p, ax1) - MeshDeformer.GetAxis(center, ax1)) * s + MeshDeformer.GetAxis(center, ax1);
+            float n2 = (MeshDeformer.GetAxis(p, ax2) - MeshDeformer.GetAxis(center, ax2)) * s + MeshDeformer.GetAxis(center, ax2);
+
+            Vector3 q = MeshDeformer.SetAxis(p, ax1, n1);
+            q = MeshDeformer.SetAxis(q, ax2, n2);
+            MeshDeformer.CopyVertexWithPos(dst, v, o, colored, q);
+        }
+        MeshDeformer.CopyTriangles(dst, ix);
+        return MeshRefiner.RecomputeNormals(dst, creaseAngleDeg);
+    }
+
+    // Maps ANY straight high-detail mesh along ANY 3D cubic Bezier curve (p0, p1, p2, p3)
+    // using arc-length parameterization and zero-flip Bishop parallel-transport framing.
+    public static Mesh3D CurveDeform(
+        Mesh3D src,
+        int sourceAxis,
+        Vector3 p0,
+        Vector3 p1,
+        Vector3 p2,
+        Vector3 p3,
+        float scaleStart = 1.0f,
+        float scaleEnd = 1.0f,
+        float rollDegStart = 0.0f,
+        float rollDegEnd = 0.0f,
+        float creaseAngleDeg = 42.0f) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        if (sourceAxis < 0 || sourceAxis > 2) { throw new ArgumentException("sourceAxis must be in 0..2."); }
+        if (src.VertexCount() < 3) { return src; }
+
+        int samples = 64;
+        Vector3[] cPos = new Vector3[samples + 1];
+        Vector3[] cTan = new Vector3[samples + 1];
+        Vector3[] cNrm = new Vector3[samples + 1];
+        Vector3[] cBin = new Vector3[samples + 1];
+        float[] arcLen = new float[samples + 1];
+
+        for (int s = 0; s <= samples; s = s + 1) {
+            float t = (float)s / (float)samples;
+            cPos[s] = MeshDeformer.EvalCubicBezier(p0, p1, p2, p3, t);
+            cTan[s] = MeshRefiner.SafeUnit(MeshDeformer.EvalCubicBezierDeriv(p0, p1, p2, p3, t));
+            if (s == 0) {
+                arcLen[0] = 0.0f;
+            } else {
+                arcLen[s] = arcLen[s - 1] + Vector3.Subtract(cPos[s], cPos[s - 1]).Length();
+            }
+        }
+        float totalLen = Math.Max(1.0e-5f, arcLen[samples]);
+        for (int s = 0; s <= samples; s = s + 1) {
+            arcLen[s] = arcLen[s] / totalLen;
+        }
+
+        // Initial Bishop frame at s = 0
+        Vector3 t0 = cTan[0];
+        Vector3 refUp = (Math.Abs(t0.Y) < 0.92f) ? Vector3.UnitY : Vector3.UnitX;
+        cBin[0] = MeshRefiner.SafeUnit(Vector3.Cross(t0, refUp));
+        cNrm[0] = MeshRefiner.SafeUnit(Vector3.Cross(cBin[0], t0));
+
+        // Parallel-transport frame along curve (zero gimbal-lock twist)
+        for (int s = 1; s <= samples; s = s + 1) {
+            Vector3 prevT = cTan[s - 1];
+            Vector3 curT = cTan[s];
+            Vector3 axisRot = Vector3.Cross(prevT, curT);
+            float sinA = axisRot.Length();
+            if (sinA > 1.0e-6f) {
+                Vector3 uAxis = Vector3.Multiply(axisRot, 1.0f / sinA);
+                float cosA = Math.Clamp(Vector3.Dot(prevT, curT), -1.0f, 1.0f);
+                // Exact Rodrigues rotation of cNrm[s-1] around uAxis by angle (cosA, sinA)
+                Vector3 pn = cNrm[s - 1];
+                Vector3 kxp = Vector3.Cross(uAxis, pn);
+                float kdp = Vector3.Dot(uAxis, pn);
+                Vector3 rn = Vector3.Add(
+                    Vector3.Add(Vector3.Multiply(pn, cosA), Vector3.Multiply(kxp, sinA)),
+                    Vector3.Multiply(uAxis, kdp * (1.0f - cosA)));
+                cNrm[s] = MeshRefiner.SafeUnit(rn);
+            } else {
+                cNrm[s] = cNrm[s - 1];
+            }
+            cBin[s] = MeshRefiner.SafeUnit(Vector3.Cross(curT, cNrm[s]));
+            cNrm[s] = MeshRefiner.SafeUnit(Vector3.Cross(cBin[s], curT));
+        }
+
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        bool colored = src.Colored();
+
+        Vector3 bMin;
+        Vector3 bMax;
+        MeshDeformer.ComputeBounds(v, step, vCount, out bMin, out bMax);
+        Vector3 center = Vector3.Multiply(Vector3.Add(bMin, bMax), 0.5f);
+        float aMin = MeshDeformer.GetAxis(bMin, sourceAxis);
+        float invSpan = 1.0f / Math.Max(1.0e-4f, MeshDeformer.GetAxis(bMax, sourceAxis) - aMin);
+        int ax1 = (sourceAxis + 1) % 3;
+        int ax2 = (sourceAxis + 2) % 3;
+        float rStart = (float)((double)rollDegStart * (Math.PI / 180.0));
+        float rEnd = (float)((double)rollDegEnd * (Math.PI / 180.0));
+
+        Mesh3D dst = new Mesh3D();
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            Vector3 p = new Vector3(v[o], v[o + 1], v[o + 2]);
+            float u = MeshDeformer.Clamp01((MeshDeformer.GetAxis(p, sourceAxis) - aMin) * invSpan);
+
+            // Binary search arc-length table
+            int lo = 0;
+            int hi = samples;
+            while (lo + 1 < hi) {
+                int mid = (lo + hi) >> 1;
+                if (arcLen[mid] <= u) { lo = mid; } else { hi = mid; }
+            }
+            float segSpan = Math.Max(1.0e-6f, arcLen[hi] - arcLen[lo]);
+            float f = MeshDeformer.Clamp01((u - arcLen[lo]) / segSpan);
+
+            Vector3 origin = Vector3.Lerp(cPos[lo], cPos[hi], f);
+            Vector3 nrm = MeshRefiner.SafeUnit(Vector3.Lerp(cNrm[lo], cNrm[hi], f));
+            Vector3 bin = MeshRefiner.SafeUnit(Vector3.Lerp(cBin[lo], cBin[hi], f));
+
+            float scale = scaleStart + (scaleEnd - scaleStart) * u;
+            float roll = rStart + (rEnd - rStart) * u;
+            float c1 = (MeshDeformer.GetAxis(p, ax1) - MeshDeformer.GetAxis(center, ax1)) * scale;
+            float c2 = (MeshDeformer.GetAxis(p, ax2) - MeshDeformer.GetAxis(center, ax2)) * scale;
+            if (Math.Abs(roll) > 1.0e-5f) {
+                float cr = (float)Math.Cos((double)roll);
+                float sr = (float)Math.Sin((double)roll);
+                float rc1 = c1 * cr - c2 * sr;
+                float rc2 = c1 * sr + c2 * cr;
+                c1 = rc1;
+                c2 = rc2;
+            }
+
+            Vector3 q = Vector3.Add(origin, Vector3.Add(Vector3.Multiply(nrm, c1), Vector3.Multiply(bin, c2)));
+            MeshDeformer.CopyVertexWithPos(dst, v, o, colored, q);
+        }
+        MeshDeformer.CopyTriangles(dst, ix);
+        return MeshRefiner.RecomputeNormals(dst, creaseAngleDeg);
+    }
+
+    // 3D Trilinear Lattice Free-Form Deformation (FFD):
+    // Deforms any mesh smoothly using an (nx+1) x (ny+1) x (nz+1) grid of world-space control-point offsets.
+    public static Mesh3D LatticeFfd(
+        Mesh3D src,
+        int nx,
+        int ny,
+        int nz,
+        Vector3[] controlOffsets,
+        float creaseAngleDeg = 42.0f) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        if (nx < 1 || ny < 1 || nz < 1 || nx > 16 || ny > 16 || nz > 16) {
+            throw new ArgumentException("Lattice subdivisions nx, ny, nz must be in 1..16.");
+        }
+        int sx = nx + 1;
+        int sy = ny + 1;
+        int sz = nz + 1;
+        if (controlOffsets == null || controlOffsets.Length != sx * sy * sz) {
+            throw new ArgumentException("controlOffsets length must equal (nx+1)*(ny+1)*(nz+1).");
+        }
+        if (src.VertexCount() < 3) { return src; }
+
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        int vCount = src.VertexCount();
+        bool colored = src.Colored();
+
+        Vector3 bMin;
+        Vector3 bMax;
+        MeshDeformer.ComputeBounds(v, step, vCount, out bMin, out bMax);
+        float invX = 1.0f / Math.Max(1.0e-5f, bMax.X - bMin.X);
+        float invY = 1.0f / Math.Max(1.0e-5f, bMax.Y - bMin.Y);
+        float invZ = 1.0f / Math.Max(1.0e-5f, bMax.Z - bMin.Z);
+
+        Mesh3D dst = new Mesh3D();
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            Vector3 p = new Vector3(v[o], v[o + 1], v[o + 2]);
+            float fx = MeshDeformer.Clamp01((p.X - bMin.X) * invX) * (float)nx;
+            float fy = MeshDeformer.Clamp01((p.Y - bMin.Y) * invY) * (float)ny;
+            float fz = MeshDeformer.Clamp01((p.Z - bMin.Z) * invZ) * (float)nz;
+            int x0 = Math.Min(nx - 1, (int)Math.Floor((double)fx));
+            int y0 = Math.Min(ny - 1, (int)Math.Floor((double)fy));
+            int z0 = Math.Min(nz - 1, (int)Math.Floor((double)fz));
+            float tx = fx - (float)x0;
+            float ty = fy - (float)y0;
+            float tz = fz - (float)z0;
+
+            Vector3 c000 = controlOffsets[(z0 * sy + y0) * sx + x0];
+            Vector3 c100 = controlOffsets[(z0 * sy + y0) * sx + (x0 + 1)];
+            Vector3 c010 = controlOffsets[(z0 * sy + (y0 + 1)) * sx + x0];
+            Vector3 c110 = controlOffsets[(z0 * sy + (y0 + 1)) * sx + (x0 + 1)];
+            Vector3 c001 = controlOffsets[((z0 + 1) * sy + y0) * sx + x0];
+            Vector3 c101 = controlOffsets[((z0 + 1) * sy + y0) * sx + (x0 + 1)];
+            Vector3 c011 = controlOffsets[((z0 + 1) * sy + (y0 + 1)) * sx + x0];
+            Vector3 c111 = controlOffsets[((z0 + 1) * sy + (y0 + 1)) * sx + (x0 + 1)];
+
+            Vector3 c00 = Vector3.Lerp(c000, c100, tx);
+            Vector3 c10 = Vector3.Lerp(c010, c110, tx);
+            Vector3 c01 = Vector3.Lerp(c001, c101, tx);
+            Vector3 c11 = Vector3.Lerp(c011, c111, tx);
+            Vector3 c0 = Vector3.Lerp(c00, c10, ty);
+            Vector3 c1 = Vector3.Lerp(c01, c11, ty);
+            Vector3 offset = Vector3.Lerp(c0, c1, tz);
+
+            MeshDeformer.CopyVertexWithPos(dst, v, o, colored, Vector3.Add(p, offset));
+        }
+        MeshDeformer.CopyTriangles(dst, ix);
+        return MeshRefiner.RecomputeNormals(dst, creaseAngleDeg);
+    }
+
+    private static Vector3 EvalCubicBezier(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3, float t) {
+        float u = 1.0f - t;
+        float u2 = u * u;
+        float t2 = t * t;
+        Vector3 r = Vector3.Multiply(p0, u2 * u);
+        r = Vector3.Add(r, Vector3.Multiply(p1, 3.0f * u2 * t));
+        r = Vector3.Add(r, Vector3.Multiply(p2, 3.0f * u * t2));
+        return Vector3.Add(r, Vector3.Multiply(p3, t2 * t));
+    }
+
+    private static Vector3 EvalCubicBezierDeriv(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3, float t) {
+        float u = 1.0f - t;
+        Vector3 d0 = Vector3.Multiply(Vector3.Subtract(p1, p0), 3.0f * u * u);
+        Vector3 d1 = Vector3.Multiply(Vector3.Subtract(p2, p1), 6.0f * u * t);
+        Vector3 d2 = Vector3.Multiply(Vector3.Subtract(p3, p2), 3.0f * t * t);
+        return Vector3.Add(d0, Vector3.Add(d1, d2));
+    }
+
+    private static void ComputeBounds(float[] v, int step, int vCount, out Vector3 bMin, out Vector3 bMax) {
+        bMin = new Vector3(v[0], v[1], v[2]);
+        bMax = bMin;
+        for (int i = 1; i < vCount; i = i + 1) {
+            int o = i * step;
+            Vector3 p = new Vector3(v[o], v[o + 1], v[o + 2]);
+            bMin = Vector3.Min(bMin, p);
+            bMax = Vector3.Max(bMax, p);
+        }
+    }
+
+    private static void CopyVertexWithPos(Mesh3D dst, float[] v, int o, bool colored, Vector3 q) {
+        if (colored) {
+            dst.VertexC(q.X, q.Y, q.Z, v[o + 3], v[o + 4], v[o + 5],
+                        v[o + 6], v[o + 7], v[o + 8], v[o + 9], v[o + 10], v[o + 11]);
+        } else {
+            dst.Vertex(q.X, q.Y, q.Z, v[o + 3], v[o + 4], v[o + 5],
+                       v[o + 6], v[o + 7]);
+        }
+    }
+
+    private static void CopyTriangles(Mesh3D dst, ushort[] ix) {
+        int triCount = ix.Length / 3;
+        for (int t = 0; t < triCount; t = t + 1) {
+            dst.Triangle((int)ix[t * 3 + 0], (int)ix[t * 3 + 1], (int)ix[t * 3 + 2]);
+        }
+    }
+}
