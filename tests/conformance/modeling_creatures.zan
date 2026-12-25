@@ -13,9 +13,10 @@ public static class Program {
     }
 
     public static void Main() {
-        // 1. QuadrupedBeast
+        // 1. QuadrupedBeast (AAA SDF-fused + 1024x1024 baked)
         CreatureModel wolf = CreatureBuilder.BuildQuadrupedBeast("DireWolf", 1.1f);
-        Assert(wolf.Parts.Count == 3, "wolf has body, horns, eyes");
+        Assert(wolf.Parts.Count >= 8, "wolf has AAA multi-material layers (body, mane, armor, horns, claws, fangs, oral, nose, eyelids, eyes)");
+        Assert(wolf.BakedPackage != null, "wolf includes high-to-low baked PBR package");
         Assert(wolf.Rig != null && wolf.Rig.Count() == 21, "wolf 21-bone quadruped rig");
         Assert(wolf.SkinnedBody != null && wolf.SkinnedBody.VertexCount() > 500, "wolf auto-skinned");
         Vector3 saddle;

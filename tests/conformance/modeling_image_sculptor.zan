@@ -4,6 +4,7 @@ using Zan.Drawing.Imaging;
 using Zan.Drawing.Imaging.Codecs;
 using Zan.Game.Render3D;
 using Zan.Modeling.MeshOps;
+using Zan.Modeling.MeshOps.Sculpting;
 
 namespace ModelingImageSculptorTest;
 

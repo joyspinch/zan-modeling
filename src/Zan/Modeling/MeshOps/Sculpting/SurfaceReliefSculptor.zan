@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Numerics;
 using Zan.Game.Render3D;
 
-namespace Zan.Modeling.MeshOps;
+using Zan.Modeling.MeshOps;
+
+namespace Zan.Modeling.MeshOps.Sculpting;
 
 // Pure-Zan ZBrush-style Vector Displacement (VDM) & Alpha Relief Brush engine.
 // Generates razor-sharp overlapping roof-tile dragon scales, carved bronze cloud-scroll/meander

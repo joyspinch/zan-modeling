@@ -6,6 +6,7 @@ using Zan.Game.Render3D;
 using Zan.Modeling;
 using Zan.Modeling.Characters;
 using Zan.Modeling.MeshOps;
+using Zan.Modeling.MeshOps.Sculpting;
 using Zan.Modeling.Sdf;
 using Zan.Modeling.Textures;
 

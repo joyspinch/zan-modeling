@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using Zan.Game.Render3D;
 using Zan.Modeling.Textures;
 
+using Zan.Modeling.MeshOps.Sculpting;
+
 namespace Zan.Modeling.MeshOps;
 
 // Pure-Zan One-Click AAA High-Poly Sculpt -> Production Game-Ready Asset Pipeline:

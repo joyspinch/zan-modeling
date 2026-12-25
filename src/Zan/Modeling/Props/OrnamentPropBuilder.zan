@@ -4,6 +4,7 @@ using System.Numerics;
 using Zan.Game.Render3D;
 using Zan.Modeling;
 using Zan.Modeling.MeshOps;
+using Zan.Modeling.MeshOps.Sculpting;
 
 namespace Zan.Modeling.Props;
 

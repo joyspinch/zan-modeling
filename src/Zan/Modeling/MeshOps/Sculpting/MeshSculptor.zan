@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Numerics;
 using Zan.Game.Render3D;
 
-namespace Zan.Modeling.MeshOps;
+using Zan.Modeling.MeshOps;
+
+namespace Zan.Modeling.MeshOps.Sculpting;
 
 // Pure-Zan procedural geometry sculpting, adaptive edge-length subdivision, rock/bark displacement,
 // and discrete curvature + cavity ambient occlusion vertex-color baking.

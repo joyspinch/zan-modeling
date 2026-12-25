@@ -5,6 +5,7 @@ using System.Text;
 using Zan.Game.Animation;
 using Zan.Game.Render3D;
 using Zan.Modeling.MeshOps;
+using Zan.Modeling.MeshOps.Sculpting;
 using Zan.Modeling.Scene;
 
 namespace ModelingSeamSimplifierTest;

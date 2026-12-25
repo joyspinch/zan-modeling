@@ -6,7 +6,9 @@ using Zan.Drawing.Imaging;
 using Zan.Drawing.Imaging.Codecs;
 using Zan.Game.Render3D;
 
-namespace Zan.Modeling.MeshOps;
+using Zan.Modeling.MeshOps;
+
+namespace Zan.Modeling.MeshOps.Sculpting;
 
 // Pure-Zan Image-Guided 3D Reconstruction & Bas-Relief Sculpting Engine:
 // - Direct PNG grayscale Alpha / heightmap loading (LoadGrayscaleHeightmapFromPng / DecodeGrayscaleHeightmap)

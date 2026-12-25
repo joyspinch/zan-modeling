@@ -5,6 +5,7 @@ using Zan.Modeling;
 using Zan.Modeling.Creatures;
 using Zan.Modeling.Inspection;
 using Zan.Modeling.MeshOps;
+using Zan.Modeling.MeshOps.Sculpting;
 using Zan.Modeling.Preview;
 using Zan.Modeling.Props;
 using Zan.Modeling.Scene;
