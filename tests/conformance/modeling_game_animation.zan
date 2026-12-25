@@ -1,0 +1,85 @@
+using System;
+using System.Numerics;
+using Zan.Game.Animation;
+using Zan.Modeling.Animation;
+using Zan.Modeling.Creatures;
+
+namespace ModelingGameAnimationTest;
+
+public static class Program {
+    private static void Assert(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Environment.Exit(1);
+        }
+    }
+
+    public static void Main() {
+        // 1. BipedMonster + Humanoid procedural clips + 2-Bone IK reach verification
+        CreatureModel brute = CreatureBuilder.BuildBipedMonster("TestBrute", 1.0f, 0x3C4A3B, 0xB89862, 0xFF3322, false);
+        Skeleton rig = brute.Rig;
+        PoseBuffer poses = new PoseBuffer(rig.Count());
+
+        AnimationClip idle = ProceduralMotionLibrary.BuildHumanoidIdle(rig, 2.0f);
+        AnimationClip walk = ProceduralMotionLibrary.BuildHumanoidWalk(rig, 1.0f);
+        AnimationClip run = ProceduralMotionLibrary.BuildHumanoidRun(rig, 0.68f);
+        AnimationClip slash = ProceduralMotionLibrary.BuildHumanoidAttackSlash(rig, 0.85f);
+        AnimationClip cast = ProceduralMotionLibrary.BuildHumanoidCastSpell(rig, 1.20f);
+        AnimationClip guard = ProceduralMotionLibrary.BuildHumanoidBlockGuard(rig, 0.60f);
+
+        Assert(idle.TrackCount() >= 4 && walk.TrackCount() >= 6 && slash.TrackCount() >= 4, "humanoid clips populated");
+        Assert(run.TrackCount() >= 6 && cast.TrackCount() >= 4 && guard.TrackCount() >= 3, "extra humanoid clips populated");
+
+        slash.ApplyTo(rig, 0.38f, poses);
+        rig.ComputeWorldPoses();
+        Vector3 handDuringSlash = rig.WorldPosition(rig.IndexOf("RightHand"));
+        Assert(float.IsFinite(handDuringSlash.X) && float.IsFinite(handDuringSlash.Y), "slash pose finite");
+
+        // 2-Bone Analytic IK on RightArm -> RightForeArm -> RightHand
+        rig.ResetToBindPose();
+        int rArm = rig.IndexOf("RightArm");
+        int rFore = rig.IndexOf("RightForeArm");
+        int rHand = rig.IndexOf("RightHand");
+        Vector3 ikTarget = new Vector3(0.56f, 1.32f, 0.42f);
+        Vector3 poleHint = new Vector3(0.80f, 1.20f, -0.20f);
+        bool ikOk = RigIkSolver.SolveTwoBoneIk(rig, rArm, rFore, rHand, ikTarget, poleHint, 1.0f);
+        Assert(ikOk, "2-bone IK solved");
+        float err = Vector3.Subtract(rig.WorldPosition(rHand), ikTarget).Length();
+        Assert(err < 0.02f, "2-bone IK converged accurately (err=" + err.ToString() + ")");
+
+        // Look-At Aim IK on Head
+        int headIdx = rig.IndexOf("Head");
+        bool aimOk = RigIkSolver.SolveLookAtAim(rig, headIdx, new Vector3(1.5f, 2.0f, 1.8f), Vector3.UnitZ, 60.0f, 1.0f);
+        Assert(aimOk, "LookAt Aim IK solved");
+
+        // 2. Quadruped Gallop + Spring-Damper Tail Secondary Physics
+        CreatureModel wolf = CreatureBuilder.BuildQuadrupedBeast("TestWolf", 1.0f, 0x3A3F4B, 0xC89B54, 0xFF6A1A, true, false);
+        PoseBuffer wolfPoses = new PoseBuffer(wolf.Rig.Count());
+        AnimationClip gallop = ProceduralMotionLibrary.BuildQuadrupedGallop(wolf.Rig, 0.64f);
+        gallop.ApplyTo(wolf.Rig, 0.20f, wolfPoses);
+        int[] tailChain = new int[] { wolf.Rig.IndexOf("Tail1"), wolf.Rig.IndexOf("Tail2"), wolf.Rig.IndexOf("Tail3") };
+        Vector3[] prevTips = new Vector3[3];
+        Vector3[] tipVels = new Vector3[3];
+        for (int step = 0; step < 5; step = step + 1) {
+            RigIkSolver.ApplySpringFollowThrough(wolf.Rig, tailChain, prevTips, tipVels, 0.016f);
+        }
+        Assert(prevTips[0].LengthSquared() > 0.01f, "spring tail physics simulated");
+
+        // 3. WingedDragon WingFlap + SerpentineSpirit Slither
+        CreatureModel dragon = CreatureBuilder.BuildWingedDragon("TestDragon", 1.0f, 0x5A1C1C, 0x2B1618, 0xC6A25E, 0xFFB81C, false);
+        PoseBuffer dragonPoses = new PoseBuffer(dragon.Rig.Count());
+        AnimationClip flap = ProceduralMotionLibrary.BuildDragonWingFlap(dragon.Rig, 1.10f);
+        flap.ApplyTo(dragon.Rig, 0.35f, dragonPoses);
+        Assert(flap.TrackCount() >= 8, "dragon wing flap tracks populated");
+
+        CreatureModel serpent = CreatureBuilder.BuildSerpentineSpirit("TestSerpent", 1.0f, 0x1E5E68, 0xD4AF5A, 0x58F2FF, false);
+        PoseBuffer serpentPoses = new PoseBuffer(serpent.Rig.Count());
+        AnimationClip slither = ProceduralMotionLibrary.BuildSerpentSlither(serpent.Rig, 1.40f);
+        slither.ApplyTo(serpent.Rig, 0.50f, serpentPoses);
+        Assert(slither.TrackCount() == 10, "serpent slither tracks populated");
+
+        Console.WriteLine("GAME_ANIMATION_OK ikErr=" + err.ToString()
+            + " dragonTracks=" + flap.TrackCount().ToString()
+            + " serpentTracks=" + slither.TrackCount().ToString());
+    }
+}

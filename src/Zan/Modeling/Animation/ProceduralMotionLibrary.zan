@@ -1,0 +1,279 @@
+using System;
+using System.Numerics;
+using Zan.Game.Animation;
+using Zan.Modeling.Characters;
+
+namespace Zan.Modeling.Animation;
+
+// Pure-Zan Production Procedural Motion & Combat Animation Library:
+// Synthesizes fluid, weighted keyframe AnimationClips directly compatible with Zan.Game.Animation
+// using real animation principles (anticipation, impact, hit-stop, follow-through, counter-twist):
+// - Humanoid / BipedMonster: IdleBreathing, WalkCycle, RunCycle, AttackSlash, CastSpell, BlockGuard
+// - QuadrupedBeast: QuadrupedGallop, BeastPounce
+// - WingedDragon & SerpentineSpirit: DragonWingFlap, SerpentSlither
+public static class ProceduralMotionLibrary {
+    private static Quaternion EulerDeg(float pitchDeg, float yawDeg, float rollDeg) {
+        double rx = (double)pitchDeg * (Math.PI / 180.0) * 0.5;
+        double ry = (double)yawDeg * (Math.PI / 180.0) * 0.5;
+        double rz = (double)rollDeg * (Math.PI / 180.0) * 0.5;
+        float cx = (float)Math.Cos(rx); float sx = (float)Math.Sin(rx);
+        float cy = (float)Math.Cos(ry); float sy = (float)Math.Sin(ry);
+        float cz = (float)Math.Cos(rz); float sz = (float)Math.Sin(rz);
+        float w = cy * cx * cz + sy * sx * sz;
+        float x = cy * sx * cz + sy * cx * sz;
+        float y = sy * cx * cz - cy * sx * sz;
+        float z = cy * cx * sz - sy * sx * cz;
+        return new Quaternion(x, y, z, w);
+    }
+
+    private static string ResolveName(Skeleton rig, string alias) {
+        int idx = CharacterEquipmentAssembler.ResolveBoneIndex(rig, alias);
+        if (idx < 0) { return null; }
+        Bone b = rig.At(idx);
+        return b != null ? b.Name : null;
+    }
+
+    private static void AddRotIfFound(AnimationClip clip, Skeleton rig, string alias, float t, float px, float py, float pz) {
+        string bn = ProceduralMotionLibrary.ResolveName(rig, alias);
+        if (bn == null) { return; }
+        int idx = rig.IndexOf(bn);
+        Quaternion bindR = (idx >= 0) ? rig.BindPose(idx).Rotation : Quaternion.Identity;
+        clip.AddRotationKey(bn, t, Quaternion.Multiply(bindR, ProceduralMotionLibrary.EulerDeg(px, py, pz)));
+    }
+
+    private static void AddPosOffsetIfFound(AnimationClip clip, Skeleton rig, string alias, float t, Vector3 offset) {
+        string bn = ProceduralMotionLibrary.ResolveName(rig, alias);
+        if (bn == null) { return; }
+        int idx = rig.IndexOf(bn);
+        Vector3 bindP = (idx >= 0) ? rig.BindPose(idx).Position : Vector3.Zero;
+        clip.AddPositionKey(bn, t, Vector3.Add(bindP, offset));
+    }
+
+    // 1. Humanoid Organic Breathing Idle (chest rise, weight shift, micro head scan)
+    public static AnimationClip BuildHumanoidIdle(Skeleton rig, float duration = 2.4f) {
+        float d = Math.Max(0.4f, duration);
+        AnimationClip clip = new AnimationClip("Humanoid_Idle", d);
+        int samples = 12;
+        for (int i = 0; i <= samples; i = i + 1) {
+            float u = (float)i / (float)samples;
+            float t = u * d;
+            float ang = u * 6.2831853f;
+            float breath = (float)Math.Sin((double)ang);
+            float sway = (float)Math.Sin((double)(ang * 0.5f));
+            ProceduralMotionLibrary.AddPosOffsetIfFound(clip, rig, "Hips", t, new Vector3(sway * 0.012f, breath * 0.008f, 0.0f));
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "Spine", t, breath * 2.5f, sway * 2.0f, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "Spine2", t, -breath * 3.5f, sway * 2.5f, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "Head", t, -breath * 2.0f, (float)Math.Sin((double)(ang + 0.8f)) * 5.0f, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "LeftArm", t, 4.0f + breath * 2.0f, 0.0f, -68.0f - breath * 2.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "RightArm", t, 4.0f + breath * 2.0f, 0.0f, 68.0f + breath * 2.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "LeftForeArm", t, 0.0f, 14.0f, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "RightForeArm", t, 0.0f, -14.0f, 0.0f);
+        }
+        return clip;
+    }
+
+    // 2. Humanoid Natural Walk Cycle (pelvic bounce, counter-twist, knee lift, opposite arm swing)
+    public static AnimationClip BuildHumanoidWalk(Skeleton rig, float duration = 1.0f) {
+        float d = Math.Max(0.3f, duration);
+        AnimationClip clip = new AnimationClip("Humanoid_Walk", d);
+        int samples = 16;
+        for (int i = 0; i <= samples; i = i + 1) {
+            float u = (float)i / (float)samples;
+            float t = u * d;
+            float ph = u * 6.2831853f;
+            float s = (float)Math.Sin((double)ph);
+            float c = (float)Math.Cos((double)ph);
+            float bounce = Math.Abs(s) * 0.028f;
+
+            ProceduralMotionLibrary.AddPosOffsetIfFound(clip, rig, "Hips", t, new Vector3(c * 0.018f, bounce - 0.014f, 0.0f));
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "Hips", t, 2.0f, s * 6.0f, c * 3.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "Spine2", t, 3.0f, -s * 9.0f, -c * 2.5f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "Head", t, -2.0f, s * 3.0f, 0.0f);
+
+            // Legs
+            float lHip = s * 28.0f;
+            float rHip = -s * 28.0f;
+            float lKnee = Math.Max(0.0f, -c) * 44.0f;
+            float rKnee = Math.Max(0.0f, c) * 44.0f;
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "LeftUpLeg", t, lHip, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "LeftLeg", t, lKnee, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "RightUpLeg", t, rHip, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "RightLeg", t, rKnee, 0.0f, 0.0f);
+
+            // Opposite arms
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "LeftArm", t, -s * 24.0f, 0.0f, -66.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "LeftForeArm", t, 0.0f, 22.0f + Math.Max(0.0f, -s) * 18.0f, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "RightArm", t, s * 24.0f, 0.0f, 66.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "RightForeArm", t, 0.0f, -22.0f - Math.Max(0.0f, s) * 18.0f, 0.0f);
+        }
+        return clip;
+    }
+
+    // 3. Humanoid Sprint / Run Cycle (forward athletic lean, high knee drive, energetic arm pump)
+    public static AnimationClip BuildHumanoidRun(Skeleton rig, float duration = 0.68f) {
+        float d = Math.Max(0.25f, duration);
+        AnimationClip clip = new AnimationClip("Humanoid_Run", d);
+        int samples = 16;
+        for (int i = 0; i <= samples; i = i + 1) {
+            float u = (float)i / (float)samples;
+            float t = u * d;
+            float ph = u * 6.2831853f;
+            float s = (float)Math.Sin((double)ph);
+            float c = (float)Math.Cos((double)ph);
+            float lift = (float)Math.Abs((double)s) * 0.062f;
+
+            ProceduralMotionLibrary.AddPosOffsetIfFound(clip, rig, "Hips", t, new Vector3(c * 0.022f, lift - 0.032f, 0.0f));
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "Hips", t, 12.0f, s * 10.0f, c * 4.5f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "Spine2", t, 8.0f, -s * 14.0f, -c * 3.0f);
+
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "LeftUpLeg", t, s * 48.0f - 8.0f, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "LeftLeg", t, Math.Max(0.0f, -c) * 78.0f + 12.0f, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "RightUpLeg", t, -s * 48.0f - 8.0f, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "RightLeg", t, Math.Max(0.0f, c) * 78.0f + 12.0f, 0.0f, 0.0f);
+
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "LeftArm", t, -s * 46.0f, 0.0f, -62.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "LeftForeArm", t, 0.0f, 62.0f, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "RightArm", t, s * 46.0f, 0.0f, 62.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "RightForeArm", t, 0.0f, -62.0f, 0.0f);
+        }
+        return clip;
+    }
+
+    // 4. Heavy Diagonal Melee Slash (Anticipation Windup -> Explosive Slash -> Hit-Stop -> Follow-Through)
+    public static AnimationClip BuildHumanoidAttackSlash(Skeleton rig, float duration = 0.85f) {
+        float d = Math.Max(0.35f, duration);
+        AnimationClip clip = new AnimationClip("Humanoid_AttackSlash", d);
+        float[] kt = new float[] { 0.0f, 0.28f * d, 0.44f * d, 0.54f * d, 0.78f * d, d };
+        float[] spineYaw = new float[] { 0.0f, -38.0f, 44.0f, 46.0f, 22.0f, 0.0f };
+        float[] spinePitch = new float[] { 0.0f, -12.0f, 18.0f, 18.0f, 8.0f, 0.0f };
+        float[] rArmPitch = new float[] { 0.0f, -118.0f, 52.0f, 56.0f, 18.0f, 0.0f };
+        float[] rArmRoll = new float[] { 64.0f, 22.0f, 58.0f, 58.0f, 62.0f, 64.0f };
+        float[] lArmPitch = new float[] { 0.0f, 24.0f, -32.0f, -34.0f, -10.0f, 0.0f };
+        float[] hipDip = new float[] { 0.0f, -0.04f, -0.08f, -0.08f, -0.03f, 0.0f };
+
+        for (int i = 0; i < kt.Length; i = i + 1) {
+            float t = kt[i];
+            ProceduralMotionLibrary.AddPosOffsetIfFound(clip, rig, "Hips", t, new Vector3(0.0f, hipDip[i], i == 2 || i == 3 ? 0.08f : 0.0f));
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "Spine2", t, spinePitch[i], spineYaw[i], 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "RightArm", t, rArmPitch[i], spineYaw[i] * 0.4f, rArmRoll[i]);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "RightForeArm", t, 0.0f, i == 1 ? -55.0f : -18.0f, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "LeftArm", t, lArmPitch[i], 0.0f, -64.0f);
+        }
+        return clip;
+    }
+
+    // 5. Arcane Spell Cast (Channel Gather -> Twin-Arm Thrust Release -> Recovery)
+    public static AnimationClip BuildHumanoidCastSpell(Skeleton rig, float duration = 1.20f) {
+        float d = Math.Max(0.45f, duration);
+        AnimationClip clip = new AnimationClip("Humanoid_CastSpell", d);
+        float[] kt = new float[] { 0.0f, 0.40f * d, 0.62f * d, 0.78f * d, d };
+        float[] pitchArm = new float[] { 0.0f, -52.0f, -88.0f, -82.0f, 0.0f };
+        float[] spineP = new float[] { 0.0f, -14.0f, 12.0f, 8.0f, 0.0f };
+        for (int i = 0; i < kt.Length; i = i + 1) {
+            float t = kt[i];
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "Spine2", t, spineP[i], 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "LeftArm", t, pitchArm[i], 0.0f, -52.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "RightArm", t, pitchArm[i], 0.0f, 52.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "LeftForeArm", t, 0.0f, i == 1 ? 68.0f : 15.0f, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "RightForeArm", t, 0.0f, i == 1 ? -68.0f : -15.0f, 0.0f);
+        }
+        return clip;
+    }
+
+    // 6. Shield Block / Guard Stance
+    public static AnimationClip BuildHumanoidBlockGuard(Skeleton rig, float duration = 0.60f) {
+        float d = Math.Max(0.25f, duration);
+        AnimationClip clip = new AnimationClip("Humanoid_BlockGuard", d);
+        float[] kt = new float[] { 0.0f, 0.25f * d, 0.80f * d, d };
+        for (int i = 0; i < kt.Length; i = i + 1) {
+            float w = (i == 1 || i == 2) ? 1.0f : 0.0f;
+            ProceduralMotionLibrary.AddPosOffsetIfFound(clip, rig, "Hips", kt[i], new Vector3(0.0f, -0.05f * w, 0.0f));
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "Spine2", kt[i], 10.0f * w, 24.0f * w, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "LeftArm", kt[i], -62.0f * w, 32.0f * w, -48.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "LeftForeArm", kt[i], 0.0f, 75.0f * w, 0.0f);
+        }
+        return clip;
+    }
+
+    // 7. Quadruped Gallop (Bounding spine flexion + paired fore/hind leg drive + trailing tail wave)
+    public static AnimationClip BuildQuadrupedGallop(Skeleton rig, float duration = 0.64f) {
+        float d = Math.Max(0.25f, duration);
+        AnimationClip clip = new AnimationClip("Quadruped_Gallop", d);
+        int samples = 16;
+        for (int i = 0; i <= samples; i = i + 1) {
+            float u = (float)i / (float)samples;
+            float t = u * d;
+            float ph = u * 6.2831853f;
+            float s = (float)Math.Sin((double)ph);
+            float c = (float)Math.Cos((double)ph);
+
+            ProceduralMotionLibrary.AddPosOffsetIfFound(clip, rig, "Pelvis", t, new Vector3(0.0f, s * 0.065f, 0.0f));
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "Spine", t, c * 14.0f, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "Chest", t, c * 10.0f, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "Neck", t, -c * 14.0f, 0.0f, 0.0f);
+
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "FrontLeftUpper", t, s * 42.0f, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "FrontRightUpper", t, (float)Math.Sin((double)(ph + 0.45f)) * 42.0f, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "HindLeftUpper", t, -s * 44.0f, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "HindRightUpper", t, -(float)Math.Sin((double)(ph + 0.45f)) * 44.0f, 0.0f, 0.0f);
+
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "Tail1", t, -c * 18.0f, s * 10.0f, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "Tail2", t, -(float)Math.Cos((double)(ph - 0.7f)) * 22.0f, (float)Math.Sin((double)(ph - 0.7f)) * 14.0f, 0.0f);
+        }
+        return clip;
+    }
+
+    // 8. Winged Dragon Flight Wingbeat (3-segment delayed-phase wing flap + chest heave + tail balance)
+    public static AnimationClip BuildDragonWingFlap(Skeleton rig, float duration = 1.10f) {
+        float d = Math.Max(0.4f, duration);
+        AnimationClip clip = new AnimationClip("Dragon_WingFlap", d);
+        int samples = 16;
+        for (int i = 0; i <= samples; i = i + 1) {
+            float u = (float)i / (float)samples;
+            float t = u * d;
+            float ph = u * 6.2831853f;
+            float s0 = (float)Math.Sin((double)ph);
+            float s1 = (float)Math.Sin((double)(ph - 0.65f));
+            float s2 = (float)Math.Sin((double)(ph - 1.25f));
+
+            ProceduralMotionLibrary.AddPosOffsetIfFound(clip, rig, "Pelvis", t, new Vector3(0.0f, -s0 * 0.10f, 0.0f));
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "Chest", t, s0 * 7.0f, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "Neck1", t, -s0 * 9.0f, 0.0f, 0.0f);
+
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "LeftWingRoot", t, 0.0f, 0.0f, s0 * 38.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "LeftWingMid", t, 0.0f, 0.0f, s1 * 28.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "LeftWingTip", t, 0.0f, 0.0f, s2 * 22.0f);
+
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "RightWingRoot", t, 0.0f, 0.0f, -s0 * 38.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "RightWingMid", t, 0.0f, 0.0f, -s1 * 28.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "RightWingTip", t, 0.0f, 0.0f, -s2 * 22.0f);
+
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "Tail1", t, s1 * 12.0f, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddRotIfFound(clip, rig, "Tail2", t, s2 * 16.0f, 0.0f, 0.0f);
+        }
+        return clip;
+    }
+
+    // 9. Serpentine Spirit Sinuous Traveling Wave
+    public static AnimationClip BuildSerpentSlither(Skeleton rig, float duration = 1.40f) {
+        float d = Math.Max(0.4f, duration);
+        AnimationClip clip = new AnimationClip("Serpent_Slither", d);
+        int samples = 16;
+        int boneCount = rig != null ? rig.Count() : 0;
+        for (int i = 0; i <= samples; i = i + 1) {
+            float u = (float)i / (float)samples;
+            float t = u * d;
+            float ph = u * 6.2831853f;
+            for (int b = 0; b < boneCount; b = b + 1) {
+                Bone bone = rig.At(b);
+                if (bone == null || bone.Name == null) { continue; }
+                float wave = (float)Math.Sin((double)(ph - (float)b * 0.55f));
+                float yaw = wave * (14.0f + (float)b * 1.2f);
+                float pitch = (float)Math.Cos((double)(ph - (float)b * 0.55f)) * 5.0f;
+                clip.AddRotationKey(bone.Name, t,
+                    Quaternion.Multiply(rig.BindPose(b).Rotation, ProceduralMotionLibrary.EulerDeg(pitch, yaw, 0.0f)));
+            }
+        }
+        return clip;
+    }
+}

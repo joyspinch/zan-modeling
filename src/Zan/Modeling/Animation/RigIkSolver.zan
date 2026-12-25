@@ -1,0 +1,219 @@
+using System;
+using System.Numerics;
+using Zan.Game.Animation;
+
+namespace Zan.Modeling.Animation;
+
+// Pure-Zan Real-Time Game Rig IK & Secondary Motion Physics Solver:
+// - SolveTwoBoneIk: Analytic Law-of-Cosines 2-Bone IK with pole-vector plane alignment (foot grounding, arm reach)
+// - SolveLookAtAim: Clamped smooth Aim/Look-At IK for Head, Neck, Spine, and Creature Jaw/Head tracking
+// - ApplySpringFollowThrough: Spring-damper secondary motion physics for tails, capes, hair braids, and chains
+public static class RigIkSolver {
+    private static Vector3 SafeUnit(Vector3 v, Vector3 fallback) {
+        float lenSq = v.LengthSquared();
+        if (lenSq <= 1.0e-12f) { return fallback; }
+        return Vector3.Multiply(v, 1.0f / (float)Math.Sqrt((double)lenSq));
+    }
+
+    private static Vector3 RotateByQuat(Quaternion q, Vector3 v) {
+        Vector3 u = new Vector3(q.X, q.Y, q.Z);
+        float s = q.W;
+        Vector3 uv = Vector3.Cross(u, v);
+        Vector3 uuv = Vector3.Cross(u, uv);
+        return Vector3.Add(v, Vector3.Multiply(Vector3.Add(Vector3.Multiply(uv, s), uuv), 2.0f));
+    }
+
+    private static Quaternion FromAxisAngle(Vector3 axis, float angleRad) {
+        Vector3 u = RigIkSolver.SafeUnit(axis, Vector3.UnitY);
+        double half = (double)angleRad * 0.5;
+        float s = (float)Math.Sin(half);
+        float c = (float)Math.Cos(half);
+        return new Quaternion(u.X * s, u.Y * s, u.Z * s, c);
+    }
+
+    private static Quaternion FromToRotation(Vector3 fromDir, Vector3 toDir) {
+        Vector3 a = RigIkSolver.SafeUnit(fromDir, Vector3.UnitZ);
+        Vector3 b = RigIkSolver.SafeUnit(toDir, Vector3.UnitZ);
+        float dot = Math.Clamp(Vector3.Dot(a, b), -1.0f, 1.0f);
+        if (dot > 0.99999f) { return Quaternion.Identity; }
+        if (dot < -0.99999f) {
+            Vector3 ortho = Math.Abs(a.X) < 0.9f ? Vector3.UnitX : Vector3.UnitY;
+            Vector3 ax = RigIkSolver.SafeUnit(Vector3.Cross(a, ortho), Vector3.UnitY);
+            return new Quaternion(ax.X, ax.Y, ax.Z, 0.0f);
+        }
+        Vector3 cross = Vector3.Cross(a, b);
+        float s = (float)Math.Sqrt((double)((1.0f + dot) * 2.0f));
+        float invS = 1.0f / Math.Max(1.0e-6f, s);
+        Quaternion q = new Quaternion(cross.X * invS, cross.Y * invS, cross.Z * invS, s * 0.5f);
+        float len = (float)Math.Sqrt((double)(q.X * q.X + q.Y * q.Y + q.Z * q.Z + q.W * q.W));
+        if (len > 1.0e-6f) {
+            float il = 1.0f / len;
+            return new Quaternion(q.X * il, q.Y * il, q.Z * il, q.W * il);
+        }
+        return Quaternion.Identity;
+    }
+
+    // Analytic Law-of-Cosines 2-Bone IK Solver (rootBone -> midBone -> tipBone).
+    // Aligns tipBone smoothly to targetWorldPos while keeping midBone (knee/elbow) bent toward poleWorldHint.
+    public static bool SolveTwoBoneIk(
+        Skeleton rig,
+        int rootBone,
+        int midBone,
+        int tipBone,
+        Vector3 targetWorldPos,
+        Vector3 poleWorldHint,
+        float weight = 1.0f) {
+        if (rig == null) { return false; }
+        int count = rig.Count();
+        if (rootBone < 0 || midBone < 0 || tipBone < 0 || rootBone >= count || midBone >= count || tipBone >= count) {
+            return false;
+        }
+        float w = Math.Clamp(weight, 0.0f, 1.0f);
+        if (w <= 1.0e-4f) { return true; }
+
+        rig.ComputeWorldPoses();
+        Transform3D wRoot = rig.WorldPose(rootBone);
+        Transform3D wMid = rig.WorldPose(midBone);
+        Transform3D wTip = rig.WorldPose(tipBone);
+
+        Vector3 a = wRoot.Position;
+        Vector3 b = wMid.Position;
+        Vector3 c = wTip.Position;
+
+        Vector3 ab = Vector3.Subtract(b, a);
+        Vector3 bc = Vector3.Subtract(c, b);
+        float lenA = ab.Length();
+        float lenB = bc.Length();
+        if (lenA <= 1.0e-5f || lenB <= 1.0e-5f) { return false; }
+
+        Vector3 at = Vector3.Subtract(targetWorldPos, a);
+        float distRaw = at.Length();
+        float minReach = Math.Abs(lenA - lenB) + 1.0e-4f;
+        float maxReach = (lenA + lenB) * 0.9992f;
+        float dist = Math.Clamp(distRaw, minReach, maxReach);
+        Vector3 dirT = RigIkSolver.SafeUnit(at, RigIkSolver.SafeUnit(Vector3.Subtract(c, a), Vector3.UnitY));
+
+        // Law of Cosines for angle at rootBone (alpha)
+        float cosAlpha = Math.Clamp((lenA * lenA + dist * dist - lenB * lenB) / (2.0f * lenA * dist), -1.0f, 1.0f);
+        float sinAlpha = (float)Math.Sqrt((double)Math.Max(0.0f, 1.0f - cosAlpha * cosAlpha));
+
+        // Build bend plane normal using poleWorldHint
+        Vector3 toPole = Vector3.Subtract(poleWorldHint, a);
+        Vector3 poleProj = Vector3.Subtract(toPole, Vector3.Multiply(dirT, Vector3.Dot(toPole, dirT)));
+        Vector3 bendDir = RigIkSolver.SafeUnit(poleProj,
+            RigIkSolver.SafeUnit(Vector3.Subtract(ab, Vector3.Multiply(dirT, Vector3.Dot(ab, dirT))), Vector3.UnitZ));
+
+        // Desired world position of midBone (knee/elbow) and tipBone
+        Vector3 desiredB = Vector3.Add(a,
+            Vector3.Add(Vector3.Multiply(dirT, lenA * cosAlpha), Vector3.Multiply(bendDir, lenA * sinAlpha)));
+        Vector3 desiredC = Vector3.Add(a, Vector3.Multiply(dirT, dist));
+
+        // Rotate rootBone so ab aligns with (desiredB - a)
+        Vector3 curAbDir = RigIkSolver.SafeUnit(ab, Vector3.UnitY);
+        Vector3 newAbDir = RigIkSolver.SafeUnit(Vector3.Subtract(desiredB, a), curAbDir);
+        Quaternion deltaRoot = RigIkSolver.FromToRotation(curAbDir, newAbDir);
+        Quaternion targetRootRot = Quaternion.Multiply(deltaRoot, wRoot.Rotation);
+        Quaternion blendedRootRot = AnimMath.Slerp(wRoot.Rotation, targetRootRot, w);
+        rig.SetWorldPose(rootBone, new Transform3D(wRoot.Position, blendedRootRot, wRoot.Scale));
+
+        // Recompute midBone world pose after root update, then rotate midBone so bc aligns with (desiredC - bNew)
+        rig.ComputeWorldPoses();
+        Transform3D wMidNew = rig.WorldPose(midBone);
+        Transform3D wTipNew = rig.WorldPose(tipBone);
+        Vector3 curBcDir = RigIkSolver.SafeUnit(Vector3.Subtract(wTipNew.Position, wMidNew.Position), Vector3.UnitY);
+        Vector3 newBcDir = RigIkSolver.SafeUnit(Vector3.Subtract(desiredC, wMidNew.Position), curBcDir);
+        Quaternion deltaMid = RigIkSolver.FromToRotation(curBcDir, newBcDir);
+        Quaternion targetMidRot = Quaternion.Multiply(deltaMid, wMidNew.Rotation);
+        Quaternion blendedMidRot = AnimMath.Slerp(wMidNew.Rotation, targetMidRot, w);
+        rig.SetWorldPose(midBone, new Transform3D(wMidNew.Position, blendedMidRot, wMidNew.Scale));
+        rig.ComputeWorldPoses();
+        return true;
+    }
+
+    // Smooth clamped Aim / Look-At IK for Head, Neck, Spine, or Creature Jaw tracking a world target.
+    public static bool SolveLookAtAim(
+        Skeleton rig,
+        int boneIndex,
+        Vector3 targetWorldPos,
+        Vector3 localForwardAxis,
+        float maxAngleDeg = 65.0f,
+        float weight = 1.0f) {
+        if (rig == null || boneIndex < 0 || boneIndex >= rig.Count()) { return false; }
+        float w = Math.Clamp(weight, 0.0f, 1.0f);
+        if (w <= 1.0e-4f) { return true; }
+
+        rig.ComputeWorldPoses();
+        Transform3D wPose = rig.WorldPose(boneIndex);
+        Vector3 toTarget = Vector3.Subtract(targetWorldPos, wPose.Position);
+        if (toTarget.LengthSquared() <= 1.0e-8f) { return false; }
+        Vector3 desiredFwd = RigIkSolver.SafeUnit(toTarget, Vector3.UnitZ);
+        Vector3 curFwd = RigIkSolver.SafeUnit(
+            RigIkSolver.RotateByQuat(wPose.Rotation, RigIkSolver.SafeUnit(localForwardAxis, Vector3.UnitZ)),
+            Vector3.UnitZ);
+
+        float dot = Math.Clamp(Vector3.Dot(curFwd, desiredFwd), -1.0f, 1.0f);
+        float angle = (float)Math.Acos((double)dot);
+        float maxRad = (float)((double)Math.Clamp(maxAngleDeg, 1.0f, 175.0f) * (Math.PI / 180.0));
+        if (angle > 1.0e-5f) {
+            float clampedAngle = Math.Min(angle, maxRad);
+            Vector3 rotAxis = RigIkSolver.SafeUnit(Vector3.Cross(curFwd, desiredFwd), Vector3.UnitY);
+            Quaternion delta = RigIkSolver.FromAxisAngle(rotAxis, clampedAngle * w);
+            Quaternion newRot = Quaternion.Multiply(delta, wPose.Rotation);
+            rig.SetWorldPose(boneIndex, new Transform3D(wPose.Position, newRot, wPose.Scale));
+            rig.ComputeWorldPoses();
+        }
+        return true;
+    }
+
+    // Spring-Damper Secondary Motion Physics for bone chains (tails, capes, braids, hanging chains).
+    // Updates prevTipWorld[] in-place across simulation steps so bones trail motion with organic inertia & gravity.
+    public static void ApplySpringFollowThrough(
+        Skeleton rig,
+        int[] chainBones,
+        Vector3[] prevTipWorld,
+        Vector3[] tipVelocity,
+        float dt,
+        float stiffness = 16.0f,
+        float damping = 0.82f,
+        float gravityY = -6.0f) {
+        if (rig == null || chainBones == null || prevTipWorld == null || tipVelocity == null) { return; }
+        int n = chainBones.Length;
+        if (n < 2 || prevTipWorld.Length < n || tipVelocity.Length < n) { return; }
+        float stepDt = Math.Clamp(dt, 0.001f, 0.05f);
+        float damp = Math.Clamp(damping, 0.1f, 0.99f);
+
+        rig.ComputeWorldPoses();
+        for (int i = 0; i + 1 < n; i = i + 1) {
+            int bi = chainBones[i];
+            int bNext = chainBones[i + 1];
+            if (bi < 0 || bNext < 0 || bi >= rig.Count() || bNext >= rig.Count()) { continue; }
+
+            Transform3D wCur = rig.WorldPose(bi);
+            Transform3D wNxt = rig.WorldPose(bNext);
+            Vector3 restVec = Vector3.Subtract(wNxt.Position, wCur.Position);
+            float segLen = restVec.Length();
+            if (segLen <= 1.0e-5f) { continue; }
+
+            Vector3 targetTip = wNxt.Position;
+            Vector3 curSim = prevTipWorld[i];
+            if (curSim.LengthSquared() <= 1.0e-10f) { curSim = targetTip; }
+
+            Vector3 springForce = Vector3.Multiply(Vector3.Subtract(targetTip, curSim), stiffness);
+            Vector3 gravForce = new Vector3(0.0f, gravityY, 0.0f);
+            Vector3 vel = Vector3.Add(tipVelocity[i], Vector3.Multiply(Vector3.Add(springForce, gravForce), stepDt));
+            vel = Vector3.Multiply(vel, damp);
+            Vector3 nextSim = Vector3.Add(curSim, Vector3.Multiply(vel, stepDt));
+
+            // Project back onto bone length sphere so bone never stretches
+            Vector3 dirSim = RigIkSolver.SafeUnit(Vector3.Subtract(nextSim, wCur.Position), RigIkSolver.SafeUnit(restVec, Vector3.UnitZ));
+            Vector3 constrainedTip = Vector3.Add(wCur.Position, Vector3.Multiply(dirSim, segLen));
+            prevTipWorld[i] = constrainedTip;
+            tipVelocity[i] = vel;
+
+            Vector3 restDir = Vector3.Multiply(restVec, 1.0f / segLen);
+            Quaternion delta = RigIkSolver.FromToRotation(restDir, dirSim);
+            rig.SetWorldPose(bi, new Transform3D(wCur.Position, Quaternion.Multiply(delta, wCur.Rotation), wCur.Scale));
+            rig.ComputeWorldPoses();
+        }
+    }
+}
