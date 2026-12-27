@@ -1,0 +1,499 @@
+using System;
+
+namespace Zan.Modeling.Textures;
+
+// Physically modelled ground & forest-floor PBR generator ported from MapSynth (ground.rs).
+// Simulates self-affine soil bed + damp hollows + z-buffered deposition of soil crumbs, pebbles,
+// twigs, conifer needles/straw, living arching grass tufts, fallen leaves (with veins & decay holes),
+// and clover rosettes, followed by soft height blur and horizon AO grounding.
+public sealed class MapSynthGround {
+    public static const int KindCrumb = 0;
+    public static const int KindPebble = 1;
+    public static const int KindTwig = 2;
+    public static const int KindStraw = 3;
+    public static const int KindTuft = 4;
+    public static const int KindLeafEllipse = 5;
+    public static const int KindLeafLobed = 6;
+    public static const int KindRosette = 7;
+
+    private static void DecayColor(float fr, float fg, float fb, float dr, float dg, float db, float age,
+                                   out float r, out float g, out float b) {
+        float hr = dr * 0.35f;
+        float hg = dg * 0.30f;
+        float hb = db * 0.28f;
+        if (age < 0.5f) {
+            float t = MapSynthNoise.Smooth(0.0f, 0.5f, age);
+            r = MapSynthNoise.Lerp(fr, dr, t);
+            g = MapSynthNoise.Lerp(fg, dg, t);
+            b = MapSynthNoise.Lerp(fb, db, t);
+        } else {
+            float t = MapSynthNoise.Smooth(0.5f, 1.0f, age);
+            r = MapSynthNoise.Lerp(dr, hr, t);
+            g = MapSynthNoise.Lerp(dg, hg, t);
+            b = MapSynthNoise.Lerp(db, hb, t);
+        }
+    }
+
+    private static void LeafShape(int kind, float u, float v, float wid, out float inside, out float vein) {
+        inside = 0.0f;
+        vein = 0.0f;
+        if (kind == MapSynthGround.KindRosette) {
+            // 3 round clover leaflets around origin
+            float best = 0.0f;
+            for (int k = 0; k < 3; k = k + 1) {
+                double a = (double)k * 2.0943951;
+                float cx = (float)Math.Cos(a) * 0.45f;
+                float cy = (float)Math.Sin(a) * 0.45f;
+                float dx = u - cx;
+                float dy = v - cy;
+                float d = (float)Math.Sqrt((double)(dx * dx + dy * dy)) / 0.48f;
+                if (d < 1.0f) {
+                    float ins = 1.0f - d;
+                    if (ins > best) { best = ins; }
+                }
+            }
+            inside = best;
+            vein = inside > 0.0f ? MapSynthNoise.Smooth(0.18f, 0.0f, Math.Abs(u * v)) * 0.5f : 0.0f;
+            return;
+        }
+        if (Math.Abs(u) >= 1.0f) { return; }
+        float env = (float)Math.Sqrt((double)MapSynthNoise.Clamp(1.0f - u * u, 0.0f, 1.0f));
+        float halfW = wid * env * (0.85f + 0.15f * (1.0f - Math.Abs(u)));
+        if (kind == MapSynthGround.KindLeafLobed) {
+            halfW = halfW * (0.78f + 0.28f * (float)Math.Sin((double)(u * 9.5f)));
+        }
+        float av = Math.Abs(v);
+        if (av >= halfW || halfW < 0.001f) { return; }
+        inside = 1.0f - av / halfW;
+        float midrib = MapSynthNoise.Smooth(0.08f, 0.0f, av);
+        float sideV = MapSynthNoise.Smooth(0.16f, 0.0f, Math.Abs((float)Math.Sin((double)((u - av * 1.1f) * 12.0f))));
+        vein = midrib > sideV * 0.6f ? midrib : sideV * 0.6f;
+    }
+
+    private static float RestHeight(MapSynthField h, float cx, float cy, float r, float sag, out float gx, out float gy) {
+        float z0 = h.Sample(cx, cy);
+        float zR = h.Sample(cx + r, cy);
+        float zL = h.Sample(cx - r, cy);
+        float zD = h.Sample(cx, cy + r);
+        float zU = h.Sample(cx, cy - r);
+        float best = z0;
+        if (zR > best) { best = zR; }
+        if (zL > best) { best = zL; }
+        if (zD > best) { best = zD; }
+        if (zU > best) { best = zU; }
+        float mean = (z0 + zR + zL + zD + zU) * 0.2f;
+        float denom = 2.0f * (r > 1.0f ? r : 1.0f);
+        gx = (zR - zL) / denom;
+        gy = (zD - zU) / denom;
+        return MapSynthNoise.Lerp(best, mean, sag);
+    }
+
+    private static void StampFall(MapSynthSurface surf, MapSynthNoise rng, int kind, float perM2,
+                                  float minLenM, float maxLenM, float minAge, float maxAge,
+                                  float clump, float clumpM,
+                                  float fr, float fg, float fb, float dr, float dg, float db, int layerSeed) {
+        int n = surf.Size;
+        float nf = (float)n;
+        float texel = surf.SizeMeters / nf;
+        int count = (int)(perM2 * surf.SizeMeters * surf.SizeMeters);
+        if (count <= 0) { return; }
+        int cells = (int)Math.Round((double)(surf.SizeMeters / (clumpM > 0.05f ? clumpM : 0.5f)));
+        if (cells < 1) { cells = 1; }
+
+        int placed = 0;
+        int tries = 0;
+        int maxTries = count * 6;
+        while (placed < count && tries < maxTries) {
+            tries = tries + 1;
+            float cx = rng.NextFloat() * nf;
+            float cy = rng.NextFloat() * nf;
+            if (clump > 0.0f) {
+                float m = 0.5f + 0.5f * MapSynthNoise.Fbm(cx / nf, cy / nf, cells, 3, 0.6f, layerSeed);
+                float prob = MapSynthNoise.Lerp(1.0f, MapSynthNoise.Smooth(0.44f, 0.62f, m), clump);
+                if (rng.NextFloat() > prob) { continue; }
+            }
+            placed = placed + 1;
+            float len = rng.Range(minLenM, maxLenM) / texel;
+            float age = rng.Range(minAge, maxAge);
+            float tint = 1.0f + 0.16f * rng.Normal();
+            float hue = 0.05f * rng.Normal();
+            float br = 0.0f; float bg = 0.0f; float bb = 0.0f;
+            MapSynthGround.DecayColor(fr, fg, fb, dr, dg, db, age, out br, out bg, out bb);
+            float cR = MapSynthNoise.Clamp(br * tint * (1.0f + hue), 0.0f, 1.0f);
+            float cG = MapSynthNoise.Clamp(bg * tint, 0.0f, 1.0f);
+            float cB = MapSynthNoise.Clamp(bb * tint * (1.0f - hue), 0.0f, 1.0f);
+
+            if (kind == MapSynthGround.KindCrumb || kind == MapSynthGround.KindPebble) {
+                float r = len * 0.5f;
+                if (r < 0.7f) { r = 0.7f; }
+                float gx = 0.0f; float gy = 0.0f;
+                float z0 = MapSynthGround.RestHeight(surf.Height, cx, cy, r, 0.7f, out gx, out gy);
+                float flat = kind == MapSynthGround.KindPebble ? 0.50f : 0.25f;
+                float ecc = rng.Range(0.6f, 1.0f);
+                double a = (double)rng.NextFloat() * 6.2831853;
+                float sa = (float)Math.Sin(a);
+                float ca = (float)Math.Cos(a);
+                int ri = (int)Math.Ceiling((double)r) + 1;
+                int icx = (int)cx;
+                int icy = (int)cy;
+                float rgh = kind == MapSynthGround.KindPebble ? 0.55f : 0.90f;
+                for (int dy = -ri; dy <= ri; dy = dy + 1) {
+                    for (int dx = -ri; dx <= ri; dx = dx + 1) {
+                        float lx = ((float)dx * ca - (float)dy * sa) / r;
+                        float ly = ((float)dx * sa + (float)dy * ca) / (r * ecc);
+                        float q = lx * lx + ly * ly;
+                        if (q >= 1.0f) { continue; }
+                        float z = z0 - 0.30f * r * texel * flat + (float)Math.Sqrt((double)(1.0f - q)) * r * texel * flat;
+                        int k = surf.Height.Index(icx + dx, icy + dy);
+                        if (z > surf.Height.Data[k]) {
+                            surf.Height.Data[k] = z;
+                            float sh = 0.85f + 0.30f * (1.0f - q);
+                            surf.AlbedoR[k] = MapSynthNoise.Clamp(cR * sh, 0.0f, 1.0f);
+                            surf.AlbedoG[k] = MapSynthNoise.Clamp(cG * sh, 0.0f, 1.0f);
+                            surf.AlbedoB[k] = MapSynthNoise.Clamp(cB * sh, 0.0f, 1.0f);
+                            surf.Roughness.Data[k] = rgh;
+                        }
+                    }
+                }
+            } else if (kind == MapSynthGround.KindTwig || kind == MapSynthGround.KindStraw) {
+                float rad = kind == MapSynthGround.KindTwig
+                    ? rng.Range(0.6f, 1.0f) * MapSynthNoise.Clamp(len * 0.025f, 0.7f, 3.5f)
+                    : rng.Range(0.5f, 0.9f);
+                float a = rng.NextFloat() * 6.2831853f;
+                float bend = rng.Normal() * 0.55f / (len > 4.0f ? len : 4.0f);
+                int steps = (int)len;
+                if (steps < 2) { steps = 2; }
+                float gx = 0.0f; float gy = 0.0f;
+                float z0 = MapSynthGround.RestHeight(surf.Height, cx, cy, len * 0.5f, 0.35f, out gx, out gy);
+                float x = cx - (float)Math.Cos((double)a) * len * 0.5f;
+                float y = cy - (float)Math.Sin((double)a) * len * 0.5f;
+                int ri = (int)Math.Ceiling((double)rad) + 1;
+                for (int s = 0; s < steps; s = s + 1) {
+                    float t = (float)s / (float)steps;
+                    a = a + bend;
+                    x = x + (float)Math.Cos((double)a);
+                    y = y + (float)Math.Sin((double)a);
+                    float support = kind == MapSynthGround.KindTwig ? z0 : surf.Height.Sample(x, y);
+                    float rr = rad * (kind == MapSynthGround.KindTwig ? (1.0f - 0.5f * t) : (1.0f - 0.3f * t));
+                    if (rr < 0.5f) { rr = 0.5f; }
+                    int ix = (int)x; int iy = (int)y;
+                    for (int dy = -ri; dy <= ri; dy = dy + 1) {
+                        for (int dx = -ri; dx <= ri; dx = dx + 1) {
+                            float d = (float)Math.Sqrt((double)(dx * dx + dy * dy));
+                            if (d > rr) { continue; }
+                            float u2 = d / rr;
+                            float prof = (float)Math.Sqrt((double)MapSynthNoise.Clamp(1.0f - u2 * u2, 0.0f, 1.0f));
+                            float z = support + rr * texel * (kind == MapSynthGround.KindTwig ? (0.7f + prof) : (0.3f + 0.5f * prof));
+                            int k = surf.Height.Index(ix + dx, iy + dy);
+                            if (z > surf.Height.Data[k]) {
+                                surf.Height.Data[k] = z;
+                                float sh = 0.72f + 0.42f * prof;
+                                surf.AlbedoR[k] = MapSynthNoise.Clamp(cR * sh, 0.0f, 1.0f);
+                                surf.AlbedoG[k] = MapSynthNoise.Clamp(cG * sh, 0.0f, 1.0f);
+                                surf.AlbedoB[k] = MapSynthNoise.Clamp(cB * sh, 0.0f, 1.0f);
+                                surf.Roughness.Data[k] = 0.72f;
+                            }
+                        }
+                    }
+                }
+            } else if (kind == MapSynthGround.KindTuft) {
+                int blades = 5 + rng.Below(7);
+                float gx = 0.0f; float gy = 0.0f;
+                float z0 = MapSynthGround.RestHeight(surf.Height, cx, cy, 2.0f, 0.5f, out gx, out gy);
+                float lean = rng.NextFloat() * 6.2831853f;
+                for (int bi = 0; bi < blades; bi = bi + 1) {
+                    float aa = lean + rng.Normal() * 0.95f;
+                    float bl = len * rng.Range(0.55f, 1.25f);
+                    float w = rng.Range(0.65f, 1.15f) * MapSynthNoise.Clamp(bl / 24.0f, 0.6f, 1.5f);
+                    float curve = rng.Normal() * 0.03f;
+                    float tall = bl * texel * rng.Range(0.10f, 0.28f);
+                    bool dead = rng.Chance(0.16f);
+                    float bTint = 1.0f + 0.18f * rng.Normal();
+                    float bR = (dead ? dr : fr) * bTint;
+                    float bG = (dead ? dg : fg) * bTint;
+                    float bB = (dead ? db : fb) * bTint;
+                    float x = cx; float y = cy;
+                    int steps = (int)bl + 1;
+                    for (int s = 0; s < steps; s = s + 1) {
+                        float t = (float)s / (float)steps;
+                        aa = aa + curve;
+                        x = x + (float)Math.Cos((double)aa);
+                        y = y + (float)Math.Sin((double)aa);
+                        float rr = w * (1.0f - 0.78f * t);
+                        if (rr < 0.5f) { rr = 0.5f; }
+                        int ri = (int)Math.Ceiling((double)rr);
+                        float z = z0 + tall * (float)Math.Sin(3.14159265 * (double)(0.15f + 0.70f * t));
+                        float tipT = MapSynthNoise.Smooth(0.60f, 1.0f, t) * 0.55f;
+                        float rC = MapSynthNoise.Lerp(bR, dr, tipT);
+                        float gC = MapSynthNoise.Lerp(bG, dg, tipT);
+                        float bC = MapSynthNoise.Lerp(bB, db, tipT);
+                        int ix = (int)x; int iy = (int)y;
+                        for (int dy = -ri; dy <= ri; dy = dy + 1) {
+                            for (int dx = -ri; dx <= ri; dx = dx + 1) {
+                                float d = (float)Math.Sqrt((double)(dx * dx + dy * dy));
+                                if (d > rr) { continue; }
+                                int k = surf.Height.Index(ix + dx, iy + dy);
+                                float zz = z + 0.22f * rr * texel * (1.0f - d / rr);
+                                if (zz > surf.Height.Data[k]) {
+                                    surf.Height.Data[k] = zz;
+                                    float sh = 0.76f + 0.34f * (1.0f - d / rr);
+                                    surf.AlbedoR[k] = MapSynthNoise.Clamp(rC * sh, 0.0f, 1.0f);
+                                    surf.AlbedoG[k] = MapSynthNoise.Clamp(gC * sh, 0.0f, 1.0f);
+                                    surf.AlbedoB[k] = MapSynthNoise.Clamp(bC * sh, 0.0f, 1.0f);
+                                    surf.Roughness.Data[k] = 0.62f;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Fallen leaves (Ellipse / Lobed) & Clover Rosettes
+                bool isRosette = (kind == MapSynthGround.KindRosette);
+                int nLeaf = isRosette ? (1 + rng.Below(3)) : 1;
+                float gx = 0.0f; float gy = 0.0f;
+                float zr = MapSynthGround.RestHeight(surf.Height, cx, cy, len * 0.5f, isRosette ? 0.2f : 0.55f, out gx, out gy);
+                float lift = isRosette ? (len * texel * rng.Range(0.10f, 0.26f)) : 0.0f;
+                for (int li = 0; li < nLeaf; li = li + 1) {
+                    float lx0 = cx + (isRosette && li > 0 ? rng.Normal() * len * 0.55f : 0.0f);
+                    float ly0 = cy + (isRosette && li > 0 ? rng.Normal() * len * 0.55f : 0.0f);
+                    double a = (double)rng.NextFloat() * 6.2831853;
+                    float sa = (float)Math.Sin(a);
+                    float ca = (float)Math.Cos(a);
+                    float half = len * 0.5f;
+                    if (half < 1.0f) { half = 1.0f; }
+                    float wid = isRosette ? 1.0f : (kind == MapSynthGround.KindLeafLobed ? rng.Range(0.45f, 0.60f) : rng.Range(0.32f, 0.46f));
+                    float curl = rng.Range(-0.10f, 0.24f) * len * texel * (0.3f + 0.7f * age);
+                    float holes = MapSynthNoise.Smooth(0.48f, 1.0f, age);
+                    int leafSeed = unchecked((int)rng.NextLong());
+                    int ri = (int)Math.Ceiling((double)half) + 1;
+                    int holeFreq = (int)(nf / (len * 0.4f > 1.0f ? len * 0.4f : 1.0f));
+                    if (holeFreq < 4) { holeFreq = 4; }
+                    for (int dy = -ri; dy <= ri; dy = dy + 1) {
+                        for (int dx = -ri; dx <= ri; dx = dx + 1) {
+                            float u = ((float)dx * ca + (float)dy * sa) / half;
+                            float v = (-(float)dx * sa + (float)dy * ca) / half;
+                            float inside = 0.0f; float vein = 0.0f;
+                            MapSynthGround.LeafShape(kind, u, v, wid, out inside, out vein);
+                            if (inside <= 0.0f) { continue; }
+                            float px = lx0 + (float)dx;
+                            float py = ly0 + (float)dy;
+                            if (holes > 0.0f) {
+                                float hn = 0.5f + 0.5f * MapSynthNoise.Fbm(px / nf, py / nf, holeFreq, 2, 0.5f, leafSeed);
+                                if (hn < holes * (1.0f - vein) * 0.85f) { continue; }
+                            }
+                            int k = surf.Height.Index((int)px, (int)py);
+                            float plane = zr + gx * (float)dx + gy * (float)dy;
+                            float cup = curl * (v * v + 0.3f * u * u);
+                            float baseZ = plane > (surf.Height.Data[k] - 0.4f * texel) ? plane : (surf.Height.Data[k] - 0.4f * texel);
+                            float z = baseZ + 0.12f * texel + cup + lift * (1.0f - 0.5f * (u * u + v * v)) + 0.15f * texel * vein;
+                            if (z > surf.Height.Data[k] - 0.05f * texel) {
+                                float newH = surf.Height.Data[k] + 0.08f * texel;
+                                surf.Height.Data[k] = z > newH ? z : newH;
+                                float edgeDry = MapSynthNoise.Smooth(0.60f, 0.0f, inside) * 0.35f;
+                                float vc = 1.0f + 0.18f * vein;
+                                surf.AlbedoR[k] = MapSynthNoise.Clamp(MapSynthNoise.Lerp(cR, dr, edgeDry) * vc, 0.0f, 1.0f);
+                                surf.AlbedoG[k] = MapSynthNoise.Clamp(MapSynthNoise.Lerp(cG, dg, edgeDry) * vc, 0.0f, 1.0f);
+                                surf.AlbedoB[k] = MapSynthNoise.Clamp(MapSynthNoise.Lerp(cB, db, edgeDry) * vc, 0.0f, 1.0f);
+                                surf.Roughness.Data[k] = MapSynthNoise.Lerp(0.45f, 0.85f, age);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static MapSynthSurface InitSoilBed(int size, float sizeMeters, float bedRelief, float soilRough,
+                                               float sr, float sg, float sb, float dr, float dg, float db, int seed) {
+        MapSynthSurface surf = new MapSynthSurface(size, sizeMeters);
+        float invN = 1.0f / (float)size;
+        for (int y = 0; y < size; y = y + 1) {
+            float v = (float)y * invN;
+            int row = y * size;
+            for (int x = 0; x < size; x = x + 1) {
+                float u = (float)x * invN;
+                float h = bedRelief * (0.70f * MapSynthNoise.Fbm(u, v, 4, 6, 0.75f, seed ^ 0xB0)
+                                     + 0.30f * MapSynthNoise.Fbm(u, v, 32, 3, 0.50f, seed ^ 0xB1));
+                surf.Height.Data[row + x] = h;
+            }
+        }
+        int blurR = size / 64;
+        if (blurR < 2) { blurR = 2; }
+        MapSynthField blurred = surf.Height.Blur(blurR, 2);
+        int len = size * size;
+        for (int i = 0; i < len; i = i + 1) {
+            float d = MapSynthNoise.Smooth(0.0f, 0.40f * bedRelief, blurred.Data[i] - surf.Height.Data[i]);
+            surf.AlbedoR[i] = MapSynthNoise.Lerp(sr, dr, d);
+            surf.AlbedoG[i] = MapSynthNoise.Lerp(sg, dg, d);
+            surf.AlbedoB[i] = MapSynthNoise.Lerp(sb, db, d);
+            surf.Roughness.Data[i] = MapSynthNoise.Clamp(soilRough - 0.22f * d, 0.15f, 0.98f);
+        }
+        return surf;
+    }
+
+    private static void FinishGround(MapSynthSurface surf) {
+        surf.Height = surf.Height.Blur(1, 1);
+        surf.ApplySubtleAoToAlbedo(0.32f);
+    }
+
+    public static MapSynthSurface ForestFloor(int size, int seed) {
+        MapSynthSurface s = MapSynthGround.InitSoilBed(size, 2.0f, 0.032f, 0.90f,
+            0.14f, 0.11f, 0.07f, 0.07f, 0.055f, 0.035f, seed);
+        MapSynthNoise rng = new MapSynthNoise((long)seed);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindCrumb, 260.0f, 0.02f, 0.06f, 0.3f, 0.8f, 0.0f, 0.5f, 0.16f, 0.13f, 0.09f, 0.09f, 0.07f, 0.05f, seed ^ 101);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindLeafLobed, 110.0f, 0.05f, 0.11f, 0.5f, 0.95f, 0.35f, 0.7f, 0.24f, 0.14f, 0.05f, 0.12f, 0.08f, 0.04f, seed ^ 102);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindTwig, 38.0f, 0.08f, 0.26f, 0.4f, 0.8f, 0.2f, 0.8f, 0.22f, 0.16f, 0.10f, 0.11f, 0.08f, 0.05f, seed ^ 103);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindTuft, 240.0f, 0.08f, 0.18f, 0.0f, 0.25f, 0.55f, 0.65f, 0.08f, 0.22f, 0.05f, 0.24f, 0.22f, 0.08f, seed ^ 104);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindRosette, 90.0f, 0.04f, 0.08f, 0.0f, 0.15f, 0.65f, 0.5f, 0.06f, 0.20f, 0.05f, 0.16f, 0.18f, 0.06f, seed ^ 105);
+        MapSynthGround.FinishGround(s);
+        return s;
+    }
+
+    public static MapSynthSurface VillageGrass(int size, int seed) {
+        MapSynthSurface s = MapSynthGround.InitSoilBed(size, 2.0f, 0.025f, 0.88f,
+            0.16f, 0.13f, 0.08f, 0.09f, 0.08f, 0.05f, seed);
+        MapSynthNoise rng = new MapSynthNoise((long)seed);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindPebble, 90.0f, 0.018f, 0.045f, 0.1f, 0.3f, 0.45f, 0.7f, 0.26f, 0.24f, 0.20f, 0.18f, 0.17f, 0.14f, seed ^ 201);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindStraw, 140.0f, 0.06f, 0.14f, 0.3f, 0.7f, 0.35f, 0.6f, 0.26f, 0.24f, 0.10f, 0.19f, 0.15f, 0.07f, seed ^ 202);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindTuft, 420.0f, 0.07f, 0.16f, 0.0f, 0.20f, 0.28f, 0.8f, 0.11f, 0.28f, 0.06f, 0.28f, 0.25f, 0.09f, seed ^ 203);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindRosette, 110.0f, 0.035f, 0.07f, 0.0f, 0.10f, 0.60f, 0.55f, 0.09f, 0.24f, 0.06f, 0.18f, 0.20f, 0.07f, seed ^ 204);
+        MapSynthGround.FinishGround(s);
+        return s;
+    }
+
+    public static MapSynthSurface MudLeaves(int size, int seed) {
+        MapSynthSurface s = MapSynthGround.InitSoilBed(size, 2.0f, 0.036f, 0.78f,
+            0.13f, 0.09f, 0.06f, 0.05f, 0.038f, 0.025f, seed);
+        MapSynthNoise rng = new MapSynthNoise((long)seed);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindCrumb, 320.0f, 0.02f, 0.065f, 0.2f, 0.7f, 0.0f, 0.5f, 0.14f, 0.10f, 0.06f, 0.07f, 0.05f, 0.03f, seed ^ 301);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindLeafEllipse, 180.0f, 0.05f, 0.12f, 0.35f, 0.90f, 0.40f, 0.65f, 0.28f, 0.15f, 0.05f, 0.13f, 0.07f, 0.03f, seed ^ 302);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindTwig, 52.0f, 0.09f, 0.24f, 0.4f, 0.85f, 0.2f, 0.7f, 0.18f, 0.13f, 0.08f, 0.09f, 0.06f, 0.04f, seed ^ 303);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindRosette, 55.0f, 0.035f, 0.07f, 0.0f, 0.15f, 0.72f, 0.5f, 0.07f, 0.18f, 0.04f, 0.14f, 0.14f, 0.05f, seed ^ 304);
+        MapSynthGround.FinishGround(s);
+        return s;
+    }
+
+    public static MapSynthSurface DesertSand(int size, int seed) {
+        MapSynthSurface s = new MapSynthSurface(size, 2.5f);
+        float invN = 1.0f / (float)size;
+        for (int y = 0; y < size; y = y + 1) {
+            float v = (float)y * invN;
+            int row = y * size;
+            for (int x = 0; x < size; x = x + 1) {
+                float u = (float)x * invN;
+                float warp = MapSynthNoise.Fbm(u, v, 3, 4, 0.65f, seed ^ 401);
+                float ripple = (float)Math.Sin((double)((u * 10.0f + v * 3.0f + warp * 1.4f) * 6.2831853f)) * 0.5f + 0.5f;
+                float grain = MapSynthNoise.Fbm(u, v, 48, 3, 0.5f, seed ^ 402);
+                s.Height.Data[row + x] = 0.026f * ripple + 0.008f * warp + 0.003f * grain;
+                float t = MapSynthNoise.Clamp(ripple * 0.65f + grain * 0.25f + 0.20f, 0.0f, 1.0f);
+                s.AlbedoR[row + x] = MapSynthNoise.Lerp(0.38f, 0.62f, t);
+                s.AlbedoG[row + x] = MapSynthNoise.Lerp(0.28f, 0.48f, t);
+                s.AlbedoB[row + x] = MapSynthNoise.Lerp(0.16f, 0.28f, t);
+                s.Roughness.Data[row + x] = MapSynthNoise.Lerp(0.88f, 0.72f, grain * 0.5f + 0.5f);
+            }
+        }
+        MapSynthNoise rng = new MapSynthNoise((long)seed);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindPebble, 75.0f, 0.015f, 0.045f, 0.1f, 0.4f, 0.65f, 0.8f, 0.44f, 0.34f, 0.22f, 0.30f, 0.22f, 0.14f, seed ^ 403);
+        MapSynthGround.FinishGround(s);
+        return s;
+    }
+
+    public static MapSynthSurface MineGravel(int size, int seed) {
+        MapSynthSurface s = MapSynthGround.InitSoilBed(size, 2.0f, 0.038f, 0.92f,
+            0.22f, 0.16f, 0.11f, 0.12f, 0.09f, 0.065f, seed);
+        MapSynthNoise rng = new MapSynthNoise((long)seed);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindPebble, 420.0f, 0.02f, 0.075f, 0.1f, 0.5f, 0.15f, 0.6f, 0.26f, 0.21f, 0.16f, 0.14f, 0.11f, 0.09f, seed ^ 501);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindPebble, 90.0f, 0.02f, 0.05f, 0.0f, 0.2f, 0.55f, 0.7f, 0.36f, 0.20f, 0.10f, 0.22f, 0.12f, 0.06f, seed ^ 502);
+        MapSynthGround.FinishGround(s);
+        return s;
+    }
+
+    public static MapSynthSurface SwampMoss(int size, int seed) {
+        MapSynthSurface s = MapSynthGround.InitSoilBed(size, 2.0f, 0.032f, 0.68f,
+            0.09f, 0.11f, 0.07f, 0.04f, 0.06f, 0.04f, seed);
+        MapSynthNoise rng = new MapSynthNoise((long)seed);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindLeafEllipse, 130.0f, 0.05f, 0.10f, 0.5f, 0.95f, 0.45f, 0.6f, 0.12f, 0.16f, 0.06f, 0.07f, 0.08f, 0.04f, seed ^ 601);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindTuft, 260.0f, 0.07f, 0.16f, 0.0f, 0.30f, 0.45f, 0.6f, 0.07f, 0.19f, 0.06f, 0.16f, 0.18f, 0.07f, seed ^ 602);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindRosette, 120.0f, 0.035f, 0.07f, 0.0f, 0.20f, 0.55f, 0.5f, 0.06f, 0.22f, 0.08f, 0.12f, 0.16f, 0.06f, seed ^ 603);
+        MapSynthGround.FinishGround(s);
+        return s;
+    }
+
+    public static MapSynthSurface CoastalSand(int size, int seed) {
+        MapSynthSurface s = MapSynthGround.InitSoilBed(size, 2.2f, 0.022f, 0.84f,
+            0.46f, 0.41f, 0.28f, 0.28f, 0.25f, 0.17f, seed);
+        MapSynthNoise rng = new MapSynthNoise((long)seed);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindPebble, 160.0f, 0.015f, 0.045f, 0.1f, 0.3f, 0.45f, 0.7f, 0.42f, 0.40f, 0.35f, 0.28f, 0.26f, 0.22f, seed ^ 701);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindTuft, 180.0f, 0.08f, 0.17f, 0.0f, 0.20f, 0.65f, 0.75f, 0.12f, 0.27f, 0.08f, 0.34f, 0.30f, 0.14f, seed ^ 702);
+        MapSynthGround.FinishGround(s);
+        return s;
+    }
+
+    public static MapSynthSurface AutumnForest(int size, int seed) {
+        MapSynthSurface s = MapSynthGround.InitSoilBed(size, 2.0f, 0.030f, 0.88f,
+            0.14f, 0.09f, 0.06f, 0.06f, 0.04f, 0.028f, seed);
+        MapSynthNoise rng = new MapSynthNoise((long)seed);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindTwig, 45.0f, 0.08f, 0.24f, 0.4f, 0.8f, 0.2f, 0.7f, 0.20f, 0.14f, 0.08f, 0.10f, 0.07f, 0.04f, seed ^ 801);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindLeafLobed, 220.0f, 0.05f, 0.12f, 0.05f, 0.55f, 0.30f, 0.65f, 0.48f, 0.14f, 0.04f, 0.24f, 0.09f, 0.03f, seed ^ 802);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindLeafEllipse, 190.0f, 0.045f, 0.10f, 0.05f, 0.45f, 0.35f, 0.65f, 0.56f, 0.34f, 0.06f, 0.28f, 0.18f, 0.04f, seed ^ 803);
+        MapSynthGround.FinishGround(s);
+        return s;
+    }
+
+    public static MapSynthSurface MeadowClover(int size, int seed) {
+        MapSynthSurface s = MapSynthGround.InitSoilBed(size, 1.8f, 0.022f, 0.86f,
+            0.12f, 0.15f, 0.06f, 0.07f, 0.10f, 0.04f, seed);
+        MapSynthNoise rng = new MapSynthNoise((long)seed);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindTuft, 460.0f, 0.06f, 0.15f, 0.0f, 0.15f, 0.22f, 0.75f, 0.09f, 0.30f, 0.06f, 0.22f, 0.26f, 0.08f, seed ^ 901);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindRosette, 260.0f, 0.035f, 0.075f, 0.0f, 0.12f, 0.48f, 0.55f, 0.08f, 0.26f, 0.06f, 0.16f, 0.22f, 0.07f, seed ^ 902);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindCrumb, 55.0f, 0.015f, 0.032f, 0.0f, 0.10f, 0.60f, 0.50f, 0.72f, 0.66f, 0.22f, 0.64f, 0.58f, 0.18f, seed ^ 903);
+        MapSynthGround.FinishGround(s);
+        return s;
+    }
+
+    public static MapSynthSurface VolcanicAsh(int size, int seed) {
+        MapSynthSurface s = MapSynthGround.InitSoilBed(size, 2.2f, 0.036f, 0.94f,
+            0.075f, 0.072f, 0.070f, 0.032f, 0.030f, 0.032f, seed);
+        MapSynthNoise rng = new MapSynthNoise((long)seed);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindCrumb, 360.0f, 0.02f, 0.065f, 0.2f, 0.7f, 0.15f, 0.6f, 0.09f, 0.085f, 0.085f, 0.045f, 0.042f, 0.042f, seed ^ 1001);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindPebble, 190.0f, 0.02f, 0.06f, 0.1f, 0.4f, 0.35f, 0.7f, 0.14f, 0.08f, 0.06f, 0.07f, 0.045f, 0.04f, seed ^ 1002);
+        MapSynthGround.FinishGround(s);
+        return s;
+    }
+
+    public static MapSynthSurface FarmlandSoil(int size, int seed) {
+        MapSynthSurface s = new MapSynthSurface(size, 2.0f);
+        float invN = 1.0f / (float)size;
+        for (int y = 0; y < size; y = y + 1) {
+            float v = (float)y * invN;
+            int row = y * size;
+            for (int x = 0; x < size; x = x + 1) {
+                float u = (float)x * invN;
+                float furrow = 0.5f + 0.5f * (float)Math.Sin((double)((u * 6.0f + 0.18f * MapSynthNoise.Fbm(u, v, 3, 3, 0.6f, seed ^ 1101)) * 6.2831853f));
+                float clod = MapSynthNoise.Fbm(u, v, 18, 4, 0.68f, seed ^ 1102);
+                s.Height.Data[row + x] = 0.036f * furrow + 0.010f * clod;
+                float damp = 1.0f - furrow;
+                s.AlbedoR[row + x] = MapSynthNoise.Clamp(MapSynthNoise.Lerp(0.16f, 0.075f, damp) * (0.90f + 0.20f * clod), 0.0f, 1.0f);
+                s.AlbedoG[row + x] = MapSynthNoise.Clamp(MapSynthNoise.Lerp(0.11f, 0.052f, damp) * (0.90f + 0.20f * clod), 0.0f, 1.0f);
+                s.AlbedoB[row + x] = MapSynthNoise.Clamp(MapSynthNoise.Lerp(0.065f, 0.032f, damp) * (0.90f + 0.20f * clod), 0.0f, 1.0f);
+                s.Roughness.Data[row + x] = MapSynthNoise.Lerp(0.90f, 0.62f, damp);
+            }
+        }
+        MapSynthNoise rng = new MapSynthNoise((long)seed);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindCrumb, 260.0f, 0.02f, 0.055f, 0.3f, 0.7f, 0.0f, 0.5f, 0.15f, 0.10f, 0.06f, 0.08f, 0.055f, 0.035f, seed ^ 1103);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindStraw, 85.0f, 0.06f, 0.14f, 0.2f, 0.6f, 0.40f, 0.6f, 0.36f, 0.30f, 0.13f, 0.22f, 0.17f, 0.08f, seed ^ 1104);
+        MapSynthGround.FinishGround(s);
+        return s;
+    }
+
+    public static MapSynthSurface PineNeedles(int size, int seed) {
+        MapSynthSurface s = MapSynthGround.InitSoilBed(size, 1.8f, 0.026f, 0.90f,
+            0.13f, 0.085f, 0.05f, 0.065f, 0.042f, 0.026f, seed);
+        MapSynthNoise rng = new MapSynthNoise((long)seed);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindStraw, 540.0f, 0.045f, 0.11f, 0.25f, 0.85f, 0.18f, 0.6f, 0.28f, 0.15f, 0.06f, 0.14f, 0.08f, 0.035f, seed ^ 1201);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindTwig, 55.0f, 0.07f, 0.20f, 0.4f, 0.8f, 0.25f, 0.6f, 0.18f, 0.12f, 0.07f, 0.09f, 0.06f, 0.035f, seed ^ 1202);
+        MapSynthGround.StampFall(s, rng, MapSynthGround.KindPebble, 65.0f, 0.018f, 0.045f, 0.2f, 0.6f, 0.45f, 0.6f, 0.20f, 0.13f, 0.08f, 0.12f, 0.08f, 0.05f, seed ^ 1203);
+        MapSynthGround.FinishGround(s);
+        return s;
+    }
+}

@@ -14,6 +14,7 @@ public static class MultiViewTextureProjector {
         public int Width;
         public int Height;
         public byte[] Pixels;
+        public byte[] LabelPixels;
         public bool[] Mask;
         public float[] EdgeConfidence;
         public float[] ShadeGradX;
@@ -24,18 +25,20 @@ public static class MultiViewTextureProjector {
                                                 Vector3 dims, string partName,
                                                 float defaultRoughness, float defaultMetallic,
                                                 int fallbackSrgb,
-                                                float deLightStrength = 0.65f, float aoMix = 0.25f) {
+                                                float deLightStrength = 0.65f, float aoMix = 0.25f,
+                                                bool usePerTexelSemanticPbr = false) {
         if (baked == null) { throw new ArgumentNullException("baked"); }
         int w = baked.Width;
         int h = baked.Height;
         int n = w * h;
         if (w <= 0 || h <= 0) { throw new ArgumentException("Baked maps must have positive dimensions."); }
 
-        ViewSampleBuffer vFront = MultiViewTextureProjector.PrepareView(views != null ? views.Front : null);
-        ViewSampleBuffer vBack = MultiViewTextureProjector.PrepareView(views != null ? views.Back : null);
-        ViewSampleBuffer vSide = MultiViewTextureProjector.PrepareView(views != null ? views.Side : null);
-        ViewSampleBuffer vRight = MultiViewTextureProjector.PrepareView(views != null ? views.RightSide : null);
-        ViewSampleBuffer vTop = MultiViewTextureProjector.PrepareView(views != null ? views.Top : null);
+        bool doSemPbr = usePerTexelSemanticPbr && views != null && views.PartNames.Count > 0;
+        ViewSampleBuffer vFront = MultiViewTextureProjector.PrepareView(views != null ? views.Front : null, doSemPbr ? views.FrontLabels : null);
+        ViewSampleBuffer vBack = MultiViewTextureProjector.PrepareView(views != null ? views.Back : null, doSemPbr ? views.BackLabels : null);
+        ViewSampleBuffer vSide = MultiViewTextureProjector.PrepareView(views != null ? views.Side : null, doSemPbr ? views.SideLabels : null);
+        ViewSampleBuffer vRight = MultiViewTextureProjector.PrepareView(views != null ? views.RightSide : null, doSemPbr ? views.RightSideLabels : null);
+        ViewSampleBuffer vTop = MultiViewTextureProjector.PrepareView(views != null ? views.Top : null, doSemPbr ? views.TopLabels : null);
 
         float[] posX = baked.WorldPosX;
         float[] posY = baked.WorldPosY;
@@ -60,6 +63,8 @@ public static class MultiViewTextureProjector {
         float[] photoNx = new float[n];
         float[] photoNy = new float[n];
         float[] photoNz = new float[n];
+        float[] texRough = doSemPbr ? new float[n] : null;
+        float[] texMetal = doSemPbr ? new float[n] : null;
         byte[] validMask = new byte[n];
 
         float sx = Math.Max(1.0e-5f, dims.X);
@@ -100,6 +105,9 @@ public static class MultiViewTextureProjector {
             float accDx = 0.0f;
             float accDy = 0.0f;
             float accDz = 0.0f;
+            float accRough = 0.0f;
+            float accMetal = 0.0f;
+            float accPbrW = 0.0f;
 
             // Front (+Z): image +u -> +X, image +v -> -Y
             if (vFront != null) {
@@ -114,6 +122,7 @@ public static class MultiViewTextureProjector {
                 if (usedW > 0.0f) {
                     accDx = accDx + gx * usedW;
                     accDy = accDy - gy * usedW;
+                    if (doSemPbr) { MultiViewTextureProjector.AccumulateSemanticPbr(vFront, uNormX, vNormY, usedW, views, ref accRough, ref accMetal, ref accPbrW); }
                 }
             }
 
@@ -126,6 +135,7 @@ public static class MultiViewTextureProjector {
                 if (usedW > 0.0f) {
                     accDx = accDx - gx * usedW;
                     accDy = accDy - gy * usedW;
+                    if (doSemPbr) { MultiViewTextureProjector.AccumulateSemanticPbr(vBack, 1.0f - uNormX, vNormY, usedW, views, ref accRough, ref accMetal, ref accPbrW); }
                 }
             }
 
@@ -138,6 +148,7 @@ public static class MultiViewTextureProjector {
                 if (usedW > 0.0f) {
                     accDz = accDz + gx * usedW;
                     accDy = accDy - gy * usedW;
+                    if (doSemPbr) { MultiViewTextureProjector.AccumulateSemanticPbr(vSide, uNormZ, vNormY, usedW, views, ref accRough, ref accMetal, ref accPbrW); }
                 }
             }
 
@@ -150,6 +161,7 @@ public static class MultiViewTextureProjector {
                 if (usedW > 0.0f) {
                     accDz = accDz - gx * usedW;
                     accDy = accDy - gy * usedW;
+                    if (doSemPbr) { MultiViewTextureProjector.AccumulateSemanticPbr(vRight, 1.0f - uNormZ, vNormY, usedW, views, ref accRough, ref accMetal, ref accPbrW); }
                 }
             }
 
@@ -162,6 +174,7 @@ public static class MultiViewTextureProjector {
                 if (usedW > 0.0f) {
                     accDx = accDx + gx * usedW;
                     accDz = accDz + gy * usedW;
+                    if (doSemPbr) { MultiViewTextureProjector.AccumulateSemanticPbr(vTop, uNormX, uNormZ, usedW, views, ref accRough, ref accMetal, ref accPbrW); }
                 }
             }
 
@@ -177,6 +190,10 @@ public static class MultiViewTextureProjector {
                 cr = fbR;
                 cg = fbG;
                 cb = fbB;
+            }
+            if (doSemPbr) {
+                texRough[i] = accPbrW > 1.0e-5f ? (accRough / accPbrW) : defaultRoughness;
+                texMetal[i] = accPbrW > 1.0e-5f ? (accMetal / accPbrW) : defaultMetallic;
             }
             rawR[i] = cr;
             rawG[i] = cg;
@@ -300,11 +317,13 @@ public static class MultiViewTextureProjector {
             }
 
             // Specular highlight cues in concept art slightly polish roughness; shadow creases slightly roughen it.
+            float localBaseRough = doSemPbr ? texRough[i] : baseRough;
+            float localBaseMetal = doSemPbr ? texMetal[i] : baseMetal;
             float specMod = Math.Clamp(-shadeRel * 0.18f, -0.09f, 0.09f);
-            float rough = Math.Clamp(baseRough + curv * 0.10f + (1.0f - ao) * 0.07f + specMod, 0.04f, 0.98f);
+            float rough = Math.Clamp(localBaseRough + curv * 0.10f + (1.0f - ao) * 0.07f + specMod, 0.04f, 0.98f);
             ormRgba[p + 0] = (byte)Math.Clamp((int)(ao * 255.0f + 0.5f), 0, 255);
             ormRgba[p + 1] = (byte)Math.Clamp((int)(rough * 255.0f + 0.5f), 0, 255);
-            ormRgba[p + 2] = metalByte;
+            ormRgba[p + 2] = (byte)Math.Clamp((int)(Math.Clamp(localBaseMetal, 0.0f, 1.0f) * 255.0f + 0.5f), 0, 255);
             ormRgba[p + 3] = 255;
         }
 
@@ -366,7 +385,40 @@ public static class MultiViewTextureProjector {
         wSum = wSum + w;
     }
 
-    private static ViewSampleBuffer PrepareView(DecodedImage img) {
+    private static void AccumulateSemanticPbr(ViewSampleBuffer vb, float u, float v, float weight,
+                                              OrthoViewSet views,
+                                              ref float accRough, ref float accMetal, ref float accW) {
+        if (vb == null || vb.LabelPixels == null || weight <= 1.0e-5f || views == null) { return; }
+        int x = Math.Clamp((int)Math.Round((double)(Math.Clamp(u, 0.0f, 1.0f) * (float)(vb.Width - 1))), 0, vb.Width - 1);
+        int y = Math.Clamp((int)Math.Round((double)(Math.Clamp(v, 0.0f, 1.0f) * (float)(vb.Height - 1))), 0, vb.Height - 1);
+        int idx = y * vb.Width + x;
+        if (!vb.Mask[idx]) { return; }
+        int p = idx * 4;
+        if ((vb.LabelPixels[p + 3] & 255) <= 32) { return; }
+        int lr = vb.LabelPixels[p + 0] & 255;
+        int lg = vb.LabelPixels[p + 1] & 255;
+        int lb = vb.LabelPixels[p + 2] & 255;
+        int bestIdx = -1;
+        int bestDistSq = 64 * 64;
+        for (int k = 0; k < views.PartLabelRgbs.Count; k = k + 1) {
+            int rgb = views.PartLabelRgbs[k];
+            int dr = lr - ((rgb >> 16) & 255);
+            int dg = lg - ((rgb >> 8) & 255);
+            int db = lb - (rgb & 255);
+            int dSq = dr * dr + dg * dg + db * db;
+            if (dSq < bestDistSq) {
+                bestDistSq = dSq;
+                bestIdx = k;
+            }
+        }
+        if (bestIdx >= 0) {
+            accRough = accRough + views.PartRoughness[bestIdx] * weight;
+            accMetal = accMetal + views.PartMetallic[bestIdx] * weight;
+            accW = accW + weight;
+        }
+    }
+
+    private static ViewSampleBuffer PrepareView(DecodedImage img, DecodedImage labelImg) {
         if (img == null || img.Width < 4 || img.Height < 4 || img.Pixels == null) { return null; }
         int w = img.Width;
         int h = img.Height;
@@ -414,6 +466,8 @@ public static class MultiViewTextureProjector {
         int ch = maxY - minY + 1;
         bool[] mask = new bool[cw * ch];
         byte[] croppedPx = new byte[cw * ch * 4];
+        bool hasLab = (labelImg != null && labelImg.Width == w && labelImg.Height == h && labelImg.Pixels != null);
+        byte[] croppedLab = hasLab ? new byte[cw * ch * 4] : null;
         for (int y = 0; y < ch; y = y + 1) {
             int sy = minY + y;
             for (int x = 0; x < cw; x = x + 1) {
@@ -425,6 +479,12 @@ public static class MultiViewTextureProjector {
                 croppedPx[dIdx * 4 + 1] = px[sIdx * 4 + 1];
                 croppedPx[dIdx * 4 + 2] = px[sIdx * 4 + 2];
                 croppedPx[dIdx * 4 + 3] = px[sIdx * 4 + 3];
+                if (hasLab) {
+                    croppedLab[dIdx * 4 + 0] = labelImg.Pixels[sIdx * 4 + 0];
+                    croppedLab[dIdx * 4 + 1] = labelImg.Pixels[sIdx * 4 + 1];
+                    croppedLab[dIdx * 4 + 2] = labelImg.Pixels[sIdx * 4 + 2];
+                    croppedLab[dIdx * 4 + 3] = labelImg.Pixels[sIdx * 4 + 3];
+                }
             }
         }
 
@@ -483,6 +543,7 @@ public static class MultiViewTextureProjector {
         vb.Width = cw;
         vb.Height = ch;
         vb.Pixels = croppedPx;
+        vb.LabelPixels = croppedLab;
         vb.Mask = mask;
         vb.EdgeConfidence = conf;
         vb.ShadeGradX = sgX;

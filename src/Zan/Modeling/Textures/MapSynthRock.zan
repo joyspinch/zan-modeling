@@ -1,0 +1,211 @@
+using System;
+
+namespace Zan.Modeling.Textures;
+
+// Physically modelled rock & cliff face PBR generator ported from MapSynth (rock.rs).
+// Simulates intersecting tectonic joint families, block elevation steps, tilted fracture facets
+// with Hurst-0.8 self-affine roughness, weathered edge rounding, dark damp joint staining,
+// and mineral lichen/crust variation.
+public sealed class MapSynthRock {
+    private static MapSynthSurface BuildRock(int size, float sizeMeters, int seed,
+                                             int jointsX, int jointsY, float angleDeg,
+                                             float blockStep, float roughAmp, float jointDepth,
+                                             float dR, float dG, float dB,
+                                             float mR, float mG, float mB,
+                                             float cR, float cG, float cB,
+                                             float mossAmount) {
+        MapSynthSurface surf = new MapSynthSurface(size, sizeMeters);
+        float invN = 1.0f / (float)size;
+        double ang = (double)angleDeg * 0.0174532925;
+        float ca = (float)Math.Cos(ang);
+        float sa = (float)Math.Sin(ang);
+
+        for (int y = 0; y < size; y = y + 1) {
+            float v = (float)y * invN;
+            int row = y * size;
+            for (int x = 0; x < size; x = x + 1) {
+                float u = (float)x * invN;
+                // Multi-scale organic tectonic warp so fractures curve naturally instead of forming polygons
+                float wx = MapSynthNoise.Fbm(u, v, 3, 4, 0.75f, seed ^ 0x11) * 0.11f
+                         + MapSynthNoise.Fbm(u, v, 10, 3, 0.68f, seed ^ 0x13) * 0.028f;
+                float wy = MapSynthNoise.Fbm(u, v, 3, 4, 0.75f, seed ^ 0x22) * 0.11f
+                         + MapSynthNoise.Fbm(u, v, 10, 3, 0.68f, seed ^ 0x24) * 0.028f;
+                float wu = u + wx;
+                float wv = v + wy;
+
+                // Primary tectonic block cells (anisotropic Worley for stratified jointing)
+                float f1 = 0.0f; float f2 = 0.0f; int cid = 0;
+                MapSynthNoise.Worley(wu * (float)jointsX, wv * (float)jointsY, jointsX, jointsY, 1.0f, 1.0f, 0.88f, seed ^ 0x33, out f1, out f2, out cid);
+                float edgeDist = f2 - f1;
+
+                // Secondary finer cross-fractures inside blocks
+                float sf1 = 0.0f; float sf2 = 0.0f; int scid = 0;
+                MapSynthNoise.Worley(wu * (float)(jointsX * 2), wv * (float)(jointsY * 2), jointsX * 2, jointsY * 2, 1.0f, 1.0f, 0.82f, seed ^ 0x44, out sf1, out sf2, out scid);
+                float subEdge = sf2 - sf1;
+
+                // Per-block step height & tilted fracture plane
+                float bh = (MapSynthNoise.HashF(cid & 0xFFFF, (cid >> 16) & 0xFFFF, seed ^ 0x55) - 0.5f) * blockStep * 0.72f;
+                float tiltX = (MapSynthNoise.HashF(cid & 0xFF, 7, seed ^ 0x66) - 0.5f) * 0.040f;
+                float tiltY = (MapSynthNoise.HashF(cid & 0xFF, 19, seed ^ 0x77) - 0.5f) * 0.040f;
+                float ru = wu * ca - wv * sa;
+                float rv = wu * sa + wv * ca;
+                float facet = (float)Math.Sin((double)(ru * 12.0f + (float)(cid & 7))) * tiltX
+                            + (float)Math.Cos((double)(rv * 10.0f + (float)((cid >> 3) & 7))) * tiltY;
+
+                // Geological horizontal/tilted bedding strata crossing across fracture blocks
+                float strata = MapSynthNoise.FbmAniso(ru, rv, 2, 10, 5, 0.72f, seed ^ 0x7A);
+                float strataH = strata * (blockStep * 0.42f);
+
+                // Hurst ~0.8 self-affine rock fracture roughness + crisp high-frequency mineral grain
+                float midFrac = MapSynthNoise.Fbm(u, v, 6, 5, 0.80f, seed ^ 0x88);
+                float fineGrain = MapSynthNoise.Fbm(u, v, 36, 3, 0.66f, seed ^ 0x99);
+                float fracH = roughAmp * (0.62f * midFrac + 0.38f * fineGrain);
+
+                // Intermittent joint modulation: some cracks run deep, others heal into continuous rock
+                float crackBreak = MapSynthNoise.Smooth(-0.25f, 0.45f, MapSynthNoise.Fbm(u, v, 4, 3, 0.65f, seed ^ 0x4B));
+                float groove1 = (1.0f - MapSynthNoise.Smooth(0.0f, 0.085f, edgeDist)) * (0.28f + 0.72f * crackBreak);
+                float groove2 = (1.0f - MapSynthNoise.Smooth(0.0f, 0.055f, subEdge)) * 0.36f * (0.4f + 0.6f * crackBreak);
+                float groove = groove1 > groove2 ? groove1 : groove2;
+                float roundOff = (1.0f - MapSynthNoise.Smooth(0.02f, 0.20f, edgeDist)) * (blockStep * 0.22f) * (0.35f + 0.65f * crackBreak);
+
+                float h = bh + facet + strataH + fracH - groove * jointDepth - roundOff;
+                surf.Height.Data[row + x] = h;
+
+                // Block colour variation + stratified mineral banding + fine speckle + subtle damp joint staining
+                float bVar = MapSynthNoise.HashF(cid & 0xFFF, 31, seed ^ 0xAA);
+                float bandT = MapSynthNoise.Clamp(0.5f + 0.55f * strata, 0.0f, 1.0f);
+                float crustT = MapSynthNoise.Smooth(0.08f, 0.58f, midFrac * 0.65f + fineGrain * 0.45f + 0.32f);
+                float mixT = MapSynthNoise.Clamp(bVar * 0.48f + bandT * 0.52f, 0.0f, 1.0f);
+                float colR = MapSynthNoise.Lerp(MapSynthNoise.Lerp(dR, mR, mixT), cR, crustT * 0.55f);
+                float colG = MapSynthNoise.Lerp(MapSynthNoise.Lerp(dG, mG, mixT), cG, crustT * 0.55f);
+                float colB = MapSynthNoise.Lerp(MapSynthNoise.Lerp(dB, mB, mixT), cB, crustT * 0.55f);
+
+                // Subtle mineral speckle
+                float speckle = 1.0f + 0.14f * fineGrain;
+                colR = colR * speckle;
+                colG = colG * speckle;
+                colB = colB * speckle;
+
+                // Natural water-runoff staining along active crevices (avoiding uniform dark Voronoi grid)
+                float stain = (1.0f - MapSynthNoise.Smooth(0.0f, 0.18f, edgeDist)) * (0.30f + 0.70f * crackBreak);
+                float stainMul = 1.0f - stain * 0.26f;
+                colR = colR * stainMul;
+                colG = colG * stainMul;
+                colB = colB * stainMul;
+
+                // Optional crevice moss / lichen colonisation
+                if (mossAmount > 0.0f) {
+                    float mn = 0.5f + 0.5f * MapSynthNoise.Fbm(u, v, 10, 4, 0.6f, seed ^ 0xBB);
+                    float mossW = MapSynthNoise.Clamp((stain * 0.65f + mn * 0.52f - 0.48f) * 2.4f, 0.0f, 1.0f) * mossAmount;
+                    colR = MapSynthNoise.Lerp(colR, 0.07f, mossW);
+                    colG = MapSynthNoise.Lerp(colG, 0.16f, mossW);
+                    colB = MapSynthNoise.Lerp(colB, 0.05f, mossW);
+                }
+
+                int i = row + x;
+                surf.AlbedoR[i] = MapSynthNoise.Clamp(colR, 0.0f, 1.0f);
+                surf.AlbedoG[i] = MapSynthNoise.Clamp(colG, 0.0f, 1.0f);
+                surf.AlbedoB[i] = MapSynthNoise.Clamp(colB, 0.0f, 1.0f);
+                surf.Roughness.Data[i] = MapSynthNoise.Clamp(0.76f + 0.14f * groove - 0.12f * crustT + 0.06f * fineGrain, 0.35f, 0.96f);
+            }
+        }
+        surf.ApplySubtleAoToAlbedo(0.22f);
+        return surf;
+    }
+
+    public static MapSynthSurface SandstoneCliff(int size, int seed) {
+        return MapSynthRock.BuildRock(size, 2.0f, seed, 4, 7, 12.0f, 0.045f, 0.022f, 0.048f,
+            0.18f, 0.13f, 0.09f, 0.34f, 0.25f, 0.16f, 0.48f, 0.38f, 0.26f, 0.0f);
+    }
+
+    public static MapSynthSurface GraniteCliff(int size, int seed) {
+        return MapSynthRock.BuildRock(size, 2.0f, seed, 5, 5, 25.0f, 0.052f, 0.026f, 0.054f,
+            0.14f, 0.14f, 0.15f, 0.26f, 0.26f, 0.27f, 0.42f, 0.41f, 0.39f, 0.22f);
+    }
+
+    public static MapSynthSurface ObsidianAbyss(int size, int seed) {
+        MapSynthSurface s = MapSynthRock.BuildRock(size, 2.0f, seed, 6, 6, 35.0f, 0.058f, 0.024f, 0.062f,
+            0.03f, 0.03f, 0.04f, 0.07f, 0.07f, 0.09f, 0.14f, 0.12f, 0.15f, 0.0f);
+        for (int i = 0; i < s.Roughness.Data.Length; i = i + 1) {
+            s.Roughness.Data[i] = MapSynthNoise.Clamp(s.Roughness.Data[i] * 0.55f, 0.18f, 0.65f);
+        }
+        return s;
+    }
+
+    public static MapSynthSurface MossyCryptRock(int size, int seed) {
+        return MapSynthRock.BuildRock(size, 2.0f, seed, 5, 6, 8.0f, 0.042f, 0.020f, 0.050f,
+            0.11f, 0.12f, 0.11f, 0.20f, 0.22f, 0.20f, 0.30f, 0.32f, 0.29f, 0.68f);
+    }
+
+    public static MapSynthSurface SnowySlateCliff(int size, int seed) {
+        MapSynthSurface s = MapSynthRock.BuildRock(size, 2.0f, seed, 4, 8, 15.0f, 0.055f, 0.024f, 0.056f,
+            0.11f, 0.14f, 0.18f, 0.21f, 0.25f, 0.31f, 0.34f, 0.39f, 0.46f, 0.0f);
+        // Dust upper horizontal ledges with wind-blown snow
+        int n = s.Size;
+        float invN = 1.0f / (float)n;
+        for (int y = 0; y < n; y = y + 1) {
+            float v = (float)y * invN;
+            int row = y * n;
+            for (int x = 0; x < n; x = x + 1) {
+                float u = (float)x * invN;
+                float ledge = s.Height.At(x, y - 1) - s.Height.At(x, y + 1);
+                float sn = 0.5f + 0.5f * MapSynthNoise.Fbm(u, v, 6, 4, 0.6f, seed ^ 0xCC);
+                float snowW = MapSynthNoise.Smooth(0.002f, 0.016f, ledge + (sn - 0.55f) * 0.02f);
+                int i = row + x;
+                s.AlbedoR[i] = MapSynthNoise.Lerp(s.AlbedoR[i], 0.78f, snowW);
+                s.AlbedoG[i] = MapSynthNoise.Lerp(s.AlbedoG[i], 0.84f, snowW);
+                s.AlbedoB[i] = MapSynthNoise.Lerp(s.AlbedoB[i], 0.92f, snowW);
+                s.Roughness.Data[i] = MapSynthNoise.Lerp(s.Roughness.Data[i], 0.58f, snowW);
+            }
+        }
+        return s;
+    }
+
+    public static MapSynthSurface BasaltColumns(int size, int seed) {
+        MapSynthSurface s = MapSynthRock.BuildRock(size, 2.0f, seed, 7, 7, 5.0f, 0.068f, 0.016f, 0.060f,
+            0.06f, 0.065f, 0.075f, 0.12f, 0.13f, 0.145f, 0.20f, 0.21f, 0.22f, 0.08f);
+        for (int i = 0; i < s.Roughness.Data.Length; i = i + 1) {
+            s.Roughness.Data[i] = MapSynthNoise.Clamp(s.Roughness.Data[i] * 0.78f, 0.32f, 0.85f);
+        }
+        return s;
+    }
+
+    public static MapSynthSurface LimestoneKarst(int size, int seed) {
+        return MapSynthRock.BuildRock(size, 2.2f, seed, 3, 7, 6.0f, 0.038f, 0.020f, 0.044f,
+            0.34f, 0.33f, 0.29f, 0.50f, 0.48f, 0.43f, 0.64f, 0.62f, 0.56f, 0.18f);
+    }
+
+    public static MapSynthSurface RedCanyonRock(int size, int seed) {
+        return MapSynthRock.BuildRock(size, 2.4f, seed, 3, 9, 4.0f, 0.048f, 0.022f, 0.052f,
+            0.26f, 0.10f, 0.06f, 0.44f, 0.19f, 0.10f, 0.58f, 0.30f, 0.16f, 0.0f);
+    }
+
+    public static MapSynthSurface VolcanicBasalt(int size, int seed) {
+        return MapSynthRock.BuildRock(size, 2.0f, seed, 6, 5, 28.0f, 0.054f, 0.032f, 0.058f,
+            0.045f, 0.042f, 0.042f, 0.095f, 0.085f, 0.080f, 0.17f, 0.12f, 0.09f, 0.0f);
+    }
+
+    public static MapSynthSurface MarbleVein(int size, int seed) {
+        MapSynthSurface s = new MapSynthSurface(size, 1.6f);
+        float invN = 1.0f / (float)size;
+        for (int y = 0; y < size; y = y + 1) {
+            float v = (float)y * invN;
+            int row = y * size;
+            for (int x = 0; x < size; x = x + 1) {
+                float u = (float)x * invN;
+                float warp = MapSynthNoise.Fbm(u, v, 3, 5, 0.68f, seed ^ 0x701);
+                float veinRaw = Math.Abs((float)Math.Sin((double)((u * 3.0f + v * 2.0f + warp * 2.6f) * 3.14159265f)));
+                float vein = 1.0f - MapSynthNoise.Smooth(0.0f, 0.24f, veinRaw);
+                float fine = MapSynthNoise.Fbm(u, v, 16, 4, 0.62f, seed ^ 0x702);
+                int idx = row + x;
+                s.Height.Data[idx] = 0.002f * fine - 0.0018f * vein;
+                float baseTone = 0.72f + 0.10f * fine;
+                s.AlbedoR[idx] = MapSynthNoise.Clamp(MapSynthNoise.Lerp(baseTone, 0.28f, vein * 0.85f), 0.0f, 1.0f);
+                s.AlbedoG[idx] = MapSynthNoise.Clamp(MapSynthNoise.Lerp(baseTone * 0.99f, 0.27f, vein * 0.85f), 0.0f, 1.0f);
+                s.AlbedoB[idx] = MapSynthNoise.Clamp(MapSynthNoise.Lerp(baseTone * 0.97f, 0.26f, vein * 0.85f), 0.0f, 1.0f);
+                s.Roughness.Data[idx] = MapSynthNoise.Lerp(0.22f, 0.44f, vein);
+            }
+        }
+        return s;
+    }
+}

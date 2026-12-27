@@ -1,0 +1,143 @@
+using System;
+
+namespace Zan.Modeling.Textures;
+
+// Square tileable (wrap-around) scalar field for physical PBR material growth simulations.
+public sealed class MapSynthField {
+    public int Size;
+    public float[] Data;
+
+    public MapSynthField(int size, float fill) {
+        if (size < 1 || size > 4096) {
+            throw new ArgumentOutOfRangeException("MapSynthField size must be in [1, 4096].");
+        }
+        this.Size = size;
+        int len = size * size;
+        this.Data = new float[len];
+        if (fill != 0.0f) {
+            for (int i = 0; i < len; i = i + 1) {
+                this.Data[i] = fill;
+            }
+        }
+    }
+
+    public int Index(int x, int y) {
+        int wx = MapSynthNoise.Mod(x, this.Size);
+        int wy = MapSynthNoise.Mod(y, this.Size);
+        return wy * this.Size + wx;
+    }
+
+    public float At(int x, int y) {
+        return this.Data[this.Index(x, y)];
+    }
+
+    public void SetAt(int x, int y, float v) {
+        this.Data[this.Index(x, y)] = v;
+    }
+
+    public float Sample(float x, float y) {
+        float x0f = (float)Math.Floor((double)x);
+        float y0f = (float)Math.Floor((double)y);
+        float fx = x - x0f;
+        float fy = y - y0f;
+        int x0 = (int)x0f;
+        int y0 = (int)y0f;
+        float a = MapSynthNoise.Lerp(this.At(x0, y0), this.At(x0 + 1, y0), fx);
+        float b = MapSynthNoise.Lerp(this.At(x0, y0 + 1), this.At(x0 + 1, y0 + 1), fx);
+        return MapSynthNoise.Lerp(a, b, fy);
+    }
+
+    public MapSynthField Clone() {
+        MapSynthField dst = new MapSynthField(this.Size, 0.0f);
+        int len = this.Data.Length;
+        for (int i = 0; i < len; i = i + 1) {
+            dst.Data[i] = this.Data[i];
+        }
+        return dst;
+    }
+
+    // Separable O(N^2) sliding-window box blur (2-3 passes closely approximate Gaussian blur).
+    public MapSynthField Blur(int radius, int passes) {
+        MapSynthField cur = this.Clone();
+        if (radius <= 0 || passes <= 0) { return cur; }
+        int n = this.Size;
+        float invW = 1.0f / (float)(2 * radius + 1);
+        float[] tmp = new float[n * n];
+
+        for (int p = 0; p < passes; p = p + 1) {
+            // Horizontal pass
+            for (int y = 0; y < n; y = y + 1) {
+                int row = y * n;
+                float sum = 0.0f;
+                for (int k = -radius; k <= radius; k = k + 1) {
+                    sum = sum + cur.Data[row + MapSynthNoise.Mod(k, n)];
+                }
+                for (int x = 0; x < n; x = x + 1) {
+                    tmp[row + x] = sum * invW;
+                    int oldX = MapSynthNoise.Mod(x - radius, n);
+                    int newX = MapSynthNoise.Mod(x + radius + 1, n);
+                    sum = sum + cur.Data[row + newX] - cur.Data[row + oldX];
+                }
+            }
+            // Vertical pass
+            for (int x = 0; x < n; x = x + 1) {
+                float sum = 0.0f;
+                for (int k = -radius; k <= radius; k = k + 1) {
+                    sum = sum + tmp[MapSynthNoise.Mod(k, n) * n + x];
+                }
+                for (int y = 0; y < n; y = y + 1) {
+                    cur.Data[y * n + x] = sum * invW;
+                    int oldY = MapSynthNoise.Mod(y - radius, n);
+                    int newY = MapSynthNoise.Mod(y + radius + 1, n);
+                    sum = sum + tmp[newY * n + x] - tmp[oldY * n + x];
+                }
+            }
+        }
+        return cur;
+    }
+
+    public float Min() {
+        float m = this.Data[0];
+        for (int i = 1; i < this.Data.Length; i = i + 1) {
+            if (this.Data[i] < m) { m = this.Data[i]; }
+        }
+        return m;
+    }
+
+    public float Max() {
+        float m = this.Data[0];
+        for (int i = 1; i < this.Data.Length; i = i + 1) {
+            if (this.Data[i] > m) { m = this.Data[i]; }
+        }
+        return m;
+    }
+
+    public float Mean() {
+        double sum = 0.0;
+        for (int i = 0; i < this.Data.Length; i = i + 1) {
+            sum = sum + (double)this.Data[i];
+        }
+        return (float)(sum / (double)this.Data.Length);
+    }
+
+    public MapSynthField Normalized() {
+        float lo = this.Min();
+        float hi = this.Max();
+        float span = hi - lo;
+        float inv = span > 1.0e-12f ? (1.0f / span) : 0.0f;
+        MapSynthField outF = new MapSynthField(this.Size, 0.0f);
+        for (int i = 0; i < this.Data.Length; i = i + 1) {
+            outF.Data[i] = (this.Data[i] - lo) * inv;
+        }
+        return outF;
+    }
+
+    public MapSynthField Cavity(int radius) {
+        MapSynthField b = this.Blur(radius, 2);
+        MapSynthField outF = new MapSynthField(this.Size, 0.0f);
+        for (int i = 0; i < this.Data.Length; i = i + 1) {
+            outF.Data[i] = this.Data[i] - b.Data[i];
+        }
+        return outF;
+    }
+}

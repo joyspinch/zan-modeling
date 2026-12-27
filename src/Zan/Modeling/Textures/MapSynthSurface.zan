@@ -1,0 +1,162 @@
+using System;
+using System.IO;
+using Zan.Drawing.Imaging;
+
+namespace Zan.Modeling.Textures;
+
+// Baked tileable physical PBR surface (linear albedo, metric height, perceptual roughness, metallic)
+// convertible to native Zan PbrTextureSet (Albedo + OpenGL Normal + glTF ORM) or PNG disk files.
+public sealed class MapSynthSurface {
+    public int Size;
+    public float SizeMeters;
+    public float[] AlbedoR;
+    public float[] AlbedoG;
+    public float[] AlbedoB;
+    public MapSynthField Height;
+    public MapSynthField Roughness;
+    public MapSynthField Metallic;
+
+    public MapSynthSurface(int size, float sizeMeters) {
+        if (size < 1 || size > 4096) {
+            throw new ArgumentOutOfRangeException("MapSynthSurface size must be in [1, 4096].");
+        }
+        this.Size = size;
+        this.SizeMeters = sizeMeters > 0.001f ? sizeMeters : 1.0f;
+        int len = size * size;
+        this.AlbedoR = new float[len];
+        this.AlbedoG = new float[len];
+        this.AlbedoB = new float[len];
+        this.Height = new MapSynthField(size, 0.0f);
+        this.Roughness = new MapSynthField(size, 0.85f);
+        this.Metallic = new MapSynthField(size, 0.0f);
+    }
+
+    // OpenGL tangent-space normals (+Y up) derived from metric heightfield.
+    public void BakeNormals(out float[] nx, out float[] ny, out float[] nz) {
+        int n = this.Size;
+        int len = n * n;
+        nx = new float[len];
+        ny = new float[len];
+        nz = new float[len];
+        float inv2Texel = (float)n / (2.0f * this.SizeMeters);
+        for (int y = 0; y < n; y = y + 1) {
+            int row = y * n;
+            for (int x = 0; x < n; x = x + 1) {
+                float dx = (this.Height.At(x + 1, y) - this.Height.At(x - 1, y)) * inv2Texel;
+                float dy = (this.Height.At(x, y - 1) - this.Height.At(x, y + 1)) * inv2Texel;
+                float invLen = 1.0f / (float)Math.Sqrt((double)(dx * dx + dy * dy + 1.0f));
+                int i = row + x;
+                nx[i] = -dx * invLen;
+                ny[i] = -dy * invLen;
+                nz[i] = invLen;
+            }
+        }
+    }
+
+    // 8-direction multi-radius horizon ambient occlusion from heightfield.
+    public MapSynthField BakeAo() {
+        int n = this.Size;
+        float texel = this.SizeMeters / (float)n;
+        MapSynthField ao = new MapSynthField(n, 1.0f);
+        float[] dirX = new float[] { 1.0f, 0.70710678f, 0.0f, -0.70710678f, -1.0f, -0.70710678f, 0.0f, 0.70710678f };
+        float[] dirY = new float[] { 0.0f, 0.70710678f, 1.0f, 0.70710678f, 0.0f, -0.70710678f, -1.0f, -0.70710678f };
+        float[] radii = new float[] { 2.0f, 6.0f, 14.0f };
+        float invHalfPi = 1.0f / 1.5707963f;
+
+        for (int y = 0; y < n; y = y + 1) {
+            int row = y * n;
+            for (int x = 0; x < n; x = x + 1) {
+                float h0 = this.Height.Data[row + x];
+                float occ = 0.0f;
+                for (int k = 0; k < 8; k = k + 1) {
+                    float best = 0.0f;
+                    for (int ri = 0; ri < 3; ri = ri + 1) {
+                        float r = radii[ri];
+                        float hh = this.Height.Sample((float)x + dirX[k] * r, (float)y + dirY[k] * r);
+                        float slope = (hh - h0) / (r * texel);
+                        if (slope > best) { best = slope; }
+                    }
+                    occ = occ + (float)Math.Atan((double)best) * invHalfPi;
+                }
+                ao.Data[row + x] = MapSynthNoise.Clamp(1.0f - occ * 0.125f, 0.0f, 1.0f);
+            }
+        }
+        return ao;
+    }
+
+    // Lightly bake horizon AO into linear albedo for natural crevice grounding (matching MapSynth ground/rock).
+    public void ApplySubtleAoToAlbedo(float aoStrength) {
+        MapSynthField ao = this.BakeAo();
+        float s = MapSynthNoise.Clamp(aoStrength, 0.0f, 1.0f);
+        float baseW = 1.0f - s;
+        int len = this.Size * this.Size;
+        for (int i = 0; i < len; i = i + 1) {
+            float m = baseW + s * ao.Data[i];
+            this.AlbedoR[i] = this.AlbedoR[i] * m;
+            this.AlbedoG[i] = this.AlbedoG[i] * m;
+            this.AlbedoB[i] = this.AlbedoB[i] * m;
+        }
+    }
+
+    private static byte ToByte(float v) {
+        int iv = (int)(MapSynthNoise.Clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
+        if (iv < 0) { return 0; }
+        if (iv > 255) { return 255; }
+        return (byte)iv;
+    }
+
+    public PbrTextureSet ToPbrTextureSet(string name) {
+        int n = this.Size;
+        int len = n * n;
+        byte[] alb = new byte[len * 4];
+        byte[] nrm = new byte[len * 4];
+        byte[] orm = new byte[len * 4];
+
+        float[] nx = null; float[] ny = null; float[] nz = null;
+        this.BakeNormals(out nx, out ny, out nz);
+        MapSynthField ao = this.BakeAo();
+
+        for (int i = 0; i < len; i = i + 1) {
+            int p = i * 4;
+            alb[p + 0] = MapSynthSurface.ToByte(MapSynthNoise.ToSrgb(this.AlbedoR[i]));
+            alb[p + 1] = MapSynthSurface.ToByte(MapSynthNoise.ToSrgb(this.AlbedoG[i]));
+            alb[p + 2] = MapSynthSurface.ToByte(MapSynthNoise.ToSrgb(this.AlbedoB[i]));
+            alb[p + 3] = 255;
+
+            nrm[p + 0] = MapSynthSurface.ToByte(nx[i] * 0.5f + 0.5f);
+            nrm[p + 1] = MapSynthSurface.ToByte(ny[i] * 0.5f + 0.5f);
+            nrm[p + 2] = MapSynthSurface.ToByte(nz[i] * 0.5f + 0.5f);
+            nrm[p + 3] = 255;
+
+            orm[p + 0] = MapSynthSurface.ToByte(ao.Data[i]);
+            orm[p + 1] = MapSynthSurface.ToByte(this.Roughness.Data[i]);
+            orm[p + 2] = MapSynthSurface.ToByte(this.Metallic.Data[i]);
+            orm[p + 3] = 255;
+        }
+        return new PbrTextureSet(name, n, n, alb, nrm, orm);
+    }
+
+    public void SavePngFiles(string dir, string stem) {
+        if (!Directory.Exists(dir)) {
+            Directory.CreateDirectory(dir);
+        }
+        PbrTextureSet ts = this.ToPbrTextureSet(stem);
+        string prefix = dir.EndsWith("/") ? (dir + stem) : (dir + "/" + stem);
+        File.WriteAllBytes(prefix + "_albedo.png", ts.GetAlbedoPng());
+        File.WriteAllBytes(prefix + "_normal.png", ts.GetNormalPng());
+        File.WriteAllBytes(prefix + "_orm.png", ts.GetOrmPng());
+
+        MapSynthField hn = this.Height.Normalized();
+        int len = this.Size * this.Size;
+        byte[] hRgba = new byte[len * 4];
+        for (int i = 0; i < len; i = i + 1) {
+            byte b = MapSynthSurface.ToByte(hn.Data[i]);
+            int p = i * 4;
+            hRgba[p + 0] = b;
+            hRgba[p + 1] = b;
+            hRgba[p + 2] = b;
+            hRgba[p + 3] = 255;
+        }
+        File.WriteAllBytes(prefix + "_height.png", Png.Encode(this.Size, this.Size, hRgba));
+    }
+}

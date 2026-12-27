@@ -38,6 +38,7 @@ public static class MultiViewSdfReconstructor {
         public float Roughness;
         public float Metallic;
         public bool FillInteriorHoles;
+        public float Roundness;
     }
 
     public static MultiViewReconstructionResult Reconstruct(OrthoViewSet views) {
@@ -79,15 +80,18 @@ public static class MultiViewSdfReconstructor {
         int texSize = Math.Clamp(views.TextureSize, 128, 2048);
         int aoRays = Math.Clamp(views.AoRays, 4, 32);
 
+        int dilatePx = Math.Clamp(views.PartMaskDilatePx, 0, 12);
+        bool perTexelPbr = !views.SplitPartsByLabels && views.HasSemanticLabels() && views.PartNames.Count > 0;
+
         for (int p = 0; p < specs.Count; p = p + 1) {
             SemanticPartSpec spec = specs[p];
             bool useLabel = spec.LabelRgb >= 0;
 
-            bool[] mFront = MultiViewSdfReconstructor.ExtractPartMask(cvFront, spec.LabelRgb, useLabel, spec.FillInteriorHoles);
-            bool[] mSide = MultiViewSdfReconstructor.ExtractPartMask(cvSide, spec.LabelRgb, useLabel, spec.FillInteriorHoles);
-            bool[] mBack = cvBack != null ? MultiViewSdfReconstructor.ExtractPartMask(cvBack, spec.LabelRgb, useLabel, spec.FillInteriorHoles) : null;
-            bool[] mRight = cvRight != null ? MultiViewSdfReconstructor.ExtractPartMask(cvRight, spec.LabelRgb, useLabel, spec.FillInteriorHoles) : null;
-            bool[] mTop = cvTop != null ? MultiViewSdfReconstructor.ExtractPartMask(cvTop, spec.LabelRgb, useLabel, spec.FillInteriorHoles) : null;
+            bool[] mFront = MultiViewSdfReconstructor.ExtractPartMask(cvFront, spec.LabelRgb, useLabel, spec.FillInteriorHoles, dilatePx);
+            bool[] mSide = MultiViewSdfReconstructor.ExtractPartMask(cvSide, spec.LabelRgb, useLabel, spec.FillInteriorHoles, dilatePx);
+            bool[] mBack = cvBack != null ? MultiViewSdfReconstructor.ExtractPartMask(cvBack, spec.LabelRgb, useLabel, spec.FillInteriorHoles, dilatePx) : null;
+            bool[] mRight = cvRight != null ? MultiViewSdfReconstructor.ExtractPartMask(cvRight, spec.LabelRgb, useLabel, spec.FillInteriorHoles, dilatePx) : null;
+            bool[] mTop = cvTop != null ? MultiViewSdfReconstructor.ExtractPartMask(cvTop, spec.LabelRgb, useLabel, spec.FillInteriorHoles, dilatePx) : null;
 
             if (!MultiViewSdfReconstructor.HasAnyTrue(mFront) && !MultiViewSdfReconstructor.HasAnyTrue(mSide)) {
                 continue;
@@ -114,7 +118,7 @@ public static class MultiViewSdfReconstructor {
             int domSrgb = MultiViewSdfReconstructor.DominantMaskColor(cvFront, mFront, cvSide, mSide);
 
             Mesh3D highPoly = MultiViewSdfReconstructor.ExtractVisualHullSurfaceNets(
-                dims, voxelRes, views.SymmetricX, domSrgb,
+                views, !views.SplitPartsByLabels, dims, voxelRes, views.SymmetricX, spec.Roundness, domSrgb,
                 cvFront, mFront, sdfFront,
                 cvSide, mSide, sdfSide,
                 cvBack, mBack, sdfBack,
@@ -137,7 +141,7 @@ public static class MultiViewSdfReconstructor {
             PbrTextureSet projectedPbr = MultiViewTextureProjector.ProjectDeLitPbr(
                 pkg.Lod0, pkg.BakedMaps, views, dims, spec.Name,
                 spec.Roughness, spec.Metallic, domSrgb,
-                views.DeLightStrength, views.AoMix);
+                views.DeLightStrength, views.AoMix, perTexelPbr);
 
             List<Mesh3D> singlePartList = new List<Mesh3D>();
             singlePartList.Add(pkg.Lod0);
@@ -411,12 +415,13 @@ public static class MultiViewSdfReconstructor {
             || (r != null && r.LabelRgba != null)
             || (t != null && t.LabelRgba != null));
 
-        if (!hasAnyLabels) {
+        if (!hasAnyLabels || !views.SplitPartsByLabels) {
             SemanticPartSpec body = new SemanticPartSpec();
             body.Name = "Body";
             body.LabelRgb = -1;
             body.Roughness = views.DefaultRoughness;
             body.Metallic = views.DefaultMetallic;
+            body.Roundness = Math.Clamp(views.CrossSectionRoundness, -1.0f, 1.40f);
             list.Add(body);
             return list;
         }
@@ -429,6 +434,8 @@ public static class MultiViewSdfReconstructor {
                 sp.Roughness = views.PartRoughness[i];
                 sp.Metallic = views.PartMetallic[i];
                 sp.FillInteriorHoles = (i < views.PartFillHoles.Count) ? views.PartFillHoles[i] : false;
+                float pr = (i < views.PartRoundness.Count) ? views.PartRoundness[i] : -99.0f;
+                sp.Roundness = Math.Clamp(pr > -90.0f ? pr : views.CrossSectionRoundness, -1.0f, 1.40f);
                 list.Add(sp);
             }
             return list;
@@ -478,7 +485,7 @@ public static class MultiViewSdfReconstructor {
         return list;
     }
 
-    private static bool[] ExtractPartMask(CroppedView cv, int labelRgb, bool useLabel, bool fillInteriorHoles) {
+    private static bool[] ExtractPartMask(CroppedView cv, int labelRgb, bool useLabel, bool fillInteriorHoles, int dilatePx) {
         int n = cv.Width * cv.Height;
         bool[] m = new bool[n];
         if (!useLabel || cv.LabelRgba == null) {
@@ -502,6 +509,26 @@ public static class MultiViewSdfReconstructor {
         }
         if (fillInteriorHoles) {
             MultiViewSdfReconstructor.CloseInteriorOcclusionHoles(m, cv.FgMask, cv.Width, cv.Height);
+        }
+        if (dilatePx > 0) {
+            int w = cv.Width;
+            int h = cv.Height;
+            bool[] next = new bool[n];
+            for (int pass = 0; pass < dilatePx; pass = pass + 1) {
+                for (int i = 0; i < n; i = i + 1) { next[i] = m[i]; }
+                for (int y = 0; y < h; y = y + 1) {
+                    int row = y * w;
+                    for (int x = 0; x < w; x = x + 1) {
+                        int idx = row + x;
+                        if (m[idx] || !cv.FgMask[idx]) { continue; }
+                        if ((x > 0 && m[idx - 1]) || (x + 1 < w && m[idx + 1])
+                            || (y > 0 && m[idx - w]) || (y + 1 < h && m[idx + w])) {
+                            next[idx] = true;
+                        }
+                    }
+                }
+                for (int i = 0; i < n; i = i + 1) { m[i] = next[i]; }
+            }
         }
         return m;
     }
@@ -660,8 +687,79 @@ public static class MultiViewSdfReconstructor {
         }
     }
 
+    private static float MeasureRowHalfWidth(bool[] mask, int w, int h, float vY, float physW) {
+        float c; float r;
+        MultiViewSdfReconstructor.MeasureRowSpan(mask, w, h, vY, physW, out c, out r);
+        return r;
+    }
+
+    private static void MeasureRowSpan(bool[] mask, int w, int h, float vY, float physW,
+                                       out float centerM, out float halfWidthM) {
+        int y = Math.Clamp((int)Math.Round((double)(vY * (float)(h - 1))), 0, h - 1);
+        int row = y * w;
+        int minX = w;
+        int maxX = -1;
+        for (int x = 0; x < w; x = x + 1) {
+            if (mask[row + x]) {
+                if (x < minX) { minX = x; }
+                if (x > maxX) { maxX = x; }
+            }
+        }
+        if (maxX < minX) { centerM = 0.0f; halfWidthM = 0.0f; return; }
+        float u0 = ((float)minX) / (float)Math.Max(1, w);
+        float u1 = ((float)(maxX + 1)) / (float)Math.Max(1, w);
+        centerM = (0.5f * (u0 + u1) - 0.5f) * physW;
+        halfWidthM = 0.5f * (u1 - u0) * physW;
+    }
+
+    private static float MeasureRowSemanticRoundness(CroppedView cv, OrthoViewSet views, float vY, float defaultRoundness) {
+        if (cv == null || cv.LabelRgba == null || views == null || views.PartLabelRgbs.Count == 0) {
+            return defaultRoundness;
+        }
+        int w = cv.Width;
+        int h = cv.Height;
+        int y = Math.Clamp((int)Math.Round((double)(vY * (float)(h - 1))), 0, h - 1);
+        int row = y * w;
+        int pCount = views.PartLabelRgbs.Count;
+        int[] hits = new int[pCount];
+        int tolSq = 40 * 40;
+        for (int x = 0; x < w; x = x + 1) {
+            int idx = row + x;
+            if (!cv.FgMask[idx]) { continue; }
+            int off = idx * 4;
+            if ((cv.LabelRgba[off + 3] & 255) <= 32) { continue; }
+            int lr = cv.LabelRgba[off + 0] & 255;
+            int lg = cv.LabelRgba[off + 1] & 255;
+            int lb = cv.LabelRgba[off + 2] & 255;
+            int bestP = -1;
+            int bestD = tolSq + 1;
+            for (int p = 0; p < pCount; p = p + 1) {
+                int rgb = views.PartLabelRgbs[p];
+                int dr = lr - ((rgb >> 16) & 255);
+                int dg = lg - ((rgb >> 8) & 255);
+                int db = lb - (rgb & 255);
+                int d = dr * dr + dg * dg + db * db;
+                if (d <= tolSq && d < bestD) {
+                    bestD = d;
+                    bestP = p;
+                }
+            }
+            if (bestP >= 0) { hits[bestP] = hits[bestP] + 1; }
+        }
+        int winP = -1;
+        int winHits = 0;
+        for (int p = 0; p < pCount; p = p + 1) {
+            if (hits[p] > winHits) { winHits = hits[p]; winP = p; }
+        }
+        if (winP >= 0 && winP < views.PartRoundness.Count && views.PartRoundness[winP] > -90.0f) {
+            return Math.Clamp(views.PartRoundness[winP], -1.0f, 1.40f);
+        }
+        return defaultRoundness;
+    }
+
     private static Mesh3D ExtractVisualHullSurfaceNets(
-            Vector3 dims, int voxelRes, bool symmetricX, int domSrgb,
+            OrthoViewSet views, bool perRowSemanticRoundness,
+            Vector3 dims, int voxelRes, bool symmetricX, float roundness, int domSrgb,
             CroppedView cvFront, bool[] mFront, float[] sdfFront,
             CroppedView cvSide, bool[] mSide, float[] sdfSide,
             CroppedView cvBack, bool[] mBack, float[] sdfBack,
@@ -713,6 +811,92 @@ public static class MultiViewSdfReconstructor {
         int ny = Math.Clamp((int)Math.Ceiling((double)(gMax.Y - gMin.Y) / (double)vy) + 1, 6, 136);
         int nz = Math.Clamp((int)Math.Ceiling((double)(gMax.Z - gMin.Z) / (double)vz) + 1, 6, 136);
 
+        // Precompute per-height elliptical cross-section rounding radius so orthogonal visual hulls
+        // become true smooth curved surfaces instead of 90-degree boxy prisms while keeping exact Front/Side silhouettes.
+        // When unified (SplitPartsByLabels=false) with semantic labels, blade rows stay razor-sharp while guards/handles stay round.
+        // Positive roundness (>0): elliptical/cylindrical cross-section rounding (handles, guards, staffs).
+        // Negative roundness (<0, -0.01..-1.0): true V-bevel / diamond blade sharpening (开刃) tapering |z| to razor edge.
+        float[] rowK = new float[ny];
+        float[] rowBevelRz = new float[ny];
+        float[] rowBevelSlope = new float[ny];
+        float[] rowBevelInvNorm = new float[ny];
+        bool usePerRow = perRowSemanticRoundness && cvFront.LabelRgba != null && views != null && views.PartLabelRgbs.Count > 0;
+        if (Math.Abs(roundness) > 1.0e-4f || usePerRow) {
+            float[] rowR = new float[ny];
+            for (int j = 0; j < ny; j = j + 1) {
+                float py = gMin.Y + (float)j * vy;
+                float vY = 1.0f - (py / Math.Max(1.0e-5f, dims.Y));
+                rowR[j] = usePerRow
+                    ? MultiViewSdfReconstructor.MeasureRowSemanticRoundness(cvFront, views, vY, roundness)
+                    : roundness;
+            }
+            if (usePerRow && ny >= 3) {
+                float[] smoothR = new float[ny];
+                smoothR[0] = rowR[0];
+                smoothR[ny - 1] = rowR[ny - 1];
+                for (int j = 1; j < ny - 1; j = j + 1) {
+                    if ((rowR[j] >= 0.0f) == (rowR[j - 1] >= 0.0f) && (rowR[j] >= 0.0f) == (rowR[j + 1] >= 0.0f)) {
+                        smoothR[j] = 0.25f * rowR[j - 1] + 0.50f * rowR[j] + 0.25f * rowR[j + 1];
+                    } else {
+                        smoothR[j] = rowR[j];
+                    }
+                }
+                rowR = smoothR;
+            }
+            for (int j = 0; j < ny; j = j + 1) {
+                float py = gMin.Y + (float)j * vy;
+                float vY = 1.0f - (py / Math.Max(1.0e-5f, dims.Y));
+                float rX = MultiViewSdfReconstructor.MeasureRowHalfWidth(mFront, cvFront.Width, cvFront.Height, vY, dims.X);
+                float rZ = MultiViewSdfReconstructor.MeasureRowHalfWidth(mSide, cvSide.Width, cvSide.Height, vY, dims.Z);
+                if (rowR[j] > 1.0e-4f) {
+                    rowK[j] = rowR[j] * Math.Min(rX, rZ);
+                } else if (rowR[j] < -1.0e-4f && rX > rZ * 1.15f && rZ > 1.0e-4f) {
+                    float bev = Math.Clamp(-rowR[j], 0.0f, 1.0f);
+                    float maxBevSpan = Math.Min(rX, rZ * 5.0f);
+                    float bw = Math.Max(1.0e-4f, maxBevSpan * (0.30f + 0.70f * bev));
+                    float sl = rZ / bw;
+                    rowBevelRz[j] = rZ;
+                    rowBevelSlope[j] = sl;
+                    rowBevelInvNorm[j] = 1.0f / (float)Math.Sqrt((double)(1.0f + sl * sl));
+                }
+            }
+        }
+
+        // True elliptical/circular XZ cross-section per height row (eliminates square visual-hull corners on round helmets/domes)
+        float ellipPow = (views != null) ? views.EllipticalHullPower : 0.0f;
+        float[] rowEllipRx = new float[ny];
+        float[] rowEllipRz = new float[ny];
+        float[] rowEllipCz = new float[ny];
+        if (ellipPow >= 1.5f) {
+            for (int j = 0; j < ny; j = j + 1) {
+                float py = gMin.Y + (float)j * vy;
+                float vY = 1.0f - (py / Math.Max(1.0e-5f, dims.Y));
+                float cXTmp; float rXVal; float cZVal; float rZVal;
+                MultiViewSdfReconstructor.MeasureRowSpan(mFront, cvFront.Width, cvFront.Height, vY, dims.X, out cXTmp, out rXVal);
+                MultiViewSdfReconstructor.MeasureRowSpan(mSide,  cvSide.Width,  cvSide.Height,  vY, dims.Z, out cZVal, out rZVal);
+                rowEllipRx[j] = rXVal;
+                rowEllipRz[j] = rZVal;
+                rowEllipCz[j] = cZVal;
+            }
+            // 2-pass vertical smoothing to eliminate row-to-row horizontal banding
+            for (int pass = 0; pass < 2; pass = pass + 1) {
+                float[] sRx = new float[ny];
+                float[] sRz = new float[ny];
+                float[] sCz = new float[ny];
+                for (int j = 0; j < ny; j = j + 1) {
+                    sRx[j] = rowEllipRx[j]; sRz[j] = rowEllipRz[j]; sCz[j] = rowEllipCz[j];
+                    if (j > 0 && j + 1 < ny && rowEllipRx[j] > 1.0e-4f && rowEllipRx[j - 1] > 1.0e-4f && rowEllipRx[j + 1] > 1.0e-4f) {
+                        sRx[j] = 0.25f * rowEllipRx[j - 1] + 0.50f * rowEllipRx[j] + 0.25f * rowEllipRx[j + 1];
+                    }
+                    if (j > 0 && j + 1 < ny && rowEllipRz[j] > 1.0e-4f && rowEllipRz[j - 1] > 1.0e-4f && rowEllipRz[j + 1] > 1.0e-4f) {
+                        sRz[j] = 0.25f * rowEllipRz[j - 1] + 0.50f * rowEllipRz[j] + 0.25f * rowEllipRz[j + 1];
+                        sCz[j] = 0.25f * rowEllipCz[j - 1] + 0.50f * rowEllipCz[j] + 0.25f * rowEllipCz[j + 1];
+                    }
+                }
+                rowEllipRx = sRx; rowEllipRz = sRz; rowEllipCz = sCz;
+            }
+        }
+
         float[] field = new float[nx * ny * nz];
         for (int k = 0; k < nz; k = k + 1) {
             float pz = gMin.Z + (float)k * vz;
@@ -720,33 +904,116 @@ public static class MultiViewSdfReconstructor {
             for (int j = 0; j < ny; j = j + 1) {
                 float py = gMin.Y + (float)j * vy;
                 float vY = 1.0f - (py / Math.Max(1.0e-5f, dims.Y));
+                float kRow = rowK[j];
+                float bRz = rowBevelRz[j];
+                float bSlope = rowBevelSlope[j];
+                float bInvN = rowBevelInvNorm[j];
+                float eRx = rowEllipRx[j];
+                float eRz = rowEllipRz[j];
+                float eCz = rowEllipCz[j];
                 int rowOff = (k * ny + j) * nx;
                 for (int i = 0; i < nx; i = i + 1) {
                     float px = gMin.X + (float)i * vx;
                     float effX = symmetricX ? Math.Abs(px) : px;
                     float uX = (effX + hx) / Math.Max(1.0e-5f, dims.X);
 
-                    float d = MultiViewSdfReconstructor.SampleSdf2D(sdfFront, cvFront.Width, cvFront.Height, uX, vY, dims.X, dims.Y);
+                    float dXY = MultiViewSdfReconstructor.SampleSdf2D(sdfFront, cvFront.Width, cvFront.Height, uX, vY, dims.X, dims.Y);
                     if (symmetricX) {
                         float uXMir = (-effX + hx) / Math.Max(1.0e-5f, dims.X);
                         float dMir = MultiViewSdfReconstructor.SampleSdf2D(sdfFront, cvFront.Width, cvFront.Height, uXMir, vY, dims.X, dims.Y);
-                        d = 0.5f * (d + dMir);
+                        dXY = 0.5f * (dXY + dMir);
                     }
-
-                    float ds = MultiViewSdfReconstructor.SampleSdf2D(sdfSide, cvSide.Width, cvSide.Height, uZ, vY, dims.Z, dims.Y);
-                    if (ds > d) { d = ds; }
-
                     if (sdfBack != null) {
                         float db = MultiViewSdfReconstructor.SampleSdf2D(sdfBack, cvBack.Width, cvBack.Height, 1.0f - uX, vY, dims.X, dims.Y);
-                        if (db > d) { d = db; }
+                        if (db > dXY) { dXY = db; }
                     }
+
+                    float dZY = MultiViewSdfReconstructor.SampleSdf2D(sdfSide, cvSide.Width, cvSide.Height, uZ, vY, dims.Z, dims.Y);
                     if (sdfRight != null) {
                         float dr = MultiViewSdfReconstructor.SampleSdf2D(sdfRight, cvRight.Width, cvRight.Height, 1.0f - uZ, vY, dims.Z, dims.Y);
-                        if (dr > d) { d = dr; }
+                        if (dr > dZY) { dZY = dr; }
+                    }
+
+                    float d = dXY > dZY ? dXY : dZY;
+                    if (ellipPow >= 1.5f && eRx > 1.0e-4f && eRz > 1.0e-4f) {
+                        float ux = Math.Abs(px) / eRx;
+                        float uz = Math.Abs(pz - eCz) / eRz;
+                        float rNorm;
+                        if (Math.Abs(ellipPow - 2.0f) < 0.02f) {
+                            rNorm = (float)Math.Sqrt((double)(ux * ux + uz * uz));
+                        } else {
+                            double ap = Math.Pow((double)ux, (double)ellipPow) + Math.Pow((double)uz, (double)ellipPow);
+                            rNorm = (float)Math.Pow(ap, 1.0 / (double)ellipPow);
+                        }
+                        float dEllip = (rNorm - 1.0f) * Math.Min(eRx, eRz);
+                        if (dEllip > d) { d = dEllip; }
+                    } else if (kRow > 1.0e-5f) {
+                        float diff = Math.Abs(dXY - dZY);
+                        float h = Math.Max(kRow - diff, 0.0f) / kRow;
+                        d = d + 0.25f * kRow * h * h;
+                    } else if (bRz > 1.0e-5f) {
+                        // True V-bevel / diamond blade sharpening: tapers |z| from spine down to razor edge (always negative at z=0 inside front silhouette)
+                        float dBevel = (Math.Abs(pz) - 0.45f * vz + dXY * bSlope) * bInvN;
+                        if (dBevel > d) { d = dBevel; }
                     }
                     if (sdfTop != null) {
                         float dt = MultiViewSdfReconstructor.SampleSdf2D(sdfTop, cvTop.Width, cvTop.Height, uX, uZ, dims.X, dims.Z);
                         if (dt > d) { d = dt; }
+                    }
+
+                    // Wearable helmet hollow interior cavity: round cranial ellipsoid + open bottom neck shaft + open front face arch
+                    if (views != null && views.HollowHelmetCavity) {
+                        float cavCx = (views.CavityCenterNorm.X - 0.5f) * dims.X;
+                        float cavCy = views.CavityCenterNorm.Y * dims.Y;
+                        float cavCz = (views.CavityCenterNorm.Z - 0.5f) * dims.Z;
+                        float cavRx = Math.Max(0.02f, views.CavityRadiiMeters.X);
+                        float cavRy = Math.Max(0.02f, views.CavityRadiiMeters.Y);
+                        float cavRz = Math.Max(0.02f, views.CavityRadiiMeters.Z);
+                        float wallT = Math.Max(0.006f, views.CavityWallThickness);
+
+                        float ex = (px - cavCx) / cavRx;
+                        float ez = (pz - cavCz) / cavRz;
+                        float dHead;
+                        if (py >= cavCy) {
+                            float ey = (py - cavCy) / cavRy;
+                            dHead = ((float)Math.Sqrt((double)(ex * ex + ey * ey + ez * ez)) - 1.0f) * Math.Min(cavRx, Math.Min(cavRy, cavRz));
+                        } else {
+                            dHead = ((float)Math.Sqrt((double)(ex * ex + ez * ez)) - 1.0f) * Math.Min(cavRx, cavRz);
+                        }
+
+                        // Protect outer dome/back/side shell wall thickness while keeping bottom neck opening 100% open
+                        float botFade = Math.Clamp((py - dims.Y * 0.06f) / Math.Max(1.0e-4f, dims.Y * 0.12f), 0.0f, 1.0f);
+                        float dHeadSafe = dHead;
+                        if (botFade > 0.0f) {
+                            float wallLimit = d + wallT * botFade;
+                            if (wallLimit > dHeadSafe) { dHeadSafe = wallLimit; }
+                        }
+
+                        float dCav = dHeadSafe;
+                        if (views.CavityFaceBrowYNorm > 0.01f && views.CavityFaceHalfWidthM > 0.01f) {
+                            float yBrow = views.CavityFaceBrowYNorm * dims.Y;
+                            float fw = views.CavityFaceHalfWidthM;
+                            float archR = fw * 0.36f;
+                            float qx = Math.Abs(px - cavCx) - (fw - archR);
+                            float qy = py - (yBrow - archR);
+                            float dArch;
+                            if (qy > 0.0f) {
+                                float mx = Math.Max(qx, 0.0f);
+                                dArch = (float)Math.Sqrt((double)(mx * mx + qy * qy)) + Math.Min(Math.Max(qx, qy), 0.0f) - archR;
+                            } else {
+                                dArch = Math.Abs(px - cavCx) - fw;
+                            }
+                            float dFace = Math.Max(dArch, cavCz - pz);
+                            if (views.CavityNoseGuardWidthM > 0.001f) {
+                                float dNose = Math.Max(
+                                    Math.Abs(px - cavCx) - views.CavityNoseGuardWidthM,
+                                    Math.Max(yBrow * 0.46f - py, (cavCz + cavRz * 0.52f) - pz));
+                                if (-dNose > dFace) { dFace = -dNose; }
+                            }
+                            if (dFace < dCav) { dCav = dFace; }
+                        }
+
+                        if (-dCav > d) { d = -dCav; }
                     }
 
                     // Enforce positive outer grid shell so extracted surface is guaranteed watertight.

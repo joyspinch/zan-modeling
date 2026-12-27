@@ -398,6 +398,99 @@ public static class MorphableHuman {
             }
         }
 
+        // Anatomical LegRatio elongation (stretches legs smoothly below pelvis so bind-pose skeleton & clothes auto-adapt)
+        float legRatioDelta = Math.Clamp((p.LegRatio - 0.485f) * 2.4f, -0.15f, 0.24f);
+        if (Math.Abs(legRatioDelta) > 0.004f) {
+            float soleRawY = Math.Min(morphedPos[(int)soleAnchors[0] * 3 + 1], morphedPos[(int)soleAnchors[1] * 3 + 1]);
+            Vector3 lHipP = MorphableHuman.AverageVerts(morphedPos, boneHeadVerts[BoneUpperLegL]);
+            Vector3 rHipP = MorphableHuman.AverageVerts(morphedPos, boneHeadVerts[BoneUpperLegR]);
+            float hipYRaw = 0.5f * (lHipP.Y + rHipP.Y);
+            float legSpanRaw = Math.Max(0.20f, hipYRaw - soleRawY);
+            float legScaleY = 1.0f + legRatioDelta;
+            float topShiftY = legSpanRaw * legRatioDelta;
+            for (int vi = 0; vi < numV; vi = vi + 1) {
+                int o = vi * 3;
+                float vy = morphedPos[o + 1];
+                if (vy <= hipYRaw) {
+                    float tLeg = Math.Clamp((vy - soleRawY) / legSpanRaw, 0.0f, 1.0f);
+                    // Preserve foot ankle shape at bottom 6%, elongate calf & thigh smoothly
+                    float effScale = tLeg < 0.06f ? 1.0f : legScaleY;
+                    morphedPos[o + 1] = soleRawY + (vy - soleRawY) * effScale;
+                } else {
+                    morphedPos[o + 1] = vy + topShiftY;
+                }
+            }
+        }
+
+        // Anatomical slender-heroine refinement (V-line melon-seed face, uplifted perky bust, slender waist & limbs)
+        if (femW > 0.70f && p.PaperDollBaseBody) {
+            Vector3 rawNose = new Vector3(
+                morphedPos[(int)headAnchors[2] * 3],
+                morphedPos[(int)headAnchors[2] * 3 + 1],
+                morphedPos[(int)headAnchors[2] * 3 + 2]);
+            Vector3 rawChin = new Vector3(
+                morphedPos[(int)headAnchors[1] * 3],
+                morphedPos[(int)headAnchors[1] * 3 + 1],
+                morphedPos[(int)headAnchors[1] * 3 + 2]);
+            float rawFaceH = Math.Max(0.08f, rawNose.Y - rawChin.Y);
+            Vector3 rawChestP = MorphableHuman.AverageVerts(morphedPos, boneHeadVerts[BoneSpine01]);
+            Vector3 rawWaistP = MorphableHuman.AverageVerts(morphedPos, boneHeadVerts[BoneSpine03]);
+            Vector3 rawHipP   = MorphableHuman.AverageVerts(morphedPos, boneHeadVerts[BoneRoot]);
+
+            for (int vi = 0; vi < numV; vi = vi + 1) {
+                int o = vi * 3;
+                float vx = morphedPos[o];
+                float vy = morphedPos[o + 1];
+                float vz = morphedPos[o + 2];
+
+                // A. V-line melon-seed face (瓜子脸): taper lower cheeks & jaw cleanly toward chin
+                if (vy >= rawChin.Y - 0.015f && vy <= rawNose.Y + rawFaceH * 0.25f && vz > rawNose.Z - 0.14f) {
+                    int sOff = vi * 8;
+                    float hInf = 0.0f;
+                    for (int k = 0; k < 4; k = k + 1) {
+                        int bi = skinBytes[sOff + k] & 255;
+                        if (bi == BoneHead) { hInf = hInf + (float)(skinBytes[sOff + 4 + k] & 255) / 255.0f; }
+                    }
+                    if (hInf > 0.35f) {
+                        // tJaw peaks from lower cheek down to chin tip
+                        float tDown = Math.Clamp((rawNose.Y + rawFaceH * 0.05f - vy) / (rawFaceH * 1.12f), 0.0f, 1.0f);
+                        float vTaper = tDown * tDown * (3.0f - 2.0f * tDown);
+                        // Balanced sweet 瓜子脸: gentle mid-cheek slimming + refined V-line jaw & slightly shorter chin
+                        float xScale = 1.0f - (0.020f + 0.095f * vTaper) * hInf;
+                        morphedPos[o] = vx * xScale;
+                        float jawSide = Math.Clamp((Math.Abs(vx) - 0.020f) / 0.045f, 0.0f, 1.0f);
+                        morphedPos[o + 1] = vy + (0.0055f + 0.0040f * jawSide) * vTaper * hInf;
+                    }
+                }
+
+                // B. Perky uplifted bust (消除胸部下垂): lift anterior bust region smoothly upward +2.2cm
+                float bustDy = (vy - (rawChestP.Y - 0.045f)) / 0.085f;
+                float bustEnv = (float)Math.Exp((double)(-bustDy * bustDy));
+                if (bustEnv > 0.02f && vz > rawChestP.Z + 0.025f && Math.Abs(vx) < 0.145f) {
+                    float frontW = Math.Clamp((vz - (rawChestP.Z + 0.025f)) / 0.065f, 0.0f, 1.0f);
+                    morphedPos[o + 1] = morphedPos[o + 1] + 0.022f * bustEnv * frontW;
+                    morphedPos[o + 2] = morphedPos[o + 2] + 0.005f * bustEnv * frontW;
+                }
+
+                // C. Slender hourglass waist & slim ribcage (显瘦腰腹)
+                float waistDy = (vy - rawWaistP.Y) / 0.105f;
+                float waistEnv = (float)Math.Exp((double)(-waistDy * waistDy));
+                if (waistEnv > 0.02f && Math.Abs(vx) < 0.175f) {
+                    morphedPos[o]     = morphedPos[o] * (1.0f - 0.095f * waistEnv);
+                    morphedPos[o + 2] = rawWaistP.Z + (morphedPos[o + 2] - rawWaistP.Z) * (1.0f - 0.075f * waistEnv);
+                }
+
+                // D. Slender thighs (修长纤细美腿)
+                if (vy < rawHipP.Y - 0.04f && vy > rawHipP.Y - 0.48f) {
+                    float tTh = (rawHipP.Y - 0.04f - vy) / 0.44f;
+                    float thEnv = (float)Math.Sin((double)tTh * 3.14159265);
+                    float legCtrX = vx >= 0.0f ? 0.088f : -0.088f;
+                    morphedPos[o] = legCtrX + (morphedPos[o] - legCtrX) * (1.0f - 0.075f * thEnv);
+                    morphedPos[o + 2] = rawHipP.Z + (morphedPos[o + 2] - rawHipP.Z) * (1.0f - 0.060f * thEnv);
+                }
+            }
+        }
+
         // 2. Compute morphed bind-pose bone heads/tails & solve 56-bone LBS articulation
         Vector3[] bindHead = new Vector3[numBones];
         Vector3[] bindTail = new Vector3[numBones];
@@ -519,9 +612,15 @@ public static class MorphableHuman {
                 ctx.BrowKey = browK;
                 ctx.LashKey = lashK;
                 ctx.HairKey = hairK;
-                ctx.GarmentKeys = gKeys;
-                ctx.ShoeKey = shoeK;
-                ctx.ClothDeleteMask = MorphableWardrobe.BuildMergedDeleteMask(bundle, gKeys, shoeK, numV);
+                if (p.PaperDollBaseBody) {
+                    ctx.GarmentKeys = new List<string>();
+                    ctx.ShoeKey = "";
+                    ctx.ClothDeleteMask = null;
+                } else {
+                    ctx.GarmentKeys = gKeys;
+                    ctx.ShoeKey = shoeK;
+                    ctx.ClothDeleteMask = MorphableWardrobe.BuildMergedDeleteMask(bundle, gKeys, shoeK, numV);
+                }
             }
         }
 
@@ -624,7 +723,7 @@ public static class MorphableHuman {
             MorphableHuman.AddWeight(w, "body/pectoral-incr", muscDelta * male * 0.42f);
         } else if (muscDelta < -0.01f) {
             MorphableHuman.AddWeight(w, "body/m-muscle-min", (-muscDelta) * male * 0.65f);
-            MorphableHuman.AddWeight(w, "body/f-muscle-min", (-muscDelta) * fem * 0.55f);
+            MorphableHuman.AddWeight(w, "body/f-muscle-min", (-muscDelta) * fem * 0.78f);
         }
 
         float wtDelta = Math.Clamp((p.BodyWeight - 0.50f) * 2.0f, -1.0f, 1.0f) * adultFactor;
@@ -633,7 +732,7 @@ public static class MorphableHuman {
             MorphableHuman.AddWeight(w, "body/f-weight-max", wtDelta * fem);
         } else if (wtDelta < -0.01f) {
             MorphableHuman.AddWeight(w, "body/m-weight-min", (-wtDelta) * male * 0.60f);
-            MorphableHuman.AddWeight(w, "body/f-weight-min", (-wtDelta) * fem * 0.55f);
+            MorphableHuman.AddWeight(w, "body/f-weight-min", (-wtDelta) * fem * 0.92f);
         }
 
         // Torso / Shoulder / Waist / Hip / Bust fine proportions
@@ -642,31 +741,31 @@ public static class MorphableHuman {
             MorphableHuman.AddWeight(w, "body/torso-vshape-incr", shDelta * 0.65f);
             MorphableHuman.AddWeight(w, "body/torso-width-incr", shDelta * 0.35f);
         } else if (shDelta < -0.01f) {
-            MorphableHuman.AddWeight(w, "body/torso-vshape-decr", (-shDelta) * 0.45f);
-            MorphableHuman.AddWeight(w, "body/torso-width-decr", (-shDelta) * 0.35f);
+            MorphableHuman.AddWeight(w, "body/torso-vshape-decr", (-shDelta) * 0.32f);
+            MorphableHuman.AddWeight(w, "body/torso-width-decr", (-shDelta) * 0.62f);
         }
 
-        float hipDelta = Math.Clamp((p.HipWidth - 1.0f) * 1.8f, -0.70f, 0.80f) * adultFactor;
+        float hipDelta = Math.Clamp((p.HipWidth - 1.0f) * 1.8f, -0.80f, 0.80f) * adultFactor;
         if (hipDelta > 0.01f) {
             MorphableHuman.AddWeight(w, "body/hip-width-incr", hipDelta * 0.55f);
         } else if (hipDelta < -0.01f) {
-            MorphableHuman.AddWeight(w, "body/hip-width-decr", (-hipDelta) * 0.50f);
+            MorphableHuman.AddWeight(w, "body/hip-width-decr", (-hipDelta) * 0.72f);
         }
 
-        float waistTaper = Math.Clamp((0.92f - p.WaistScale) * 1.35f, 0.0f, 0.36f) * adultFactor;
+        float waistTaper = Math.Clamp((0.92f - p.WaistScale) * 1.65f, 0.0f, 0.78f) * adultFactor;
         if (waistTaper > 0.01f) {
             MorphableHuman.AddWeight(w, "body/waist-taper", waistTaper);
         }
 
         if (fem > 0.35f && adultFactor > 0.5f) {
-            float cupDelta = Math.Clamp((p.ChestCurve - 0.82f) * 1.6f, -0.45f, 0.55f) * fem * adultFactor;
+            float cupDelta = Math.Clamp((p.ChestCurve - 0.82f) * 1.85f, -0.45f, 0.88f) * fem * adultFactor;
             if (cupDelta > 0.01f) { MorphableHuman.AddWeight(w, "body/breast-maxcup", cupDelta); }
             else if (cupDelta < -0.01f) { MorphableHuman.AddWeight(w, "body/breast-mincup", -cupDelta); }
         }
 
         // Craniofacial osteology sliders (damped relative to already-dimorphic macro targets so presets stay natural!)
         float jawBase = 1.0f + 0.08f * male - 0.10f * fem;
-        float jawD = Math.Clamp((p.JawWidth - jawBase) * 1.8f, -0.85f, 0.85f);
+        float jawD = Math.Clamp((p.JawWidth - jawBase) * 2.1f, -1.15f, 0.85f);
         MorphableHuman.AddSignedPair(w, jawD, "face/jaw-width-incr", "face/jaw-width-decr");
 
         float chinBase = 1.0f + 0.06f * male - 0.04f * fem;
@@ -1159,7 +1258,7 @@ public static class MorphableHuman {
         // 1. HeadSkin (whole sculpted CC0 cranium, face, nostrils, eyelids, ears & upper neck!)
         Mesh3D headMesh = MorphableHuman.BuildBodyGroupMesh(
             ctx, GrpHeadSkin, p, headPivot, invHeadRot, faceSpan, false, hasRealSkin, refSkinSrgb, refLipSrgb, -1, 0.0f, 0.0f);
-        model.EmitTexturedPart("HeadSkin", headMesh, p.SkinRgb, 0.45f + 0.06f * ctx.MaleWeight, 0.0f, cc0SkinTex, false, false);
+        model.EmitTexturedPart("HeadSkin", headMesh, p.SkinRgb, 0.56f + 0.04f * ctx.MaleWeight, 0.0f, cc0SkinTex, false, false);
 
         // 2. Vermilion Lips (228 CC0 orbicularis quad rings sharing exact vertices, UVs & C1 normals with HeadSkin!)
         Mesh3D lipMesh = MorphableHuman.BuildBodyGroupMesh(
@@ -1172,6 +1271,18 @@ public static class MorphableHuman {
         model.EmitTexturedPart("Hands", handMesh, p.SkinRgb, 0.48f, 0.0f, cc0SkinTex, false, false);
 
         // 4. Selective Visible Body Skin (combines CC0 `.mhclo` delete_verts polygon mask + parametric zone exposure!)
+        if (p.PaperDollBaseBody) {
+            Mesh3D fullTorsoLimbs = MorphableHuman.BuildBodyGroupMesh(
+                ctx, GrpBodyTorsoLimbs, p, headPivot, invHeadRot, faceSpan, false, hasRealSkin, refSkinSrgb, refLipSrgb, -1, 0.0f, 0.0f);
+            if (fullTorsoLimbs.IndexCount() > 0) {
+                model.EmitTexturedPart("TorsoSkin", fullTorsoLimbs, p.SkinRgb, 0.48f, 0.0f, cc0SkinTex, false, false);
+            }
+            Mesh3D fullFeet = MorphableHuman.BuildBodyGroupMesh(
+                ctx, GrpFeet, p, headPivot, invHeadRot, faceSpan, false, hasRealSkin, refSkinSrgb, refLipSrgb, -1, 0.0f, 0.0f);
+            if (fullFeet.IndexCount() > 0) {
+                model.EmitTexturedPart("LegSkin_Feet", fullFeet, p.SkinRgb, 0.50f, 0.0f, cc0SkinTex, false, false);
+            }
+        } else {
         bool isFem = ctx.FemaleWeight >= 0.50f;
         bool hasBundle = ctx.Wardrobe != null;
         float armExposeFrom = 1.05f;
@@ -1241,6 +1352,7 @@ public static class MorphableHuman {
             if (instepSkin.IndexCount() > 0) {
                 model.EmitTexturedPart("LegSkin_Instep", instepSkin, p.SkinRgb, 0.50f, 0.0f, cc0SkinTex, false, false);
             }
+        }
         }
 
         if (lowPolyBind) { return; }
@@ -1319,7 +1431,7 @@ public static class MorphableHuman {
         }
 
         // Optional earrings for Qipao / FittedDress anchored to actual morphed earlobes
-        if (p.OutfitStyle == HumanoidOutfitStyle.QipaoDress || p.OutfitStyle == HumanoidOutfitStyle.FittedDress) {
+        if (!p.PaperDollBaseBody && (p.OutfitStyle == HumanoidOutfitStyle.QipaoDress || p.OutfitStyle == HumanoidOutfitStyle.FittedDress)) {
             Mesh3D earrings = MorphableHuman.BuildAnatomicalEarrings(ctx, p, headRot);
             if (earrings.IndexCount() > 0) {
                 HumanoidHeadBuilder.EmitPart(model, "Ears_Jewelry", earrings, p.AccentRgb, 0.24f, 0.78f);

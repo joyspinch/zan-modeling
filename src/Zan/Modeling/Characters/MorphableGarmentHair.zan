@@ -61,10 +61,10 @@ internal static class MorphableGarmentHair {
             MorphableWardrobe.EmitHairAndWardrobeFromBundle(
                 model, ctx.Wardrobe, ctx, p, ctx.HairKey, ctx.GarmentKeys, ctx.ShoeKey, scalpCap);
 
-            if (p.OutfitStyle == HumanoidOutfitStyle.QipaoDress) {
+            if (!p.PaperDollBaseBody && p.OutfitStyle == HumanoidOutfitStyle.QipaoDress) {
                 MorphableGarmentHair.BuildTailoredWardrobe(model, ctx, p, lowPolyBind);
             }
-            if (p.CarryAccessory) {
+            if (!p.PaperDollBaseBody && p.CarryAccessory) {
                 MorphableGarmentHair.BuildHandheldAccessory(model, ctx, p);
             }
             return;
@@ -72,11 +72,13 @@ internal static class MorphableGarmentHair {
 
         // Fallback procedural path (used for low-poly bind pose or if cc0_wardrobe.zhw is absent)
         MorphableGarmentHair.BuildConformalHair(model, ctx, p, lowPolyBind);
-        MorphableGarmentHair.BuildTailoredWardrobe(model, ctx, p, lowPolyBind);
-        MorphableGarmentHair.BuildContouredFootwear(model, ctx, p, lowPolyBind);
+        if (!p.PaperDollBaseBody) {
+            MorphableGarmentHair.BuildTailoredWardrobe(model, ctx, p, lowPolyBind);
+            MorphableGarmentHair.BuildContouredFootwear(model, ctx, p, lowPolyBind);
 
-        if (!lowPolyBind && p.CarryAccessory) {
-            MorphableGarmentHair.BuildHandheldAccessory(model, ctx, p);
+            if (!lowPolyBind && p.CarryAccessory) {
+                MorphableGarmentHair.BuildHandheldAccessory(model, ctx, p);
+            }
         }
     }
 

@@ -1,0 +1,177 @@
+using System;
+
+namespace Zan.Modeling.Textures;
+
+// Unified entry point for Zan's pure-math physical PBR material synthesizer (ported & extended from MapSynth).
+// Generates seamlessly tileable Albedo, OpenGL Normal, glTF ORM, and Height maps at any resolution
+// with zero external photo-scan assets across 7 physical engines and 57 built-in presets.
+public sealed class MapSynth {
+    public static string[] ListCategories() {
+        return new string[] { "ground", "rock", "bark", "masonry", "snow", "wood", "metal" };
+    }
+
+    public static string[] ListPresetsByCategory(string category) {
+        if (category == null) { return new string[0]; }
+        string c = category.Trim().ToLower();
+        if (c == "ground") {
+            return new string[] {
+                "forest_floor", "village_grass", "mud_leaves", "desert_sand",
+                "mine_gravel", "swamp_moss", "coastal_sand", "autumn_forest",
+                "meadow_clover", "volcanic_ash", "farmland_soil", "pine_needles"
+            };
+        }
+        if (c == "rock") {
+            return new string[] {
+                "sandstone_cliff", "granite_cliff", "obsidian_abyss", "mossy_crypt_rock",
+                "snowy_slate_cliff", "basalt_columns", "limestone_karst", "red_canyon_rock",
+                "volcanic_basalt", "marble_vein"
+            };
+        }
+        if (c == "bark") {
+            return new string[] {
+                "willow_bark", "pine_bark", "ancient_banyan_bark",
+                "birch_bark", "oak_bark", "cherry_bark", "charred_bark"
+            };
+        }
+        if (c == "masonry") {
+            return new string[] {
+                "flagstone_plaza", "citadel_brick", "granite_setts", "ancient_cobble",
+                "plastered_wall", "herringbone_brick", "castle_ashlar", "temple_marble_tile",
+                "ruined_cobble", "terracotta_tiles"
+            };
+        }
+        if (c == "snow") {
+            return new string[] {
+                "alpine_powder", "wind_pack_snow", "glacial_ice",
+                "wet_slush_snow", "frosted_permafrost", "blue_glacier_wall"
+            };
+        }
+        if (c == "wood") {
+            return new string[] {
+                "oak_planks", "weathered_dock_wood", "aged_barn_wood",
+                "lacquered_redwood", "bamboo_slats", "charred_planks"
+            };
+        }
+        if (c == "metal") {
+            return new string[] {
+                "forged_iron", "rusted_steel", "brushed_steel",
+                "aged_bronze", "patina_copper", "gilded_gold_plate"
+            };
+        }
+        return new string[0];
+    }
+
+    public static string[] ListPresets() {
+        return new string[] {
+            // Ground & terrain (12)
+            "forest_floor", "village_grass", "mud_leaves", "desert_sand",
+            "mine_gravel", "swamp_moss", "coastal_sand", "autumn_forest",
+            "meadow_clover", "volcanic_ash", "farmland_soil", "pine_needles",
+            // Rock & cliff (10)
+            "sandstone_cliff", "granite_cliff", "obsidian_abyss", "mossy_crypt_rock",
+            "snowy_slate_cliff", "basalt_columns", "limestone_karst", "red_canyon_rock",
+            "volcanic_basalt", "marble_vein",
+            // Tree bark (7)
+            "willow_bark", "pine_bark", "ancient_banyan_bark",
+            "birch_bark", "oak_bark", "cherry_bark", "charred_bark",
+            // Masonry & paving (10)
+            "flagstone_plaza", "citadel_brick", "granite_setts", "ancient_cobble",
+            "plastered_wall", "herringbone_brick", "castle_ashlar", "temple_marble_tile",
+            "ruined_cobble", "terracotta_tiles",
+            // Snow & ice (6)
+            "alpine_powder", "wind_pack_snow", "glacial_ice",
+            "wet_slush_snow", "frosted_permafrost", "blue_glacier_wall",
+            // Wood planks & bamboo (6)
+            "oak_planks", "weathered_dock_wood", "aged_barn_wood",
+            "lacquered_redwood", "bamboo_slats", "charred_planks",
+            // Metal & patina (6)
+            "forged_iron", "rusted_steel", "brushed_steel",
+            "aged_bronze", "patina_copper", "gilded_gold_plate"
+        };
+    }
+
+    public static MapSynthSurface Grow(string presetName, int size, int seed) {
+        if (presetName == null) {
+            throw new ArgumentException("MapSynth presetName cannot be null.");
+        }
+        string key = presetName.Trim().ToLower();
+
+        // Ground (12)
+        if (key == "forest_floor") { return MapSynthGround.ForestFloor(size, seed); }
+        if (key == "village_grass") { return MapSynthGround.VillageGrass(size, seed); }
+        if (key == "mud_leaves") { return MapSynthGround.MudLeaves(size, seed); }
+        if (key == "desert_sand") { return MapSynthGround.DesertSand(size, seed); }
+        if (key == "mine_gravel") { return MapSynthGround.MineGravel(size, seed); }
+        if (key == "swamp_moss") { return MapSynthGround.SwampMoss(size, seed); }
+        if (key == "coastal_sand") { return MapSynthGround.CoastalSand(size, seed); }
+        if (key == "autumn_forest") { return MapSynthGround.AutumnForest(size, seed); }
+        if (key == "meadow_clover") { return MapSynthGround.MeadowClover(size, seed); }
+        if (key == "volcanic_ash") { return MapSynthGround.VolcanicAsh(size, seed); }
+        if (key == "farmland_soil") { return MapSynthGround.FarmlandSoil(size, seed); }
+        if (key == "pine_needles") { return MapSynthGround.PineNeedles(size, seed); }
+
+        // Rock (10)
+        if (key == "sandstone_cliff") { return MapSynthRock.SandstoneCliff(size, seed); }
+        if (key == "granite_cliff") { return MapSynthRock.GraniteCliff(size, seed); }
+        if (key == "obsidian_abyss") { return MapSynthRock.ObsidianAbyss(size, seed); }
+        if (key == "mossy_crypt_rock") { return MapSynthRock.MossyCryptRock(size, seed); }
+        if (key == "snowy_slate_cliff") { return MapSynthRock.SnowySlateCliff(size, seed); }
+        if (key == "basalt_columns") { return MapSynthRock.BasaltColumns(size, seed); }
+        if (key == "limestone_karst") { return MapSynthRock.LimestoneKarst(size, seed); }
+        if (key == "red_canyon_rock") { return MapSynthRock.RedCanyonRock(size, seed); }
+        if (key == "volcanic_basalt") { return MapSynthRock.VolcanicBasalt(size, seed); }
+        if (key == "marble_vein") { return MapSynthRock.MarbleVein(size, seed); }
+
+        // Bark (7)
+        if (key == "willow_bark") { return MapSynthBark.WillowBark(size, seed); }
+        if (key == "pine_bark") { return MapSynthBark.PineBark(size, seed); }
+        if (key == "ancient_banyan_bark") { return MapSynthBark.AncientBanyanBark(size, seed); }
+        if (key == "birch_bark") { return MapSynthBark.BirchBark(size, seed); }
+        if (key == "oak_bark") { return MapSynthBark.OakBark(size, seed); }
+        if (key == "cherry_bark") { return MapSynthBark.CherryBark(size, seed); }
+        if (key == "charred_bark") { return MapSynthBark.CharredBark(size, seed); }
+
+        // Masonry (10)
+        if (key == "flagstone_plaza") { return MapSynthMasonry.FlagstonePlaza(size, seed); }
+        if (key == "citadel_brick") { return MapSynthMasonry.CitadelBrick(size, seed); }
+        if (key == "granite_setts") { return MapSynthMasonry.GraniteSetts(size, seed); }
+        if (key == "ancient_cobble") { return MapSynthMasonry.AncientCobble(size, seed); }
+        if (key == "plastered_wall") { return MapSynthMasonry.PlasteredWall(size, seed); }
+        if (key == "herringbone_brick") { return MapSynthMasonry.HerringboneBrick(size, seed); }
+        if (key == "castle_ashlar") { return MapSynthMasonry.CastleAshlar(size, seed); }
+        if (key == "temple_marble_tile") { return MapSynthMasonry.TempleMarbleTile(size, seed); }
+        if (key == "ruined_cobble") { return MapSynthMasonry.RuinedCobble(size, seed); }
+        if (key == "terracotta_tiles") { return MapSynthMasonry.TerracottaTiles(size, seed); }
+
+        // Snow & Ice (6)
+        if (key == "alpine_powder") { return MapSynthSnow.AlpinePowder(size, seed); }
+        if (key == "wind_pack_snow") { return MapSynthSnow.WindPackSnow(size, seed); }
+        if (key == "glacial_ice") { return MapSynthSnow.GlacialIce(size, seed); }
+        if (key == "wet_slush_snow") { return MapSynthSnow.WetSlushSnow(size, seed); }
+        if (key == "frosted_permafrost") { return MapSynthSnow.FrostedPermafrost(size, seed); }
+        if (key == "blue_glacier_wall") { return MapSynthSnow.BlueGlacierWall(size, seed); }
+
+        // Wood & Bamboo (6)
+        if (key == "oak_planks") { return MapSynthWood.OakPlanks(size, seed); }
+        if (key == "weathered_dock_wood") { return MapSynthWood.WeatheredDockWood(size, seed); }
+        if (key == "aged_barn_wood") { return MapSynthWood.AgedBarnWood(size, seed); }
+        if (key == "lacquered_redwood") { return MapSynthWood.LacqueredRedwood(size, seed); }
+        if (key == "bamboo_slats") { return MapSynthWood.BambooSlats(size, seed); }
+        if (key == "charred_planks") { return MapSynthWood.CharredPlanks(size, seed); }
+
+        // Metal & Patina (6)
+        if (key == "forged_iron") { return MapSynthMetal.ForgedIron(size, seed); }
+        if (key == "rusted_steel") { return MapSynthMetal.RustedSteel(size, seed); }
+        if (key == "brushed_steel") { return MapSynthMetal.BrushedSteel(size, seed); }
+        if (key == "aged_bronze") { return MapSynthMetal.AgedBronze(size, seed); }
+        if (key == "patina_copper") { return MapSynthMetal.PatinaCopper(size, seed); }
+        if (key == "gilded_gold_plate") { return MapSynthMetal.GildedGoldPlate(size, seed); }
+
+        throw new ArgumentException("Unknown MapSynth preset: " + presetName);
+    }
+
+    public static PbrTextureSet GrowPbr(string presetName, int size, int seed) {
+        MapSynthSurface surf = MapSynth.Grow(presetName, size, seed);
+        return surf.ToPbrTextureSet(presetName);
+    }
+}

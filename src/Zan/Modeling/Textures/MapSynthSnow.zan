@@ -1,0 +1,131 @@
+using System;
+
+namespace Zan.Modeling.Textures;
+
+// Physically modelled snow & glacial ice PBR generator ported from MapSynth (snow.rs).
+// Uses Warren & Brandt (2008) optical pure-ice absorption coefficients [0.158, 0.0472, 0.0043] m^-1
+// (strong red absorption, minimal blue absorption -> deep snow & ice naturally turn glacial blue)
+// combined with wind-carved sastrugi drifts, crystal micro-roughness, and internal fractures.
+public sealed class MapSynthSnow {
+    public static MapSynthSurface Grow(
+        int size, float sizeMeters,
+        float densityKgM3, float grainMeters, float windStrength,
+        float driftHeight, float fractureStrength, float rockExpose, int seed) {
+
+        MapSynthSurface s = new MapSynthSurface(size, sizeMeters);
+        float invN = 1.0f / (float)size;
+
+        // Warren & Brandt (2008) pure ice optical absorption coefficients (m^-1) for R, G, B
+        float absR = 0.158f;
+        float absG = 0.0472f;
+        float absB = 0.0043f;
+
+        // Density factor: 80 kg/m^3 fresh powder -> 350 windpack -> 912 solid glacial ice
+        float densT = MapSynthNoise.Clamp((densityKgM3 - 60.0f) / 860.0f, 0.0f, 1.0f);
+        // Mean photon optical path increases strongly with density and grain size
+        float basePath = (0.28f + 4.2f * densT * densT) * (grainMeters / 0.00012f);
+
+        for (int y = 0; y < size; y = y + 1) {
+            float v = (float)y * invN;
+            int row = y * size;
+            for (int x = 0; x < size; x = x + 1) {
+                float u = (float)x * invN;
+
+                // Wind-carved anisotropic sastrugi drifts + isotropic powder undulation
+                float warp = MapSynthNoise.Fbm(u, v, 3, 4, 0.68f, seed ^ 0x101);
+                float drift = MapSynthNoise.FbmAniso(u + 0.07f * warp, v + 0.035f * warp, 3, 9, 5, 0.78f, seed ^ 0x202);
+                float powder = MapSynthNoise.Fbm(u, v, 6, 5, 0.68f, seed ^ 0x303);
+                float windFine = MapSynthNoise.FbmAniso(u + 0.03f * warp, v, 14, 34, 3, 0.56f, seed ^ 0x388);
+                float micro = MapSynthNoise.Fbm(u, v, 42, 3, 0.50f, seed ^ 0x404);
+
+                float relief = MapSynthNoise.Lerp(powder, drift, MapSynthNoise.Clamp(windStrength, 0.0f, 1.0f));
+                float h = driftHeight * (0.72f * relief + 0.28f * powder) + 0.0032f * windFine + 0.0022f * micro;
+
+                // Internal stress fractures for dense ice: directional warped shear veins (no Voronoi honeycomb)
+                float crack = 0.0f;
+                if (fractureStrength > 0.01f) {
+                    float shear1 = Math.Abs(MapSynthNoise.FbmAniso(u + 0.09f * warp, v + 0.05f * warp, 2, 7, 4, 0.72f, seed ^ 0x505));
+                    float shear2 = Math.Abs(MapSynthNoise.FbmAniso(u + 0.06f * warp, v - 0.08f * warp, 6, 3, 4, 0.68f, seed ^ 0x519));
+                    float mask1 = MapSynthNoise.Smooth(0.065f, 0.0f, shear1);
+                    float mask2 = MapSynthNoise.Smooth(0.048f, 0.0f, shear2) * 0.65f;
+                    float gate = MapSynthNoise.Smooth(-0.15f, 0.35f, MapSynthNoise.Fbm(u, v, 3, 3, 0.62f, seed ^ 0x52B));
+                    crack = (mask1 > mask2 ? mask1 : mask2) * (0.35f + 0.65f * gate) * fractureStrength;
+                    h = h - 0.0055f * crack;
+                }
+
+                // Effective photon path length: deeper in troughs & dense ice -> bluer Beer-Lambert transmittance
+                float trough = MapSynthNoise.Clamp(0.5f - relief * 0.65f, 0.0f, 1.2f);
+                float path = basePath * (0.55f + 1.15f * trough);
+                float ar = (float)Math.Exp((double)(-absR * path));
+                float ag = (float)Math.Exp((double)(-absG * path));
+                float ab = (float)Math.Exp((double)(-absB * path));
+
+                // Fresh powder high diffuse reflectance (~0.88 linear) with crest/trough sky-bounce contrast;
+                // glacial ice deeper cyan-blue
+                float bright = MapSynthNoise.Lerp(0.80f, 0.66f, densT) + 0.16f * (0.5f + 0.5f * relief);
+                ar = MapSynthNoise.Clamp(ar * bright + 0.14f * crack, 0.0f, 0.96f);
+                ag = MapSynthNoise.Clamp(ag * bright + 0.18f * crack, 0.0f, 0.98f);
+                ab = MapSynthNoise.Clamp(ab * bright + 0.22f * crack, 0.0f, 1.00f);
+
+                // Perceptual roughness: powder matte with tiny sparkles, windpack satin, ice smooth/glossy
+                float sparkle = MapSynthNoise.Smooth(0.42f, 0.75f, micro);
+                float baseRgh = MapSynthNoise.Lerp(0.86f, 0.16f, densT);
+                float rgh = MapSynthNoise.Clamp(baseRgh - 0.12f * sparkle + 0.25f * crack, 0.08f, 0.95f);
+
+                // Optional wind-scoured frozen slate outcrops on exposed crests
+                if (rockExpose > 0.01f) {
+                    float rm = MapSynthNoise.Smooth(1.0f - rockExpose, 1.0f - rockExpose + 0.18f, 0.5f + 0.5f * relief);
+                    if (rm > 0.001f) {
+                        float rTex = MapSynthNoise.Fbm(u, v, 16, 4, 0.75f, seed ^ 0x606);
+                        float rSh = 0.85f + 0.30f * rTex;
+                        ar = MapSynthNoise.Lerp(ar, MapSynthNoise.Clamp(0.16f * rSh, 0.0f, 1.0f), rm);
+                        ag = MapSynthNoise.Lerp(ag, MapSynthNoise.Clamp(0.18f * rSh, 0.0f, 1.0f), rm);
+                        ab = MapSynthNoise.Lerp(ab, MapSynthNoise.Clamp(0.22f * rSh, 0.0f, 1.0f), rm);
+                        rgh = MapSynthNoise.Lerp(rgh, 0.78f, rm);
+                        h = h + 0.012f * rm * (0.5f + 0.5f * rTex);
+                    }
+                }
+
+                int idx = row + x;
+                s.Height.Data[idx] = h;
+                s.AlbedoR[idx] = ar;
+                s.AlbedoG[idx] = ag;
+                s.AlbedoB[idx] = ab;
+                s.Roughness.Data[idx] = rgh;
+            }
+        }
+
+        s.Height = s.Height.Blur(1, 1);
+        s.ApplySubtleAoToAlbedo(0.16f);
+        return s;
+    }
+
+    public static MapSynthSurface AlpinePowder(int size, int seed) {
+        return MapSynthSnow.Grow(size, 2.5f, 80.0f, 0.00010f, 0.25f, 0.045f, 0.0f, 0.0f, seed);
+    }
+
+    public static MapSynthSurface WindPackSnow(int size, int seed) {
+        return MapSynthSnow.Grow(size, 3.0f, 350.0f, 0.00015f, 0.92f, 0.065f, 0.08f, 0.12f, seed);
+    }
+
+    public static MapSynthSurface GlacialIce(int size, int seed) {
+        return MapSynthSnow.Grow(size, 2.5f, 912.0f, 0.00030f, 0.45f, 0.032f, 0.75f, 0.0f, seed);
+    }
+
+    public static MapSynthSurface WetSlushSnow(int size, int seed) {
+        MapSynthSurface s = MapSynthSnow.Grow(size, 2.2f, 480.0f, 0.00022f, 0.35f, 0.030f, 0.10f, 0.42f, seed);
+        int len = s.Size * s.Size;
+        for (int i = 0; i < len; i = i + 1) {
+            s.Roughness.Data[i] = MapSynthNoise.Clamp(s.Roughness.Data[i] * 0.52f, 0.10f, 0.65f);
+        }
+        return s;
+    }
+
+    public static MapSynthSurface FrostedPermafrost(int size, int seed) {
+        return MapSynthSnow.Grow(size, 2.4f, 220.0f, 0.00014f, 0.55f, 0.038f, 0.20f, 0.62f, seed);
+    }
+
+    public static MapSynthSurface BlueGlacierWall(int size, int seed) {
+        return MapSynthSnow.Grow(size, 3.0f, 918.0f, 0.00042f, 0.75f, 0.055f, 0.92f, 0.0f, seed);
+    }
+}

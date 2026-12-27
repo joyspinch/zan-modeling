@@ -37,13 +37,27 @@ public sealed class OrthoViewSet {
     public float AoMix;
     public float DefaultRoughness;
     public float DefaultMetallic;
+    public float CrossSectionRoundness;
     public bool SymmetricX;
+    public bool SplitPartsByLabels;
+    public int PartMaskDilatePx;
+
+    // Optional wearable-helmet / hollow-shell interior cavity carving on the 3D SDF
+    public bool HollowHelmetCavity;
+    public float EllipticalHullPower; // 0 = off; 2.0 = true circular/elliptical XZ cross-section; 2.2-2.4 = rounded oval for swept wings
+    public Vector3 CavityCenterNorm;
+    public Vector3 CavityRadiiMeters;
+    public float CavityWallThickness;
+    public float CavityFaceBrowYNorm;
+    public float CavityFaceHalfWidthM;
+    public float CavityNoseGuardWidthM;
 
     internal List<string> PartNames;
     internal List<int> PartLabelRgbs;
     internal List<float> PartRoughness;
     internal List<float> PartMetallic;
     internal List<bool> PartFillHoles;
+    internal List<float> PartRoundness;
 
     public OrthoViewSet() {
         this.TargetSize = Vector3.Zero;
@@ -57,12 +71,24 @@ public sealed class OrthoViewSet {
         this.AoMix = 0.35f;
         this.DefaultRoughness = 0.52f;
         this.DefaultMetallic = 0.25f;
+        this.CrossSectionRoundness = 0.0f;
         this.SymmetricX = false;
+        this.SplitPartsByLabels = true;
+        this.PartMaskDilatePx = 0;
+        this.HollowHelmetCavity = false;
+        this.EllipticalHullPower = 0.0f;
+        this.CavityCenterNorm = new Vector3(0.5f, 0.38f, 0.48f);
+        this.CavityRadiiMeters = new Vector3(0.084f, 0.102f, 0.095f);
+        this.CavityWallThickness = 0.012f;
+        this.CavityFaceBrowYNorm = 0.44f;
+        this.CavityFaceHalfWidthM = 0.066f;
+        this.CavityNoseGuardWidthM = 0.0f;
         this.PartNames = new List<string>();
         this.PartLabelRgbs = new List<int>();
         this.PartRoughness = new List<float>();
         this.PartMetallic = new List<float>();
         this.PartFillHoles = new List<bool>();
+        this.PartRoundness = new List<float>();
     }
 
     public static OrthoViewSet FromPngBytes(byte[] frontPng, byte[] sidePng,
@@ -106,13 +132,15 @@ public sealed class OrthoViewSet {
 
     public OrthoViewSet RegisterSemanticPart(string name, int labelRgb,
                                              float roughness = 0.52f, float metallic = 0.25f,
-                                             bool fillInteriorHoles = false) {
+                                             bool fillInteriorHoles = false,
+                                             float crossSectionRoundness = -99.0f) {
         string cleanName = (name != null && name.Length > 0) ? name : ("Part" + this.PartNames.Count.ToString());
         this.PartNames.Add(cleanName);
         this.PartLabelRgbs.Add(labelRgb & 0xFFFFFF);
         this.PartRoughness.Add(Math.Clamp(roughness, 0.04f, 0.98f));
         this.PartMetallic.Add(Math.Clamp(metallic, 0.0f, 1.0f));
         this.PartFillHoles.Add(fillInteriorHoles);
+        this.PartRoundness.Add(crossSectionRoundness);
         return this;
     }
 

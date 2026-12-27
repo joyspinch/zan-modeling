@@ -83,6 +83,7 @@ public sealed class HumanoidParams {
     public bool AccessoryGlasses = false;
     public bool CarryAccessory = false;
     public bool ClayMode = false;
+    public bool PaperDollBaseBody = false;
 
     // Detail resolution multiplier (1.0 = balanced high-precision asset, 1.5..2.5 = hero closeup)
     public float Detail = 1.0f;
@@ -459,6 +460,7 @@ public sealed class HumanoidParams {
             else if (k == "glasses") { this.AccessoryGlasses = HumanoidParams.ParseBool(v); }
             else if (k == "carry") { this.CarryAccessory = HumanoidParams.ParseBool(v); }
             else if (k == "clay") { this.ClayMode = HumanoidParams.ParseBool(v); }
+        else if (k == "paper_doll") { this.PaperDollBaseBody = HumanoidParams.ParseBool(v); }
             else if (k == "skin") { this.SkinRgb = HumanoidParams.ParseHexRgb(v, this.SkinRgb); }
             else if (k == "lip") { this.LipRgb = HumanoidParams.ParseHexRgb(v, this.LipRgb); }
             else if (k == "hair_rgb" || k == "hair_color") { this.HairRgb = HumanoidParams.ParseHexRgb(v, this.HairRgb); }

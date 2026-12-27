@@ -1,0 +1,146 @@
+using System;
+
+namespace Zan.Modeling.Textures;
+
+// Physically modelled metal, forged armor & oxidation/patina PBR generator.
+// Populates true PBR Metallic channel (bare metal ~0.92-1.0, dielectric rust/patina ~0.0-0.12),
+// directional brushed micro-scratches, forged hammer dimples, riveted plate seams, and corrosion.
+public sealed class MapSynthMetal {
+    public static MapSynthSurface Grow(
+        int size, float sizeMeters,
+        float metalR, float metalG, float metalB,
+        float baseRough, float brushStrength, float hammerStrength,
+        int plateGrid, float patinaAmount,
+        float patR, float patG, float patB, float patRough, int seed) {
+
+        MapSynthSurface s = new MapSynthSurface(size, sizeMeters);
+        float invN = 1.0f / (float)size;
+
+        for (int y = 0; y < size; y = y + 1) {
+            float v = (float)y * invN;
+            int row = y * size;
+            for (int x = 0; x < size; x = x + 1) {
+                float u = (float)x * invN;
+
+                // Directional brushed scratches + isotropic fine micro-pitting
+                float brush = MapSynthNoise.FbmAniso(u, v, 8, 64, 4, 0.55f, seed ^ 0x101);
+                float micro = MapSynthNoise.Fbm(u, v, 24, 4, 0.62f, seed ^ 0x202);
+                float macro = MapSynthNoise.Fbm(u, v, 4, 4, 0.70f, seed ^ 0x303);
+
+                // Forged hammer dimples via Worley cells
+                float hammerH = 0.0f;
+                if (hammerStrength > 0.01f) {
+                    float f1 = 0.0f; float f2 = 0.0f; int cid = 0;
+                    MapSynthNoise.Worley(u * 10.0f, v * 10.0f, 10, 10, 1.0f, 1.0f, 0.85f, seed ^ 0x404, out f1, out f2, out cid);
+                    hammerH = -(1.0f - MapSynthNoise.Clamp(f1 * 1.6f, 0.0f, 1.0f)) * 0.0055f * hammerStrength;
+                }
+
+                // Optional riveted metal armor/hull plate seams
+                float seamMask = 0.0f;
+                float rivetH = 0.0f;
+                if (plateGrid >= 2) {
+                    float gx = u * (float)plateGrid;
+                    float gy = v * (float)plateGrid;
+                    float fx = gx - (float)Math.Floor((double)gx);
+                    float fy = gy - (float)Math.Floor((double)gy);
+                    float dx = fx < (1.0f - fx) ? fx : (1.0f - fx);
+                    float dy = fy < (1.0f - fy) ? fy : (1.0f - fy);
+                    float ed = dx < dy ? dx : dy;
+                    seamMask = 1.0f - MapSynthNoise.Smooth(0.010f, 0.026f, ed);
+
+                    // Corner rivets near plate intersections
+                    float rx = (fx < 0.5f ? fx : 1.0f - fx) - 0.075f;
+                    float ry = (fy < 0.5f ? fy : 1.0f - fy) - 0.075f;
+                    float rd = (float)Math.Sqrt((double)(rx * rx + ry * ry));
+                    if (rd < 0.032f) {
+                        float t = rd / 0.032f;
+                        rivetH = 0.0045f * (float)Math.Sqrt((double)MapSynthNoise.Clamp(1.0f - t * t, 0.0f, 1.0f));
+                    }
+                }
+
+                float h = hammerH + rivetH - seamMask * 0.005f
+                        + brush * 0.0012f * brushStrength + micro * 0.0014f + macro * 0.0020f;
+
+                // Oxidation / rust / verdigris patina spreads preferentially along seams & pits
+                float patW = 0.0f;
+                if (patinaAmount > 0.01f) {
+                    float pn = 0.5f + 0.5f * MapSynthNoise.Fbm(u, v, 5, 5, 0.68f, seed ^ 0x505);
+                    float bias = seamMask * 0.35f + (-hammerH * 40.0f);
+                    float thresh = 1.0f - patinaAmount;
+                    patW = MapSynthNoise.Smooth(thresh - 0.16f, thresh + 0.14f, pn + bias);
+                }
+
+                float mShade = 0.92f + 0.14f * macro + 0.08f * brush * brushStrength + (rivetH > 0.0f ? 0.08f : 0.0f);
+                float ar = MapSynthNoise.Clamp(metalR * mShade, 0.0f, 1.0f);
+                float ag = MapSynthNoise.Clamp(metalG * mShade, 0.0f, 1.0f);
+                float ab = MapSynthNoise.Clamp(metalB * mShade, 0.0f, 1.0f);
+
+                float pShade = 0.84f + 0.32f * micro;
+                ar = MapSynthNoise.Lerp(ar, MapSynthNoise.Clamp(patR * pShade, 0.0f, 1.0f), patW);
+                ag = MapSynthNoise.Lerp(ag, MapSynthNoise.Clamp(patG * pShade, 0.0f, 1.0f), patW);
+                ab = MapSynthNoise.Lerp(ab, MapSynthNoise.Clamp(patB * pShade, 0.0f, 1.0f), patW);
+
+                // Darken recessed seams
+                float seamMul = 1.0f - 0.55f * seamMask;
+                ar = ar * seamMul;
+                ag = ag * seamMul;
+                ab = ab * seamMul;
+
+                // Bare metal has high metallic (~0.96); oxide/rust/patina is dielectric (~0.04)
+                float met = MapSynthNoise.Lerp(0.96f, 0.04f, patW) * (1.0f - 0.5f * seamMask);
+                float mRough = MapSynthNoise.Clamp(baseRough + 0.09f * micro - 0.06f * brush * brushStrength, 0.10f, 0.88f);
+                float rgh = MapSynthNoise.Lerp(mRough, MapSynthNoise.Clamp(patRough + 0.08f * micro, 0.45f, 0.98f), patW);
+
+                // Corrosion slightly roughens & raises pitted rust crust
+                h = h + patW * (0.0018f * micro);
+
+                int idx = row + x;
+                s.Height.Data[idx] = h;
+                s.AlbedoR[idx] = ar;
+                s.AlbedoG[idx] = ag;
+                s.AlbedoB[idx] = ab;
+                s.Roughness.Data[idx] = rgh;
+                s.Metallic.Data[idx] = MapSynthNoise.Clamp(met, 0.0f, 1.0f);
+            }
+        }
+
+        s.ApplySubtleAoToAlbedo(0.20f);
+        return s;
+    }
+
+    public static MapSynthSurface ForgedIron(int size, int seed) {
+        return MapSynthMetal.Grow(size, 1.2f,
+            0.32f, 0.33f, 0.36f, 0.44f, 0.35f, 0.90f, 0, 0.18f,
+            0.20f, 0.10f, 0.05f, 0.86f, seed);
+    }
+
+    public static MapSynthSurface RustedSteel(int size, int seed) {
+        return MapSynthMetal.Grow(size, 1.5f,
+            0.46f, 0.48f, 0.51f, 0.36f, 0.50f, 0.20f, 2, 0.58f,
+            0.34f, 0.12f, 0.04f, 0.88f, seed);
+    }
+
+    public static MapSynthSurface BrushedSteel(int size, int seed) {
+        return MapSynthMetal.Grow(size, 1.0f,
+            0.66f, 0.68f, 0.71f, 0.24f, 1.00f, 0.0f, 0, 0.0f,
+            0.0f, 0.0f, 0.0f, 0.80f, seed);
+    }
+
+    public static MapSynthSurface AgedBronze(int size, int seed) {
+        return MapSynthMetal.Grow(size, 1.2f,
+            0.52f, 0.36f, 0.18f, 0.34f, 0.30f, 0.55f, 2, 0.36f,
+            0.14f, 0.36f, 0.30f, 0.82f, seed);
+    }
+
+    public static MapSynthSurface PatinaCopper(int size, int seed) {
+        return MapSynthMetal.Grow(size, 1.4f,
+            0.78f, 0.40f, 0.26f, 0.28f, 0.35f, 0.30f, 2, 0.62f,
+            0.16f, 0.48f, 0.42f, 0.80f, seed);
+    }
+
+    public static MapSynthSurface GildedGoldPlate(int size, int seed) {
+        return MapSynthMetal.Grow(size, 1.0f,
+            0.94f, 0.72f, 0.24f, 0.20f, 0.25f, 0.45f, 2, 0.12f,
+            0.30f, 0.22f, 0.09f, 0.72f, seed);
+    }
+}

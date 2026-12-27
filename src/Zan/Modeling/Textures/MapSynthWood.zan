@@ -1,0 +1,169 @@
+using System;
+
+namespace Zan.Modeling.Textures;
+
+// Physically modelled timber, wood planks & bamboo PBR generator.
+// Simulates board joinery (staggered planks with beveled seams and per-board tint/elevation),
+// warped concentric growth rings, medullary grain fibers, knots, drying checks, and lacquer/wear.
+public sealed class MapSynthWood {
+    public static MapSynthSurface Grow(
+        int size, float sizeMeters,
+        int boardsX, int jointsY, float seamWidth, float seamDepth,
+        float ringFreq, float grainAmp, float crackStrength, float baseRough,
+        float lightR, float lightG, float lightB,
+        float darkR, float darkG, float darkB,
+        float mossInSeams, int seed) {
+
+        MapSynthSurface s = new MapSynthSurface(size, sizeMeters);
+        float invN = 1.0f / (float)size;
+        int bx = boardsX < 1 ? 1 : boardsX;
+        int jy = jointsY < 1 ? 1 : jointsY;
+
+        for (int y = 0; y < size; y = y + 1) {
+            float v = (float)y * invN;
+            int row = y * size;
+            for (int x = 0; x < size; x = x + 1) {
+                float u = (float)x * invN;
+
+                // Plank column and staggered longitudinal butt-joint row
+                float px = u * (float)bx;
+                int col = (int)Math.Floor((double)px);
+                float fx = px - (float)col;
+                int wCol = MapSynthNoise.Mod(col, bx);
+
+                float stagger = MapSynthNoise.HashF(wCol, 17, seed ^ 0x11);
+                float py = v * (float)jy + stagger;
+                int rowCell = (int)Math.Floor((double)py);
+                float fy = py - (float)rowCell;
+                int wRow = MapSynthNoise.Mod(rowCell, jy);
+
+                int boardId = MapSynthNoise.Hash2(wCol, wRow, seed ^ 0x22);
+                float bVar = (MapSynthNoise.HashF(wCol, wRow, seed ^ 0x33) - 0.5f);
+                float bOffU = MapSynthNoise.HashF(wCol, wRow, seed ^ 0x44) * 3.7f;
+                float bOffV = MapSynthNoise.HashF(wCol, wRow, seed ^ 0x55) * 3.7f;
+
+                // Distance to board edge (beveled groove)
+                float dxEdge = fx < (1.0f - fx) ? fx : (1.0f - fx);
+                float dyEdge = fy < (1.0f - fy) ? fy : (1.0f - fy);
+                float dyScaled = dyEdge * ((float)bx / (float)jy);
+                float edgeDist = dxEdge < dyScaled ? dxEdge : dyScaled;
+                float plankMask = MapSynthNoise.Smooth(seamWidth * 0.5f, seamWidth * 1.45f, edgeDist);
+
+                // Warped growth rings (elongated along V) + occasional knot perturbation
+                float warp = MapSynthNoise.FbmAniso(u + bOffU, v + bOffV, 3, 2, 4, 0.68f, seed ^ 0x66);
+                float knotN = MapSynthNoise.Fbm(u + bOffU, v + bOffV, 4, 2, 0.55f, seed ^ 0x77);
+                float knotPull = MapSynthNoise.Smooth(0.45f, 0.78f, knotN) * 0.35f;
+
+                float ringPhase = ((fx - 0.5f) * ringFreq + warp * 2.8f + knotPull * 2.2f) * 6.2831853f;
+                float ring = 0.5f + 0.5f * (float)Math.Sin((double)ringPhase);
+                // Sharpen latewood dark bands
+                float latewood = (float)Math.Pow((double)ring, 1.8);
+
+                // Fine longitudinal wood pores / fibers
+                float fiber = MapSynthNoise.FbmAniso(u, v, 48, 6, 4, 0.60f, seed ^ 0x88);
+
+                // Drying checks / hairline splits along grain
+                float crack = 0.0f;
+                if (crackStrength > 0.01f) {
+                    float cn = Math.Abs(MapSynthNoise.FbmAniso(u + bOffU, v + bOffV, 18, 3, 3, 0.62f, seed ^ 0x99));
+                    crack = MapSynthNoise.Smooth(0.055f, 0.0f, cn) * crackStrength;
+                }
+
+                float boardLift = bVar * seamDepth * 0.32f;
+                float woodH = boardLift + grainAmp * (0.55f * latewood + 0.45f * fiber) - crack * 0.0045f;
+                float seamH = -seamDepth;
+                float h = MapSynthNoise.Lerp(seamH, woodH, plankMask);
+
+                float shade = 1.0f + 0.22f * bVar + 0.10f * fiber;
+                float wr = MapSynthNoise.Lerp(lightR, darkR, latewood) * shade;
+                float wg = MapSynthNoise.Lerp(lightG, darkG, latewood) * shade;
+                float wb = MapSynthNoise.Lerp(lightB, darkB, latewood) * shade;
+
+                // Darken knots and drying cracks
+                float darkMul = 1.0f - 0.38f * knotPull - 0.55f * crack;
+                wr = MapSynthNoise.Clamp(wr * darkMul, 0.0f, 1.0f);
+                wg = MapSynthNoise.Clamp(wg * darkMul, 0.0f, 1.0f);
+                wb = MapSynthNoise.Clamp(wb * darkMul, 0.0f, 1.0f);
+
+                // Seam floor color (dark shadow or damp moss)
+                float sr = darkR * 0.22f;
+                float sg = darkG * 0.22f;
+                float sb = darkB * 0.20f;
+                if (mossInSeams > 0.01f) {
+                    float mn = 0.5f + 0.5f * MapSynthNoise.Fbm(u, v, 8, 3, 0.6f, seed ^ 0xAA);
+                    float mw = MapSynthNoise.Clamp(mn * mossInSeams, 0.0f, 1.0f);
+                    sr = MapSynthNoise.Lerp(sr, 0.06f, mw);
+                    sg = MapSynthNoise.Lerp(sg, 0.15f, mw);
+                    sb = MapSynthNoise.Lerp(sb, 0.05f, mw);
+                }
+
+                float ar = MapSynthNoise.Lerp(sr, wr, plankMask);
+                float ag = MapSynthNoise.Lerp(sg, wg, plankMask);
+                float ab = MapSynthNoise.Lerp(sb, wb, plankMask);
+
+                float rgh = MapSynthNoise.Lerp(0.94f,
+                    MapSynthNoise.Clamp(baseRough + 0.12f * latewood + 0.16f * crack - 0.05f * fiber, 0.14f, 0.96f),
+                    plankMask);
+
+                int idx = row + x;
+                s.Height.Data[idx] = h;
+                s.AlbedoR[idx] = ar;
+                s.AlbedoG[idx] = ag;
+                s.AlbedoB[idx] = ab;
+                s.Roughness.Data[idx] = rgh;
+            }
+        }
+
+        s.Height = s.Height.Blur(1, 1);
+        s.ApplySubtleAoToAlbedo(0.26f);
+        return s;
+    }
+
+    public static MapSynthSurface OakPlanks(int size, int seed) {
+        return MapSynthWood.Grow(size, 1.8f, 6, 2, 0.022f, 0.008f, 4.5f, 0.0028f, 0.22f, 0.62f,
+            0.34f, 0.22f, 0.12f, 0.18f, 0.11f, 0.055f, 0.0f, seed);
+    }
+
+    public static MapSynthSurface WeatheredDockWood(int size, int seed) {
+        return MapSynthWood.Grow(size, 2.0f, 7, 2, 0.036f, 0.012f, 5.2f, 0.0042f, 0.65f, 0.84f,
+            0.28f, 0.27f, 0.24f, 0.14f, 0.13f, 0.12f, 0.72f, seed);
+    }
+
+    public static MapSynthSurface AgedBarnWood(int size, int seed) {
+        return MapSynthWood.Grow(size, 2.0f, 6, 2, 0.030f, 0.011f, 5.0f, 0.0038f, 0.58f, 0.82f,
+            0.22f, 0.15f, 0.10f, 0.09f, 0.06f, 0.04f, 0.18f, seed);
+    }
+
+    public static MapSynthSurface LacqueredRedwood(int size, int seed) {
+        return MapSynthWood.Grow(size, 1.6f, 5, 2, 0.016f, 0.005f, 4.0f, 0.0016f, 0.0f, 0.26f,
+            0.26f, 0.065f, 0.045f, 0.11f, 0.025f, 0.018f, 0.0f, seed);
+    }
+
+    public static MapSynthSurface BambooSlats(int size, int seed) {
+        MapSynthSurface s = MapSynthWood.Grow(size, 1.2f, 12, 3, 0.028f, 0.007f, 2.2f, 0.0020f, 0.05f, 0.42f,
+            0.46f, 0.42f, 0.22f, 0.30f, 0.27f, 0.13f, 0.0f, seed);
+        // Add subtle horizontal bamboo node rings across each slat
+        int n = s.Size;
+        float invN = 1.0f / (float)n;
+        for (int y = 0; y < n; y = y + 1) {
+            float v = (float)y * invN;
+            float node = MapSynthNoise.Smooth(0.035f, 0.0f, Math.Abs((v * 3.0f) - (float)Math.Floor((double)(v * 3.0f)) - 0.5f));
+            if (node > 0.001f) {
+                int row = y * n;
+                for (int x = 0; x < n; x = x + 1) {
+                    int idx = row + x;
+                    s.Height.Data[idx] = s.Height.Data[idx] + 0.0022f * node;
+                    s.AlbedoR[idx] = s.AlbedoR[idx] * (1.0f - 0.28f * node);
+                    s.AlbedoG[idx] = s.AlbedoG[idx] * (1.0f - 0.26f * node);
+                    s.AlbedoB[idx] = s.AlbedoB[idx] * (1.0f - 0.30f * node);
+                }
+            }
+        }
+        return s;
+    }
+
+    public static MapSynthSurface CharredPlanks(int size, int seed) {
+        return MapSynthWood.Grow(size, 1.8f, 6, 2, 0.028f, 0.010f, 5.6f, 0.0048f, 0.78f, 0.88f,
+            0.055f, 0.050f, 0.048f, 0.018f, 0.017f, 0.018f, 0.0f, seed);
+    }
+}

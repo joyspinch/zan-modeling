@@ -1,0 +1,142 @@
+using System;
+using System.IO;
+using Zan.Modeling.Textures;
+
+namespace ModelingMapSynthTest;
+
+public class Program {
+    private static void Assert(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Environment.Exit(1);
+        }
+    }
+
+    private static bool BytesEqual(byte[] a, byte[] b) {
+        if (a == null || b == null || a.Length != b.Length) { return false; }
+        for (int i = 0; i < a.Length; i = i + 1) {
+            if (a[i] != b[i]) { return false; }
+        }
+        return true;
+    }
+
+    private static void VerifyPbr(PbrTextureSet ts, int size, string label) {
+        Program.Assert(ts != null, label + " null");
+        Program.Assert(ts.Width == size && ts.Height == size, label + " dimensions");
+        int expected = size * size * 4;
+        Program.Assert(ts.AlbedoRgba != null && ts.AlbedoRgba.Length == expected, label + " albedo len");
+        Program.Assert(ts.NormalRgba != null && ts.NormalRgba.Length == expected, label + " normal len");
+        Program.Assert(ts.OrmRgba != null && ts.OrmRgba.Length == expected, label + " orm len");
+
+        int minAlb = 255;
+        int maxAlb = 0;
+        int perturbedNormals = 0;
+        int badNormalZ = 0;
+        long sumAo = 0;
+        long sumRough = 0;
+        int nPix = size * size;
+
+        for (int i = 0; i < nPix; i = i + 1) {
+            int p = i * 4;
+            int r = (int)ts.AlbedoRgba[p + 0];
+            int g = (int)ts.AlbedoRgba[p + 1];
+            int b = (int)ts.AlbedoRgba[p + 2];
+            int lum = (r + g + b) / 3;
+            if (lum < minAlb) { minAlb = lum; }
+            if (lum > maxAlb) { maxAlb = lum; }
+
+            int nx = (int)ts.NormalRgba[p + 0];
+            int ny = (int)ts.NormalRgba[p + 1];
+            int nz = (int)ts.NormalRgba[p + 2];
+            if (nz < 128) { badNormalZ = badNormalZ + 1; }
+            if (Math.Abs(nx - 128) > 1 || Math.Abs(ny - 128) > 1) {
+                perturbedNormals = perturbedNormals + 1;
+            }
+
+            sumAo = sumAo + (long)ts.OrmRgba[p + 0];
+            sumRough = sumRough + (long)ts.OrmRgba[p + 1];
+        }
+
+        Program.Assert(maxAlb > minAlb + 5, label + " albedo non-flat");
+        Program.Assert(badNormalZ == 0, label + " normal Z >= 128");
+        Program.Assert(perturbedNormals > nPix / 20, label + " normal perturbed");
+        long meanAo = sumAo / (long)nPix;
+        long meanRough = sumRough / (long)nPix;
+        Program.Assert(meanAo >= 80 && meanAo <= 255, label + " AO in range");
+        Program.Assert(meanRough >= 20 && meanRough <= 250, label + " roughness in range");
+    }
+
+    private static double MeanChannel(byte[] rgba, int channel) {
+        long sum = 0;
+        int nPix = rgba.Length / 4;
+        for (int i = 0; i < nPix; i = i + 1) {
+            sum = sum + (long)rgba[i * 4 + channel];
+        }
+        return (double)sum / (double)nPix;
+    }
+
+    public static void Main(string[] args) {
+        // 1. Verify preset catalog & category coverage (7 categories, 57 presets)
+        string[] cats = MapSynth.ListCategories();
+        Program.Assert(cats.Length == 7, "expected 7 categories");
+        int catTotal = 0;
+        for (int c = 0; c < cats.Length; c = c + 1) {
+            catTotal = catTotal + MapSynth.ListPresetsByCategory(cats[c]).Length;
+        }
+        string[] presets = MapSynth.ListPresets();
+        Program.Assert(presets.Length == 57, "expected 57 presets");
+        Program.Assert(catTotal == 57, "category sum matches 57");
+
+        // 2. Deterministic reproducibility
+        PbrTextureSet g1 = MapSynth.GrowPbr("village_grass", 48, 42);
+        PbrTextureSet g2 = MapSynth.GrowPbr("village_grass", 48, 42);
+        PbrTextureSet g3 = MapSynth.GrowPbr("village_grass", 48, 99);
+        Program.Assert(Program.BytesEqual(g1.AlbedoRgba, g2.AlbedoRgba), "same seed albedo identical");
+        Program.Assert(Program.BytesEqual(g1.NormalRgba, g2.NormalRgba), "same seed normal identical");
+        Program.Assert(Program.BytesEqual(g1.OrmRgba, g2.OrmRgba), "same seed orm identical");
+        Program.Assert(!Program.BytesEqual(g1.AlbedoRgba, g3.AlbedoRgba), "different seed albedo differs");
+
+        // 3. Exhaustively verify every single one of the 57 presets across all 7 engines
+        for (int i = 0; i < presets.Length; i = i + 1) {
+            PbrTextureSet ts = MapSynth.GrowPbr(presets[i], 48, 100 + i);
+            Program.VerifyPbr(ts, 48, presets[i]);
+        }
+
+        // 4. Physical sanity: glacial ice optically bluer & smoother than alpine powder
+        PbrTextureSet powder = MapSynth.GrowPbr("alpine_powder", 48, 7);
+        PbrTextureSet ice = MapSynth.GrowPbr("glacial_ice", 48, 7);
+        double iceBlueExcess = Program.MeanChannel(ice.AlbedoRgba, 2) - Program.MeanChannel(ice.AlbedoRgba, 0);
+        double powderBlueExcess = Program.MeanChannel(powder.AlbedoRgba, 2) - Program.MeanChannel(powder.AlbedoRgba, 0);
+        double iceRough = Program.MeanChannel(ice.OrmRgba, 1);
+        double powderRough = Program.MeanChannel(powder.OrmRgba, 1);
+        Program.Assert(iceBlueExcess > powderBlueExcess, "glacial ice optically bluer than powder");
+        Program.Assert(iceRough < powderRough - 40.0, "glacial ice smoother than powder");
+
+        // 5. Physical sanity: bare brushed steel has high metallic (> 220), rusted steel lower metallic & higher roughness
+        PbrTextureSet brushed = MapSynth.GrowPbr("brushed_steel", 48, 11);
+        PbrTextureSet rusted = MapSynth.GrowPbr("rusted_steel", 48, 11);
+        double brushedMet = Program.MeanChannel(brushed.OrmRgba, 2);
+        double rustedMet = Program.MeanChannel(rusted.OrmRgba, 2);
+        double brushedRough = Program.MeanChannel(brushed.OrmRgba, 1);
+        double rustedRough = Program.MeanChannel(rusted.OrmRgba, 1);
+        Program.Assert(brushedMet > 220.0, "brushed steel metallic > 220");
+        Program.Assert(rustedMet < brushedMet - 40.0, "rusted steel lower metallic than brushed steel");
+        Program.Assert(rustedRough > brushedRough + 30.0, "rusted steel rougher than brushed steel");
+
+        // 6. PNG disk export verification
+        string outDir = "/tmp/zan_mapsynth_test";
+        MapSynthSurface surf = MapSynth.Grow("herringbone_brick", 48, 123);
+        surf.SavePngFiles(outDir, "herringbone");
+        string[] suffixes = new string[] { "_albedo.png", "_normal.png", "_orm.png", "_height.png" };
+        for (int i = 0; i < suffixes.Length; i = i + 1) {
+            string path = outDir + "/herringbone" + suffixes[i];
+            Program.Assert(File.Exists(path), "missing png " + path);
+            byte[] bytes = File.ReadAllBytes(path);
+            Program.Assert(bytes.Length > 100 && bytes[0] == 137 && bytes[1] == 80 && bytes[2] == 78 && bytes[3] == 71,
+                           "valid PNG magic for " + path);
+            File.Delete(path);
+        }
+
+        Console.WriteLine("MAPSYNTH_OK");
+    }
+}

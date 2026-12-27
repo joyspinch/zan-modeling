@@ -1,0 +1,164 @@
+using System;
+
+namespace Zan.Modeling.Textures;
+
+// Physically modelled tree bark PBR generator ported from MapSynth (bark.rs).
+// Simulates girth-growth hoop-strain plate splitting into interlacing diamond furrows,
+// longitudinal wood fibres, peeling bark scales, stemflow moss bands, and inner-bark crevices.
+public sealed class MapSynthBark {
+    private static MapSynthSurface BuildBark(int size, float sizeMeters, int seed,
+                                             int furrowFreqX, int furrowFreqY,
+                                             float furrowDepth, float fibreAmp, float mossAmount,
+                                             float faceR, float faceG, float faceB,
+                                             float furR, float furG, float furB,
+                                             float innerR, float innerG, float innerB) {
+        MapSynthSurface surf = new MapSynthSurface(size, sizeMeters);
+        float invN = 1.0f / (float)size;
+
+        for (int y = 0; y < size; y = y + 1) {
+            float v = (float)y * invN;
+            int row = y * size;
+            for (int x = 0; x < size; x = x + 1) {
+                float u = (float)x * invN;
+                // Wood-grain wander along trunk axis (y)
+                float wander = MapSynthNoise.FbmAniso(u, v, 4, 2, 4, 0.70f, seed ^ 0x101) * 0.08f;
+                float wu = u + wander;
+
+                // Interlacing diamond bark plates via stretched Worley cells
+                float f1 = 0.0f; float f2 = 0.0f; int cid = 0;
+                MapSynthNoise.Worley(wu * (float)furrowFreqX, v * (float)furrowFreqY,
+                    furrowFreqX, furrowFreqY, 1.0f, 1.0f, 0.85f, seed ^ 0x202, out f1, out f2, out cid);
+                float edge = f2 - f1;
+
+                // Secondary younger splits inside wide plates
+                float sf1 = 0.0f; float sf2 = 0.0f; int scid = 0;
+                MapSynthNoise.Worley(wu * (float)(furrowFreqX * 2), v * (float)(furrowFreqY * 2),
+                    furrowFreqX * 2, furrowFreqY * 2, 1.0f, 1.0f, 0.80f, seed ^ 0x303, out sf1, out sf2, out scid);
+                float subEdge = sf2 - sf1;
+
+                float mainFurrow = 1.0f - MapSynthNoise.Smooth(0.0f, 0.22f, edge);
+                float youngSplit = (1.0f - MapSynthNoise.Smooth(0.0f, 0.12f, subEdge)) * 0.45f;
+                float furrow = mainFurrow > youngSplit ? mainFurrow : youngSplit;
+
+                // Plate crown + longitudinal fibrous strips + peeling shingle flakes
+                float crown = MapSynthNoise.Smooth(0.0f, 0.35f, edge) * (furrowDepth * 0.45f);
+                float fibre = MapSynthNoise.FbmAniso(wu, v, 36, 8, 4, 0.65f, seed ^ 0x404) * fibreAmp;
+                float flake = MapSynthNoise.Smooth(0.25f, 0.75f, MapSynthNoise.FbmAniso(wu, v, 14, 6, 3, 0.6f, seed ^ 0x505)) * (fibreAmp * 1.4f);
+
+                float h = crown + fibre + flake - furrow * furrowDepth;
+                surf.Height.Data[row + x] = h;
+
+                // Colour blending: weathered plate face -> inner bark in young splits -> dark furrow floor
+                float pVar = 0.84f + 0.32f * MapSynthNoise.HashF(cid & 0xFFF, 13, seed ^ 0x606);
+                float r = faceR * pVar;
+                float g = faceG * pVar;
+                float b = faceB * pVar;
+
+                r = MapSynthNoise.Lerp(r, innerR, youngSplit * 0.85f);
+                g = MapSynthNoise.Lerp(g, innerG, youngSplit * 0.85f);
+                b = MapSynthNoise.Lerp(b, innerB, youngSplit * 0.85f);
+
+                r = MapSynthNoise.Lerp(r, furR, mainFurrow * 0.92f);
+                g = MapSynthNoise.Lerp(g, furG, mainFurrow * 0.92f);
+                b = MapSynthNoise.Lerp(b, furB, mainFurrow * 0.92f);
+
+                // Stemflow rain-runoff moss bands running down the trunk
+                if (mossAmount > 0.0f) {
+                    float runoff = 0.5f + 0.5f * MapSynthNoise.FbmAniso(u, v, 5, 2, 4, 0.65f, seed ^ 0x707);
+                    float mw = MapSynthNoise.Clamp((runoff + mainFurrow * 0.35f - 0.62f) * 2.5f, 0.0f, 1.0f) * mossAmount;
+                    r = MapSynthNoise.Lerp(r, 0.06f, mw);
+                    g = MapSynthNoise.Lerp(g, 0.14f, mw);
+                    b = MapSynthNoise.Lerp(b, 0.03f, mw);
+                }
+
+                int i = row + x;
+                surf.AlbedoR[i] = MapSynthNoise.Clamp(r, 0.0f, 1.0f);
+                surf.AlbedoG[i] = MapSynthNoise.Clamp(g, 0.0f, 1.0f);
+                surf.AlbedoB[i] = MapSynthNoise.Clamp(b, 0.0f, 1.0f);
+                surf.Roughness.Data[i] = MapSynthNoise.Clamp(0.80f + 0.14f * furrow, 0.55f, 0.96f);
+            }
+        }
+        surf.ApplySubtleAoToAlbedo(0.30f);
+        return surf;
+    }
+
+    public static MapSynthSurface WillowBark(int size, int seed) {
+        return MapSynthBark.BuildBark(size, 1.0f, seed, 10, 3, 0.014f, 0.0022f, 0.25f,
+            0.16f, 0.13f, 0.10f, 0.045f, 0.035f, 0.025f, 0.22f, 0.15f, 0.08f);
+    }
+
+    public static MapSynthSurface PineBark(int size, int seed) {
+        return MapSynthBark.BuildBark(size, 1.0f, seed, 8, 4, 0.018f, 0.0028f, 0.15f,
+            0.20f, 0.12f, 0.08f, 0.04f, 0.025f, 0.02f, 0.30f, 0.16f, 0.08f);
+    }
+
+    public static MapSynthSurface AncientBanyanBark(int size, int seed) {
+        return MapSynthBark.BuildBark(size, 1.2f, seed, 12, 3, 0.016f, 0.0025f, 0.62f,
+            0.15f, 0.13f, 0.10f, 0.04f, 0.035f, 0.025f, 0.18f, 0.14f, 0.09f);
+    }
+
+    public static MapSynthSurface BirchBark(int size, int seed) {
+        MapSynthSurface s = new MapSynthSurface(size, 1.0f);
+        float invN = 1.0f / (float)size;
+        for (int y = 0; y < size; y = y + 1) {
+            float v = (float)y * invN;
+            int row = y * size;
+            for (int x = 0; x < size; x = x + 1) {
+                float u = (float)x * invN;
+                float paper = MapSynthNoise.FbmAniso(u, v, 4, 18, 4, 0.65f, seed ^ 0x801);
+                float lenticel = MapSynthNoise.Smooth(0.56f, 0.78f, 0.5f + 0.5f * MapSynthNoise.FbmAniso(u, v, 6, 38, 3, 0.58f, seed ^ 0x802));
+                float peel = MapSynthNoise.Smooth(0.62f, 0.84f, 0.5f + 0.5f * MapSynthNoise.FbmAniso(u, v, 3, 9, 4, 0.62f, seed ^ 0x803));
+                int idx = row + x;
+                s.Height.Data[idx] = 0.0025f * paper - 0.004f * lenticel - 0.006f * peel;
+                float white = 0.72f + 0.12f * paper;
+                float r = MapSynthNoise.Lerp(white, 0.07f, lenticel);
+                float g = MapSynthNoise.Lerp(white * 0.98f, 0.055f, lenticel);
+                float b = MapSynthNoise.Lerp(white * 0.94f, 0.045f, lenticel);
+                r = MapSynthNoise.Lerp(r, 0.24f, peel * 0.85f);
+                g = MapSynthNoise.Lerp(g, 0.15f, peel * 0.85f);
+                b = MapSynthNoise.Lerp(b, 0.09f, peel * 0.85f);
+                s.AlbedoR[idx] = MapSynthNoise.Clamp(r, 0.0f, 1.0f);
+                s.AlbedoG[idx] = MapSynthNoise.Clamp(g, 0.0f, 1.0f);
+                s.AlbedoB[idx] = MapSynthNoise.Clamp(b, 0.0f, 1.0f);
+                s.Roughness.Data[idx] = MapSynthNoise.Clamp(0.68f + 0.22f * lenticel + 0.14f * peel, 0.45f, 0.96f);
+            }
+        }
+        s.ApplySubtleAoToAlbedo(0.22f);
+        return s;
+    }
+
+    public static MapSynthSurface OakBark(int size, int seed) {
+        return MapSynthBark.BuildBark(size, 1.1f, seed, 9, 3, 0.022f, 0.0030f, 0.34f,
+            0.14f, 0.12f, 0.095f, 0.032f, 0.026f, 0.020f, 0.18f, 0.13f, 0.08f);
+    }
+
+    public static MapSynthSurface CherryBark(int size, int seed) {
+        MapSynthSurface s = new MapSynthSurface(size, 1.0f);
+        float invN = 1.0f / (float)size;
+        for (int y = 0; y < size; y = y + 1) {
+            float v = (float)y * invN;
+            int row = y * size;
+            for (int x = 0; x < size; x = x + 1) {
+                float u = (float)x * invN;
+                float sheen = MapSynthNoise.FbmAniso(u, v, 5, 22, 4, 0.62f, seed ^ 0x901);
+                float band = MapSynthNoise.Smooth(0.50f, 0.76f, 0.5f + 0.5f * MapSynthNoise.FbmAniso(u, v, 5, 32, 3, 0.55f, seed ^ 0x902));
+                int idx = row + x;
+                s.Height.Data[idx] = 0.0018f * sheen + 0.0024f * band;
+                float r = MapSynthNoise.Lerp(0.18f + 0.04f * sheen, 0.32f, band);
+                float g = MapSynthNoise.Lerp(0.085f + 0.02f * sheen, 0.16f, band);
+                float b = MapSynthNoise.Lerp(0.065f + 0.015f * sheen, 0.10f, band);
+                s.AlbedoR[idx] = MapSynthNoise.Clamp(r, 0.0f, 1.0f);
+                s.AlbedoG[idx] = MapSynthNoise.Clamp(g, 0.0f, 1.0f);
+                s.AlbedoB[idx] = MapSynthNoise.Clamp(b, 0.0f, 1.0f);
+                s.Roughness.Data[idx] = MapSynthNoise.Lerp(0.46f, 0.78f, band);
+            }
+        }
+        s.ApplySubtleAoToAlbedo(0.18f);
+        return s;
+    }
+
+    public static MapSynthSurface CharredBark(int size, int seed) {
+        return MapSynthBark.BuildBark(size, 1.0f, seed, 11, 6, 0.020f, 0.0032f, 0.0f,
+            0.045f, 0.042f, 0.042f, 0.014f, 0.013f, 0.014f, 0.09f, 0.085f, 0.080f);
+    }
+}

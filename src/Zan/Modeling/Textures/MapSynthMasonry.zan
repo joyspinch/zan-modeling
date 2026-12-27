@@ -1,0 +1,306 @@
+using System;
+
+namespace Zan.Modeling.Textures;
+
+// Physically modelled masonry, paving & wall PBR generator ported from MapSynth (masonry.rs).
+// Supports Ashlar (staggered courses), Setts (offset square paving), and Cobble (Worley stones)
+// with mortar recession, edge bevel & arris chipping, dome wear, lime plaster, and joint puddles.
+public sealed class MapSynthMasonry {
+    public static const int BondAshlar = 0;
+    public static const int BondSetts = 1;
+    public static const int BondCobble = 2;
+
+    public static MapSynthSurface Grow(
+        int size, float sizeMeters, int bond,
+        int cols, int rows, float jointFrac, float jointDepth,
+        float domeHeight, float chipStrength, float stoneRough,
+        float sr, float sg, float sb,
+        float mr, float mg, float mb,
+        float plasterCover, float pr, float pg, float pb,
+        float puddleLevel, int seed) {
+
+        MapSynthSurface s = new MapSynthSurface(size, sizeMeters);
+        float invN = 1.0f / (float)size;
+        int cCols = cols < 2 ? 2 : cols;
+        int cRows = rows < 2 ? 2 : rows;
+
+        for (int y = 0; y < size; y = y + 1) {
+            float v = (float)y * invN;
+            int rowIdx = y * size;
+            for (int x = 0; x < size; x = x + 1) {
+                float u = (float)x * invN;
+
+                // Subtle organic hand-laid warp
+                float warpAmp = bond == MapSynthMasonry.BondCobble ? 0.018f : 0.005f;
+                float wu = u + warpAmp * MapSynthNoise.Fbm(u, v, 4, 3, 0.6f, seed ^ 0x11);
+                float wv = v + warpAmp * MapSynthNoise.Fbm(u, v, 4, 3, 0.6f, seed ^ 0x22);
+
+                float edgeDist = 0.0f;
+                float centerFactor = 0.0f;
+                int cellId = 0;
+
+                if (bond == MapSynthMasonry.BondCobble) {
+                    float f1 = 0.0f; float f2 = 0.0f;
+                    MapSynthNoise.Worley(wu * (float)cCols, wv * (float)cRows, cCols, cRows, 1.0f, 1.0f, 0.72f, seed ^ 0x33,
+                                         out f1, out f2, out cellId);
+                    edgeDist = (f2 - f1) * 0.5f;
+                    centerFactor = MapSynthNoise.Clamp(1.0f - f1 * 1.45f, 0.0f, 1.0f);
+                } else {
+                    float ry = wv * (float)cRows;
+                    int rowCell = (int)Math.Floor((double)ry);
+                    float fy = ry - (float)rowCell;
+                    int wy = MapSynthNoise.Mod(rowCell, cRows);
+
+                    float stagger = (wy % 2 != 0) ? (bond == MapSynthMasonry.BondAshlar ? 0.5f : 0.35f) : 0.0f;
+                    float rx = wu * (float)cCols + stagger;
+                    int colCell = (int)Math.Floor((double)rx);
+                    float fx = rx - (float)colCell;
+                    int wx = MapSynthNoise.Mod(colCell, cCols);
+
+                    cellId = MapSynthNoise.Hash2(wx, wy, seed ^ 0x44);
+                    float dx = fx < (1.0f - fx) ? fx : (1.0f - fx);
+                    float dy = fy < (1.0f - fy) ? fy : (1.0f - fy);
+                    float aspect = (float)cRows / (float)cCols;
+                    float dxScaled = dx * aspect;
+                    edgeDist = dxScaled < dy ? dxScaled : dy;
+                    float cx = fx - 0.5f;
+                    float cy = fy - 0.5f;
+                    centerFactor = MapSynthNoise.Clamp(1.0f - 2.0f * (float)Math.Sqrt((double)(cx * cx + cy * cy)), 0.0f, 1.0f);
+                }
+
+                // Per-stone deterministic variation
+                float stoneHue = ((float)(unchecked((uint)cellId) & 0xFFFFU) / 65535.0f) - 0.5f;
+                float stoneVal = ((float)((unchecked((uint)cellId) >> 16) & 0xFFFFU) / 65535.0f) - 0.5f;
+                int cid2 = MapSynthNoise.Hash2(cellId, cellId ^ 0x5A3C, seed ^ 0x4B);
+                float stoneRghVar = ((float)(unchecked((uint)cid2) & 0xFFFFU) / 65535.0f) - 0.5f;
+                float stoneLift = stoneVal * jointDepth * 0.28f;
+
+                // Arris chipping along block edges
+                float chipN = 0.5f + 0.5f * MapSynthNoise.Fbm(u, v, 24, 3, 0.55f, seed ^ 0x55);
+                float effEdge = edgeDist - chipStrength * jointFrac * chipN;
+
+                // Stone vs mortar mask with beveled arris
+                float bevelW = jointFrac * 0.85f;
+                float stoneMask = MapSynthNoise.Smooth(jointFrac * 0.5f, jointFrac * 0.5f + bevelW, effEdge);
+
+                // Multi-scale surface weathering, anisotropic chisel marks, and sandy mortar grain
+                float weathering = MapSynthNoise.Fbm(u, v, 5, 4, 0.62f, seed ^ 0x61);
+                float chisel = MapSynthNoise.FbmAniso(u, v, 10, 26, 3, 0.58f, seed ^ 0x62);
+                float stoneGrain = MapSynthNoise.Fbm(u, v, 18, 4, 0.70f, seed ^ 0x66);
+                float finePore = MapSynthNoise.Fbm(u, v, 44, 2, 0.52f, seed ^ 0x67);
+                float mortarGrain = MapSynthNoise.Fbm(u, v, 32, 3, 0.55f, seed ^ 0x77);
+                float mossNoise = 0.5f + 0.5f * MapSynthNoise.Fbm(u, v, 10, 3, 0.60f, seed ^ 0x78);
+
+                float mortarH = -jointDepth + 0.0025f * mortarGrain;
+                float stoneH = stoneLift + domeHeight * (float)Math.Sqrt((double)MapSynthNoise.Clamp(centerFactor, 0.0f, 1.0f))
+                               + 0.0034f * stoneGrain + 0.0018f * chisel + 0.0014f * weathering + 0.0007f * finePore;
+                float h = MapSynthNoise.Lerp(mortarH, stoneH, stoneMask);
+
+                float edgeWear = (1.0f - MapSynthNoise.Smooth(0.0f, 0.35f, centerFactor)) * 0.06f;
+                float shade = 1.0f + 0.28f * stoneVal + 0.13f * stoneGrain + 0.11f * weathering + 0.05f * chisel + edgeWear;
+                float warm = 1.0f + 0.11f * stoneHue;
+                float cool = 1.0f - 0.09f * stoneHue;
+                float stR = MapSynthNoise.Clamp(sr * shade * warm, 0.0f, 1.0f);
+                float stG = MapSynthNoise.Clamp(sg * shade, 0.0f, 1.0f);
+                float stB = MapSynthNoise.Clamp(sb * shade * cool, 0.0f, 1.0f);
+
+                float mShade = 0.90f + 0.22f * mortarGrain;
+                float moR = MapSynthNoise.Clamp(mr * mShade, 0.0f, 1.0f);
+                float moG = MapSynthNoise.Clamp(mg * mShade, 0.0f, 1.0f);
+                float moB = MapSynthNoise.Clamp(mb * mShade, 0.0f, 1.0f);
+
+                // Subtle mossy/grime tint in recessed mortar crevices
+                float jointMoss = (1.0f - stoneMask) * MapSynthNoise.Smooth(0.56f, 0.84f, mossNoise) * 0.35f;
+                if (jointMoss > 0.001f) {
+                    moR = MapSynthNoise.Lerp(moR, 0.09f, jointMoss);
+                    moG = MapSynthNoise.Lerp(moG, 0.14f, jointMoss);
+                    moB = MapSynthNoise.Lerp(moB, 0.07f, jointMoss);
+                }
+
+                float ar = MapSynthNoise.Lerp(moR, stR, stoneMask);
+                float ag = MapSynthNoise.Lerp(moG, stG, stoneMask);
+                float ab = MapSynthNoise.Lerp(moB, stB, stoneMask);
+                float rgh = MapSynthNoise.Lerp(0.92f,
+                    MapSynthNoise.Clamp(stoneRough + 0.12f * stoneRghVar - 0.08f * centerFactor + 0.06f * stoneGrain - 0.04f * weathering, 0.20f, 0.96f),
+                    stoneMask);
+
+                // Optional flaking lime plaster over masonry
+                if (plasterCover > 0.01f) {
+                    float pn = 0.5f + 0.5f * MapSynthNoise.Fbm(u, v, 3, 5, 0.65f, seed ^ 0x88);
+                    float pMask = MapSynthNoise.Smooth(1.0f - plasterCover - 0.06f, 1.0f - plasterCover + 0.04f, pn);
+                    if (pMask > 0.001f) {
+                        float pTex = MapSynthNoise.Fbm(u, v, 20, 3, 0.6f, seed ^ 0x99);
+                        float pH = 0.008f + 0.002f * pTex;
+                        h = MapSynthNoise.Lerp(h, pH > h ? pH : h + 0.003f, pMask);
+                        float pSh = 0.94f + 0.12f * pTex;
+                        ar = MapSynthNoise.Lerp(ar, MapSynthNoise.Clamp(pr * pSh, 0.0f, 1.0f), pMask);
+                        ag = MapSynthNoise.Lerp(ag, MapSynthNoise.Clamp(pg * pSh, 0.0f, 1.0f), pMask);
+                        ab = MapSynthNoise.Lerp(ab, MapSynthNoise.Clamp(pb * pSh, 0.0f, 1.0f), pMask);
+                        rgh = MapSynthNoise.Lerp(rgh, 0.88f, pMask);
+                    }
+                }
+
+                // Optional rain water pooling in recessed joints
+                if (puddleLevel > 0.001f) {
+                    float waterZ = -jointDepth * (1.0f - puddleLevel);
+                    if (h < waterZ) {
+                        float depth = MapSynthNoise.Smooth(0.0f, 0.004f, waterZ - h);
+                        h = MapSynthNoise.Lerp(h, waterZ, depth);
+                        float wet = 1.0f - 0.42f * depth;
+                        ar = ar * wet;
+                        ag = ag * wet;
+                        ab = ab * (wet + 0.04f * depth);
+                        rgh = MapSynthNoise.Lerp(rgh, 0.06f, depth);
+                    }
+                }
+
+                int idx = rowIdx + x;
+                s.Height.Data[idx] = h;
+                s.AlbedoR[idx] = ar;
+                s.AlbedoG[idx] = ag;
+                s.AlbedoB[idx] = ab;
+                s.Roughness.Data[idx] = rgh;
+            }
+        }
+
+        s.Height = s.Height.Blur(1, 1);
+        s.ApplySubtleAoToAlbedo(0.20f);
+        return s;
+    }
+
+    public static MapSynthSurface FlagstonePlaza(int size, int seed) {
+        return MapSynthMasonry.Grow(size, 2.4f, MapSynthMasonry.BondAshlar,
+            4, 6, 0.032f, 0.012f, 0.006f, 0.45f, 0.72f,
+            0.36f, 0.33f, 0.28f,
+            0.14f, 0.13f, 0.10f,
+            0.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, seed);
+    }
+
+    public static MapSynthSurface CitadelBrick(int size, int seed) {
+        return MapSynthMasonry.Grow(size, 1.6f, MapSynthMasonry.BondAshlar,
+            6, 14, 0.055f, 0.010f, 0.004f, 0.55f, 0.80f,
+            0.34f, 0.14f, 0.09f,
+            0.38f, 0.36f, 0.32f,
+            0.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, seed);
+    }
+
+    public static MapSynthSurface GraniteSetts(int size, int seed) {
+        return MapSynthMasonry.Grow(size, 1.6f, MapSynthMasonry.BondSetts,
+            8, 8, 0.058f, 0.014f, 0.009f, 0.40f, 0.60f,
+            0.26f, 0.27f, 0.28f,
+            0.11f, 0.11f, 0.10f,
+            0.0f, 0.0f, 0.0f, 0.0f,
+            0.35f, seed);
+    }
+
+    public static MapSynthSurface AncientCobble(int size, int seed) {
+        return MapSynthMasonry.Grow(size, 1.8f, MapSynthMasonry.BondCobble,
+            9, 9, 0.052f, 0.018f, 0.016f, 0.30f, 0.56f,
+            0.28f, 0.26f, 0.23f,
+            0.10f, 0.13f, 0.08f,
+            0.0f, 0.0f, 0.0f, 0.0f,
+            0.42f, seed);
+    }
+
+    public static MapSynthSurface PlasteredWall(int size, int seed) {
+        return MapSynthMasonry.Grow(size, 2.0f, MapSynthMasonry.BondAshlar,
+            5, 9, 0.045f, 0.012f, 0.005f, 0.60f, 0.82f,
+            0.30f, 0.25f, 0.20f,
+            0.24f, 0.22f, 0.19f,
+            0.62f, 0.64f, 0.60f, 0.52f,
+            0.0f, seed);
+    }
+
+    public static MapSynthSurface HerringboneBrick(int size, int seed) {
+        MapSynthSurface s = new MapSynthSurface(size, 1.6f);
+        float invN = 1.0f / (float)size;
+        int cells = 8;
+        for (int y = 0; y < size; y = y + 1) {
+            float v = (float)y * invN;
+            int row = y * size;
+            for (int x = 0; x < size; x = x + 1) {
+                float u = (float)x * invN;
+                float gx = u * (float)cells;
+                float gy = v * (float)cells;
+                int ix = (int)Math.Floor((double)gx);
+                int iy = (int)Math.Floor((double)gy);
+                float fx = gx - (float)ix;
+                float fy = gy - (float)iy;
+
+                // Classic 2:1 interlocking herringbone tiling
+                int diag = MapSynthNoise.Mod(ix - iy, 4);
+                int bx = ix; int by = iy;
+                float lu = fx; float lv = fy;
+                if (diag == 0) {
+                    lu = fx * 0.5f; lv = fy;
+                } else if (diag == 1) {
+                    bx = ix - 1; lu = 0.5f + fx * 0.5f; lv = fy;
+                } else if (diag == 2) {
+                    lu = fy * 0.5f; lv = fx;
+                } else {
+                    by = iy - 1; lu = 0.5f + fy * 0.5f; lv = fx;
+                }
+
+                int wx = MapSynthNoise.Mod(bx, cells);
+                int wy = MapSynthNoise.Mod(by, cells);
+                int cid = MapSynthNoise.Hash2(wx, wy, seed ^ 0xA1);
+                float bVal = ((float)(unchecked((uint)cid) & 0xFFFFU) / 65535.0f) - 0.5f;
+
+                float dx = lu < (1.0f - lu) ? lu : (1.0f - lu);
+                float dy = lv < (1.0f - lv) ? lv : (1.0f - lv);
+                float ed = (dx * 2.0f) < dy ? (dx * 2.0f) : dy;
+                float grain = MapSynthNoise.Fbm(u, v, 24, 3, 0.62f, seed ^ 0xA2);
+                float brickMask = MapSynthNoise.Smooth(0.032f, 0.075f, ed - 0.014f * (0.5f + 0.5f * grain));
+
+                int idx = row + x;
+                s.Height.Data[idx] = MapSynthNoise.Lerp(-0.009f, 0.003f * bVal + 0.002f * grain, brickMask);
+                float shade = 0.92f + 0.24f * bVal + 0.12f * grain;
+                s.AlbedoR[idx] = MapSynthNoise.Lerp(0.24f, MapSynthNoise.Clamp(0.38f * shade, 0.0f, 1.0f), brickMask);
+                s.AlbedoG[idx] = MapSynthNoise.Lerp(0.22f, MapSynthNoise.Clamp(0.17f * shade, 0.0f, 1.0f), brickMask);
+                s.AlbedoB[idx] = MapSynthNoise.Lerp(0.18f, MapSynthNoise.Clamp(0.11f * shade, 0.0f, 1.0f), brickMask);
+                s.Roughness.Data[idx] = MapSynthNoise.Lerp(0.92f, 0.76f, brickMask);
+            }
+        }
+        s.Height = s.Height.Blur(1, 1);
+        s.ApplySubtleAoToAlbedo(0.26f);
+        return s;
+    }
+
+    public static MapSynthSurface CastleAshlar(int size, int seed) {
+        return MapSynthMasonry.Grow(size, 2.8f, MapSynthMasonry.BondAshlar,
+            3, 6, 0.036f, 0.016f, 0.007f, 0.52f, 0.78f,
+            0.24f, 0.25f, 0.26f,
+            0.09f, 0.11f, 0.08f,
+            0.0f, 0.0f, 0.0f, 0.0f,
+            0.18f, seed);
+    }
+
+    public static MapSynthSurface TempleMarbleTile(int size, int seed) {
+        return MapSynthMasonry.Grow(size, 2.4f, MapSynthMasonry.BondSetts,
+            4, 4, 0.018f, 0.005f, 0.002f, 0.15f, 0.26f,
+            0.66f, 0.64f, 0.59f,
+            0.34f, 0.33f, 0.30f,
+            0.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, seed);
+    }
+
+    public static MapSynthSurface RuinedCobble(int size, int seed) {
+        return MapSynthMasonry.Grow(size, 2.0f, MapSynthMasonry.BondCobble,
+            8, 8, 0.075f, 0.022f, 0.015f, 0.65f, 0.66f,
+            0.24f, 0.23f, 0.20f,
+            0.08f, 0.13f, 0.06f,
+            0.0f, 0.0f, 0.0f, 0.0f,
+            0.52f, seed);
+    }
+
+    public static MapSynthSurface TerracottaTiles(int size, int seed) {
+        return MapSynthMasonry.Grow(size, 1.8f, MapSynthMasonry.BondSetts,
+            6, 6, 0.034f, 0.008f, 0.003f, 0.32f, 0.68f,
+            0.46f, 0.21f, 0.12f,
+            0.32f, 0.30f, 0.26f,
+            0.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, seed);
+    }
+}
