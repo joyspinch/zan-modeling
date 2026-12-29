@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using Zan.Game.Render3D;
 
@@ -60,6 +61,68 @@ internal sealed class FlatTriBvh {
             float ax = v[o0]; float ay = v[o0 + 1]; float az = v[o0 + 2];
             float bx = v[o1]; float by = v[o1 + 1]; float bz = v[o1 + 2];
             float cx = v[o2]; float cy = v[o2 + 1]; float cz = v[o2 + 2];
+
+            float ux = bx - ax; float uy = by - ay; float uz = bz - az;
+            float vx = cx - ax; float vy = cy - ay; float vz = cz - az;
+            float nx = uy * vz - uz * vy;
+            float ny = uz * vx - ux * vz;
+            float nz = ux * vy - uy * vx;
+            float lenSq = nx * nx + ny * ny + nz * nz;
+            if (lenSq <= 1.0e-20f) { continue; }
+            float len = (float)Math.Sqrt((double)lenSq);
+            float inv = 1.0f / len;
+
+            this.Ax[valid] = ax; this.Ay[valid] = ay; this.Az[valid] = az;
+            this.Bx[valid] = bx; this.By[valid] = by; this.Bz[valid] = bz;
+            this.Cx[valid] = cx; this.Cy[valid] = cy; this.Cz[valid] = cz;
+            this.Fnx[valid] = nx * inv;
+            this.Fny[valid] = ny * inv;
+            this.Fnz[valid] = nz * inv;
+            this.Area[valid] = 0.5f * len;
+            this.OrigTriIndex[valid] = t;
+            cenX[valid] = (ax + bx + cx) * 0.33333334f;
+            cenY[valid] = (ay + by + cy) * 0.33333334f;
+            cenZ[valid] = (az + bz + cz) * 0.33333334f;
+            valid = valid + 1;
+        }
+
+        this.TriCount = valid;
+        this.TriOrder = new int[valid];
+        for (int i = 0; i < valid; i = i + 1) { this.TriOrder[i] = i; }
+
+        int maxNodes = Math.Max(2, valid * 2 + 2);
+        this.NMinX = new float[maxNodes]; this.NMinY = new float[maxNodes]; this.NMinZ = new float[maxNodes];
+        this.NMaxX = new float[maxNodes]; this.NMaxY = new float[maxNodes]; this.NMaxZ = new float[maxNodes];
+        this.LeftOrFirst = new int[maxNodes];
+        this.RightOrCount = new int[maxNodes];
+        this.NodeCount = 0;
+
+        if (valid > 0) {
+            this.BuildRecursive(0, valid, cenX, cenY, cenZ, 0);
+        }
+    }
+
+    // 32-bit high-poly BVH constructor directly ingesting >65.5k-vertex / multi-million-triangle sculpts.
+    public FlatTriBvh(List<Vector3> pos, List<int> tris) {
+        int rawTris = tris != null ? (tris.Count / 3) : 0;
+        this.Ax = new float[rawTris]; this.Ay = new float[rawTris]; this.Az = new float[rawTris];
+        this.Bx = new float[rawTris]; this.By = new float[rawTris]; this.Bz = new float[rawTris];
+        this.Cx = new float[rawTris]; this.Cy = new float[rawTris]; this.Cz = new float[rawTris];
+        this.Fnx = new float[rawTris]; this.Fny = new float[rawTris]; this.Fnz = new float[rawTris];
+        this.Area = new float[rawTris];
+        this.OrigTriIndex = new int[rawTris];
+        float[] cenX = new float[rawTris];
+        float[] cenY = new float[rawTris];
+        float[] cenZ = new float[rawTris];
+
+        int valid = 0;
+        for (int t = 0; t < rawTris; t = t + 1) {
+            Vector3 pa = pos[tris[t * 3 + 0]];
+            Vector3 pb = pos[tris[t * 3 + 1]];
+            Vector3 pc = pos[tris[t * 3 + 2]];
+            float ax = pa.X; float ay = pa.Y; float az = pa.Z;
+            float bx = pb.X; float by = pb.Y; float bz = pb.Z;
+            float cx = pc.X; float cy = pc.Y; float cz = pc.Z;
 
             float ux = bx - ax; float uy = by - ay; float uz = bz - az;
             float vx = cx - ax; float vy = cy - ay; float vz = cz - az;

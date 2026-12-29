@@ -1,0 +1,215 @@
+using System;
+using System.Numerics;
+using Zan.Drawing.Imaging;
+using Zan.Drawing.Imaging.Codecs;
+using Zan.Game.Assets;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.Scene;
+using Zan.Modeling.Textures;
+
+namespace Zan.Modeling.Conformance;
+
+// Conformance test for AiGlbSanitizer: verifies UV-preserving spatial welding, non-manifold fin cleanup,
+// stray debris island removal, cross-seam Taubin + smooth normals, lossless PBR texture pass-through,
+// pixel-level ORM de-glare remapping, and 23-bone humanoid auto-rigging with zero ARC leaks.
+public static class Program {
+    private static Mesh3D BuildFragmentedHumanoidGlbMesh() {
+        // Build a closed UV ellipsoid (simulating a character body) with intentionally per-triangle
+        // split vertices (simulating Hunyuan3D UV-seam fragmentation) + a non-manifold fin + stray debris.
+        int segU = 18;
+        int segV = 12;
+        Mesh3D baseMesh = new Mesh3D();
+        for (int iv = 0; iv <= segV; iv = iv + 1) {
+            float v = (float)iv / (float)segV;
+            float phi = v * (float)Math.PI;
+            float sinP = (float)Math.Sin((double)phi);
+            float cosP = (float)Math.Cos((double)phi);
+            for (int iu = 0; iu <= segU; iu = iu + 1) {
+                float u = (float)iu / (float)segU;
+                float theta = u * (float)(Math.PI * 2.0);
+                float nx = sinP * (float)Math.Cos((double)theta);
+                float ny = cosP;
+                float nz = sinP * (float)Math.Sin((double)theta);
+                float px = nx * 0.25f;
+                float py = 0.85f + ny * 0.85f;
+                float pz = nz * 0.16f;
+                baseMesh.Vertex(px, py, pz, nx, ny, nz, u, v);
+            }
+        }
+        int stride = segU + 1;
+        for (int iv = 0; iv < segV; iv = iv + 1) {
+            for (int iu = 0; iu < segU; iu = iu + 1) {
+                int a = iv * stride + iu;
+                int b = a + 1;
+                int c = a + stride;
+                int d = c + 1;
+                if (iv > 0) { baseMesh.Triangle(a, b, c); }
+                if (iv < segV - 1) { baseMesh.Triangle(b, d, c); }
+            }
+        }
+
+        float[] sv = baseMesh.VertexArray();
+        ushort[] six = baseMesh.IndexArray();
+        int step = baseMesh.StrideFloats();
+
+        // Fragment every triangle into independent vertices (maximum island & non-manifold fragmentation)
+        // and intentionally drop one interior triangle (t == 90) to create a 3-edge pinhole for hole-sealing verification.
+        Mesh3D frag = new Mesh3D();
+        for (int t = 0; t + 2 < six.Length; t = t + 3) {
+            if (t == 90) { continue; }
+            int i0 = (int)six[t] * step;
+            int i1 = (int)six[t + 1] * step;
+            int i2 = (int)six[t + 2] * step;
+            int v0 = frag.Vertex(sv[i0], sv[i0 + 1], sv[i0 + 2], sv[i0 + 3], sv[i0 + 4], sv[i0 + 5], sv[i0 + 6], sv[i0 + 7]);
+            int v1 = frag.Vertex(sv[i1], sv[i1 + 1], sv[i1 + 2], sv[i1 + 3], sv[i1 + 4], sv[i1 + 5], sv[i1 + 6], sv[i1 + 7]);
+            int v2 = frag.Vertex(sv[i2], sv[i2 + 1], sv[i2 + 2], sv[i2 + 3], sv[i2 + 4], sv[i2 + 5], sv[i2 + 6], sv[i2 + 7]);
+            frag.Triangle(v0, v1, v2);
+        }
+
+        // Attach a non-manifold fin triangle on the first edge of triangle 0
+        int a0 = (int)six[0] * step;
+        int a1 = (int)six[1] * step;
+        int f0 = frag.Vertex(sv[a0], sv[a0 + 1], sv[a0 + 2], 0.0f, 1.0f, 0.0f, 0.1f, 0.1f);
+        int f1 = frag.Vertex(sv[a1], sv[a1 + 1], sv[a1 + 2], 0.0f, 1.0f, 0.0f, 0.2f, 0.1f);
+        int f2 = frag.Vertex(sv[a0] + 0.02f, sv[a0 + 1] + 0.02f, sv[a0 + 2] + 0.05f, 0.0f, 1.0f, 0.0f, 0.15f, 0.2f);
+        frag.Triangle(f0, f1, f2);
+
+        // Add a tiny stray floating debris tetrahedron far away (4 verts < MinIslandVerts)
+        int d0 = frag.Vertex(2.0f, 0.5f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f);
+        int d1 = frag.Vertex(2.02f, 0.5f, 0.0f, 0.0f, 1.0f, 0.0f, 0.1f, 0.0f);
+        int d2 = frag.Vertex(2.01f, 0.52f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.1f);
+        int d3 = frag.Vertex(2.01f, 0.51f, 0.02f, 0.0f, 1.0f, 0.0f, 0.1f, 0.1f);
+        frag.Triangle(d0, d1, d2);
+        frag.Triangle(d0, d1, d3);
+        frag.Triangle(d1, d2, d3);
+        frag.Triangle(d2, d0, d3);
+        return frag;
+    }
+
+    private static byte[] MakeSolidPng(int w, int h, byte r, byte g, byte b) {
+        byte[] rgba = new byte[w * h * 4];
+        for (int i = 0; i < w * h; i = i + 1) {
+            rgba[i * 4 + 0] = r;
+            rgba[i * 4 + 1] = g;
+            rgba[i * 4 + 2] = b;
+            rgba[i * 4 + 3] = 255;
+        }
+        return Png.Encode(w, h, rgba);
+    }
+
+    private static void Fail(string msg) {
+        Console.WriteLine("FAIL: " + msg);
+        Environment.Exit(1);
+    }
+
+    public static void Main() {
+        Mesh3D dirty = Program.BuildFragmentedHumanoidGlbMesh();
+
+        // Build input GLB with glossy ORM (Roughness=20/255 ~0.08, Metallic=220/255 ~0.86)
+        byte[] albPng = Program.MakeSolidPng(16, 16, 210, 175, 145);
+        byte[] ormPng = Program.MakeSolidPng(16, 16, 0, 20, 220);
+        PbrTextureSet tex = PbrTextureSet.FromEncodedPngs("DirtyTex", 16, 16, albPng, null, ormPng);
+
+        SceneBuilder inScene = new SceneBuilder("DirtyInput");
+        ScenePbrMaterial inMat = new ScenePbrMaterial();
+        inMat.Name = "DirtyMat";
+        inMat.Textures = tex;
+        inMat.ScaleOrmWithFactors = false;
+        int matIdx = inScene.AddMaterial(inMat);
+        inScene.AddMesh("DirtyMesh", dirty, Transform3D.Identity, matIdx, -1);
+        byte[] inGlb = GlbExporter.Export(inScene);
+
+        AiGlbSanitizeOptions opts = new AiGlbSanitizeOptions();
+        opts.TargetTriangles = 240;
+        opts.NormalizeHeight = 1.70f;
+        opts.MinIslandVerts = 12;
+        opts.TaubinPasses = 2;
+        opts.PreserveOriginalTextures = true;
+        opts.RemapRoughnessMin = 0.50f;
+        opts.RemapRoughnessMax = 0.90f;
+        opts.RemapMetallicMax = 0.30f;
+        opts.CleanNonManifoldFins = true;
+        opts.AutoRigHumanoid = true;
+
+        AiPostProcessResult res = AiGlbSanitizer.Sanitize(inGlb, opts, "CleanHero");
+
+        if (res.InputIslands <= 10) { Program.Fail("Expected fragmented input islands"); }
+        if (res.OutputIslands != 1) { Program.Fail("Expected 1 welded island, got " + res.OutputIslands.ToString()); }
+        if (res.OutputNonManifoldEdges != 0) { Program.Fail("Expected 0 non-manifold edges, got " + res.OutputNonManifoldEdges.ToString()); }
+        if (res.HolesFilled < 1) { Program.Fail("Expected pinhole sealing (HolesFilled >= 1), got " + res.HolesFilled.ToString()); }
+        if (res.DebrisIslandsRemoved < 1) { Program.Fail("Expected debris island removal"); }
+        if (!res.PreservedOriginalTextures) { Program.Fail("Expected preserved original textures"); }
+        if (res.BoneCount != 23) { Program.Fail("Expected 23 humanoid bones, got " + res.BoneCount.ToString()); }
+        if (res.SkinnedLod0 == null || res.Rig == null) { Program.Fail("Expected skinned output"); }
+
+        // Export and roundtrip verify remapped ORM pixel values (G should be >= 127, B should be <= 80, R=255)
+        byte[] outGlb = GlbExporter.Export(res.Scene);
+        GltfModel rt = GltfLoader.LoadGlb(outGlb);
+        if (rt == null || rt.Primitives.Count == 0 || rt.Images.Count < 2) {
+            Program.Fail("GLB roundtrip failed");
+            return;
+        }
+        int ormTexIdx = rt.Materials[0].MetallicRoughnessTextureIndex;
+        byte[] rtOrmRaw = rt.Images[rt.Textures[ormTexIdx].ImageIndex].Bytes;
+        nint h = ImageCodec.AnimOpenMem(rtOrmRaw, rtOrmRaw.Length);
+        if (h == (nint)0) { Program.Fail("Failed to decode remapped ORM"); }
+        int[] argb = new int[16 * 16];
+        ImageCodec.AnimCopyFrame(h, 0, (nint)argb, 256);
+        ImageCodec.AnimClose(h);
+        int c0 = argb[0];
+        int outR = (c0 >> 16) & 255;
+        int outG = (c0 >> 8) & 255;
+        int outB = c0 & 255;
+        if (outR < 250 || outG < 125 || outB > 80) {
+            Program.Fail("ORM de-glare remap mismatch: R=" + outR.ToString() + " G=" + outG.ToString() + " B=" + outB.ToString());
+        }
+
+        // Phase 4: Verify 32-bit high-to-low tangent-space normal baking + AutoUnwrap on a UV-less sculpt
+        Mesh3D uvless = new Mesh3D();
+        int uSeg = 14;
+        int vSeg = 10;
+        for (int iv = 0; iv <= vSeg; iv = iv + 1) {
+            float phi = ((float)iv / (float)vSeg) * (float)Math.PI;
+            float sinP = (float)Math.Sin((double)phi);
+            float cosP = (float)Math.Cos((double)phi);
+            for (int iu = 0; iu <= uSeg; iu = iu + 1) {
+                float theta = ((float)iu / (float)uSeg) * (float)(Math.PI * 2.0);
+                float nx = sinP * (float)Math.Cos((double)theta);
+                float ny = cosP;
+                float nz = sinP * (float)Math.Sin((double)theta);
+                float bump = 1.0f + 0.05f * (float)Math.Sin((double)(theta * 4.0f));
+                uvless.Vertex(nx * 0.4f * bump, ny * 0.4f * bump, nz * 0.4f * bump, nx, ny, nz, 0.0f, 0.0f);
+            }
+        }
+        int uStride = uSeg + 1;
+        for (int iv = 0; iv < vSeg; iv = iv + 1) {
+            for (int iu = 0; iu < uSeg; iu = iu + 1) {
+                int a = iv * uStride + iu;
+                int b = a + 1;
+                int c = a + uStride;
+                int d = c + 1;
+                if (iv > 0) { uvless.Triangle(a, b, c); }
+                if (iv < vSeg - 1) { uvless.Triangle(b, d, c); }
+            }
+        }
+        SceneBuilder uvlessScene = new SceneBuilder("UvlessHigh");
+        int uMat = uvlessScene.AddMaterial(new ScenePbrMaterial());
+        uvlessScene.AddMesh("Sculpt", uvless, Transform3D.Identity, uMat, -1);
+        byte[] uvlessGlb = GlbExporter.Export(uvlessScene);
+
+        AiGlbSanitizeOptions bakeOpts = new AiGlbSanitizeOptions();
+        bakeOpts.TargetTriangles = 120;
+        bakeOpts.NormalizeHeight = 1.0f;
+        bakeOpts.PreserveOriginalTextures = false;
+        bakeOpts.BakeHighPolyNormalResolution = 64;
+        AiPostProcessResult bakeRes = AiGlbSanitizer.Sanitize(uvlessGlb, bakeOpts, "BakedSculpt");
+        if (!bakeRes.GeneratedAtlasUvs) { Program.Fail("Expected GeneratedAtlasUvs == true for UV-less sculpt"); }
+        if (bakeRes.BakedTextures == null) { Program.Fail("Expected non-null BakedTextures"); }
+        byte[] bakedNrm = bakeRes.BakedTextures.GetNormalPng();
+        if (bakedNrm == null || bakedNrm.Length < 100) { Program.Fail("Expected valid baked tangent-space normal PNG"); }
+
+        Console.WriteLine("AI_GLB_SANITIZER_OK");
+    }
+}

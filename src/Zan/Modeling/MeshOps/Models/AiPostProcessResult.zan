@@ -1,4 +1,5 @@
 using System;
+using Zan.Game.Animation;
 using Zan.Game.Render3D;
 using Zan.Json;
 using Zan.Modeling.Scene;
@@ -6,42 +7,60 @@ using Zan.Modeling.Textures;
 
 namespace Zan.Modeling.MeshOps;
 
-// Result of AiMeshPostProcessor: holds cleaned manifold high-poly source, QEM multi-LOD chain (Lod0/Lod1/Lod2),
-// auto-unwrapped UV atlas status, mesh-baked PBR texture set (Albedo + Micro-Relief Normal + Cavity-AO ORM),
-// a ready-to-export/render SceneBuilder, and topology repair telemetry.
+// Result of AiMeshPostProcessor / AiGlbSanitizer: holds cleaned manifold high-poly source, QEM multi-LOD chain,
+// auto-unwrapped or preserved PBR texture set, optional auto-rigged SkinnedMesh3D + Skeleton,
+// a ready-to-export/render SceneBuilder, and before/after topology repair telemetry.
 public sealed class AiPostProcessResult {
     public string Name = "AiAsset";
     public Mesh3D CleanedHighMesh;
     public Mesh3D Lod0;
     public Mesh3D Lod1;
     public Mesh3D Lod2;
+    public Skeleton Rig;
+    public SkinnedMesh3D SkinnedLod0;
     public PbrTextureSet BakedTextures;
     public SceneBuilder Scene;
 
     public int InputVertices;
     public int InputTriangles;
+    public int InputIslands;
+    public int InputNonManifoldEdges;
     public int WeldedVertices;
     public int DegenerateTrianglesRemoved;
+    public int DebrisIslandsRemoved;
+    public int HolesFilled;
     public int FlippedComponentsFixed;
     public int OutputVertices;
     public int OutputTriangles;
+    public int OutputIslands;
+    public int OutputNonManifoldEdges;
     public int Lod1Triangles;
     public int Lod2Triangles;
+    public int BoneCount;
     public bool GeneratedAtlasUvs;
+    public bool PreservedOriginalTextures;
 
     public string ToJson() {
         JsonValue obj = JsonValue.NewObject();
         obj.PutStr("name", this.Name != null ? this.Name : "AiAsset");
         obj.PutInt("inputVertices", this.InputVertices);
         obj.PutInt("inputTriangles", this.InputTriangles);
+        obj.PutInt("inputIslands", this.InputIslands);
+        obj.PutInt("inputNonManifoldEdges", this.InputNonManifoldEdges);
         obj.PutInt("weldedVertices", this.WeldedVertices);
         obj.PutInt("degenerateTrianglesRemoved", this.DegenerateTrianglesRemoved);
+        obj.PutInt("debrisIslandsRemoved", this.DebrisIslandsRemoved);
+        obj.PutInt("holesFilled", this.HolesFilled);
         obj.PutInt("flippedComponentsFixed", this.FlippedComponentsFixed);
         obj.PutInt("outputVertices", this.OutputVertices);
         obj.PutInt("outputTriangles", this.OutputTriangles);
+        obj.PutInt("outputIslands", this.OutputIslands);
+        obj.PutInt("outputNonManifoldEdges", this.OutputNonManifoldEdges);
         obj.PutInt("lod1Triangles", this.Lod1Triangles);
         obj.PutInt("lod2Triangles", this.Lod2Triangles);
+        obj.PutInt("boneCount", this.BoneCount);
         obj.PutBool("generatedAtlasUvs", this.GeneratedAtlasUvs);
+        obj.PutBool("preservedOriginalTextures", this.PreservedOriginalTextures);
         if (this.BakedTextures != null) {
             obj.PutInt("bakedTextureWidth", this.BakedTextures.Width);
             obj.PutInt("bakedTextureHeight", this.BakedTextures.Height);

@@ -350,7 +350,10 @@ public static class GlbExporter {
         JsonValue img = JsonValue.NewObject();
         img.PutStr("name", imgName);
         img.PutInt("bufferView", bvIdx);
-        img.PutStr("mimeType", "image/png");
+        string mime = (pngBytes.Length >= 3 && pngBytes[0] == 255 && pngBytes[1] == 216 && pngBytes[2] == 255)
+            ? "image/jpeg"
+            : "image/png";
+        img.PutStr("mimeType", mime);
         images.Append(img);
 
         int texIdx = textures.Count();

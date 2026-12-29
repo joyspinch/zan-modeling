@@ -1,0 +1,25 @@
+namespace Zan.Modeling.MeshOps;
+
+// Configuration for lossless-texture AI GLB sanitization (UV-preserving topology welding,
+// stray-debris removal, cross-seam Taubin denoising, seam-preserving QEM decimation,
+// pixel-level ORM de-glare remapping, and optional 23-bone humanoid AutoRigger skinning).
+public sealed class AiGlbSanitizeOptions {
+    public int TargetTriangles = 24000;
+    public float NormalizeHeight = 0.0f;
+    public float WeldEpsilonRatio = 3.0e-4f;
+    public int MinIslandVerts = 50;
+    public int TaubinPasses = 3;
+    public float TaubinLambda = 0.42f;
+    public float TaubinMu = -0.44f;
+    public float CreaseAngleDeg = 60.0f;
+    public bool PreserveOriginalTextures = true;
+    public float RemapRoughnessMin = 0.48f;
+    public float RemapRoughnessMax = 0.92f;
+    public float RemapMetallicMax = 0.35f;
+    public int OrmMaxResolution = 2048;
+    public bool CleanNonManifoldFins = true;
+    public int MaxHoleLoopEdges = 16;
+    public int BakeHighPolyNormalResolution = 0;
+    public bool AutoRigHumanoid = false;
+    public bool GenerateSubLods = false;
+}
