@@ -1704,7 +1704,7 @@ public static class PbrTextureBaker {
     private static int GlyphRow5(int ch, int row) {
         if (row < 0 || row > 6) { return 0; }
         if (ch >= 97 && ch <= 122) { ch = ch - 32; }
-        int[] rows = null;
+        int[]? rows = null;
         if (ch == 48) { rows = new int[] { 14, 17, 19, 21, 25, 17, 14 }; }      // 0
         else if (ch == 49) { rows = new int[] { 4, 12, 4, 4, 4, 4, 14 }; }      // 1
         else if (ch == 50) { rows = new int[] { 14, 17, 1, 6, 8, 16, 31 }; }    // 2

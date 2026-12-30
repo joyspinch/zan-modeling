@@ -28,18 +28,18 @@ public static class SvgBlueprintExporter {
     }
 
     private sealed class PartFeatureMesh {
-        public Vector3[] WeldedPos;
+        public Vector3[] WeldedPos = new Vector3[0];
         public int TriCount;
-        public int[] TriW;
-        public Vector3[] TriNormal;
-        public CadSurfaceTag[] Tags;
+        public int[] TriW = new int[0];
+        public Vector3[] TriNormal = new Vector3[0];
+        public CadSurfaceTag[] Tags = new CadSurfaceTag[0];
 
         public int EdgeCount;
-        public int[] EdgeU;
-        public int[] EdgeV;
-        public int[] EdgeTri0;
-        public int[] EdgeTri1;
-        public bool[] EdgeAlwaysFeature;
+        public int[] EdgeU = new int[0];
+        public int[] EdgeV = new int[0];
+        public int[] EdgeTri0 = new int[0];
+        public int[] EdgeTri1 = new int[0];
+        public bool[] EdgeAlwaysFeature = new bool[0];
     }
 
     private sealed class AnalyticBore {
@@ -312,7 +312,7 @@ public static class SvgBlueprintExporter {
                 for (int oy = -1; oy <= 1 && found < 0; oy = oy + 1) {
                     for (int oz = -1; oz <= 1 && found < 0; oz = oz + 1) {
                         long hKey = SvgBlueprintExporter.PackCellKey(cx + ox, cy + oy, cz + oz);
-                        List<int> bucket = null;
+                        List<int> bucket;
                         if (grid.TryGetValue(hKey, out bucket)) {
                             for (int b = 0; b < bucket.Count; b = b + 1) {
                                 int cand = bucket[b];
@@ -333,7 +333,7 @@ public static class SvgBlueprintExporter {
                 found = wPos.Count;
                 wPos.Add(new Vector3(px, py, pz));
                 long ownKey = SvgBlueprintExporter.PackCellKey(cx, cy, cz);
-                List<int> ownBucket = null;
+                List<int> ownBucket;
                 if (!grid.TryGetValue(ownKey, out ownBucket)) {
                     ownBucket = new List<int>(4);
                     grid[ownKey] = ownBucket;
@@ -442,7 +442,7 @@ public static class SvgBlueprintExporter {
         ushort[] ix = rec.Mesh.IndexArray();
         int step = rec.Mesh.StrideFloats();
 
-        for (int t = 0; t < rec.FaceTags.Length; t = t + 1) {
+        for (int t = 0; t < rec.FaceTags!.Length; t = t + 1) {
             CadSurfaceTag tag = rec.FaceTags[t];
             if (tag.Kind != (int)CadSurfaceKind.Cylinder || tag.GroupId <= 0 || tag.Radius1 <= 1.0e-4) {
                 continue;
@@ -459,7 +459,7 @@ public static class SvgBlueprintExporter {
             int quadMask = 0;
             float minH = float.MaxValue;
             float maxH = -float.MaxValue;
-            for (int f = 0; f < rec.FaceTags.Length; f = f + 1) {
+            for (int f = 0; f < rec.FaceTags!.Length; f = f + 1) {
                 if (rec.FaceTags[f].GroupId != tag.GroupId) { continue; }
                 for (int k = 0; k < 3; k = k + 1) {
                     int o = (int)ix[f * 3 + k] * step;

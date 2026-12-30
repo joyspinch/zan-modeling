@@ -313,7 +313,7 @@ internal static class HumanoidHeadBuilder {
         int eyePartCol = p.ClayMode ? 0xEAE2D8 : p.IrisRgb;
 
         for (int d = -1; d <= 1; d = d + 2) {
-            Mesh3D corneaPatch = null;
+            Mesh3D corneaPatch;
             Mesh3D eyePatch = HumanoidHeadBuilder.BuildEye(faceGuide, d, p, eyeScale, fem, masc, elder, childLike,
                                                            lidAcc, lidCols, detailAcc, detailCols,
                                                            browLashCards, browLashCols, out corneaPatch);
@@ -332,7 +332,7 @@ internal static class HumanoidHeadBuilder {
         }
 
         // 5. FACS Articulated Vermilion Lips (C1 Normal + Chromophore Fused into HeadSkin!) + Sculpted 3D Ivory Dental Arch
-        Mesh3D teethCanonical = null;
+        Mesh3D teethCanonical;
         Mesh3D lipPatch = HumanoidHeadBuilder.BuildLips(faceGuide, p, fem, masc, elder, detailAcc, detailCols, out teethCanonical);
         HumanoidHeadBuilder.EmitPart(model, "Lips",
             HumanoidHeadBuilder.TransformCanonicalMesh(lipPatch, neckPivotWorld, headRot, unitScale, p.LipRgb, p.ClayMode),

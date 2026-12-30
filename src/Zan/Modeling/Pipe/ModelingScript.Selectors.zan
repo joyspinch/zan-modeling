@@ -38,7 +38,7 @@ public static partial class ModelingScript {
             CadSurfaceTag[] outTags;
             Mesh3D beveled = EdgeBeveler.Apply(
                 parts[k].Mesh,
-                parts[k].FaceTags,
+                parts[k].FaceTags!,
                 selector,
                 (float)width,
                 segs,

@@ -7,7 +7,7 @@ namespace Zan.Modeling.Inspection;
 
 // Portable CPU geometry for inspection. Keep the original block boundaries and vertex layouts.
 public class MeshDocument {
-    public List<Mesh3D> Parts = new List<Mesh3D>();
+    public List<Mesh3D>? Parts = new List<Mesh3D>();
     public MeshReport Report = new MeshReport();
 
     public static string Encode(List<Mesh3D> parts) {
@@ -54,16 +54,16 @@ public class MeshDocument {
                 string problem = result.ReadPart(doc, at);
                 if (problem != "") {
                     result.Report.Error = "part " + i.ToString() + ": " + problem;
-                    result.Parts.Clear();
+                    result.Parts!.Clear();
                     return result;
                 }
                 at = doc.NextSibling(at);
             }
             result.Report = MeshInspector.Check(result.Parts);
-            if (!result.Report.Valid()) { result.Parts.Clear(); }
+            if (!result.Report.Valid()) { result.Parts!.Clear(); }
         } catch (JsonException e) {
             result.Report.Error = "invalid mesh JSON";
-            result.Parts.Clear();
+            result.Parts!.Clear();
         }
         return result;
     }
@@ -106,7 +106,7 @@ public class MeshDocument {
             }
             mesh.Triangle(face[0], face[1], face[2]);
         }
-        this.Parts.Add(mesh);
+        this.Parts!.Add(mesh);
         return "";
     }
 }

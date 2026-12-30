@@ -755,14 +755,14 @@ public static class HighSpeedTrain {
     // 3. PRECISION CW350 HIGH-SPEED BOGIE (REUSING HardSurfaceOps.RevolveAnnulus & BuildHelicalSpring)
     // ========================================================================================================
     private sealed class BogieMeshes {
-        public Mesh3D WheelWeb;
-        public Mesh3D WheelTread;
-        public Mesh3D AxleShaft;
-        public Mesh3D BrakeDisc;
-        public Mesh3D Caliper;
-        public Mesh3D ChassisFrame;
-        public Mesh3D CoilSprings;
-        public Mesh3D YawDampers;
+        public Mesh3D? WheelWeb;
+        public Mesh3D? WheelTread;
+        public Mesh3D? AxleShaft;
+        public Mesh3D? BrakeDisc;
+        public Mesh3D? Caliper;
+        public Mesh3D? ChassisFrame;
+        public Mesh3D? CoilSprings;
+        public Mesh3D? YawDampers;
     }
 
     private static BogieMeshes CreateCw350BogieMeshes() {
@@ -906,9 +906,9 @@ public static class HighSpeedTrain {
             for (int dSide = -1; dSide <= 1; dSide = dSide + 2) {
                 float bx = (float)dSide * 0.42f;
                 string dTag = dSide > 0 ? "R" : "L";
-                scene.AddMeshAt(name + "_BrakeDisc_" + aTag + dTag, kit.BrakeDisc,
+                scene.AddMeshAt(name + "_BrakeDisc_" + aTag + dTag, kit.BrakeDisc!,
                                 new Vector3(bx, WheelRadius, az), 0.0f, 1.0f, matDisc, bNode);
-                scene.AddMeshAt(name + "_Caliper_" + aTag + dTag, kit.Caliper,
+                scene.AddMeshAt(name + "_Caliper_" + aTag + dTag, kit.Caliper!,
                                 new Vector3(bx, WheelRadius + 0.14f, az - (float)ax * 0.24f), 0.0f, 1.0f, matCaliper, bNode);
             }
 

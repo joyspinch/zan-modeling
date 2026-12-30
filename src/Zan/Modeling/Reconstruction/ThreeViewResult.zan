@@ -14,9 +14,9 @@ public sealed class ThreeViewResult {
     public float TopIoU;
     public float MeanIoU;
     public string PipeSource = "";
-    public List<Mesh3D> Parts = new List<Mesh3D>();
-    public List<int> Colors = new List<int>();
-    public byte[] CompareOverlayPng;
+    public List<Mesh3D>? Parts = new List<Mesh3D>();
+    public List<int>? Colors = new List<int>();
+    public byte[] CompareOverlayPng = new byte[0];
 
     public string ToJson() {
         JsonValue o = JsonValue.NewObject();
@@ -30,7 +30,7 @@ public sealed class ThreeViewResult {
         o.PutDouble("sideIoU", (double)this.SideIoU);
         o.PutDouble("topIoU", (double)this.TopIoU);
         o.PutDouble("meanIoU", (double)this.MeanIoU);
-        o.PutInt("parts", this.Parts != null ? this.Parts.Count : 0);
+        o.PutInt("parts", this.Parts != null ? this.Parts!.Count : 0);
         return o.ToJson();
     }
 }

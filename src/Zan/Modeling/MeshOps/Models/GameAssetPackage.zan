@@ -10,8 +10,8 @@ namespace Zan.Modeling.MeshOps;
 // high-to-low baked Normal/AO/Curvature maps, composed PBR Albedo+Normal+ORM texture set, and metrics.
 public sealed class GameAssetPackage {
     public string Name;
-    public Mesh3D HighPoly;
-    public Mesh3D Lod0;
+    public Mesh3D? HighPoly;
+    public Mesh3D? Lod0;
     public List<Mesh3D> LodChain;
     public MeshBakedMaps BakedMaps;
     public PbrTextureSet PbrTextures;

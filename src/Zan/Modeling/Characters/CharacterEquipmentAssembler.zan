@@ -39,14 +39,14 @@ public static class CharacterEquipmentAssembler {
     }
 
     // Finds a bone index by exact name, or case-insensitive suffix match (handles "mixamorig:RightHand" etc.).
-    public static int ResolveBoneIndex(Skeleton rig, string boneName) {
+    public static int ResolveBoneIndex(Skeleton? rig, string boneName) {
         if (rig == null || boneName == null || boneName == "") { return -1; }
         int exact = rig.IndexOf(boneName);
         if (exact >= 0) { return exact; }
         string low = boneName.ToLower();
         int count = rig.Count();
         for (int i = 0; i < count; i = i + 1) {
-            Bone b = rig.At(i);
+            Bone? b = rig.At(i);
             if (b != null && b.Name != null) {
                 string bn = b.Name.ToLower();
                 if (bn == low || bn.EndsWith(":" + low) || bn.EndsWith("_" + low) || bn.EndsWith(low)) {
@@ -94,15 +94,15 @@ public static class CharacterEquipmentAssembler {
         int bIdx = CharacterEquipmentAssembler.ResolveBoneIndex(character.Rig, boneName);
         if (bIdx < 0) { return 0; }
 
-        character.Rig.ComputeWorldPoses();
-        Transform3D boneWorld = character.Rig.WorldPose(bIdx);
+        character.Rig!.ComputeWorldPoses();
+        Transform3D boneWorld = character.Rig!.WorldPose(bIdx);
         Vector3 sockOrigin;
         if (!prop.TryGetSocket(propSocketName, out sockOrigin)) { sockOrigin = Vector3.Zero; }
         Quaternion qLocal = CharacterEquipmentAssembler.FromEulerDeg(eulerDeg);
         float sc = Math.Clamp(scale, 0.05f, 10.0f);
 
         int added = 0;
-        for (int i = 0; i < prop.Parts.Count; i = i + 1) {
+        for (int i = 0; i < prop.Parts!.Count; i = i + 1) {
             Mesh3D xformed = CharacterEquipmentAssembler.TransformMesh(
                 prop.Parts[i], sockOrigin, boneWorld, localOffset, qLocal, sc);
             character.EmitTexturedPart(
@@ -124,18 +124,18 @@ public static class CharacterEquipmentAssembler {
         Vector3 eulerDeg = default(Vector3),
         float scale = 1.0f) {
         if (creature == null || prop == null || creature.Rig == null) { return 0; }
-        int bIdx = CharacterEquipmentAssembler.ResolveBoneIndex(creature.Rig, boneName);
+        int bIdx = CharacterEquipmentAssembler.ResolveBoneIndex(creature.Rig!, boneName);
         if (bIdx < 0) { return 0; }
 
-        creature.Rig.ComputeWorldPoses();
-        Transform3D boneWorld = creature.Rig.WorldPose(bIdx);
+        creature.Rig!.ComputeWorldPoses();
+        Transform3D boneWorld = creature.Rig!.WorldPose(bIdx);
         Vector3 sockOrigin;
         if (!prop.TryGetSocket(propSocketName, out sockOrigin)) { sockOrigin = Vector3.Zero; }
         Quaternion qLocal = CharacterEquipmentAssembler.FromEulerDeg(eulerDeg);
         float sc = Math.Clamp(scale, 0.05f, 10.0f);
 
         int added = 0;
-        for (int i = 0; i < prop.Parts.Count; i = i + 1) {
+        for (int i = 0; i < prop.Parts!.Count; i = i + 1) {
             Mesh3D xformed = CharacterEquipmentAssembler.TransformMesh(
                 prop.Parts[i], sockOrigin, boneWorld, localOffset, qLocal, sc);
             creature.AddPart(
@@ -172,7 +172,7 @@ public static class CharacterEquipmentAssembler {
         float sc = Math.Clamp(scale, 0.05f, 10.0f);
 
         int added = 0;
-        for (int i = 0; i < prop.Parts.Count; i = i + 1) {
+        for (int i = 0; i < prop.Parts!.Count; i = i + 1) {
             Mesh3D xformed = CharacterEquipmentAssembler.TransformMesh(
                 prop.Parts[i], sockOrigin, shiftedBone, localOffset, qLocal, sc);
             ScenePbrMaterial mat = ScenePbrMaterial.FromSrgb(

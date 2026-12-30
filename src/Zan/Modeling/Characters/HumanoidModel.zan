@@ -12,7 +12,7 @@ namespace Zan.Modeling.Characters;
 // QEM multi-LOD generation capability, and a 23-bone Skeleton + SkinnedMesh3D for animation or GLB export.
 public sealed class HumanoidModel {
     public string Name = "Character";
-    public List<Mesh3D> Parts = new List<Mesh3D>();
+    public List<Mesh3D>? Parts = new List<Mesh3D>();
     public List<string> PartNames = new List<string>();
     public List<int> PartColors = new List<int>();
     public List<float> PartRoughness = new List<float>();
@@ -20,13 +20,13 @@ public sealed class HumanoidModel {
     public List<PbrTextureSet> PartTextures = new List<PbrTextureSet>();
     public List<bool> PartAlphaBlend = new List<bool>();
     public List<bool> PartDoubleSided = new List<bool>();
-    public Skeleton Rig;
-    public SkinnedMesh3D SkinnedBody;
+    public Skeleton? Rig;
+    public SkinnedMesh3D? SkinnedBody;
 
     public void EmitTexturedPart(string name, Mesh3D mesh, int srgb, float roughness, float metallic,
-                                 PbrTextureSet textures, bool alphaBlend, bool doubleSided) {
+                                 PbrTextureSet? textures, bool alphaBlend, bool doubleSided) {
         if (mesh == null || mesh.IndexCount() == 0) { return; }
-        this.Parts.Add(mesh);
+        this.Parts!.Add(mesh);
         this.PartNames.Add(name);
         this.PartColors.Add(srgb);
         this.PartRoughness.Add(roughness);
@@ -38,7 +38,7 @@ public sealed class HumanoidModel {
 
     public int TotalVertices() {
         int sum = 0;
-        for (int i = 0; i < this.Parts.Count; i = i + 1) {
+        for (int i = 0; i < this.Parts!.Count; i = i + 1) {
             sum = sum + this.Parts[i].VertexCount();
         }
         return sum;
@@ -46,7 +46,7 @@ public sealed class HumanoidModel {
 
     public int TotalTriangles() {
         int sum = 0;
-        for (int i = 0; i < this.Parts.Count; i = i + 1) {
+        for (int i = 0; i < this.Parts!.Count; i = i + 1) {
             sum = sum + this.Parts[i].IndexCount() / 3;
         }
         return sum;
@@ -61,9 +61,9 @@ public sealed class HumanoidModel {
         lod.SkinnedBody = (this.SkinnedBody == null || r >= 0.999f)
             ? this.SkinnedBody
             : SkinnedMeshSimplifier.SimplifyRatio(this.SkinnedBody, r, 45.0f);
-        for (int i = 0; i < this.Parts.Count; i = i + 1) {
+        for (int i = 0; i < this.Parts!.Count; i = i + 1) {
             Mesh3D simplified = r >= 0.999f ? this.Parts[i] : MeshSimplifier.SimplifyRatio(this.Parts[i], r, 45.0f);
-            lod.Parts.Add(simplified);
+            lod.Parts!.Add(simplified);
             lod.PartNames.Add(this.PartNames[i]);
             lod.PartColors.Add(this.PartColors[i]);
             lod.PartRoughness.Add(this.PartRoughness[i]);

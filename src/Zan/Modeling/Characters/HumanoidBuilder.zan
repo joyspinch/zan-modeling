@@ -158,7 +158,7 @@ public static class HumanoidBuilder {
         return model;
     }
 
-    private static RegisteredLoft3D CreateWorldLoft(double[] stations, double[] reliefs) {
+    private static RegisteredLoft3D CreateWorldLoft(double[] stations, double[]? reliefs) {
         int count = stations.Length / 5;
         double[] imgRows = new double[stations.Length];
         double ground = 10.0;
@@ -265,7 +265,7 @@ public static class HumanoidBuilder {
             int coreSides = lowPoly ? 28 : 60;
             Mesh3D coreRaw = SurfaceCheck3D.SplitLoftCaps(coreLoft.Build(coreRings, coreSides), coreSides);
 
-            float[] dressCaps = null;
+            float[]? dressCaps = null;
             if (!lowPoly) {
                 List<float> dc = new List<float>(32);
                 float legS = (0.86f + 0.15f * build) * (1.01f - 0.07f * fem);
@@ -316,7 +316,7 @@ public static class HumanoidBuilder {
                         }
                     }
                     Mesh3D shellRaw = HumanoidDetailBuilder.BuildWorldPatch(cols, shell, 2);
-                    shellRaw = ClothDraper.DrapeMesh(shellRaw, dressCaps, 16, h * 0.011f, 0.14f, 1.015f, 0.40f);
+                    shellRaw = ClothDraper.DrapeMesh(shellRaw, dressCaps!, 16, h * 0.011f, 0.14f, 1.015f, 0.40f);
                     HumanoidHeadBuilder.EmitPart(model, "SkirtPleats",
                         HumanoidDetailBuilder.ColorizeWorldMesh(shellRaw, p.TopRgb, p.ClayMode, (float)hemY, h * 0.35f),
                         p.TopRgb, 0.64f, 0.02f);
@@ -1331,7 +1331,7 @@ public static class HumanoidBuilder {
     private static SkinnedMesh3D BuildBindPoseSkinnedMesh(HumanoidParams p, Skeleton rig, float h, float headH) {
         HumanoidModel bindModel = HumanoidBuilder.BuildInternal(p, false, true);
         Mesh3D unified = new Mesh3D();
-        for (int i = 0; i < bindModel.Parts.Count; i = i + 1) {
+        for (int i = 0; i < bindModel.Parts!.Count; i = i + 1) {
             Mesh3D part = bindModel.Parts[i];
             if (part == null || part.IndexCount() == 0) { continue; }
             if (unified.VertexCount() + part.VertexCount() > 65000) { break; }

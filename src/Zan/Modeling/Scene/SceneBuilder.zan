@@ -14,7 +14,7 @@ namespace Zan.Modeling.Scene;
 // PLC/MES Andon telemetry updates, exact local-AABB-accelerated 3D ray picking, GPU PBR rendering, and glTF 2.0 GLB export.
 public sealed class SceneBuilder {
     private sealed class CachedMeshBounds {
-        public Mesh3D Mesh;
+        public Mesh3D? Mesh;
         public Vector3 Min;
         public Vector3 Max;
     }
@@ -32,19 +32,19 @@ public sealed class SceneBuilder {
 
     // Lazily baked & shared micro-structure maps (AlbedoRgba = null so vertex chromophores remain 100% accurate,
     // deduplicated automatically by GlbExporter and GpuPbrSceneRenderer across multiple characters in the same scene).
-    private PbrTextureSet sharedSkinMicro;
-    private PbrTextureSet sharedHairMicro;
-    private PbrTextureSet sharedHairCardTex;
-    private PbrTextureSet sharedTwillMicro;
-    private PbrTextureSet sharedSilkMicro;
-    private PbrTextureSet sharedLeatherMicro;
-    private Dictionary<int, PbrTextureSet> sharedEyeCache;
+    private PbrTextureSet? sharedSkinMicro;
+    private PbrTextureSet? sharedHairMicro;
+    private PbrTextureSet? sharedHairCardTex;
+    private PbrTextureSet? sharedTwillMicro;
+    private PbrTextureSet? sharedSilkMicro;
+    private PbrTextureSet? sharedLeatherMicro;
+    private Dictionary<int, PbrTextureSet> sharedEyeCache = new Dictionary<int, PbrTextureSet>();
 
     // Digital Twin O(1) lookup indices & lazy per-Mesh3D local AABB cache for zero-allocation ray picking & telemetry
-    private Dictionary<string, int> jointMap;
-    private Dictionary<string, int> semanticMap;
-    private Dictionary<string, AndonTriad> andonMap;
-    private List<CachedMeshBounds> meshBoundsCache;
+    private Dictionary<string, int> jointMap = new Dictionary<string, int>();
+    private Dictionary<string, int> semanticMap = new Dictionary<string, int>();
+    private Dictionary<string, AndonTriad> andonMap = new Dictionary<string, AndonTriad>();
+    private List<CachedMeshBounds> meshBoundsCache = new List<CachedMeshBounds>();
 
     public SceneBuilder(string name = "ZanScene") {
         if (name != null && name != "") {
@@ -91,7 +91,7 @@ public sealed class SceneBuilder {
         return idx;
     }
 
-    public int AddMesh(string name, Mesh3D mesh, Transform3D localTransform,
+    public int AddMesh(string name, Mesh3D? mesh, Transform3D localTransform,
                        int materialIndex = -1, int parentIndex = -1) {
         if (mesh == null) { throw new ArgumentNullException("mesh"); }
         if (materialIndex < -1 || materialIndex >= this.Materials.Count) {
@@ -103,7 +103,7 @@ public sealed class SceneBuilder {
         return idx;
     }
 
-    public int AddMeshAt(string name, Mesh3D mesh, Vector3 position, float yawDeg = 0.0f,
+    public int AddMeshAt(string name, Mesh3D? mesh, Vector3 position, float yawDeg = 0.0f,
                          float uniformScale = 1.0f, int materialIndex = -1, int parentIndex = -1) {
         if (!float.IsFinite(uniformScale) || uniformScale <= 0.0f) {
             throw new ArgumentException("uniformScale must be positive and finite.");
@@ -281,7 +281,7 @@ public sealed class SceneBuilder {
         string s = status.Trim().ToLower();
         bool foundAny = false;
 
-        AndonTriad triad = null;
+        AndonTriad triad;
         if (this.andonMap != null && this.andonMap.TryGetValue(semanticId, out triad)) {
             foundAny = true;
             this.SetMatEmissive(triad.RedMatIndex, 0.0f, 0.0f, 0.0f);
@@ -385,7 +385,7 @@ public sealed class SceneBuilder {
         return true;
     }
 
-    public int AddSkinnedCharacter(string name, SkinnedMesh3D skinnedMesh, Skeleton rig,
+    public int AddSkinnedCharacter(string name, SkinnedMesh3D? skinnedMesh, Skeleton? rig,
                                    Transform3D localTransform, int materialIndex = -1, int parentIndex = -1) {
         if (skinnedMesh == null) { throw new ArgumentNullException("skinnedMesh"); }
         if (rig == null || rig.Count() == 0) { throw new ArgumentException("rig must contain at least one bone."); }
@@ -415,7 +415,7 @@ public sealed class SceneBuilder {
             new Vector3(scale, scale, scale));
         int rootIdx = this.AddEmptyNode(character.Name, rootTr, -1);
 
-        for (int i = 0; i < character.Parts.Count; i = i + 1) {
+        for (int i = 0; i < character.Parts!.Count; i = i + 1) {
             Mesh3D partMesh = character.Parts[i];
             string partName = i < character.PartNames.Count ? character.PartNames[i] : ("Part_" + i.ToString());
             int rgb = i < character.PartColors.Count ? character.PartColors[i] : 0xCCCCCC;
@@ -471,7 +471,7 @@ public sealed class SceneBuilder {
         int rootIdx = this.AddEmptyNode(creature.Name, rootTr, parentIndex);
         this.TagEquipment(rootIdx, creature.Name, "Creature", "");
 
-        for (int i = 0; i < creature.Parts.Count; i = i + 1) {
+        for (int i = 0; i < creature.Parts!.Count; i = i + 1) {
             Mesh3D partMesh = creature.Parts[i];
             if (partMesh == null || partMesh.IndexCount() < 3) { continue; }
             string partName = i < creature.PartNames.Count ? creature.PartNames[i] : ("Part_" + i.ToString());
@@ -518,49 +518,49 @@ public sealed class SceneBuilder {
         if (this.sharedSkinMicro == null) {
             this.sharedSkinMicro = PbrTextureBaker.BakePoreSkin(512, 512, 0xFFFFFF);
         }
-        return this.sharedSkinMicro;
+        return this.sharedSkinMicro!;
     }
 
     private PbrTextureSet GetHairMicro() {
         if (this.sharedHairMicro == null) {
             this.sharedHairMicro = PbrTextureBaker.BakeKeratinHair(512, 512, -1, false);
         }
-        return this.sharedHairMicro;
+        return this.sharedHairMicro!;
     }
 
     private PbrTextureSet GetHairCardTex() {
         if (this.sharedHairCardTex == null) {
             this.sharedHairCardTex = PbrTextureBaker.BakeFeatheredHairCard(512, 512, 0xFFFFFF);
         }
-        return this.sharedHairCardTex;
+        return this.sharedHairCardTex!;
     }
 
     private PbrTextureSet GetTwillMicro() {
         if (this.sharedTwillMicro == null) {
             this.sharedTwillMicro = PbrTextureBaker.BakeTwillFabric(512, 512, -1);
         }
-        return this.sharedTwillMicro;
+        return this.sharedTwillMicro!;
     }
 
     private PbrTextureSet GetSilkMicro() {
         if (this.sharedSilkMicro == null) {
             this.sharedSilkMicro = PbrTextureBaker.BakeSilkDamaskFabric(512, 512, -1);
         }
-        return this.sharedSilkMicro;
+        return this.sharedSilkMicro!;
     }
 
     private PbrTextureSet GetLeatherMicro() {
         if (this.sharedLeatherMicro == null) {
             this.sharedLeatherMicro = PbrTextureBaker.BakeCalfskinLeather(512, 512, -1, false);
         }
-        return this.sharedLeatherMicro;
+        return this.sharedLeatherMicro!;
     }
 
     private PbrTextureSet GetProceduralEye(int irisRgb) {
         if (this.sharedEyeCache == null) {
             this.sharedEyeCache = new Dictionary<int, PbrTextureSet>();
         }
-        PbrTextureSet eyeTex = null;
+        PbrTextureSet eyeTex;
         if (!this.sharedEyeCache.TryGetValue(irisRgb, out eyeTex)) {
             eyeTex = PbrTextureBaker.BakeRealisticEye(512, irisRgb);
             this.sharedEyeCache[irisRgb] = eyeTex;
@@ -815,7 +815,7 @@ public sealed class SceneBuilder {
         int total = 0;
         for (int i = 0; i < this.Entries.Count; i = i + 1) {
             SceneEntry e = this.Entries[i];
-            if (e.Mesh == null || e.Mesh.IndexCount() < 3) { continue; }
+            if (e.Mesh == null || e.Mesh!.IndexCount() < 3) { continue; }
             if (e.InstanceTransforms != null && e.InstanceTransforms.Count > 0) {
                 total = total + e.InstanceTransforms.Count;
             } else {
@@ -839,7 +839,7 @@ public sealed class SceneBuilder {
 
         for (int i = 0; i < this.Entries.Count; i = i + 1) {
             SceneEntry e = this.Entries[i];
-            if (e.Mesh == null || e.Mesh.IndexCount() < 3 || e.Mesh.VertexCount() < 3) { continue; }
+            if (e.Mesh == null || e.Mesh!.IndexCount() < 3 || e.Mesh!.VertexCount() < 3) { continue; }
 
             CachedMeshBounds bounds = this.GetOrComputeMeshBounds(e.Mesh);
             Vector3 minB = bounds.Min;
@@ -849,9 +849,9 @@ public sealed class SceneBuilder {
             int startK = hasInst ? 0 : -1;
             int endK = hasInst ? e.InstanceTransforms.Count : 0;
 
-            float[] v = null;
-            ushort[] ix = null;
-            int step = e.Mesh.StrideFloats();
+            float[]? v = null;
+            ushort[]? ix = null;
+            int step = e.Mesh!.StrideFloats();
 
             for (int k = startK; k < endK; k = k + 1) {
                 Transform3D worldTr = k >= 0 ? Transform3D.Compose(baseWorld, e.InstanceTransforms[k]) : baseWorld;
@@ -905,14 +905,14 @@ public sealed class SceneBuilder {
                 if (tMax < 0.0f) { continue; }
 
                 if (v == null) {
-                    v = e.Mesh.VertexArray();
-                    ix = e.Mesh.IndexArray();
+                    v = e.Mesh!.VertexArray();
+                    ix = e.Mesh!.IndexArray();
                 }
 
                 bool oddFlip = (sx * sy * sz) < 0.0f;
                 int bestTri = -1;
                 Vector3 bestLocNrm = Vector3.UnitY;
-                int triCount = ix.Length / 3;
+                int triCount = ix!.Length / 3;
                 for (int t = 0; t < triCount; t = t + 1) {
                     int b3 = t * 3;
                     int i0 = (int)ix[b3];
@@ -979,7 +979,7 @@ public sealed class SceneBuilder {
         return res.Hit;
     }
 
-    private CachedMeshBounds GetOrComputeMeshBounds(Mesh3D mesh) {
+    private CachedMeshBounds GetOrComputeMeshBounds(Mesh3D? mesh) {
         if (this.meshBoundsCache == null) {
             this.meshBoundsCache = new List<CachedMeshBounds>(32);
         }
@@ -988,8 +988,8 @@ public sealed class SceneBuilder {
                 return this.meshBoundsCache[i];
             }
         }
-        float[] v = mesh.VertexArray();
-        int step = mesh.StrideFloats();
+        float[] v = mesh!.VertexArray();
+        int step = mesh!.StrideFloats();
         Vector3 minP = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
         Vector3 maxP = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
         for (int k = 0; k < v.Length; k = k + step) {
@@ -1129,7 +1129,7 @@ public sealed class SceneBuilder {
         List<Transform3D> worlds = this.ComputeAllWorldTransforms();
         for (int i = 0; i < this.Entries.Count; i = i + 1) {
             SceneEntry e = this.Entries[i];
-            if (e.Mesh == null || e.Mesh.IndexCount() == 0) { continue; }
+            if (e.Mesh == null || e.Mesh!.IndexCount() == 0) { continue; }
             Transform3D world = worlds[i];
             float mr = 0.82f;
             float mg = 0.84f;
@@ -1146,17 +1146,17 @@ public sealed class SceneBuilder {
                     result.Add(SceneBuilder.TransformAndColorMesh(e.Mesh, instWorld, mr, mg, mb));
                 }
             } else {
-                result.Add(SceneBuilder.TransformAndColorMesh(e.Mesh, world, mr, mg, mb));
+                result.Add(SceneBuilder.TransformAndColorMesh(e.Mesh!, world, mr, mg, mb));
             }
         }
         return result;
     }
 
-    private static Mesh3D TransformAndColorMesh(Mesh3D src, Transform3D world, float mr, float mg, float mb) {
-        float[] v = src.VertexArray();
-        ushort[] ix = src.IndexArray();
-        int step = src.StrideFloats();
-        bool hasColor = src.Colored();
+    private static Mesh3D TransformAndColorMesh(Mesh3D? src, Transform3D world, float mr, float mg, float mb) {
+        float[] v = src!.VertexArray();
+        ushort[] ix = src!.IndexArray();
+        int step = src!.StrideFloats();
+        bool hasColor = src!.Colored();
         bool oddFlip = (world.Scale.X * world.Scale.Y * world.Scale.Z) < 0.0f;
         Vector3 invScale = new Vector3(
             Math.Abs(world.Scale.X) > 1.0e-7f ? 1.0f / world.Scale.X : 1.0f,

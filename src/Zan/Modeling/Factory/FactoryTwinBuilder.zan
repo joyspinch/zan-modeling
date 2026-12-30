@@ -201,7 +201,7 @@ public static class FactoryTwinBuilder {
         string pendingSection = "";
 
         List<DxfEntityRecord> records = new List<DxfEntityRecord>();
-        DxfEntityRecord cur = null;
+        DxfEntityRecord? cur = null;
         bool hasPendingX = false;
         float pendingPolyX = 0.0f;
 

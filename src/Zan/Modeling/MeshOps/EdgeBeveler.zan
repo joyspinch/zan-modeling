@@ -24,52 +24,52 @@ public static class EdgeBeveler {
     private const int FlagConcave = 128;
 
     private sealed class BevelTopology {
-        public Vector3[] WeldedPos;
-        public Vector2[] WeldedUv;
-        public Vector4[] WeldedColor;
+        public Vector3[] WeldedPos = new Vector3[0];
+        public Vector2[] WeldedUv = new Vector2[0];
+        public Vector4[] WeldedColor = new Vector4[0];
         public bool Colored;
         public float Diag;
 
         public int TriCount;
-        public int[] TriW;
-        public int[] TriOrigIdx;
-        public Vector3[] TriNormal;
-        public float[] TriArea2;
-        public CadSurfaceTag[] OrigTags;
+        public int[] TriW = new int[0];
+        public int[] TriOrigIdx = new int[0];
+        public Vector3[] TriNormal = new Vector3[0];
+        public float[] TriArea2 = new float[0];
+        public CadSurfaceTag[] OrigTags = new CadSurfaceTag[0];
 
         public int EdgeCount;
-        public int[] HeFrom;
-        public int[] HeTo;
-        public int[] HeTri;
-        public int[] HeTwin;
-        public int[] HeEdge;
-        public int[] EdgeHe0;
-        public int[] EdgeHe1;
+        public int[] HeFrom = new int[0];
+        public int[] HeTo = new int[0];
+        public int[] HeTri = new int[0];
+        public int[] HeTwin = new int[0];
+        public int[] HeEdge = new int[0];
+        public int[] EdgeHe0 = new int[0];
+        public int[] EdgeHe1 = new int[0];
 
         public int ClusterCount;
-        public int[] TriCluster;
-        public bool[] ClusterIsPlanar;
-        public Vector3[] ClusterNormal;
-        public Vector3[] ClusterOrigin;
-        public CadSurfaceTag[] ClusterTag;
+        public int[] TriCluster = new int[0];
+        public bool[] ClusterIsPlanar = new bool[0];
+        public Vector3[] ClusterNormal = new Vector3[0];
+        public Vector3[] ClusterOrigin = new Vector3[0];
+        public CadSurfaceTag[] ClusterTag = new CadSurfaceTag[0];
 
-        public bool[] EdgeIsSharp;
-        public int[] EdgeFlags;
-        public bool[] EdgeSelected;
+        public bool[] EdgeIsSharp = new bool[0];
+        public int[] EdgeFlags = new int[0];
+        public bool[] EdgeSelected = new bool[0];
 
-        public int[] VertOneHe;
-        public int[] VertSelDeg;
-        public int[] CornerSector;
+        public int[] VertOneHe = new int[0];
+        public int[] VertSelDeg = new int[0];
+        public int[] CornerSector = new int[0];
         public int SectorCount;
-        public int[] SectorVert;
-        public int[] SectorFirstHe;
-        public int[] SectorLastHe;
-        public int[] SectorPosId;
+        public int[] SectorVert = new int[0];
+        public int[] SectorFirstHe = new int[0];
+        public int[] SectorLastHe = new int[0];
+        public int[] SectorPosId = new int[0];
 
-        public int[][] EdgeRail0;
-        public int[][] EdgeRail1;
-        public Vector3[] EdgeArcCenter0;
-        public Vector3[] EdgeArcCenter1;
+        public int[][]? EdgeRail0;
+        public int[][]? EdgeRail1;
+        public Vector3[] EdgeArcCenter0 = new Vector3[0];
+        public Vector3[] EdgeArcCenter1 = new Vector3[0];
 
         public List<Vector3> OutPositions = new List<Vector3>();
         public List<int> OutTris = new List<int>();
@@ -158,7 +158,7 @@ public static class EdgeBeveler {
                 for (int oy = -1; oy <= 1 && found < 0; oy = oy + 1) {
                     for (int oz = -1; oz <= 1 && found < 0; oz = oz + 1) {
                         long hKey = EdgeBeveler.PackCellKey(cx + ox, cy + oy, cz + oz);
-                        List<int> bucket = null;
+                        List<int> bucket;
                         if (grid.TryGetValue(hKey, out bucket)) {
                             for (int b = 0; b < bucket.Count; b = b + 1) {
                                 int cand = bucket[b];
@@ -184,7 +184,7 @@ public static class EdgeBeveler {
                     wCol.Add(new Vector4(v[o + 8], v[o + 9], v[o + 10], v[o + 11]));
                 }
                 long ownKey = EdgeBeveler.PackCellKey(cx, cy, cz);
-                List<int> ownBucket = null;
+                List<int> ownBucket;
                 if (!grid.TryGetValue(ownKey, out ownBucket)) {
                     ownBucket = new List<int>(4);
                     grid[ownKey] = ownBucket;
@@ -506,7 +506,7 @@ public static class EdgeBeveler {
         for (int i = 0; i < bHes.Count; i = i + 1) {
             int h = bHes[i];
             int u = topo.HeFrom[h];
-            List<int> list = null;
+            List<int> list;
             if (!outByVert.TryGetValue(u, out list)) {
                 list = new List<int>(2);
                 outByVert[u] = list;
@@ -530,7 +530,7 @@ public static class EdgeBeveler {
                 int nextVert = topo.HeTo[curHe];
                 if (nextVert == startVert) { break; }
 
-                List<int> cands = null;
+                List<int> cands;
                 if (!outByVert.TryGetValue(nextVert, out cands) || cands.Count == 0) { break; }
 
                 int chosen = -1;
@@ -1148,7 +1148,7 @@ public static class EdgeBeveler {
         int lo = pidA < pidB ? pidA : pidB;
         int hi = pidA < pidB ? pidB : pidA;
         long key = ((long)lo << 32) | (long)(uint)hi;
-        int[] cached = null;
+        int[] cached;
         if (cache.TryGetValue(key, out cached)) {
             if (cached[0] == pidA) { return cached; }
             int[] rev = new int[cached.Length];
@@ -1304,7 +1304,7 @@ public static class EdgeBeveler {
                 int v = topo.HeFrom[hOut];
 
                 if (topo.VertSelDeg[v] == 1 && !topo.EdgeSelected[topo.HeEdge[hIn]] && !topo.EdgeSelected[topo.HeEdge[hOut]]) {
-                    int[] capRail = EdgeBeveler.TryFindCapCornerRail(topo, v, hIn, hOut);
+                    int[]? capRail = EdgeBeveler.TryFindCapCornerRail(topo, v, hIn, hOut);
                     if (capRail != null) {
                         for (int r = 0; r < capRail.Length; r = r + 1) {
                             if (posLoop.Count == 0 || posLoop[posLoop.Count - 1] != capRail[r]) {
@@ -1365,7 +1365,7 @@ public static class EdgeBeveler {
         }
     }
 
-    private static int[] TryFindCapCornerRail(BevelTopology topo, int v, int hInOnCap, int hOutOnCap) {
+    private static int[]? TryFindCapCornerRail(BevelTopology topo, int v, int hInOnCap, int hOutOnCap) {
         int twinIn = topo.HeTwin[hInOnCap];
         int twinOut = topo.HeTwin[hOutOnCap];
         int tSide2 = topo.HeTri[twinOut];

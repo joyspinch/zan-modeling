@@ -19,8 +19,8 @@ internal static class MorphableGarmentHair {
         public int Cols;
         public float MinS;
         public float MaxS;
-        public Vector3[] GridPos;
-        public Vector3[] GridNrm;
+        public Vector3[] GridPos = new Vector3[0];
+        public Vector3[] GridNrm = new Vector3[0];
 
         public Vector3 Point(double sNorm, double thetaRad, double liftMeters) {
             float fs = Math.Clamp(((float)sNorm - this.MinS) / Math.Max(1.0e-4f, this.MaxS - this.MinS), 0.0f, 1.0f) * (float)(this.Rows - 1);
@@ -177,7 +177,7 @@ internal static class MorphableGarmentHair {
         }
 
         bool emittedScalp = false;
-        for (int i = 0; i < tempHair.Parts.Count; i = i + 1) {
+        for (int i = 0; i < tempHair.Parts!.Count; i = i + 1) {
             string pn = tempHair.PartNames[i];
             Mesh3D warped = MorphableGarmentHair.WarpCanonicalHairToSkull(
                 tempHair.Parts[i], headPivot, headRot, maxSkullX, minChinY, maxCrownY, maxFrontZ, minBackZ);

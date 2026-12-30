@@ -762,12 +762,12 @@ public static partial class GpuPbrSceneRenderer {
     }
 
 #if (MACOS || IOS) && ARM64
-    private static byte[] TryRenderMetal(List<PreparedDraw> draws, ModelViewOptions opt,
+    private static byte[]? TryRenderMetal(List<PreparedDraw> draws, ModelViewOptions opt,
                                          float[] viewProjCol, float[] lightVpCol,
                                          Vector3 camEye, Vector3 right, Vector3 up, Vector3 forward,
                                          float fx, float fy, float nearZ, float farZ,
                                          Vector3 sunDir, Vector3 rimDir,
-                                         bool encodePng, int[] reuseArgb, out int[] outArgb, out bool metalDone) {
+                                         bool encodePng, int[]? reuseArgb, out int[] outArgb, out bool metalDone) {
         outArgb = reuseArgb;
         metalDone = false;
         if (!EnsureMetalSelectors()) { return null; }
@@ -1052,10 +1052,10 @@ public static partial class GpuPbrSceneRenderer {
             try {
             for (int i = 0; i < dCount; i = i + 1) {
                 PreparedDraw pd = draws[i];
-                ScenePbrMaterial m = pd.Material;
-                bool isAlpha = !opt.ClayMode && m.AlphaBlend;
+                ScenePbrMaterial? m = pd.Material;
+                bool isAlpha = !opt.ClayMode && m!.AlphaBlend;
                 bool inView = !GpuPbrSceneRenderer.IsAabbOutsideClipFrustum(pd.WorldMin, pd.WorldMax, viewProjCol);
-                bool inShadow = opt.CastShadows && m.CastShadows && !isAlpha && !GpuPbrSceneRenderer.IsAabbOutsideClipFrustum(pd.WorldMin, pd.WorldMax, lightVpCol);
+                bool inShadow = opt.CastShadows && m!.CastShadows && !isAlpha && !GpuPbrSceneRenderer.IsAabbOutsideClipFrustum(pd.WorldMin, pd.WorldMax, lightVpCol);
                 if (!inView && !inShadow) { continue; }
 
                 vbObjs[i] = NativeMemory.Invoke<nint>(fnSend, dev, selNewBufBytes, pd.Verts64, (ulong)(pd.VertexCount * 64), 0UL);
@@ -1085,18 +1085,18 @@ public static partial class GpuPbrSceneRenderer {
                     nint albT = whiteTex;
                     nint nrmT = flatNormTex;
                     nint ormT = defOrmTex;
-                    int texMask = (m.DoubleSided ? 8 : 0) | (m.ScaleOrmWithFactors ? 16 : 0);
+                    int texMask = (m!.DoubleSided ? 8 : 0) | (m!.ScaleOrmWithFactors ? 16 : 0);
 
-                    if (!opt.ClayMode && m.Textures != null) {
+                    if (!opt.ClayMode && m!.Textures != null) {
                         int found = -1;
                         for (int s = 0; s < uploadedSets.Count; s = s + 1) {
-                            if ((object)uploadedSets[s] == (object)m.Textures) { found = s; break; }
+                            if ((object)uploadedSets[s] == (object)m!.Textures) { found = s; break; }
                         }
                         if (found < 0) {
-                            PbrTextureSet ts = m.Textures;
-                            nint aObj = ts.AlbedoRgba != null ? GpuPbrSceneRenderer.UploadTex2D(dev, ts.Width, ts.Height, ts.AlbedoRgba) : whiteTex;
-                            nint nObj = ts.NormalRgba != null ? GpuPbrSceneRenderer.UploadTex2D(dev, ts.Width, ts.Height, ts.NormalRgba) : flatNormTex;
-                            nint oObj = ts.OrmRgba != null ? GpuPbrSceneRenderer.UploadTex2D(dev, ts.Width, ts.Height, ts.OrmRgba) : defOrmTex;
+                            PbrTextureSet? ts = m!.Textures;
+                            nint aObj = ts!.AlbedoRgba != null ? GpuPbrSceneRenderer.UploadTex2D(dev, ts!.GetAlbedoWidth(), ts!.GetAlbedoHeight(), ts!.AlbedoRgba) : whiteTex;
+                            nint nObj = ts!.NormalRgba != null ? GpuPbrSceneRenderer.UploadTex2D(dev, ts!.GetNormalWidth(), ts!.GetNormalHeight(), ts!.NormalRgba) : flatNormTex;
+                            nint oObj = ts!.OrmRgba != null ? GpuPbrSceneRenderer.UploadTex2D(dev, ts!.GetOrmWidth(), ts!.GetOrmHeight(), ts!!.OrmRgba) : defOrmTex;
                             if (aObj != whiteTex) { allocatedObjs.Add(aObj); }
                             if (nObj != flatNormTex) { allocatedObjs.Add(nObj); }
                             if (oObj != defOrmTex) { allocatedObjs.Add(oObj); }
@@ -1109,27 +1109,27 @@ public static partial class GpuPbrSceneRenderer {
                         albT = setAlbTex[found];
                         nrmT = setNrmTex[found];
                         ormT = setOrmTex[found];
-                        if (m.Textures.AlbedoRgba != null) { texMask = texMask | 1; }
-                        if (m.Textures.NormalRgba != null) { texMask = texMask | 2; }
-                        if (m.Textures.OrmRgba != null) { texMask = texMask | 4; }
+                        if (m!.Textures!.AlbedoRgba != null) { texMask = texMask | 1; }
+                        if (m!.Textures!.NormalRgba != null) { texMask = texMask | 2; }
+                        if (m!.Textures!.OrmRgba != null) { texMask = texMask | 4; }
                     }
 
                     NativeMemory.Fill(mcbScratch, 0, 64);
-                    NativeMemory.At<float>(mcbScratch, 0L) = m.BaseColorR;
-                    NativeMemory.At<float>(mcbScratch, 1L) = m.BaseColorG;
-                    NativeMemory.At<float>(mcbScratch, 2L) = m.BaseColorB;
-                    NativeMemory.At<float>(mcbScratch, 3L) = m.BaseColorA;
-                    NativeMemory.At<float>(mcbScratch, 4L) = m.Roughness;
-                    NativeMemory.At<float>(mcbScratch, 5L) = m.Metallic;
-                    NativeMemory.At<float>(mcbScratch, 6L) = m.Clearcoat;
-                    NativeMemory.At<float>(mcbScratch, 7L) = m.ClearcoatRoughness;
-                    NativeMemory.At<float>(mcbScratch, 8L) = m.Subsurface;
-                    NativeMemory.At<float>(mcbScratch, 9L) = m.Sheen;
-                    NativeMemory.At<float>(mcbScratch, 10L) = m.NormalScale;
-                    NativeMemory.At<float>(mcbScratch, 11L) = m.AlphaBlend ? 1.0f : 0.0f;
-                    NativeMemory.At<float>(mcbScratch, 12L) = m.EmissiveR;
-                    NativeMemory.At<float>(mcbScratch, 13L) = m.EmissiveG;
-                    NativeMemory.At<float>(mcbScratch, 14L) = m.EmissiveB;
+                    NativeMemory.At<float>(mcbScratch, 0L) = m!.BaseColorR;
+                    NativeMemory.At<float>(mcbScratch, 1L) = m!.BaseColorG;
+                    NativeMemory.At<float>(mcbScratch, 2L) = m!.BaseColorB;
+                    NativeMemory.At<float>(mcbScratch, 3L) = m!.BaseColorA;
+                    NativeMemory.At<float>(mcbScratch, 4L) = m!.Roughness;
+                    NativeMemory.At<float>(mcbScratch, 5L) = m!.Metallic;
+                    NativeMemory.At<float>(mcbScratch, 6L) = m!.Clearcoat;
+                    NativeMemory.At<float>(mcbScratch, 7L) = m!.ClearcoatRoughness;
+                    NativeMemory.At<float>(mcbScratch, 8L) = m!.Subsurface;
+                    NativeMemory.At<float>(mcbScratch, 9L) = m!.Sheen;
+                    NativeMemory.At<float>(mcbScratch, 10L) = m!.NormalScale;
+                    NativeMemory.At<float>(mcbScratch, 11L) = m!.AlphaBlend ? 1.0f : 0.0f;
+                    NativeMemory.At<float>(mcbScratch, 12L) = m!.EmissiveR;
+                    NativeMemory.At<float>(mcbScratch, 13L) = m!.EmissiveG;
+                    NativeMemory.At<float>(mcbScratch, 14L) = m!.EmissiveB;
                     NativeMemory.At<float>(mcbScratch, 15L) = (float)texMask;
 
                     nint mcbObj = NativeMemory.Invoke<nint>(fnSend, dev, selNewBufBytes, mcbScratch, 64UL, 0UL);
@@ -1346,7 +1346,7 @@ public static partial class GpuPbrSceneRenderer {
         }
     }
 
-    private static nint UploadTex2D(nint dev, int w, int h, byte[] rgba) {
+    private static nint UploadTex2D(nint dev, int w, int h, byte[]? rgba) {
         bool buildMips = w >= 16 && h >= 16 && ((w & (w - 1)) == 0) && ((h & (h - 1)) == 0);
         int mipCount = 1;
         if (buildMips) {
@@ -1374,7 +1374,7 @@ public static partial class GpuPbrSceneRenderer {
         try {
             int curW = w;
             int curH = h;
-            byte[] curData = rgba;
+            byte[]? curData = rgba;
             for (int lv = 0; lv < mipCount; lv = lv + 1) {
                 NativeMemory.Write<ulong>(region + (nint)0, 0UL);
                 NativeMemory.Write<ulong>(region + (nint)8, 0UL);

@@ -204,7 +204,7 @@ public static class MeshSculptor {
         return MeshRefiner.RecomputeNormals(dst, creaseAngleDeg);
     }
 
-    private static float SampleHeightBilinear(float[] heightMap, int w, int h, float u, float v) {
+    internal static float SampleHeightBilinear(float[] heightMap, int w, int h, float u, float v) {
         float fu = u - (float)Math.Floor((double)u);
         float fv = v - (float)Math.Floor((double)v);
         float fx = fu * (float)w - 0.5f;
@@ -419,6 +419,13 @@ public static class MeshSculptor {
             if (Vector3.Subtract(wPos[w0], wPos[w2]).LengthSquared() > maxLenSq) { splitWelded.Add(MeshSculptor.EdgeKey(w2, w0)); }
         }
         if (splitWelded.Count() == 0) { return src; }
+        return MeshSculptor.SubdivideMarkedEdges(src, v, ix, step, vCount, colored, vToW, splitWelded, out didSplit);
+    }
+
+    internal static Mesh3D SubdivideMarkedEdges(Mesh3D src, float[] v, ushort[] ix, int step, int vCount,
+                                                bool colored, int[] vToW, HashSet<long> splitWelded, out bool didSplit) {
+        didSplit = false;
+        int triCount = ix.Length / 3;
         // Conservative budget check before splitting.
         if (vCount + splitWelded.Count() * 2 >= MaxUshortVertices - 16) { return src; }
 
@@ -496,7 +503,7 @@ public static class MeshSculptor {
         return dst;
     }
 
-    private static int MidVert(Mesh3D dst, Dictionary<long, int> cache, float[] v, int step,
+    internal static int MidVert(Mesh3D dst, Dictionary<long, int> cache, float[] v, int step,
                                bool colored, int ia, int ib) {
         long key = MeshSculptor.EdgeKey(ia, ib);
         int id = 0;
@@ -530,7 +537,7 @@ public static class MeshSculptor {
         return id;
     }
 
-    private static Vector3[] ComputeWeldedNormals(List<Vector3> wPos, int[] vToW, ushort[] ix) {
+    internal static Vector3[] ComputeWeldedNormals(List<Vector3> wPos, int[] vToW, ushort[] ix) {
         int wCount = wPos.Count;
         Vector3[] acc = new Vector3[wCount];
         int triCount = ix.Length / 3;
@@ -552,7 +559,7 @@ public static class MeshSculptor {
         return acc;
     }
 
-    private static Mesh3D RebuildWithWeldedPositions(float[] v, int step, int vCount, bool colored,
+    internal static Mesh3D RebuildWithWeldedPositions(float[] v, int step, int vCount, bool colored,
                                                      ushort[] ix, int[] vToW, Vector3[] dispPos) {
         Mesh3D dst = new Mesh3D();
         for (int vi = 0; vi < vCount; vi = vi + 1) {
@@ -572,7 +579,7 @@ public static class MeshSculptor {
         return dst;
     }
 
-    private static long EdgeKey(int a, int b) {
+    internal static long EdgeKey(int a, int b) {
         int lo = Math.Min(a, b);
         int hi = Math.Max(a, b);
         return ((long)lo << 32) | (long)(uint)hi;

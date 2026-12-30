@@ -148,7 +148,7 @@ public static class MeshRefiner {
     }
 
     // Zero-shrinkage volume-preserving Taubin (lambda/mu) smoothing across welded spatial positions.
-    public static Mesh3D TaubinSmooth(Mesh3D src, int passes, float lambda = 0.48f, float mu = -0.51f,
+    public static Mesh3D TaubinSmooth(Mesh3D? src, int passes, float lambda = 0.48f, float mu = -0.51f,
                                       float creaseAngleDeg = 55.0f) {
         if (src == null) { throw new ArgumentNullException("src"); }
         if (passes <= 0 || src.VertexCount() < 4 || src.IndexCount() < 3) { return src; }
@@ -234,12 +234,12 @@ public static class MeshRefiner {
             creaseAngleDeg, null, out unusedTags);
     }
 
-    public static Mesh3D RecomputeNormalsTagged(Mesh3D src, int[] srcTriPayloads, out int[] dstTriPayloads,
+    public static Mesh3D RecomputeNormalsTagged(Mesh3D src, int[]? srcTriPayloads, out int[] dstTriPayloads,
                                                 float creaseAngleDeg = 45.0f) {
         if (src == null) { throw new ArgumentNullException("src"); }
         return MeshRefiner.BuildWithCreaseNormals(
             src.VertexArray(), src.StrideFloats(), src.VertexCount(), src.Colored(), src.IndexArray(),
-            creaseAngleDeg, srcTriPayloads, out dstTriPayloads);
+            creaseAngleDeg, srcTriPayloads!, out dstTriPayloads);
     }
 
     // Piecewise-smooth Loop subdivision with sharp crease & boundary preservation.
@@ -568,7 +568,7 @@ public static class MeshRefiner {
 
     private static Mesh3D BuildWithCreaseNormals(float[] v, int step, int vCount, bool colored,
                                                  ushort[] ix, float creaseAngleDeg,
-                                                 int[] srcTriTags, out int[] dstTriTags) {
+                                                 int[]? srcTriTags, out int[] dstTriTags) {
         int[] vToW;
         List<Vector3> welded = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
         int wCount = welded.Count;
@@ -633,12 +633,7 @@ public static class MeshRefiner {
                 int i0 = (int)ix[t * 3 + 0];
                 int i1 = (int)ix[t * 3 + 1];
                 int i2 = (int)ix[t * 3 + 2];
-                Vector3 avgN = Vector3.Add(Vector3.Add(smoothW[vToW[i0]], smoothW[vToW[i1]]), smoothW[vToW[i2]]);
-                if (Vector3.Dot(faceCross[t], avgN) < 0.0f) {
-                    dst.Triangle(i0, i2, i1);
-                } else {
-                    dst.Triangle(i0, i1, i2);
-                }
+                dst.Triangle(i0, i1, i2);
                 if (trackTags) { outTags.Add(srcTriTags[t]); }
             }
             dstTriTags = trackTags ? outTags.ToArray() : null;

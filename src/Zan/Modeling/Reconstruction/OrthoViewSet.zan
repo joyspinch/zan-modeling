@@ -8,23 +8,23 @@ namespace Zan.Modeling.Reconstruction;
 // Multi-view orthographic input bundle for annotated 2D-to-3D SDF reconstruction,
 // relief carving, high-to-low retopology, and de-lit multi-view PBR texture projection.
 public sealed class OrthoViewSet {
-    public DecodedImage Front;
-    public DecodedImage Back;
-    public DecodedImage Side;
-    public DecodedImage RightSide;
-    public DecodedImage Top;
+    public DecodedImage? Front;
+    public DecodedImage? Back;
+    public DecodedImage? Side;
+    public DecodedImage? RightSide;
+    public DecodedImage? Top;
 
-    public DecodedImage FrontLabels;
-    public DecodedImage BackLabels;
-    public DecodedImage SideLabels;
-    public DecodedImage RightSideLabels;
-    public DecodedImage TopLabels;
+    public DecodedImage? FrontLabels;
+    public DecodedImage? BackLabels;
+    public DecodedImage? SideLabels;
+    public DecodedImage? RightSideLabels;
+    public DecodedImage? TopLabels;
 
-    public DecodedImage FrontRelief;
-    public DecodedImage BackRelief;
-    public DecodedImage SideRelief;
-    public DecodedImage RightSideRelief;
-    public DecodedImage TopRelief;
+    public DecodedImage? FrontRelief;
+    public DecodedImage? BackRelief;
+    public DecodedImage? SideRelief;
+    public DecodedImage? RightSideRelief;
+    public DecodedImage? TopRelief;
 
     public Vector3 TargetSize;
     public int VoxelResolution;
@@ -39,6 +39,8 @@ public sealed class OrthoViewSet {
     public float DefaultMetallic;
     public float CrossSectionRoundness;
     public bool SymmetricX;
+    public bool AutoSymmetricX;
+    public bool HardSurfaceMode;
     public bool SplitPartsByLabels;
     public int PartMaskDilatePx;
 
@@ -73,6 +75,8 @@ public sealed class OrthoViewSet {
         this.DefaultMetallic = 0.25f;
         this.CrossSectionRoundness = 0.0f;
         this.SymmetricX = false;
+        this.AutoSymmetricX = false;
+        this.HardSurfaceMode = false;
         this.SplitPartsByLabels = true;
         this.PartMaskDilatePx = 0;
         this.HollowHelmetCavity = false;
@@ -149,7 +153,7 @@ public sealed class OrthoViewSet {
             || this.BackLabels != null || this.TopLabels != null || this.RightSideLabels != null;
     }
 
-    private static DecodedImage DecodeRequired(byte[] png, string paramName) {
+    private static DecodedImage? DecodeRequired(byte[] png, string paramName) {
         DecodedImage img = PngCodec.Decode(png);
         if (img == null || img.Width < 8 || img.Height < 8) {
             throw new ArgumentException("Could not decode required orthographic view PNG: " + paramName);
@@ -157,7 +161,7 @@ public sealed class OrthoViewSet {
         return img;
     }
 
-    private static DecodedImage DecodeOptional(byte[] png) {
+    private static DecodedImage? DecodeOptional(byte[] png) {
         if (png == null || png.Length == 0) { return null; }
         DecodedImage img = PngCodec.Decode(png);
         if (img == null || img.Width < 8 || img.Height < 8) { return null; }

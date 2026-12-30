@@ -15,25 +15,25 @@ namespace Zan.Modeling.Characters;
 internal sealed class MorphableContext {
     public int VertexCount;
     public int UvCount;
-    public Vector3[] PosedPos;
-    public Vector3[] BodyNormals;
-    public Vector2[] Uvs;
-    public byte[] MetaBytes;
-    public byte[] SkinBytes;
+    public Vector3[] PosedPos = new Vector3[0];
+    public Vector3[] BodyNormals = new Vector3[0];
+    public Vector2[] Uvs = new Vector2[0];
+    public byte[] MetaBytes = new byte[0];
+    public byte[] SkinBytes = new byte[0];
 
     // 15 pre-triangulated CC0 mesh groups: each entry is ushort[triCount * 6] = (p0, t0, p1, t1, p2, t2)
-    public ushort[][] GroupTris;
+    public ushort[][]? GroupTris;
 
     // Key posed 3D skeletal joint positions & rotations in final world meters (Y=0 at soles)
-    public Vector3[] BoneHead;
-    public Vector3[] BoneTail;
-    public Quaternion[] BoneRot;
+    public Vector3[] BoneHead = new Vector3[0];
+    public Vector3[] BoneTail = new Vector3[0];
+    public Quaternion[] BoneRot = new Quaternion[0];
 
     // Landmarks
-    public ushort[] LeftBrowVerts;
-    public ushort[] RightBrowVerts;
-    public ushort[] HeadAnchorVerts;
-    public ushort[] SoleAnchorVerts;
+    public ushort[]? LeftBrowVerts = new ushort[0];
+    public ushort[]? RightBrowVerts = new ushort[0];
+    public ushort[]? HeadAnchorVerts = new ushort[0];
+    public ushort[]? SoleAnchorVerts = new ushort[0];
 
     public float FinalScale = 1.0f;
     public float MaleWeight;
@@ -42,21 +42,21 @@ internal sealed class MorphableContext {
     public float ChildWeight;
 
     // Unposed morphed bind geometry & unscaled joint frames for CC0 `.mhclo` 3D garment fitting & PSD skinning
-    public float[] UnposedMorphedPos;
-    public Vector3[] UnscaledBindHead;
-    public Vector3[] UnscaledBindTail;
-    public Vector3[] UnscaledPosedBoneHead;
-    public Vector3[] UnscaledPosedBoneTail;
+    public float[] UnposedMorphedPos = new float[0];
+    public Vector3[] UnscaledBindHead = new Vector3[0];
+    public Vector3[] UnscaledBindTail = new Vector3[0];
+    public Vector3[] UnscaledPosedBoneHead = new Vector3[0];
+    public Vector3[] UnscaledPosedBoneTail = new Vector3[0];
     public float MinFootY;
     public float ShoeSoleLift;
 
     // Selective CC0 Wardrobe bundle plan & merged hidden-body polygon mask
-    public WardrobeBundle Wardrobe;
-    public bool[] ClothDeleteMask;
+    public WardrobeBundle? Wardrobe;
+    public bool[]? ClothDeleteMask;
     public string BrowKey = "";
     public string LashKey = "";
     public string HairKey = "";
-    public List<string> GarmentKeys;
+    public List<string> GarmentKeys = new List<string>();
     public string ShoeKey = "";
 }
 
@@ -296,10 +296,10 @@ public static class MorphableHuman {
             groupTris[g] = arr;
         }
 
-        ushort[] leftBrow = null;
-        ushort[] rightBrow = null;
-        ushort[] headAnchors = null;
-        ushort[] soleAnchors = null;
+        ushort[]? leftBrow = null;
+        ushort[]? rightBrow = null;
+        ushort[]? headAnchors = null;
+        ushort[]? soleAnchors = null;
         for (int l = 0; l < numLandmarks; l = l + 1) {
             string lName = MorphableHuman.ReadString(raw, ref pos);
             int lc = (int)MorphableHuman.ReadU16(raw, ref pos);
@@ -366,7 +366,7 @@ public static class MorphableHuman {
         if (p.CustomMorphs != null) {
             foreach (string customKey in p.CustomMorphs) {
                 float cw = 0.0f;
-                if (p.CustomMorphs.TryGetValue(customKey, out cw) && Math.Abs(cw) >= 1.0e-5f) {
+                if (p.CustomMorphs!.TryGetValue(customKey, out cw) && Math.Abs(cw) >= 1.0e-5f) {
                     if (customKey.EndsWith(".target") || File.Exists(customKey)) {
                         MorphableHuman.ApplyExternalTargetFile(customKey, cw, morphedPos, numV);
                     }
@@ -604,7 +604,7 @@ public static class MorphableHuman {
         ctx.ShoeSoleLift = shoeSoleLift;
 
         if (!tPoseBindOnly) {
-            WardrobeBundle bundle = MorphableWardrobe.OpenBundle();
+            WardrobeBundle? bundle = MorphableWardrobe.OpenBundle();
             ctx.Wardrobe = bundle;
             if (bundle != null) {
                 string browK; string lashK; string hairK; List<string> gKeys; string shoeK;
@@ -827,7 +827,7 @@ public static class MorphableHuman {
         if (p.CustomMorphs != null) {
             foreach (string ck in p.CustomMorphs) {
                 float cv = 0.0f;
-                if (p.CustomMorphs.TryGetValue(ck, out cv) && !ck.EndsWith(".target")) {
+                if (p.CustomMorphs!.TryGetValue(ck, out cv) && !ck.EndsWith(".target")) {
                     MorphableHuman.AddWeight(w, ck, cv);
                 }
             }
@@ -1250,7 +1250,7 @@ public static class MorphableHuman {
 
         int refSkinSrgb = 0xCFA28D;
         int refLipSrgb = 0xB56A65;
-        PbrTextureSet cc0SkinTex = (!lowPolyBind && ctx.Wardrobe != null)
+        PbrTextureSet? cc0SkinTex = (!lowPolyBind && ctx.Wardrobe != null)
             ? MorphableWardrobe.LoadSkinTextureSet(ctx.Wardrobe, ctx, p, out refSkinSrgb, out refLipSrgb)
             : null;
         bool hasRealSkin = cc0SkinTex != null && cc0SkinTex.HasAlbedo();
@@ -1258,29 +1258,29 @@ public static class MorphableHuman {
         // 1. HeadSkin (whole sculpted CC0 cranium, face, nostrils, eyelids, ears & upper neck!)
         Mesh3D headMesh = MorphableHuman.BuildBodyGroupMesh(
             ctx, GrpHeadSkin, p, headPivot, invHeadRot, faceSpan, false, hasRealSkin, refSkinSrgb, refLipSrgb, -1, 0.0f, 0.0f);
-        model.EmitTexturedPart("HeadSkin", headMesh, p.SkinRgb, 0.56f + 0.04f * ctx.MaleWeight, 0.0f, cc0SkinTex, false, false);
+        model.EmitTexturedPart("HeadSkin", headMesh, p.SkinRgb, 0.56f + 0.04f * ctx.MaleWeight, 0.0f, cc0SkinTex!, false, false);
 
         // 2. Vermilion Lips (228 CC0 orbicularis quad rings sharing exact vertices, UVs & C1 normals with HeadSkin!)
         Mesh3D lipMesh = MorphableHuman.BuildBodyGroupMesh(
             ctx, GrpLips, p, headPivot, invHeadRot, faceSpan, true, hasRealSkin, refSkinSrgb, refLipSrgb, -1, 0.0f, 0.0f);
-        model.EmitTexturedPart("Lips", lipMesh, p.LipRgb, 0.28f + 0.14f * ctx.MaleWeight, 0.0f, cc0SkinTex, false, false);
+        model.EmitTexturedPart("Lips", lipMesh, p.LipRgb, 0.28f + 0.14f * ctx.MaleWeight, 0.0f, cc0SkinTex!, false, false);
 
         // 3. Sculpted 10-Finger Hands (with real CC0 nail plates & knuckle detail!)
         Mesh3D handMesh = MorphableHuman.BuildBodyGroupMesh(
             ctx, GrpHands, p, headPivot, invHeadRot, faceSpan, false, hasRealSkin, refSkinSrgb, refLipSrgb, -1, 0.0f, 0.0f);
-        model.EmitTexturedPart("Hands", handMesh, p.SkinRgb, 0.48f, 0.0f, cc0SkinTex, false, false);
+        model.EmitTexturedPart("Hands", handMesh, p.SkinRgb, 0.48f, 0.0f, cc0SkinTex!, false, false);
 
         // 4. Selective Visible Body Skin (combines CC0 `.mhclo` delete_verts polygon mask + parametric zone exposure!)
         if (p.PaperDollBaseBody) {
             Mesh3D fullTorsoLimbs = MorphableHuman.BuildBodyGroupMesh(
                 ctx, GrpBodyTorsoLimbs, p, headPivot, invHeadRot, faceSpan, false, hasRealSkin, refSkinSrgb, refLipSrgb, -1, 0.0f, 0.0f);
             if (fullTorsoLimbs.IndexCount() > 0) {
-                model.EmitTexturedPart("TorsoSkin", fullTorsoLimbs, p.SkinRgb, 0.48f, 0.0f, cc0SkinTex, false, false);
+                model.EmitTexturedPart("TorsoSkin", fullTorsoLimbs, p.SkinRgb, 0.48f, 0.0f, cc0SkinTex!, false, false);
             }
             Mesh3D fullFeet = MorphableHuman.BuildBodyGroupMesh(
                 ctx, GrpFeet, p, headPivot, invHeadRot, faceSpan, false, hasRealSkin, refSkinSrgb, refLipSrgb, -1, 0.0f, 0.0f);
             if (fullFeet.IndexCount() > 0) {
-                model.EmitTexturedPart("LegSkin_Feet", fullFeet, p.SkinRgb, 0.50f, 0.0f, cc0SkinTex, false, false);
+                model.EmitTexturedPart("LegSkin_Feet", fullFeet, p.SkinRgb, 0.50f, 0.0f, cc0SkinTex!, false, false);
             }
         } else {
         bool isFem = ctx.FemaleWeight >= 0.50f;
@@ -1324,14 +1324,14 @@ public static class MorphableHuman {
         Mesh3D visibleTorsoSkin = MorphableHuman.BuildBodyGroupMesh(
             ctx, GrpBodyTorsoLimbs, p, headPivot, invHeadRot, faceSpan, false, hasRealSkin, refSkinSrgb, refLipSrgb, 0, torsoExposeS, 0.0f);
         if (visibleTorsoSkin.IndexCount() > 0) {
-            model.EmitTexturedPart("NeckSkin", visibleTorsoSkin, p.SkinRgb, 0.48f, 0.0f, cc0SkinTex, false, false);
+            model.EmitTexturedPart("NeckSkin", visibleTorsoSkin, p.SkinRgb, 0.48f, 0.0f, cc0SkinTex!, false, false);
         }
 
         if (armExposeFrom < 0.99f) {
             Mesh3D armSkin = MorphableHuman.BuildBodyGroupMesh(
                 ctx, GrpBodyTorsoLimbs, p, headPivot, invHeadRot, faceSpan, false, hasRealSkin, refSkinSrgb, refLipSrgb, 1, armExposeFrom * 10000.0f, 0.0f);
             if (armSkin.IndexCount() > 0) {
-                model.EmitTexturedPart("LimbSkin", armSkin, p.SkinRgb, 0.50f, 0.0f, cc0SkinTex, false, false);
+                model.EmitTexturedPart("LimbSkin", armSkin, p.SkinRgb, 0.50f, 0.0f, cc0SkinTex!, false, false);
             }
         }
         if (legExposeFrom < 0.99f) {
@@ -1339,7 +1339,7 @@ public static class MorphableHuman {
             Mesh3D legSkin = MorphableHuman.BuildBodyGroupMesh(
                 ctx, GrpBodyTorsoLimbs, p, headPivot, invHeadRot, faceSpan, false, hasRealSkin, refSkinSrgb, refLipSrgb, 2, legCutS, 0.0f);
             if (legSkin.IndexCount() > 0) {
-                model.EmitTexturedPart("LegSkin", legSkin, p.SkinRgb, 0.50f, 0.0f, cc0SkinTex, false, false);
+                model.EmitTexturedPart("LegSkin", legSkin, p.SkinRgb, 0.50f, 0.0f, cc0SkinTex!, false, false);
             }
         }
         // Expose upper foot instep for open-top T-bar flats (`shoes_flats` used by QipaoDress, FittedDress, female Suit/Casual)!
@@ -1350,7 +1350,7 @@ public static class MorphableHuman {
             Mesh3D instepSkin = MorphableHuman.BuildBodyGroupMesh(
                 ctx, GrpFeet, p, headPivot, invHeadRot, faceSpan, false, hasRealSkin, refSkinSrgb, refLipSrgb, 3, instepCut, 0.0f);
             if (instepSkin.IndexCount() > 0) {
-                model.EmitTexturedPart("LegSkin_Instep", instepSkin, p.SkinRgb, 0.50f, 0.0f, cc0SkinTex, false, false);
+                model.EmitTexturedPart("LegSkin_Instep", instepSkin, p.SkinRgb, 0.50f, 0.0f, cc0SkinTex!, false, false);
             }
         }
         }
@@ -1359,15 +1359,15 @@ public static class MorphableHuman {
 
         // 5. Dual-Layer Optical Parallax Eyes with Real CC0 Pupil-Centered Iris & Vascular Sclera Map!
         int eyeCol = p.ClayMode ? 0xEAE2D8 : p.IrisRgb;
-        PbrTextureSet cc0EyeTex = ctx.Wardrobe != null
+        PbrTextureSet? cc0EyeTex = ctx.Wardrobe != null
             ? MorphableWardrobe.LoadEyeTextureSet(ctx.Wardrobe, p.IrisRgb, p.ClayMode)
             : null;
         for (int side = 0; side < 2; side = side + 1) {
             bool isLeft = side == 0;
             int refGrp = isLeft ? GrpLeftEyeRef : GrpRightEyeRef;
-            Mesh3D cornea = null;
+            Mesh3D cornea;
             Mesh3D eyeball = MorphableHuman.BuildAnatomicalDualLayerEye(ctx, refGrp, isLeft, p, headRot, out cornea);
-            model.EmitTexturedPart(isLeft ? "LeftEye" : "RightEye", eyeball, eyeCol, 0.040f, 0.0f, cc0EyeTex, false, false);
+            model.EmitTexturedPart(isLeft ? "LeftEye" : "RightEye", eyeball, eyeCol, 0.040f, 0.0f, cc0EyeTex!, false, false);
             if (!p.ClayMode && cornea != null && cornea.IndexCount() > 0) {
                 HumanoidHeadBuilder.EmitPart(model, isLeft ? "LeftCornea" : "RightCornea", cornea, 0xF8FCFF, 0.020f, 0.0f);
             }
@@ -1477,7 +1477,7 @@ public static class MorphableHuman {
         float clayG = HumanoidHeadBuilder.LinearChannel(0xE2);
         float clayB = HumanoidHeadBuilder.LinearChannel(0xD8);
         float uvTile = hasRealSkin ? 1.0f : ((grpIdx == GrpHeadSkin || isLips) ? 15.0f : (grpIdx == GrpHands ? 13.0f : 10.0f));
-        bool[] delMask = (grpIdx == GrpBodyTorsoLimbs || grpIdx == GrpFeet) ? ctx.ClothDeleteMask : null;
+        bool[]? delMask = (grpIdx == GrpBodyTorsoLimbs || grpIdx == GrpFeet) ? ctx.ClothDeleteMask : null;
 
         for (int t = 0; t + 5 < tris.Length; t = t + 6) {
             int p0 = (int)tris[t];
@@ -2543,7 +2543,7 @@ public static class MorphableHuman {
     private static SkinnedMesh3D BuildBindPoseSkinnedMesh(byte[] raw, HumanoidParams p, Skeleton rig) {
         HumanoidModel bindModel = MorphableHuman.BuildFromBytes(raw, p, false, true);
         Mesh3D unified = new Mesh3D();
-        for (int i = 0; i < bindModel.Parts.Count; i = i + 1) {
+        for (int i = 0; i < bindModel.Parts!.Count; i = i + 1) {
             Mesh3D part = bindModel.Parts[i];
             if (part == null || part.IndexCount() == 0) { continue; }
             if (unified.VertexCount() + part.VertexCount() > 64500) { continue; }

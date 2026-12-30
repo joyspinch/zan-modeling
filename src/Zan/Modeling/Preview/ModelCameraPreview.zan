@@ -169,7 +169,7 @@ public static class ModelCameraPreview {
         float scaleY = 2.0f * opt.FrameFill / Math.Max(projH, projW / aspect);
         float scaleX = scaleY / aspect;
         float depthScale = 1.80f / Math.Max(0.25f, z1 - z0);
-        float[] mvp = null;
+        float[]? mvp = null;
 
         if (usePersp) {
             if (opt.HasFocus) {
@@ -324,7 +324,7 @@ public static class ModelCameraPreview {
         float texelWorld = Math.Max(sx1 - sx0, sy1 - sy0) / (float)ShadowMapSize;
         float shadowBias = Math.Max(0.0024f, 2.6f * texelWorld * sScaleZ);
 
-        SoftRaster3D shadowRaster = null;
+        SoftRaster3D? shadowRaster = null;
         if (opt.CastShadows) {
             shadowRaster = new SoftRaster3D();
             shadowRaster.ParallelRaster = false;

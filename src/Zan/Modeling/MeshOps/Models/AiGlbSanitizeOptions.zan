@@ -16,7 +16,7 @@ public sealed class AiGlbSanitizeOptions {
     public float RemapRoughnessMin = 0.48f;
     public float RemapRoughnessMax = 0.92f;
     public float RemapMetallicMax = 0.35f;
-    public int OrmMaxResolution = 2048;
+    public int OrmMaxResolution = 1024;
     public bool CleanNonManifoldFins = true;
     public int MaxHoleLoopEdges = 16;
     public int BakeHighPolyNormalResolution = 0;

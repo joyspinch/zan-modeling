@@ -26,15 +26,15 @@ public static class ProceduralMotionLibrary {
         return new Quaternion(x, y, z, w);
     }
 
-    private static string ResolveName(Skeleton rig, string alias) {
+    private static string? ResolveName(Skeleton rig, string alias) {
         int idx = CharacterEquipmentAssembler.ResolveBoneIndex(rig, alias);
         if (idx < 0) { return null; }
-        Bone b = rig.At(idx);
+        Bone? b = rig.At(idx);
         return b != null ? b.Name : null;
     }
 
     private static void AddRotIfFound(AnimationClip clip, Skeleton rig, string alias, float t, float px, float py, float pz) {
-        string bn = ProceduralMotionLibrary.ResolveName(rig, alias);
+        string? bn = ProceduralMotionLibrary.ResolveName(rig, alias);
         if (bn == null) { return; }
         int idx = rig.IndexOf(bn);
         Quaternion bindR = (idx >= 0) ? rig.BindPose(idx).Rotation : Quaternion.Identity;
@@ -42,7 +42,7 @@ public static class ProceduralMotionLibrary {
     }
 
     private static void AddPosOffsetIfFound(AnimationClip clip, Skeleton rig, string alias, float t, Vector3 offset) {
-        string bn = ProceduralMotionLibrary.ResolveName(rig, alias);
+        string? bn = ProceduralMotionLibrary.ResolveName(rig, alias);
         if (bn == null) { return; }
         int idx = rig.IndexOf(bn);
         Vector3 bindP = (idx >= 0) ? rig.BindPose(idx).Position : Vector3.Zero;
@@ -265,7 +265,7 @@ public static class ProceduralMotionLibrary {
             float t = u * d;
             float ph = u * 6.2831853f;
             for (int b = 0; b < boneCount; b = b + 1) {
-                Bone bone = rig.At(b);
+                Bone? bone = rig.At(b);
                 if (bone == null || bone.Name == null) { continue; }
                 float wave = (float)Math.Sin((double)(ph - (float)b * 0.55f));
                 float yaw = wave * (14.0f + (float)b * 1.2f);

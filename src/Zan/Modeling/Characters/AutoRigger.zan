@@ -16,7 +16,7 @@ public static class AutoRigger {
     // - falloffPower: inverse-distance exponent (higher = tighter per-bone influence; default 2.2)
     // - smoothIterations: manifold Laplacian heat-diffusion passes across welded surface graph (default 8)
     // - useVisibilityCheck: uses FlatTriBvh ray occlusion to prevent weights bleeding across limbs/gaps (default true)
-    public static SkinnedMesh3D BindSkeleton(Mesh3D mesh, Skeleton rig,
+    public static SkinnedMesh3D BindSkeleton(Mesh3D? mesh, Skeleton rig,
                                              float falloffPower = 2.2f,
                                              int smoothIterations = 8,
                                              bool useVisibilityCheck = true) {
@@ -43,7 +43,7 @@ public static class AutoRigger {
             headPos[b] = rig.BindWorldPose(b).Position;
         }
         for (int b = 0; b < boneCount; b = b + 1) {
-            Bone bone = rig.At(b);
+            Bone? bone = rig.At(b);
             if (bone != null && bone.ParentIndex >= 0 && bone.ParentIndex < boneCount) {
                 int p = bone.ParentIndex;
                 childSum[p] = Vector3.Add(childSum[p], headPos[b]);
@@ -54,7 +54,7 @@ public static class AutoRigger {
             if (childCnt[b] > 0) {
                 tailPos[b] = Vector3.Multiply(childSum[b], 1.0f / (float)childCnt[b]);
             } else {
-                Bone bone = rig.At(b);
+                Bone? bone = rig.At(b);
                 if (bone != null && bone.ParentIndex >= 0 && bone.ParentIndex < boneCount) {
                     Vector3 dir = Vector3.Subtract(headPos[b], headPos[bone.ParentIndex]);
                     tailPos[b] = Vector3.Add(headPos[b], Vector3.Multiply(dir, 0.35f));

@@ -24,22 +24,22 @@ public static class AiMeshPostProcessor {
     private sealed class DecodedImage {
         public int Width;
         public int Height;
-        public int[] Argb;
+        public int[] Argb = new int[0];
     }
 
     private sealed class IslandUvAtlas {
-        public Vector3[] TriCentroids;
-        public Vector3[] TriNormals;
-        public int[] TriIsland;
-        public int[] IslandAxes;
-        public Vector3[] AxisU;
-        public Vector3[] AxisV;
-        public float[] IslMinU;
-        public float[] IslMinV;
-        public float[] IslW;
-        public float[] IslH;
-        public float[] PlacedU;
-        public float[] PlacedV;
+        public Vector3[] TriCentroids = new Vector3[0];
+        public Vector3[] TriNormals = new Vector3[0];
+        public int[] TriIsland = new int[0];
+        public int[] IslandAxes = new int[0];
+        public Vector3[] AxisU = new Vector3[0];
+        public Vector3[] AxisV = new Vector3[0];
+        public float[] IslMinU = new float[0];
+        public float[] IslMinV = new float[0];
+        public float[] IslW = new float[0];
+        public float[] IslH = new float[0];
+        public float[] PlacedU = new float[0];
+        public float[] PlacedV = new float[0];
         public float WorldToUv;
     }
 
@@ -54,7 +54,7 @@ public static class AiMeshPostProcessor {
         if (path == null || path == "" || !File.Exists(path)) {
             throw new ArgumentException("GLB/glTF file not found: " + (path != null ? path : ""));
         }
-        GltfModel model = GltfLoader.LoadFile(path);
+        GltfModel? model = GltfLoader.LoadFile(path);
         if (model == null) {
             throw new ArgumentException("Failed to parse GLB/glTF file: " + path);
         }
@@ -62,7 +62,7 @@ public static class AiMeshPostProcessor {
     }
 
     public static Mesh3D LoadGlb(byte[] glbBytes) {
-        GltfModel model = GltfLoader.LoadGlb(glbBytes);
+        GltfModel? model = GltfLoader.LoadGlb(glbBytes);
         if (model == null) {
             throw new ArgumentException("Invalid GLB byte buffer.");
         }
@@ -399,15 +399,15 @@ public static class AiMeshPostProcessor {
         }
         if (decimated0.IndexCount() >= 72) {
             Mesh3D simp2 = MeshRefiner.RecomputeNormals(MeshSimplifier.SimplifyRatio(decimated0, 0.25f, creaseAngleDeg), creaseAngleDeg);
-            res.Lod2 = AiMeshPostProcessor.ProjectLodToIslandAtlas(AiMeshPostProcessor.StripVertexColors(simp2), res.Lod0, uvAtlas);
+            res.Lod2 = AiMeshPostProcessor.ProjectLodToIslandAtlas(AiMeshPostProcessor.StripVertexColors(simp2), res.Lod0!, uvAtlas);
         } else {
             res.Lod2 = res.Lod1;
         }
 
-        res.OutputVertices = res.Lod0.VertexCount();
-        res.OutputTriangles = res.Lod0.IndexCount() / 3;
-        res.Lod1Triangles = res.Lod1.IndexCount() / 3;
-        res.Lod2Triangles = res.Lod2.IndexCount() / 3;
+        res.OutputVertices = res.Lod0!.VertexCount();
+        res.OutputTriangles = res.Lod0!.IndexCount() / 3;
+        res.Lod1Triangles = res.Lod1!.IndexCount() / 3;
+        res.Lod2Triangles = res.Lod2!.IndexCount() / 3;
 
         SceneBuilder scene = new SceneBuilder();
         scene.Name = res.Name;
@@ -581,7 +581,7 @@ public static class AiMeshPostProcessor {
                     int u = eu[e];
                     int v = ev[e];
                     long key = AiMeshPostProcessor.UndirectedEdgeKey(u, v);
-                    List<int> inc = null;
+                    List<int> inc;
                     if (!edgeToTris.TryGetValue(key, out inc) || inc.Count != 2) { continue; }
                     int nb = inc[0] == cur ? inc[1] : inc[0];
                     if (visited[nb]) { continue; }
@@ -827,7 +827,7 @@ public static class AiMeshPostProcessor {
                 int[] ev = new int[] { c1, c2, c0 };
                 for (int e = 0; e < 3; e = e + 1) {
                     long ek = AiMeshPostProcessor.UndirectedEdgeKey(eu[e], ev[e]);
-                    List<int> inc = null;
+                    List<int> inc;
                     if (!edgeToTris.TryGetValue(ek, out inc)) { continue; }
                     for (int k = 0; k < inc.Count; k = k + 1) {
                         int nb = inc[k];
@@ -994,7 +994,7 @@ public static class AiMeshPostProcessor {
 
     // Projects each triangle of a lower QEM LOD onto a single coherent UV island of Lod0's baked atlas,
     // splitting seam vertices cleanly so decimated triangles never stretch across UV island boundaries.
-    private static Mesh3D ProjectLodToIslandAtlas(Mesh3D lod, Mesh3D lod0, IslandUvAtlas atlas) {
+    private static Mesh3D ProjectLodToIslandAtlas(Mesh3D lod, Mesh3D? lod0, IslandUvAtlas atlas) {
         if (lod == null || atlas == null || atlas.TriCentroids == null || atlas.TriCentroids.Length == 0) {
             return lod;
         }
@@ -1056,7 +1056,7 @@ public static class AiMeshPostProcessor {
                     Vector3 p = new Vector3(v[o], v[o + 1], v[o + 2]);
                     float u = Math.Clamp(atlas.PlacedU[isl] + (Vector3.Dot(p, uDir) - atlas.IslMinU[isl]) * atlas.WorldToUv, uLo, uHi);
                     float vv = Math.Clamp(1.0f - Math.Clamp(atlas.PlacedV[isl] + (Vector3.Dot(p, vDir) - atlas.IslMinV[isl]) * atlas.WorldToUv, vTop, vBot), 0.002f, 0.998f);
-                    if (dst.VertexCount() >= 65530) { return lod0; }
+                    if (dst.VertexCount() >= 65530) { return lod0!; }
                     newVi = dst.Vertex(p.X, p.Y, p.Z, v[o + 3], v[o + 4], v[o + 5], u, vv);
                     islVertMap[key] = newVi;
                 }
@@ -1446,7 +1446,7 @@ public static class AiMeshPostProcessor {
     private static Mesh3D ExtractRawMeshFromGltf(GltfModel model) {
         List<DecodedImage> decodedMatImgs = new List<DecodedImage>(model.Materials.Count);
         for (int mi = 0; mi < model.Materials.Count; mi = mi + 1) {
-            DecodedImage di = null;
+            DecodedImage? di = null;
             int texIdx = model.Materials[mi].BaseColorTextureIndex;
             if (texIdx >= 0 && texIdx < model.Textures.Count) {
                 int imgIdx = model.Textures[texIdx].ImageIndex;
@@ -1508,21 +1508,21 @@ public static class AiMeshPostProcessor {
 
     private static void AppendGltfPrim(Mesh3D dst, GltfPrimitive gp, Transform3D world,
                                        GltfModel model, List<DecodedImage> decodedMatImgs) {
-        Mesh3D src = gp.Mesh;
-        if (dst.VertexCount() + src.VertexCount() > 65500) { return; }
+        Mesh3D? src = gp.Mesh;
+        if (dst.VertexCount() + src!.VertexCount() > 65500) { return; }
 
         float mr = 0.8f; float mg = 0.8f; float mb = 0.8f;
-        DecodedImage texImg = null;
+        DecodedImage? texImg = null;
         if (gp.MaterialIndex >= 0 && gp.MaterialIndex < model.Materials.Count) {
             GltfMaterial gm = model.Materials[gp.MaterialIndex];
             mr = gm.BaseColorR; mg = gm.BaseColorG; mb = gm.BaseColorB;
             texImg = decodedMatImgs[gp.MaterialIndex];
         }
 
-        float[] v = src.VertexArray();
-        ushort[] ix = src.IndexArray();
-        int step = src.StrideFloats();
-        bool hasCol = src.Colored();
+        float[] v = src!.VertexArray();
+        ushort[] ix = src!.IndexArray();
+        int step = src!.StrideFloats();
+        bool hasCol = src!.Colored();
         bool oddFlip = (world.Scale.X * world.Scale.Y * world.Scale.Z) < 0.0f;
         int baseV = dst.VertexCount();
 
@@ -1715,7 +1715,7 @@ public static class AiMeshPostProcessor {
 
     private static void AddEdgeTri(Dictionary<long, List<int>> map, int a, int b, int triIdx) {
         long key = AiMeshPostProcessor.UndirectedEdgeKey(a, b);
-        List<int> list = null;
+        List<int> list;
         if (!map.TryGetValue(key, out list)) {
             list = new List<int>(2);
             map[key] = list;

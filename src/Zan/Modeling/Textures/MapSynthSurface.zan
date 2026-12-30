@@ -112,7 +112,7 @@ public sealed class MapSynthSurface {
         byte[] nrm = new byte[len * 4];
         byte[] orm = new byte[len * 4];
 
-        float[] nx = null; float[] ny = null; float[] nz = null;
+        float[] nx; float[] ny; float[] nz;
         this.BakeNormals(out nx, out ny, out nz);
         MapSynthField ao = this.BakeAo();
 

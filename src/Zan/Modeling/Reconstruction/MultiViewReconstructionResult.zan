@@ -9,8 +9,8 @@ public sealed class MultiViewReconstructionResult {
     public float SizeX;
     public float SizeY;
     public float SizeZ;
-    public List<MultiViewPartResult> Parts;
-    public GamePropModel PropModel;
+    public List<MultiViewPartResult>? Parts;
+    public GamePropModel? PropModel;
     public float OverallFrontIoU;
     public float OverallSideIoU;
     public float OverallBackIoU;
@@ -18,7 +18,7 @@ public sealed class MultiViewReconstructionResult {
     public float OverallMeanIoU;
     public int TotalHighPolyTriangles;
     public int TotalLowPolyTriangles;
-    public byte[] CompareOverlayPng;
+    public byte[] CompareOverlayPng = new byte[0];
 
     public MultiViewReconstructionResult() {
         this.Parts = new List<MultiViewPartResult>();

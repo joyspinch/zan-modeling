@@ -22,26 +22,26 @@ public static class SmartMaterialComposer {
         PbrTextureSet baseScan = library.Load(recipe.BaseMaterial);
         baseScan.EnsurePixelsDecoded();
 
-        PbrTextureSet cavScan = null;
+        PbrTextureSet? cavScan = null;
         if (recipe.CavityMaterial != null && recipe.CavityMaterial != "" && library.HasMaterial(recipe.CavityMaterial)) {
             cavScan = library.Load(recipe.CavityMaterial);
-            cavScan.EnsurePixelsDecoded();
+            cavScan!.EnsurePixelsDecoded();
         }
 
-        PbrTextureSet topScan = null;
+        PbrTextureSet? topScan = null;
         if (recipe.TopWeatheringStrength > 0.001f
             && recipe.TopWeatheringMaterial != null && recipe.TopWeatheringMaterial != ""
             && library.HasMaterial(recipe.TopWeatheringMaterial)) {
             topScan = library.Load(recipe.TopWeatheringMaterial);
-            topScan.EnsurePixelsDecoded();
+            topScan!.EnsurePixelsDecoded();
         }
 
-        PbrTextureSet groundScan = null;
+        PbrTextureSet? groundScan = null;
         if (recipe.GroundGrimeStrength > 0.001f
             && recipe.GroundGrimeMaterial != null && recipe.GroundGrimeMaterial != ""
             && library.HasMaterial(recipe.GroundGrimeMaterial)) {
             groundScan = library.Load(recipe.GroundGrimeMaterial);
-            groundScan.EnsurePixelsDecoded();
+            groundScan!.EnsurePixelsDecoded();
         }
 
         byte[] outAlb = new byte[n * 4];
@@ -90,15 +90,15 @@ public static class SmartMaterialComposer {
         float[] wNrmX = baked.WorldNrmX;
         float[] wNrmY = baked.WorldNrmY;
         float[] wNrmZ = baked.WorldNrmZ;
-        float[] wTanX = baked.WorldTanX;
-        float[] wTanY = baked.WorldTanY;
-        float[] wTanZ = baked.WorldTanZ;
-        float[] wBitX = baked.WorldBitX;
-        float[] wBitY = baked.WorldBitY;
-        float[] wBitZ = baked.WorldBitZ;
+        float[]? wTanX = baked.WorldTanX;
+        float[]? wTanY = baked.WorldTanY;
+        float[]? wTanZ = baked.WorldTanZ;
+        float[]? wBitX = baked.WorldBitX;
+        float[]? wBitY = baked.WorldBitY;
+        float[]? wBitZ = baked.WorldBitZ;
         float[] aoArr = baked.AoMap;
         float[] curvArr = baked.CurvatureMap;
-        byte[] bakedNrmArr = baked.NormalRgba;
+        byte[]? bakedNrmArr = baked.NormalRgba;
 
         Action<int, int> composeRows = (int y0, int y1) => {
             // Thread-local scratch buffers (zero per-pixel allocations).
@@ -191,7 +191,7 @@ public static class SmartMaterialComposer {
                     } else {
                         ScanMaterialLibrary.SampleTileBilinear(baseScan.AlbedoRgba, baseScan.Width, baseScan.Height, u, v, baseAlb);
                         ScanMaterialLibrary.SampleTileBilinear(baseScan.NormalRgba, baseScan.Width, baseScan.Height, u, v, baseNrm);
-                        ScanMaterialLibrary.SampleTileBilinear(baseScan.OrmRgba, baseScan.Width, baseScan.Height, u, v, baseOrm);
+                        ScanMaterialLibrary.SampleTileBilinear(baseScan.OrmRgba!, baseScan.Width, baseScan.Height, u, v, baseOrm);
                         snx = (baseNrm[0] * 2.0f - 1.0f) * nrmStr;
                         sny = (baseNrm[1] * 2.0f - 1.0f) * nrmStr;
                         snz = baseNrm[2] * 2.0f - 1.0f;
@@ -210,16 +210,16 @@ public static class SmartMaterialComposer {
                     if (microStr > 0.001f) {
                         if (useTriplanar) {
                             float microInv = invWorldMeters * microScale;
-                            SmartMaterialComposer.SampleTriplanarRgb(baseScan.OrmRgba, baseScan.Width, baseScan.Height,
+                            SmartMaterialComposer.SampleTriplanarRgb(baseScan.OrmRgba!, baseScan.Width, baseScan.Height,
                                 wx + 0.371f, wy + 0.613f, wz + 0.197f, triWX, triWY, triWZ, microInv, tmpRgb, microOrm);
-                            SmartMaterialComposer.SampleTriplanarTangentNormal(baseScan.NormalRgba, baseScan.Width, baseScan.Height,
+                            SmartMaterialComposer.SampleTriplanarTangentNormal(baseScan.NormalRgba!, baseScan.Width, baseScan.Height,
                                 wx + 0.371f, wy + 0.613f, wz + 0.197f, wnx, wny, wnz, wtx, wty, wtz, wbx, wby, wbz,
                                 triWX, triWY, triWZ, microInv, nrmStr * microStr * 0.65f, tmpRgb, microNrm);
                             snx = snx + microNrm[0];
                             sny = sny + microNrm[1];
                         } else {
-                            ScanMaterialLibrary.SampleTileBilinear(baseScan.NormalRgba, baseScan.Width, baseScan.Height, um, vm, microNrm);
-                            ScanMaterialLibrary.SampleTileBilinear(baseScan.OrmRgba, baseScan.Width, baseScan.Height, um, vm, microOrm);
+                            ScanMaterialLibrary.SampleTileBilinear(baseScan.NormalRgba!, baseScan.Width, baseScan.Height, um, vm, microNrm);
+                            ScanMaterialLibrary.SampleTileBilinear(baseScan.OrmRgba!, baseScan.Width, baseScan.Height, um, vm, microOrm);
                             snx = snx + (microNrm[0] * 2.0f - 1.0f) * nrmStr * microStr * 0.65f;
                             sny = sny + (microNrm[1] * 2.0f - 1.0f) * nrmStr * microStr * 0.65f;
                         }
@@ -311,16 +311,16 @@ public static class SmartMaterialComposer {
                         if (useTriplanar) {
                             SmartMaterialComposer.SampleTriplanarRgb(cavScan.AlbedoRgba, cavScan.Width, cavScan.Height,
                                 wx, wy, wz, triWX, triWY, triWZ, invWorldMeters, tmpRgb, cavAlb);
-                            SmartMaterialComposer.SampleTriplanarRgb(cavScan.OrmRgba, cavScan.Width, cavScan.Height,
+                            SmartMaterialComposer.SampleTriplanarRgb(cavScan.OrmRgba!, cavScan.Width, cavScan.Height,
                                 wx, wy, wz, triWX, triWY, triWZ, invWorldMeters, tmpRgb, cavOrm);
-                            SmartMaterialComposer.SampleTriplanarTangentNormal(cavScan.NormalRgba, cavScan.Width, cavScan.Height,
+                            SmartMaterialComposer.SampleTriplanarTangentNormal(cavScan.NormalRgba!, cavScan.Width, cavScan.Height,
                                 wx, wy, wz, wnx, wny, wnz, wtx, wty, wtz, wbx, wby, wbz,
                                 triWX, triWY, triWZ, invWorldMeters, nrmStr, tmpRgb, cavNrm);
                             cnx = cavNrm[0]; cny = cavNrm[1]; cnz = cavNrm[2];
                         } else {
                             ScanMaterialLibrary.SampleTileBilinear(cavScan.AlbedoRgba, cavScan.Width, cavScan.Height, u, v, cavAlb);
-                            ScanMaterialLibrary.SampleTileBilinear(cavScan.NormalRgba, cavScan.Width, cavScan.Height, u, v, cavNrm);
-                            ScanMaterialLibrary.SampleTileBilinear(cavScan.OrmRgba, cavScan.Width, cavScan.Height, u, v, cavOrm);
+                            ScanMaterialLibrary.SampleTileBilinear(cavScan.NormalRgba!, cavScan.Width, cavScan.Height, u, v, cavNrm);
+                            ScanMaterialLibrary.SampleTileBilinear(cavScan.OrmRgba!, cavScan.Width, cavScan.Height, u, v, cavOrm);
                             cnx = (cavNrm[0] * 2.0f - 1.0f) * nrmStr;
                             cny = (cavNrm[1] * 2.0f - 1.0f) * nrmStr;
                             cnz = cavNrm[2] * 2.0f - 1.0f;
@@ -353,9 +353,9 @@ public static class SmartMaterialComposer {
                                 if (topScan != null) {
                                     SmartMaterialComposer.SampleTriplanarRgb(topScan.AlbedoRgba, topScan.Width, topScan.Height,
                                         wx, wy, wz, triWX, triWY, triWZ, invWorldMeters, tmpRgb, topAlb);
-                                    SmartMaterialComposer.SampleTriplanarRgb(topScan.OrmRgba, topScan.Width, topScan.Height,
+                                    SmartMaterialComposer.SampleTriplanarRgb(topScan.OrmRgba!, topScan.Width, topScan.Height,
                                         wx, wy, wz, triWX, triWY, triWZ, invWorldMeters, tmpRgb, topOrm);
-                                    SmartMaterialComposer.SampleTriplanarTangentNormal(topScan.NormalRgba, topScan.Width, topScan.Height,
+                                    SmartMaterialComposer.SampleTriplanarTangentNormal(topScan.NormalRgba!, topScan.Width, topScan.Height,
                                         wx, wy, wz, wnx, wny, wnz, wtx, wty, wtz, wbx, wby, wbz,
                                         triWX, triWY, triWZ, invWorldMeters, nrmStr, tmpRgb, topNrm);
                                     r = r + (topAlb[0] - r) * topMask;
@@ -389,9 +389,9 @@ public static class SmartMaterialComposer {
                                     if (groundScan != null) {
                                         SmartMaterialComposer.SampleTriplanarRgb(groundScan.AlbedoRgba, groundScan.Width, groundScan.Height,
                                             wx, wy, wz, triWX, triWY, triWZ, invWorldMeters, tmpRgb, gndAlb);
-                                        SmartMaterialComposer.SampleTriplanarRgb(groundScan.OrmRgba, groundScan.Width, groundScan.Height,
+                                        SmartMaterialComposer.SampleTriplanarRgb(groundScan.OrmRgba!, groundScan.Width, groundScan.Height,
                                             wx, wy, wz, triWX, triWY, triWZ, invWorldMeters, tmpRgb, gndOrm);
-                                        SmartMaterialComposer.SampleTriplanarTangentNormal(groundScan.NormalRgba, groundScan.Width, groundScan.Height,
+                                        SmartMaterialComposer.SampleTriplanarTangentNormal(groundScan.NormalRgba!, groundScan.Width, groundScan.Height,
                                             wx, wy, wz, wnx, wny, wnz, wtx, wty, wtz, wbx, wby, wbz,
                                             triWX, triWY, triWZ, invWorldMeters, nrmStr, tmpRgb, gndNrm);
                                         r = r + (gndAlb[0] - r) * gndMask;
@@ -519,7 +519,7 @@ public static class SmartMaterialComposer {
         return SmartMaterialComposer.Compose(baked, recipe, library);
     }
 
-    private static void SampleTriplanarRgb(byte[] rgba, int w, int h,
+    private static void SampleTriplanarRgb(byte[]? rgba, int w, int h,
                                            float wx, float wy, float wz,
                                            float triWX, float triWY, float triWZ,
                                            float invMeters, float[] tmp, float[] outRgb) {
@@ -549,7 +549,7 @@ public static class SmartMaterialComposer {
 
     // Samples a tangent-space normal map via world-space triplanar projection, blends into world space,
     // and projects cleanly into the low-poly (T, B, N) tangent basis so UV island seams disappear.
-    private static void SampleTriplanarTangentNormal(byte[] nrmRgba, int w, int h,
+    private static void SampleTriplanarTangentNormal(byte[]? nrmRgba, int w, int h,
                                                      float wx, float wy, float wz,
                                                      float wnx, float wny, float wnz,
                                                      float wtx, float wty, float wtz,

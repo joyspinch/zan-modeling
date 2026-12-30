@@ -35,22 +35,22 @@ public static class StepExporter {
     }
 
     private sealed class PartTopo {
-        public Vector3[] PosMm;
+        public Vector3[] PosMm = new Vector3[0];
         public int TriCount;
-        public int[] TriV;
-        public Vector3[] TriNormal;
-        public Vector3[] TriCentroid;
-        public CadSurfaceTag[] TagsMm;
+        public int[] TriV = new int[0];
+        public Vector3[] TriNormal = new Vector3[0];
+        public Vector3[] TriCentroid = new Vector3[0];
+        public CadSurfaceTag[] TagsMm = new CadSurfaceTag[0];
 
-        public int[] HeFrom;
-        public int[] HeTo;
-        public int[] HeTri;
-        public int[] HeTwin;
+        public int[] HeFrom = new int[0];
+        public int[] HeTo = new int[0];
+        public int[] HeTri = new int[0];
+        public int[] HeTwin = new int[0];
 
         public int FaceRegionCount;
-        public int[] TriRegion;
-        public CadSurfaceTag[] RegionTag;
-        public bool[] RegionSameSense;
+        public int[] TriRegion = new int[0];
+        public CadSurfaceTag[] RegionTag = new CadSurfaceTag[0];
+        public bool[] RegionSameSense = new bool[0];
     }
 
     private sealed class BoundaryChain {
@@ -187,7 +187,7 @@ public static class StepExporter {
         Dictionary<int, List<int>> shellTris = new Dictionary<int, List<int>>();
         for (int t = 0; t < topo.TriCount; t = t + 1) {
             int root = StepExporter.UfFind(parent, t);
-            List<int> list = null;
+            List<int> list;
             if (!shellTris.TryGetValue(root, out list)) {
                 list = new List<int>();
                 shellTris[root] = list;
@@ -201,7 +201,7 @@ public static class StepExporter {
         List<int> solidIds = new List<int>();
         int shellIndex = 0;
         foreach (int rootKey in shellTris) {
-            List<int> trisInShell = null;
+            List<int> trisInShell;
             if (!shellTris.TryGetValue(rootKey, out trisInShell) || trisInShell == null) { continue; }
             int solidId = StepExporter.EmitSingleShellSolid(
                 w, topo, trisInShell, vertexPointStepId,
@@ -257,7 +257,7 @@ public static class StepExporter {
                 for (int oy = -1; oy <= 1 && found < 0; oy = oy + 1) {
                     for (int oz = -1; oz <= 1 && found < 0; oz = oz + 1) {
                         long hKey = StepExporter.PackCellKey(cx + ox, cy + oy, cz + oz);
-                        List<int> bucket = null;
+                        List<int> bucket;
                         if (grid.TryGetValue(hKey, out bucket)) {
                             for (int b = 0; b < bucket.Count; b = b + 1) {
                                 int cand = bucket[b];
@@ -278,7 +278,7 @@ public static class StepExporter {
                 found = wPos.Count;
                 wPos.Add(new Vector3(px, py, pz));
                 long ownKey = StepExporter.PackCellKey(cx, cy, cz);
-                List<int> ownBucket = null;
+                List<int> ownBucket;
                 if (!grid.TryGetValue(ownKey, out ownBucket)) {
                     ownBucket = new List<int>(4);
                     grid[ownKey] = ownBucket;
@@ -595,7 +595,7 @@ public static class StepExporter {
             int h = bndHes[i];
             int rOwn = topo.TriRegion[topo.HeTri[h]];
             long key = ((long)rOwn << 32) | (long)(uint)topo.HeFrom[h];
-            List<int> list = null;
+            List<int> list;
             if (!regOutMap.TryGetValue(key, out list)) {
                 list = new List<int>(2);
                 regOutMap[key] = list;
@@ -652,7 +652,7 @@ public static class StepExporter {
                 // Find incoming half-edge in `rOwn` arriving at `vMid`
                 int twinOut = topo.HeTwin[hOut]; // arrives at vMid in rOther!
                 long otherOutKey = ((long)rOther << 32) | (long)(uint)vMid;
-                List<int> otherOuts = null;
+                List<int> otherOuts;
                 if (regOutMap.TryGetValue(otherOutKey, out otherOuts) && otherOuts.Count == 1) {
                     int hPrevInOwn = topo.HeTwin[otherOuts[0]];
                     Vector3 d1 = MeshRefiner.SafeUnit(Vector3.Subtract(topo.PosMm[vMid], topo.PosMm[topo.HeFrom[hPrevInOwn]]));
@@ -689,7 +689,7 @@ public static class StepExporter {
                     break;
                 }
                 long key = ((long)rOwn << 32) | (long)(uint)nxtV;
-                List<int> outs = null;
+                List<int> outs;
                 if (!regOutMap.TryGetValue(key, out outs) || outs.Count != 1) {
                     ch.EndVert = nxtV;
                     isJunction[nxtV] = true;
@@ -702,13 +702,13 @@ public static class StepExporter {
 
         // Pair every chain with its exact reverse twin chain (starting at `heTwin[lastHe]`) and emit ONE shared EDGE_CURVE!
         foreach (int firstHe in chainByFirstHe) {
-            BoundaryChain ch = null;
+            BoundaryChain ch;
             if (!chainByFirstHe.TryGetValue(firstHe, out ch) || ch == null || ch.EdgeCurveStepId > 0) {
                 continue;
             }
             int lastHe = ch.HalfEdges[ch.HalfEdges.Count - 1];
             int twinStartHe = topo.HeTwin[lastHe];
-            BoundaryChain twinCh = null;
+            BoundaryChain twinCh;
             chainByFirstHe.TryGetValue(twinStartHe, out twinCh);
 
             int ecId = StepExporter.EmitChainEdgeCurve(w, topo, ch, vertexPointStepId);
@@ -726,7 +726,7 @@ public static class StepExporter {
         for (int i = 0; i < bndHes.Count; i = i + 1) {
             int h = bndHes[i];
             int rOwn = topo.TriRegion[topo.HeTri[h]];
-            List<int> list = null;
+            List<int> list;
             if (!bndHesByRegion.TryGetValue(rOwn, out list)) {
                 list = new List<int>();
                 bndHesByRegion[rOwn] = list;
@@ -735,7 +735,7 @@ public static class StepExporter {
         }
 
         foreach (int rId in shellRegions) {
-            List<int> rHes = null;
+            List<int> rHes;
             if (!bndHesByRegion.TryGetValue(rId, out rHes) || rHes == null || rHes.Count == 0) {
                 continue;
             }
@@ -760,7 +760,7 @@ public static class StepExporter {
                 int k = 0;
                 while (k < heLoop.Count) {
                     int hCur = heLoop[k];
-                    BoundaryChain ch = null;
+                    BoundaryChain ch;
                     if (!chainByFirstHe.TryGetValue(hCur, out ch) || ch == null) {
                         throw new InvalidOperationException("internal STEP boundary chain mismatch");
                     }
@@ -927,7 +927,7 @@ public static class StepExporter {
             if (nxtVert == startVert) { break; }
 
             long key = ((long)regionId << 32) | (long)(uint)nxtVert;
-            List<int> outs = null;
+            List<int> outs;
             if (!regOutMap.TryGetValue(key, out outs) || outs.Count == 0) { break; }
             int chosen = -1;
             for (int i = 0; i < outs.Count; i = i + 1) {

@@ -7,7 +7,7 @@ namespace Zan.Modeling.Textures;
 public sealed class SmartMaterialRecipe {
     public string Name = "SmartMaterial";
     public string BaseMaterial = "forged_iron";
-    public string CavityMaterial = "rusted_iron";
+    public string? CavityMaterial = "rusted_iron";
 
     public float TileScale = 2.0f;
     public float NormalStrength = 1.0f;
@@ -48,7 +48,7 @@ public sealed class SmartMaterialRecipe {
     // Phase 2: World-space directional weathering (top moss/dust/dorsal gradient, ground-contact mud/dampness, vertical streaks).
     public float TopWeatheringStrength = 0.0f;
     public float TopWeatheringThreshold = 0.52f;
-    public string TopWeatheringMaterial = null;
+    public string? TopWeatheringMaterial = null;
     public float TopTintR = 0.48f;
     public float TopTintG = 0.46f;
     public float TopTintB = 0.40f;
@@ -68,7 +68,7 @@ public sealed class SmartMaterialRecipe {
     public float DamascusStrength = 0.0f;
     public float DamascusScale = 22.0f;
 
-    public SmartMaterialRecipe(string name, string baseMaterial, string cavityMaterial) {
+    public SmartMaterialRecipe(string name, string baseMaterial, string? cavityMaterial) {
         this.Name = (name != null && name != "") ? name : "SmartMaterial";
         this.BaseMaterial = (baseMaterial != null && baseMaterial != "") ? baseMaterial : "forged_iron";
         this.CavityMaterial = cavityMaterial;
@@ -268,7 +268,7 @@ public sealed class SmartMaterialRecipe {
     }
 
     // Lost-wax cast imperial gilded bronze with deep oxidized relief crevices and satin hand-burnished ridges.
-    public static SmartMaterialRecipe ImperialCarvedBronze() {
+    public static SmartMaterialRecipe? ImperialCarvedBronze() {
         SmartMaterialRecipe r = new SmartMaterialRecipe("ImperialCarvedBronze", "forged_iron", "rusted_iron");
         r.TileScale = 1.8f;
         r.NormalStrength = 0.58f;
@@ -295,7 +295,7 @@ public sealed class SmartMaterialRecipe {
         return r;
     }
 
-    public static SmartMaterialRecipe FromPreset(string name) {
+    public static SmartMaterialRecipe? FromPreset(string name) {
         if (name == null) { return null; }
         string raw = name.Trim();
         if (raw == "") { return null; }

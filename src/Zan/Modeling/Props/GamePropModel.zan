@@ -13,7 +13,7 @@ namespace Zan.Modeling.Props;
 // and automatic QEM multi-LOD generation.
 public sealed class GamePropModel {
     public string Name = "GameProp";
-    public List<Mesh3D> Parts = new List<Mesh3D>();
+    public List<Mesh3D>? Parts = new List<Mesh3D>();
     public List<string> PartNames = new List<string>();
     public List<int> PartColors = new List<int>();
     public List<float> PartRoughness = new List<float>();
@@ -22,10 +22,10 @@ public sealed class GamePropModel {
     public List<PbrTextureSet> PartTextures = new List<PbrTextureSet>();
     public Dictionary<string, Vector3> Sockets = new Dictionary<string, Vector3>();
 
-    public void AddPart(string name, Mesh3D mesh, int srgb, float roughness, float metallic,
-                        Vector3 emissive = default(Vector3), PbrTextureSet textures = null) {
+    public void AddPart(string name, Mesh3D? mesh, int srgb, float roughness, float metallic,
+                        Vector3 emissive = default(Vector3), PbrTextureSet? textures = null) {
         if (mesh == null || mesh.IndexCount() == 0) { return; }
-        this.Parts.Add(mesh);
+        this.Parts!.Add(mesh);
         this.PartNames.Add(name != null && name != "" ? name : "Part");
         this.PartColors.Add(srgb);
         this.PartRoughness.Add(roughness);
@@ -47,7 +47,7 @@ public sealed class GamePropModel {
 
     public int TotalVertices() {
         int sum = 0;
-        for (int i = 0; i < this.Parts.Count; i = i + 1) {
+        for (int i = 0; i < this.Parts!.Count; i = i + 1) {
             sum = sum + this.Parts[i].VertexCount();
         }
         return sum;
@@ -55,7 +55,7 @@ public sealed class GamePropModel {
 
     public int TotalTriangles() {
         int sum = 0;
-        for (int i = 0; i < this.Parts.Count; i = i + 1) {
+        for (int i = 0; i < this.Parts!.Count; i = i + 1) {
             sum = sum + this.Parts[i].IndexCount() / 3;
         }
         return sum;
@@ -63,7 +63,7 @@ public sealed class GamePropModel {
 
     public Mesh3D CombineParts() {
         Mesh3D merged = new Mesh3D();
-        for (int p = 0; p < this.Parts.Count; p = p + 1) {
+        for (int p = 0; p < this.Parts!.Count; p = p + 1) {
             Mesh3D src = this.Parts[p];
             if (src == null || src.VertexCount() == 0) { continue; }
             if (merged.VertexCount() + src.VertexCount() >= 65500) { break; }
@@ -86,7 +86,7 @@ public sealed class GamePropModel {
     // Adds all parts of this prop cleanly into a SceneBuilder at world (position, yawDeg, scale).
     public void AddToScene(SceneBuilder scene, Vector3 position, float yawDeg = 0.0f, float scale = 1.0f) {
         if (scene == null) { return; }
-        for (int i = 0; i < this.Parts.Count; i = i + 1) {
+        for (int i = 0; i < this.Parts!.Count; i = i + 1) {
             ScenePbrMaterial mat = ScenePbrMaterial.FromSrgb(
                 this.Name + "_" + this.PartNames[i],
                 this.PartTextures[i] != null ? 0xFFFFFF : this.PartColors[i],
@@ -114,7 +114,7 @@ public sealed class GamePropModel {
         foreach (KeyValuePair<string, Vector3> kv in this.Sockets) {
             lod.Sockets[kv.Key] = kv.Value;
         }
-        for (int i = 0; i < this.Parts.Count; i = i + 1) {
+        for (int i = 0; i < this.Parts!.Count; i = i + 1) {
             Mesh3D m = r >= 0.999f ? this.Parts[i] : MeshSimplifier.SimplifyRatio(this.Parts[i], r, 40.0f);
             lod.AddPart(this.PartNames[i], m, this.PartColors[i], this.PartRoughness[i],
                         this.PartMetallic[i], this.PartEmissive[i], this.PartTextures[i]);

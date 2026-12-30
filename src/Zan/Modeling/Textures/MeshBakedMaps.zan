@@ -13,24 +13,24 @@ public sealed class MeshBakedMaps {
     public float[] AoMap;
     public float[] CurvatureMap;
     public byte[] CoverageMask;
-    public byte[] NormalRgba;
-    public byte[] AlbedoRgba;
-    public byte[] OrmRgba;
+    public byte[]? NormalRgba;
+    public byte[]? AlbedoRgba;
+    public byte[]? OrmRgba;
 
     // Optional world-space G-buffer baked alongside UV maps (enables seamless world-space
     // triplanar projection and directional weathering in SmartMaterialComposer).
-    public float[] WorldPosX;
-    public float[] WorldPosY;
-    public float[] WorldPosZ;
-    public float[] WorldNrmX;
-    public float[] WorldNrmY;
-    public float[] WorldNrmZ;
-    public float[] WorldTanX;
-    public float[] WorldTanY;
-    public float[] WorldTanZ;
-    public float[] WorldBitX;
-    public float[] WorldBitY;
-    public float[] WorldBitZ;
+    public float[] WorldPosX = new float[0];
+    public float[] WorldPosY = new float[0];
+    public float[] WorldPosZ = new float[0];
+    public float[] WorldNrmX = new float[0];
+    public float[] WorldNrmY = new float[0];
+    public float[] WorldNrmZ = new float[0];
+    public float[]? WorldTanX = new float[0];
+    public float[]? WorldTanY;
+    public float[]? WorldTanZ;
+    public float[]? WorldBitX = new float[0];
+    public float[]? WorldBitY;
+    public float[]? WorldBitZ;
     public float BoundsMinY;
     public float BoundsMaxY;
 
@@ -63,8 +63,8 @@ public sealed class MeshBakedMaps {
 
     public void SetWorldSpaceBuffers(float[] posX, float[] posY, float[] posZ,
                                      float[] nrmX, float[] nrmY, float[] nrmZ,
-                                     float[] tanX, float[] tanY, float[] tanZ,
-                                     float[] bitX, float[] bitY, float[] bitZ,
+                                     float[]? tanX, float[]? tanY, float[]? tanZ,
+                                     float[]? bitX, float[]? bitY, float[]? bitZ,
                                      float boundsMinY, float boundsMaxY) {
         this.WorldPosX = posX;
         this.WorldPosY = posY;
@@ -96,12 +96,12 @@ public sealed class MeshBakedMaps {
     public bool HasTangentBasis() {
         int n = this.Width * this.Height;
         return this.HasWorldSpaceData()
-            && this.WorldTanX != null && this.WorldTanX.Length == n
-            && this.WorldTanY != null && this.WorldTanY.Length == n
-            && this.WorldTanZ != null && this.WorldTanZ.Length == n
-            && this.WorldBitX != null && this.WorldBitX.Length == n
-            && this.WorldBitY != null && this.WorldBitY.Length == n
-            && this.WorldBitZ != null && this.WorldBitZ.Length == n;
+            && this.WorldTanX != null && this.WorldTanX!.Length == n
+            && this.WorldTanY != null && this.WorldTanY!.Length == n
+            && this.WorldTanZ != null && this.WorldTanZ!.Length == n
+            && this.WorldBitX != null && this.WorldBitX!.Length == n
+            && this.WorldBitY != null && this.WorldBitY!.Length == n
+            && this.WorldBitZ != null && this.WorldBitZ!.Length == n;
     }
 
     // Packages baked maps into a complete PbrTextureSet ready for GPU upload or GLB export.
@@ -109,12 +109,12 @@ public sealed class MeshBakedMaps {
                                          float defaultRoughness = 0.65f,
                                          float defaultMetallic = 0.0f) {
         int n = this.Width * this.Height;
-        byte[] alb = this.AlbedoRgba;
+        byte[]? alb = this.AlbedoRgba;
         if (alb == null) {
             alb = new byte[n * 4];
             for (int i = 0; i < n * 4; i = i + 1) { alb[i] = 255; }
         }
-        byte[] nrm = this.NormalRgba;
+        byte[]? nrm = this.NormalRgba;
         if (nrm == null) {
             nrm = new byte[n * 4];
             for (int i = 0; i < n; i = i + 1) {
@@ -122,7 +122,7 @@ public sealed class MeshBakedMaps {
                 nrm[p + 0] = 128; nrm[p + 1] = 128; nrm[p + 2] = 255; nrm[p + 3] = 255;
             }
         }
-        byte[] orm = this.OrmRgba;
+        byte[]? orm = this.OrmRgba;
         if (orm == null) {
             orm = new byte[n * 4];
             byte rByte = (byte)Math.Clamp((int)(Math.Clamp(defaultRoughness, 0.04f, 0.98f) * 255.0f + 0.5f), 0, 255);
@@ -136,7 +136,7 @@ public sealed class MeshBakedMaps {
                 orm[p + 3] = 255;
             }
         }
-        return new PbrTextureSet(name, this.Width, this.Height, alb, nrm, orm);
+        return new PbrTextureSet(name, this.Width, this.Height, alb!, nrm, orm);
     }
 
     public int CoveredTexelCount() {

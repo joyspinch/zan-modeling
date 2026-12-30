@@ -10,7 +10,7 @@ namespace Zan.Modeling.Textures;
 // Automatically resolves bundled Poly Haven CC0 studio portrait HDRI (`assets/hdri/studio_small_09_1k.hdr`)
 // or any user-supplied `.hdr` file, aligning primary key-softbox azimuth with the scene key light.
 public static class RadianceHdr {
-    public static string ResolveDefaultStudioHdrPath() {
+    public static string? ResolveDefaultStudioHdrPath() {
         string envPath = Environment.GetEnvironmentVariable("ZAN_STUDIO_HDR_PATH");
         if (envPath != null && envPath != "" && File.Exists(envPath)) {
             return envPath;
@@ -33,7 +33,7 @@ public static class RadianceHdr {
         return "";
     }
 
-    public static float[] DecodeFile(string path, out int width, out int height) {
+    public static float[]? DecodeFile(string path, out int width, out int height) {
         width = 0;
         height = 0;
         if (path == null || path == "" || !File.Exists(path)) {
@@ -43,7 +43,7 @@ public static class RadianceHdr {
         return RadianceHdr.DecodeBytes(raw, out width, out height);
     }
 
-    public static float[] DecodeBytes(byte[] raw, out int width, out int height) {
+    public static float[]? DecodeBytes(byte[] raw, out int width, out int height) {
         width = 0;
         height = 0;
         if (raw == null || raw.Length < 32) { return null; }
@@ -162,7 +162,7 @@ public static class RadianceHdr {
 
     // Resamples & prefilters a decoded Radiance HDR panorama into 6 Split-Sum Reinhard-encoded RGBA8 mip levels (512x256 -> 16x8),
     // automatically rotating the photographed studio key softbox to align with `sunDir` and calibrating exposure.
-    public static List<byte[]> BuildPrefilteredMipsFromHdr(float[] srcHdr, int srcW, int srcH,
+    public static List<byte[]>? BuildPrefilteredMipsFromHdr(float[] srcHdr, int srcW, int srcH,
                                                            Vector3 sunDir, int dstW, int dstH, int mipLevels) {
         if (srcHdr == null || srcW < 8 || srcH < 4) { return null; }
 

@@ -31,9 +31,9 @@ public static partial class ModelingScript {
         public Dictionary<string, List<PartRecord>> Registers = new Dictionary<string, List<PartRecord>>();
         public Dictionary<string, MacroDef> Macros = new Dictionary<string, MacroDef>();
         public int MacroDepth = 0;
-        public LoftProfile ActiveHull;
+        public LoftProfile? ActiveHull;
         public double HullExponent;
-        public SdfVolume ActiveSdf;
+        public SdfVolume? ActiveSdf;
         public int CurrentMaterial = -1;
         public string CurrentSmartMaterial = "";
         public float CurrentSmartMaterialTile = 0.0f;
@@ -149,7 +149,7 @@ public static partial class ModelingScript {
             }
 
             if (ctx.ActiveSdf != null && localParts.Count == 0) {
-                List<Mesh3D> autoSdf = ctx.ActiveSdf.BuildHighResParts(0.015f, 0.5f, 2, true, 0.5f);
+                List<Mesh3D> autoSdf = ctx.ActiveSdf!.BuildHighResParts(0.015f, 0.5f, 2, true, 0.5f);
                 for (int k = 0; k < autoSdf.Count; k = k + 1) {
                     localParts.Add(new PartRecord("sdf_" + k.ToString(), autoSdf[k], 0, ctx.CurrentMaterial,
                                                   null, ctx.UnitName, ctx.UnitScaleToMeters));
@@ -257,7 +257,7 @@ public static partial class ModelingScript {
             if (op == "use" || op == "emit") {
                 if (rawArgs.Count != 1) { throw new ArgumentException("use(@name) expects 1 register argument"); }
                 string regName = ModelingScript.ParseRegisterRef(rawArgs[0]);
-                List<PartRecord> regParts = null;
+                List<PartRecord> regParts;
                 if (!ctx.Registers.TryGetValue(regName, out regParts)) {
                     throw new ArgumentException("unknown register '@" + regName + "'");
                 }
@@ -300,7 +300,7 @@ public static partial class ModelingScript {
                     }
                 }
                 HumanoidModel hm = HumanoidBuilder.Build(hp, false);
-                for (int i = 0; i < hm.Parts.Count; i = i + 1) {
+                for (int i = 0; i < hm.Parts!.Count; i = i + 1) {
                     string pName = i < hm.PartNames.Count ? hm.PartNames[i] : ("char_" + i.ToString());
                     parts.Add(new PartRecord(pName, hm.Parts[i], 0, -1, null, ctx.UnitName, ctx.UnitScaleToMeters));
                 }
@@ -335,7 +335,7 @@ public static partial class ModelingScript {
             }
 
             double[] a = ModelingScript.EvalNumericArgs(rawArgs, ctx.Vars);
-            List<Mesh3D> archKit = ModelingScript.TryBuildArchitectureKit(op, a);
+            List<Mesh3D>? archKit = ModelingScript.TryBuildArchitectureKit(op, a);
             if (archKit != null) {
                 for (int i = 0; i < archKit.Count; i = i + 1) {
                     parts.Add(new PartRecord(op + "_" + i.ToString(), archKit[i], 0, -1, null, ctx.UnitName, ctx.UnitScaleToMeters));
@@ -343,8 +343,8 @@ public static partial class ModelingScript {
                 return;
             }
             Mesh3D primMesh = ModelingScript.BuildPrimitive(ctx, op, a);
-            CadSurfaceTag[] primTags = CadSurfaceTag.BuildForPrimitive(primMesh, op, a, ref ctx.NextSurfaceGroupId);
-            parts.Add(new PartRecord(op, primMesh, 0, -1, primTags, ctx.UnitName, ctx.UnitScaleToMeters));
+            CadSurfaceTag[]? primTags = CadSurfaceTag.BuildForPrimitive(primMesh, op, a, ref ctx.NextSurfaceGroupId);
+            parts.Add(new PartRecord(op, primMesh, 0, -1, primTags!, ctx.UnitName, ctx.UnitScaleToMeters));
             return;
         }
 
@@ -352,7 +352,7 @@ public static partial class ModelingScript {
         if (op == "csg_union" || op == "csg_sub" || op == "csg_intersect") {
             if (rawArgs.Count != 1) { throw new ArgumentException(op + "(@cutter) expects 1 register argument"); }
             string regName = ModelingScript.ParseRegisterRef(rawArgs[0]);
-            List<PartRecord> cutters = null;
+            List<PartRecord> cutters;
             if (!ctx.Registers.TryGetValue(regName, out cutters) || cutters.Count == 0) {
                 throw new ArgumentException("unknown or empty cutter register '@" + regName + "'");
             }
@@ -367,7 +367,7 @@ public static partial class ModelingScript {
                     : baseRec.Mesh;
                 List<PartRecord> working = new List<PartRecord>();
                 working.Add(new PartRecord(baseRec.Name, target, baseRec.Color, baseRec.MaterialSlot,
-                                           baseRec.FaceTags, ctx.UnitName, ctx.UnitScaleToMeters));
+                                           baseRec.FaceTags!, ctx.UnitName, ctx.UnitScaleToMeters));
 
                 for (int c = 0; c < cutters.Count; c = c + 1) {
                     PartRecord cutRec = cutters[c];
@@ -379,20 +379,20 @@ public static partial class ModelingScript {
                         PartRecord wRec = working[w];
                         List<CadSurfaceTag> palette = new List<CadSurfaceTag>();
                         palette.Add(CadSurfaceTag.Unclassified()); // slot 0 = unclassified
-                        int[] payA = ModelingScript.EncodeFaceTags(wRec.FaceTags, wRec.TriangleCount(), palette);
-                        int[] payB = ModelingScript.EncodeFaceTags(freshCutter.FaceTags, freshCutter.TriangleCount(), palette);
+                        int[]? payA = ModelingScript.EncodeFaceTags(wRec.FaceTags!, wRec.TriangleCount(), palette);
+                        int[]? payB = ModelingScript.EncodeFaceTags(freshCutter.FaceTags!, freshCutter.TriangleCount(), palette);
 
                         List<int[]> outPayloads;
                         List<Mesh3D> resMeshes = MeshBoolean.ApplyPartsTagged(
                             wRec.Mesh, payA, freshCutter.Mesh, payB, csgOp, out outPayloads, 35.0f);
                         for (int r = 0; r < resMeshes.Count; r = r + 1) {
-                            CadSurfaceTag[] decoded = ModelingScript.DecodeFaceTags(
+                            CadSurfaceTag[]? decoded = ModelingScript.DecodeFaceTags(
                                 r < outPayloads.Count ? outPayloads[r] : null,
                                 resMeshes[r].IndexCount() / 3,
                                 palette);
                             int outCol = resMeshes[r].Colored() ? 0 : baseRec.Color;
                             PartRecord chunk = new PartRecord(baseRec.Name, resMeshes[r], outCol, baseRec.MaterialSlot,
-                                                              decoded, ctx.UnitName, ctx.UnitScaleToMeters);
+                                                              decoded!, ctx.UnitName, ctx.UnitScaleToMeters);
                             chunk.SmartMaterial = baseRec.SmartMaterial;
                             chunk.SmartMaterialTile = baseRec.SmartMaterialTile;
                             nextChunks.Add(chunk);
@@ -419,7 +419,7 @@ public static partial class ModelingScript {
                 throw new ArgumentException("cloth_drape_on(@collider, [iters], [gravity], [pinTop], [ease], [bendStiff]) expects 1..6 arguments");
             }
             string regName = ModelingScript.ParseRegisterRef(rawArgs[0]);
-            List<PartRecord> colliderRecs = null;
+            List<PartRecord> colliderRecs;
             if (!ctx.Registers.TryGetValue(regName, out colliderRecs) || colliderRecs.Count == 0) {
                 throw new ArgumentException("unknown or empty collider register '@" + regName + "'");
             }
@@ -430,9 +430,9 @@ public static partial class ModelingScript {
             float pinTop = rawArgs.Count >= 4 ? (float)Math.Clamp(ModelingScript.EvalExpr(rawArgs[3], ctx.Vars), 0.0, 0.90) : 0.08f;
             float ease = rawArgs.Count >= 5 ? (float)Math.Clamp(ModelingScript.EvalExpr(rawArgs[4], ctx.Vars), 0.96, 1.18) : 1.022f;
             float bend = rawArgs.Count >= 6 ? (float)Math.Clamp(ModelingScript.EvalExpr(rawArgs[5], ctx.Vars), 0.01, 0.92) : 0.36f;
-            float[] caps = ClothDraper.ExtractMeshCapsules(colliders, 0.015f, 180);
+            float[]? caps = ClothDraper.ExtractMeshCapsules(colliders, 0.015f, 180);
             for (int k = 0; k < parts.Count; k = k + 1) {
-                parts[k].Mesh = ClothDraper.DrapeMesh(parts[k].Mesh, caps, iters, grav, pinTop, ease, bend, 0.0f, 68.0f, -0.45f);
+                parts[k].Mesh = ClothDraper.DrapeMesh(parts[k].Mesh, caps!, iters, grav, pinTop, ease, bend, 0.0f, 68.0f, -0.45f);
                 parts[k].FaceTags = null;
                 parts[k].RecomputeBounds();
             }
@@ -540,10 +540,10 @@ public static partial class ModelingScript {
         if (op == "crease" && args.Length == 1) {
             float angle = (float)Math.Clamp(args[0], 1.0, 179.0);
             for (int k = 0; k < parts.Count; k = k + 1) {
-                int[] inPay = null;
+                int[]? inPay = null;
                 if (parts[k].HasAnalyticTags()) {
-                    inPay = new int[parts[k].FaceTags.Length];
-                    for (int t = 0; t < inPay.Length; t = t + 1) { inPay[t] = t; }
+                    inPay = new int[parts[k].FaceTags!.Length];
+                    for (int t = 0; t < inPay!.Length; t = t + 1) { inPay[t] = t; }
                 }
                 int[] outPay;
                 Mesh3D rebuilt = MeshRefiner.RecomputeNormalsTagged(parts[k].Mesh, inPay, out outPay, angle);
@@ -562,7 +562,7 @@ public static partial class ModelingScript {
         if (op == "metric_uv" && (args.Length == 0 || args.Length == 1)) {
             float tileMeters = args.Length == 1 ? (float)Math.Clamp(args[0], 0.05, 100.0) : 1.60f;
             for (int k = 0; k < parts.Count; k = k + 1) {
-                CadSurfaceTag[] oldTags = parts[k].FaceTags;
+                CadSurfaceTag[]? oldTags = parts[k].FaceTags;
                 Mesh3D uvMesh = HardSurfaceOps.ApplyMetricBoxUvs(parts[k].Mesh, tileMeters);
                 parts[k].Mesh = uvMesh;
                 if (oldTags != null && oldTags.Length != uvMesh.IndexCount() / 3) {
@@ -604,7 +604,7 @@ public static partial class ModelingScript {
                 for (int k = 0; k < baseCount; k = k + 1) {
                     Mesh3D trMesh = ModelingScript.ApplyTransformSingle(parts[k].Mesh, action, param);
                     PartRecord cloned = parts[k].CloneWithRemappedGroups(trMesh, ref ctx.NextSurfaceGroupId);
-                    cloned.FaceTags = ModelingScript.TransformFaceTags(cloned.FaceTags, action, param);
+                    cloned.FaceTags = ModelingScript.TransformFaceTags(cloned.FaceTags!, action, param);
                     cloned.Name = parts[k].Name + "_" + j.ToString();
                     parts.Add(cloned);
                 }
@@ -614,12 +614,12 @@ public static partial class ModelingScript {
 
         for (int k = 0; k < parts.Count; k = k + 1) {
             parts[k].Mesh = ModelingScript.ApplyTransformSingle(parts[k].Mesh, op, args);
-            parts[k].FaceTags = ModelingScript.TransformFaceTags(parts[k].FaceTags, op, args);
+            parts[k].FaceTags = ModelingScript.TransformFaceTags(parts[k].FaceTags!, op, args);
             parts[k].RecomputeBounds();
         }
     }
 
-    private static int[] EncodeFaceTags(CadSurfaceTag[] tags, int triCount, List<CadSurfaceTag> palette) {
+    private static int[]? EncodeFaceTags(CadSurfaceTag[]? tags, int triCount, List<CadSurfaceTag> palette) {
         if (tags == null || tags.Length != triCount) { return null; }
         int[] payloads = new int[triCount];
         Dictionary<long, int> slotCache = new Dictionary<long, int>();
@@ -641,7 +641,7 @@ public static partial class ModelingScript {
         return payloads;
     }
 
-    private static CadSurfaceTag[] DecodeFaceTags(int[] payloads, int triCount, List<CadSurfaceTag> palette) {
+    private static CadSurfaceTag[]? DecodeFaceTags(int[] payloads, int triCount, List<CadSurfaceTag> palette) {
         if (payloads == null || payloads.Length != triCount || palette == null) { return null; }
         CadSurfaceTag[] tags = new CadSurfaceTag[triCount];
         bool anyAnalytic = false;
@@ -660,7 +660,7 @@ public static partial class ModelingScript {
         return anyAnalytic ? tags : null;
     }
 
-    private static CadSurfaceTag[] TransformFaceTags(CadSurfaceTag[] tags, string op, double[] a) {
+    private static CadSurfaceTag[]? TransformFaceTags(CadSurfaceTag[]? tags, string op, double[] a) {
         if (tags == null) { return null; }
         CadSurfaceTag[] dst = new CadSurfaceTag[tags.Length];
         if (op == "move") {
@@ -691,16 +691,16 @@ public static partial class ModelingScript {
                                      string op, List<string> rawArgs) {
         double[] a = ModelingScript.EvalNumericArgs(rawArgs, ctx.Vars);
         if (ctx.ActiveSdf == null) { ctx.ActiveSdf = new SdfVolume(); }
-        SdfVolume vol = ctx.ActiveSdf;
+        SdfVolume? vol = ctx.ActiveSdf;
 
         if (op == "sdf_sphere" && (a.Length == 5 || a.Length == 8)) {
             int rgb = a.Length == 8 ? ModelingScript.PackRgb(a[5], a[6], a[7]) : 0xD8DEE9;
-            vol.AddSphere(new Vector3((float)a[0], (float)a[1], (float)a[2]), (float)a[3], (float)a[4], rgb);
+            vol!.AddSphere(new Vector3((float)a[0], (float)a[1], (float)a[2]), (float)a[3], (float)a[4], rgb);
             return;
         }
         if (op == "sdf_capsule" && (a.Length == 9 || a.Length == 12)) {
             int rgb = a.Length == 12 ? ModelingScript.PackRgb(a[9], a[10], a[11]) : 0xD8DEE9;
-            vol.AddCapsule(
+            vol!.AddCapsule(
                 new Vector3((float)a[0], (float)a[1], (float)a[2]),
                 new Vector3((float)a[3], (float)a[4], (float)a[5]),
                 (float)a[6], (float)a[7], (float)a[8], rgb);
@@ -708,7 +708,7 @@ public static partial class ModelingScript {
         }
         if (op == "sdf_box" && (a.Length == 8 || a.Length == 11)) {
             int rgb = a.Length == 11 ? ModelingScript.PackRgb(a[8], a[9], a[10]) : 0xD8DEE9;
-            vol.AddRoundedBox(
+            vol!.AddRoundedBox(
                 new Vector3((float)a[0], (float)a[1], (float)a[2]),
                 new Vector3((float)a[3], (float)a[4], (float)a[5]),
                 (float)a[6], Quaternion.Identity, (float)a[7], rgb);
@@ -716,31 +716,31 @@ public static partial class ModelingScript {
         }
         if (op == "sdf_torus" && (a.Length == 6 || a.Length == 9)) {
             int rgb = a.Length == 9 ? ModelingScript.PackRgb(a[6], a[7], a[8]) : 0xD8DEE9;
-            vol.AddTorus(new Vector3((float)a[0], (float)a[1], (float)a[2]), (float)a[3], (float)a[4],
+            vol!.AddTorus(new Vector3((float)a[0], (float)a[1], (float)a[2]), (float)a[3], (float)a[4],
                          Quaternion.Identity, (float)a[5], rgb);
             return;
         }
         if (op == "sdf_cyl" && (a.Length == 9 || a.Length == 12)) {
             int rgb = a.Length == 12 ? ModelingScript.PackRgb(a[9], a[10], a[11]) : 0xD8DEE9;
-            vol.AddCylinder(
+            vol!.AddCylinder(
                 new Vector3((float)a[0], (float)a[1], (float)a[2]),
                 new Vector3((float)a[3], (float)a[4], (float)a[5]),
                 (float)a[6], (float)a[7], (float)a[8], rgb);
             return;
         }
         if (op == "sdf_sub_sphere" && a.Length == 5) {
-            vol.SubtractSphere(new Vector3((float)a[0], (float)a[1], (float)a[2]), (float)a[3], (float)a[4]);
+            vol!.SubtractSphere(new Vector3((float)a[0], (float)a[1], (float)a[2]), (float)a[3], (float)a[4]);
             return;
         }
         if (op == "sdf_sub_box" && a.Length == 8) {
-            vol.SubtractRoundedBox(
+            vol!.SubtractRoundedBox(
                 new Vector3((float)a[0], (float)a[1], (float)a[2]),
                 new Vector3((float)a[3], (float)a[4], (float)a[5]),
                 (float)a[6], Quaternion.Identity, (float)a[7]);
             return;
         }
         if (op == "sdf_sub_cyl" && a.Length == 9) {
-            vol.SubtractCylinder(
+            vol!.SubtractCylinder(
                 new Vector3((float)a[0], (float)a[1], (float)a[2]),
                 new Vector3((float)a[3], (float)a[4], (float)a[5]),
                 (float)a[6], (float)a[7], (float)a[8]);
@@ -750,7 +750,7 @@ public static partial class ModelingScript {
             float voxel = (float)a[0];
             float sharp = a.Length >= 2 ? (float)a[1] : 0.55f;
             int smooth = a.Length >= 3 ? ModelingScript.RequireInt(a[2], 0, 16) : 2;
-            List<Mesh3D> built = vol.BuildHighResParts(voxel, sharp, smooth, true, 0.5f);
+            List<Mesh3D> built = vol!.BuildHighResParts(voxel, sharp, smooth, true, 0.5f);
             for (int i = 0; i < built.Count; i = i + 1) {
                 parts.Add(new PartRecord("sdf_" + i.ToString(), built[i], 0, ctx.CurrentMaterial,
                                          null, ctx.UnitName, ctx.UnitScaleToMeters));
@@ -761,7 +761,7 @@ public static partial class ModelingScript {
         throw new ArgumentException("invalid SDF step: " + op);
     }
 
-    private static List<Mesh3D> TryBuildArchitectureKit(string op, double[] a) {
+    private static List<Mesh3D>? TryBuildArchitectureKit(string op, double[] a) {
         if (op == "fluted_column" && (a.Length == 2 || a.Length == 3)) {
             int flutes = a.Length == 3 ? ModelingScript.RequireInt(a[2], 8, 32) : 20;
             return ClassicalArchitecture.FlutedColumn(Vector3.Zero, (float)a[0], (float)a[1], flutes);
@@ -838,7 +838,7 @@ public static partial class ModelingScript {
         if (op == "wrap" && a.Length >= 9 && ctx.ActiveHull != null) {
             double[] marks = new double[a.Length - 3];
             for (int i = 0; i < marks.Length; i = i + 1) { marks[i] = a[i + 3]; }
-            return ctx.ActiveHull.Wrap(ctx.HullExponent, ModelingScript.RequireInt(a[0], 1, 4096),
+            return ctx.ActiveHull!.Wrap(ctx.HullExponent, ModelingScript.RequireInt(a[0], 1, 4096),
                                        ModelingScript.RequireInt(a[1], 1, 4096), a[2], marks);
         }
         if (op == "sweep" && a.Length == 15) {
@@ -960,7 +960,7 @@ public static partial class ModelingScript {
             for (int k = 0; k < stations.Length; k = k + 1) { stations[k] = a[k + 3]; }
             ctx.ActiveHull = new LoftProfile(stations);
             ctx.HullExponent = a[2];
-            return ctx.ActiveHull.Hull(ModelingScript.RequireInt(a[0], 1, 4096),
+            return ctx.ActiveHull!.Hull(ModelingScript.RequireInt(a[0], 1, 4096),
                                        ModelingScript.RequireInt(a[1], 8, 4096), a[2]);
         }
         if (op == "panel" && a.Length == 3 && a[0] > 0.0 && a[1] > 0.0 && a[2] > 0.0) {

@@ -145,11 +145,11 @@ public static class GlbExporter {
         for (int i = 0; i < matCount; i = i + 1) {
             ScenePbrMaterial sm = scene.Materials[i];
             if (sm.Clearcoat > 0.001f) { usesClearcoat = true; }
-            EmbeddedTexSlots slots = null;
+            EmbeddedTexSlots? slots = null;
             if (sm.Textures != null) {
                 slots = GlbExporter.GetOrEmbedTextureSet(sm.Textures, seenSets, seenSlots,
                                                          bin, bufferViews, images, samplers, textures);
-                if (slots.NormalTex >= 0) { matNeedsTangents[i] = true; }
+                if (slots!.NormalTex >= 0) { matNeedsTangents[i] = true; }
             }
             materials.Append(GlbExporter.BuildMaterialJson(sm, slots));
         }
@@ -189,7 +189,7 @@ public static class GlbExporter {
 
             int matIdx = (e.MaterialIndex >= 0 && e.MaterialIndex < Math.Max(1, matCount)) ? e.MaterialIndex : 0;
             bool emitTan = matIdx < matNeedsTangents.Length && matNeedsTangents[matIdx];
-            if (e.Mesh != null && e.Mesh.VertexCount() >= 3 && e.Mesh.IndexCount() >= 3) {
+            if (e.Mesh != null && e.Mesh!.VertexCount() >= 3 && e.Mesh!.IndexCount() >= 3) {
                 int sharedMeshIdx = -1;
                 for (int m = 0; m < emittedMeshes.Count; m = m + 1) {
                     if ((object)emittedMeshes[m] == (object)e.Mesh && emittedMeshMats[m] == matIdx) {
@@ -218,7 +218,7 @@ public static class GlbExporter {
                 } else {
                     nObj.PutInt("mesh", sharedMeshIdx);
                 }
-            } else if (e.SkinnedMesh != null && e.Rig != null && e.SkinnedMesh.VertexCount() >= 3) {
+            } else if (e.SkinnedMesh != null && e.Rig != null && e.SkinnedMesh!.VertexCount() >= 3) {
                 int jointBaseNode = entryCount + extraJointNodes.Count;
                 int skinIdx = skins.Count();
                 skins.Append(GlbExporter.EmitSkeletonSkin(e.Name, e.Rig, jointBaseNode, extraJointNodes, rootNodes,
@@ -296,7 +296,7 @@ public static class GlbExporter {
         return glb;
     }
 
-    private static EmbeddedTexSlots GetOrEmbedTextureSet(PbrTextureSet set,
+    private static EmbeddedTexSlots GetOrEmbedTextureSet(PbrTextureSet? set,
                                                          List<PbrTextureSet> seenSets,
                                                          List<EmbeddedTexSlots> seenSlots,
                                                          BinWriter bin, JsonValue bufferViews,
@@ -315,17 +315,17 @@ public static class GlbExporter {
         }
 
         EmbeddedTexSlots slots = new EmbeddedTexSlots();
-        byte[] albPng = set.GetAlbedoPng();
+        byte[]? albPng = set!.GetAlbedoPng();
         if (albPng != null && albPng.Length > 0) {
-            slots.AlbedoTex = GlbExporter.EmbedPngTexture(set.Name + "_Albedo", albPng, bin, bufferViews, images, textures);
+            slots.AlbedoTex = GlbExporter.EmbedPngTexture(set!.Name + "_Albedo", albPng, bin, bufferViews, images, textures);
         }
-        byte[] nrmPng = set.GetNormalPng();
+        byte[]? nrmPng = set!.GetNormalPng();
         if (nrmPng != null && nrmPng.Length > 0) {
-            slots.NormalTex = GlbExporter.EmbedPngTexture(set.Name + "_Normal", nrmPng, bin, bufferViews, images, textures);
+            slots.NormalTex = GlbExporter.EmbedPngTexture(set!.Name + "_Normal", nrmPng, bin, bufferViews, images, textures);
         }
-        byte[] ormPng = set.GetOrmPng();
+        byte[]? ormPng = set!.GetOrmPng();
         if (ormPng != null && ormPng.Length > 0) {
-            slots.OrmTex = GlbExporter.EmbedPngTexture(set.Name + "_ORM", ormPng, bin, bufferViews, images, textures);
+            slots.OrmTex = GlbExporter.EmbedPngTexture(set!.Name + "_ORM", ormPng, bin, bufferViews, images, textures);
         }
 
         seenSets.Add(set);
@@ -364,7 +364,7 @@ public static class GlbExporter {
         return texIdx;
     }
 
-    private static JsonValue BuildMaterialJson(ScenePbrMaterial m, EmbeddedTexSlots slots) {
+    private static JsonValue BuildMaterialJson(ScenePbrMaterial m, EmbeddedTexSlots? slots) {
         JsonValue obj = JsonValue.NewObject();
         obj.PutStr("name", m.Name != null && m.Name != "" ? m.Name : "Material");
         obj.PutBool("doubleSided", m.DoubleSided);
@@ -503,13 +503,13 @@ public static class GlbExporter {
         }
     }
 
-    private static JsonValue EmitStaticMesh(string name, Mesh3D mesh, int matIdx, bool emitTangents,
+    private static JsonValue EmitStaticMesh(string name, Mesh3D? mesh, int matIdx, bool emitTangents,
                                             BinWriter bin, JsonValue bufferViews, JsonValue accessors) {
-        float[] v = mesh.VertexArray();
-        ushort[] ix = mesh.IndexArray();
-        int vCount = mesh.VertexCount();
-        int step = mesh.StrideFloats();
-        bool colored = mesh.Colored();
+        float[] v = mesh!.VertexArray();
+        ushort[] ix = mesh!.IndexArray();
+        int vCount = mesh!.VertexCount();
+        int step = mesh!.StrideFloats();
+        bool colored = mesh!.Colored();
 
         Vector3 minP = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
         Vector3 maxP = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
@@ -608,11 +608,11 @@ public static class GlbExporter {
         return meshObj;
     }
 
-    private static JsonValue EmitSkinnedMesh(string name, SkinnedMesh3D mesh, int matIdx, bool emitTangents,
+    private static JsonValue EmitSkinnedMesh(string name, SkinnedMesh3D? mesh, int matIdx, bool emitTangents,
                                              BinWriter bin, JsonValue bufferViews, JsonValue accessors) {
-        float[] v = mesh.VertexArray();
-        ushort[] ix = mesh.IndexArray();
-        int vCount = mesh.VertexCount();
+        float[] v = mesh!.VertexArray();
+        ushort[] ix = mesh!.IndexArray();
+        int vCount = mesh!.VertexCount();
 
         Vector3 minP = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
         Vector3 maxP = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
@@ -721,15 +721,15 @@ public static class GlbExporter {
         return meshObj;
     }
 
-    private static JsonValue EmitSkeletonSkin(string name, Skeleton rig, int jointBaseNode,
+    private static JsonValue EmitSkeletonSkin(string name, Skeleton? rig, int jointBaseNode,
                                               List<JsonValue> extraJointNodes, JsonValue rootNodes,
                                               BinWriter bin, JsonValue bufferViews, JsonValue accessors) {
-        rig.RefreshBind();
-        int bCount = rig.Count();
+        rig!.RefreshBind();
+        int bCount = rig!.Count();
         List<int>[] childLists = new List<int>[bCount];
         for (int i = 0; i < bCount; i = i + 1) { childLists[i] = new List<int>(); }
         for (int i = 0; i < bCount; i = i + 1) {
-            Bone b = rig.At(i);
+            Bone? b = rig!.At(i);
             if (b != null && b.ParentIndex >= 0 && b.ParentIndex < bCount) {
                 childLists[b.ParentIndex].Add(jointBaseNode + i);
             }
@@ -737,7 +737,7 @@ public static class GlbExporter {
 
         JsonValue jointsArr = JsonValue.NewArray();
         for (int i = 0; i < bCount; i = i + 1) {
-            Bone b = rig.At(i);
+            Bone? b = rig!.At(i);
             if (b == null) { continue; }
             int nodeIdx = jointBaseNode + i;
             jointsArr.AppendInt(nodeIdx);
@@ -762,7 +762,7 @@ public static class GlbExporter {
         int ibmOff = bin.Length;
         float[] mat16 = new float[16];
         for (int i = 0; i < bCount; i = i + 1) {
-            SkinnedMesh3D.WriteTransformColumnMajor(rig.BindInverse(i), mat16, 0);
+            SkinnedMesh3D.WriteTransformColumnMajor(rig!.BindInverse(i), mat16, 0);
             for (int k = 0; k < 16; k = k + 1) {
                 bin.WriteF32(mat16[k]);
             }

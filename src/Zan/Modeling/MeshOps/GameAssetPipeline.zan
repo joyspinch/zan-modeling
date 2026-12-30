@@ -20,7 +20,7 @@ public static class GameAssetPipeline {
         Mesh3D highPoly,
         string assetName = "GameAsset",
         int targetLod0Triangles = 2400,
-        float[] extraLodRatios = null,
+        float[]? extraLodRatios = null,
         int textureSize = 512,
         float uvAngleDeg = 62.0f,
         float shrinkwrapBlend = 0.65f,

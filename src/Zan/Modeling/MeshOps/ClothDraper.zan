@@ -24,7 +24,7 @@ public static class ClothDraper {
     // Samples arbitrary 3D collider meshes into an inward-offset signed-surface sphere-capsule array (`A == B`)
     // so `.pipe` `cloth_drape_on(@reg)` or general scene tools drape cloth flush over flat tabletops, pedestals,
     // chairs, mannequins, machinery, or sculptures without raised centroid dome bumps.
-    public static float[] ExtractMeshCapsules(List<Mesh3D> colliders, float margin = 0.005f, int maxCapsules = 160) {
+    public static float[]? ExtractMeshCapsules(List<Mesh3D> colliders, float margin = 0.005f, int maxCapsules = 160) {
         if (colliders == null || colliders.Count == 0) { return null; }
         Vector3 minB = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
         Vector3 maxB = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
@@ -144,7 +144,7 @@ public static class ClothDraper {
     }
 
     // Quasi-static deterministic XPBD cloth relaxation over arbitrary triangle meshes (welding UV seams automatically).
-    public static Mesh3D DrapeMesh(Mesh3D src, float[] capsules = null, int iterations = 18,
+    public static Mesh3D DrapeMesh(Mesh3D src, float[]? capsules = null, int iterations = 18,
                                    float gravityDrop = 0.020f, float pinTopFraction = 0.12f,
                                    float restEase = 1.018f, float bendStiffness = 0.42f,
                                    float pinBottomFraction = 0.0f, float creaseAngleDeg = 68.0f,

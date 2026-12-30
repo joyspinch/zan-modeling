@@ -13,15 +13,15 @@ public static class MultiViewTextureProjector {
     private sealed class ViewSampleBuffer {
         public int Width;
         public int Height;
-        public byte[] Pixels;
-        public byte[] LabelPixels;
-        public bool[] Mask;
-        public float[] EdgeConfidence;
-        public float[] ShadeGradX;
-        public float[] ShadeGradY;
+        public byte[] Pixels = new byte[0];
+        public byte[] LabelPixels = new byte[0];
+        public bool[] Mask = new bool[0];
+        public float[] EdgeConfidence = new float[0];
+        public float[] ShadeGradX = new float[0];
+        public float[] ShadeGradY = new float[0];
     }
 
-    public static PbrTextureSet ProjectDeLitPbr(Mesh3D lowPoly, MeshBakedMaps baked, OrthoViewSet views,
+    public static PbrTextureSet ProjectDeLitPbr(Mesh3D? lowPoly, MeshBakedMaps baked, OrthoViewSet views,
                                                 Vector3 dims, string partName,
                                                 float defaultRoughness, float defaultMetallic,
                                                 int fallbackSrgb,
@@ -34,11 +34,11 @@ public static class MultiViewTextureProjector {
         if (w <= 0 || h <= 0) { throw new ArgumentException("Baked maps must have positive dimensions."); }
 
         bool doSemPbr = usePerTexelSemanticPbr && views != null && views.PartNames.Count > 0;
-        ViewSampleBuffer vFront = MultiViewTextureProjector.PrepareView(views != null ? views.Front : null, doSemPbr ? views.FrontLabels : null);
-        ViewSampleBuffer vBack = MultiViewTextureProjector.PrepareView(views != null ? views.Back : null, doSemPbr ? views.BackLabels : null);
-        ViewSampleBuffer vSide = MultiViewTextureProjector.PrepareView(views != null ? views.Side : null, doSemPbr ? views.SideLabels : null);
-        ViewSampleBuffer vRight = MultiViewTextureProjector.PrepareView(views != null ? views.RightSide : null, doSemPbr ? views.RightSideLabels : null);
-        ViewSampleBuffer vTop = MultiViewTextureProjector.PrepareView(views != null ? views.Top : null, doSemPbr ? views.TopLabels : null);
+        ViewSampleBuffer? vFront = MultiViewTextureProjector.PrepareView(views != null ? views.Front : null, doSemPbr ? views.FrontLabels : null);
+        ViewSampleBuffer? vBack = MultiViewTextureProjector.PrepareView(views! != null ? views.Back : null, doSemPbr! ? views.BackLabels : null);
+        ViewSampleBuffer? vSide = MultiViewTextureProjector.PrepareView(views! != null ? views.Side : null, doSemPbr! ? views.SideLabels : null);
+        ViewSampleBuffer? vRight = MultiViewTextureProjector.PrepareView(views! != null ? views.RightSide : null, doSemPbr! ? views.RightSideLabels : null);
+        ViewSampleBuffer? vTop = MultiViewTextureProjector.PrepareView(views! != null ? views.Top : null, doSemPbr! ? views.TopLabels : null);
 
         float[] posX = baked.WorldPosX;
         float[] posY = baked.WorldPosY;
@@ -225,7 +225,7 @@ public static class MultiViewTextureProjector {
         byte[] ormRgba = new byte[n * 4];
         byte[] normalRgba = new byte[n * 4];
 
-        if (baked.NormalRgba != null && baked.NormalRgba.Length == n * 4) {
+        if (baked.NormalRgba != null && baked.NormalRgba!.Length == n * 4) {
             for (int i = 0; i < n * 4; i = i + 1) { normalRgba[i] = baked.NormalRgba[i]; }
         } else {
             for (int i = 0; i < n; i = i + 1) {
@@ -418,7 +418,7 @@ public static class MultiViewTextureProjector {
         }
     }
 
-    private static ViewSampleBuffer PrepareView(DecodedImage img, DecodedImage labelImg) {
+    private static ViewSampleBuffer? PrepareView(DecodedImage? img, DecodedImage? labelImg) {
         if (img == null || img.Width < 4 || img.Height < 4 || img.Pixels == null) { return null; }
         int w = img.Width;
         int h = img.Height;
@@ -480,10 +480,10 @@ public static class MultiViewTextureProjector {
                 croppedPx[dIdx * 4 + 2] = px[sIdx * 4 + 2];
                 croppedPx[dIdx * 4 + 3] = px[sIdx * 4 + 3];
                 if (hasLab) {
-                    croppedLab[dIdx * 4 + 0] = labelImg.Pixels[sIdx * 4 + 0];
-                    croppedLab[dIdx * 4 + 1] = labelImg.Pixels[sIdx * 4 + 1];
-                    croppedLab[dIdx * 4 + 2] = labelImg.Pixels[sIdx * 4 + 2];
-                    croppedLab[dIdx * 4 + 3] = labelImg.Pixels[sIdx * 4 + 3];
+                    croppedLab[dIdx * 4 + 0] = labelImg!.Pixels[sIdx * 4 + 0];
+                    croppedLab[dIdx * 4 + 1] = labelImg!.Pixels[sIdx * 4 + 1];
+                    croppedLab[dIdx * 4 + 2] = labelImg!.Pixels[sIdx * 4 + 2];
+                    croppedLab[dIdx * 4 + 3] = labelImg!.Pixels[sIdx * 4 + 3];
                 }
             }
         }

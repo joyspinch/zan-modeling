@@ -5,7 +5,7 @@ using Zan.Game.Render3D;
 namespace Zan.Modeling.Inspection;
 
 public static class MeshInspector {
-    public static MeshReport Check(List<Mesh3D> parts) {
+    public static MeshReport Check(List<Mesh3D>? parts) {
         return MeshInspector.CheckInternal(parts, false, true);
     }
 
@@ -13,7 +13,7 @@ public static class MeshInspector {
         return MeshInspector.CheckInternal(parts, true, true);
     }
 
-    private static MeshReport CheckInternal(List<Mesh3D> parts, bool strictManifold, bool measureThickness) {
+    private static MeshReport CheckInternal(List<Mesh3D>? parts, bool strictManifold, bool measureThickness) {
         MeshReport report = new MeshReport();
         if (parts == null || parts.Count == 0) {
             report.Error = "expected at least one mesh";

@@ -11,17 +11,17 @@ using Zan.Modeling.Textures;
 namespace Zan.Modeling.Characters;
 
 internal sealed class WardrobeTexEntry {
-    public string Key;
+    public string Key = "";
     public int Width;
     public int Height;
     public int PngOffset;
     public int PngLength;
-    public byte[] DecodedRgba;
-    public byte[] RawPng;
+    public byte[] DecodedRgba = new byte[0];
+    public byte[] RawPng = new byte[0];
 }
 
 internal sealed class WardrobeItemEntry {
-    public string Key;
+    public string Key = "";
     public int Flags; // bit0=hasAlpha, bit1=doubleSided, bit2=hasDeleteMask
     public int TexWidth;
     public int TexHeight;
@@ -48,12 +48,12 @@ internal sealed class WardrobeItemEntry {
     public int NrmLength;
     public int OrmOffset;
     public int OrmLength;
-    public PbrTextureSet CachedTexSet;
+    public PbrTextureSet? CachedTexSet;
 }
 
 internal sealed class WardrobeBundle {
-    public byte[] Raw;
-    public Dictionary<string, WardrobeTexEntry> Textures = new Dictionary<string, WardrobeTexEntry>();
+    public byte[] Raw = new byte[0];
+    public Dictionary<string, WardrobeTexEntry>? Textures = new Dictionary<string, WardrobeTexEntry>();
     public Dictionary<string, WardrobeItemEntry> Items = new Dictionary<string, WardrobeItemEntry>();
 }
 
@@ -63,7 +63,7 @@ internal sealed class WardrobeBundle {
 public static class MorphableWardrobe {
     private const uint ZhwMagic = 0x3157485Au;
     private static bool usePersistentCache = false;
-    private static WardrobeBundle persistentBundle = null;
+    private static WardrobeBundle? persistentBundle = null;
 
     // Opt-in persistent bundle & decoded texture cache for multi-character batch builds or real-time editors.
     // Call DisposePersistentCache() before exit when running under `--check-leaks`.
@@ -79,7 +79,7 @@ public static class MorphableWardrobe {
         usePersistentCache = false;
     }
 
-    public static string ResolveAssetPath() {
+    public static string? ResolveAssetPath() {
         string envPath = Environment.GetEnvironmentVariable("ZAN_WARDROBE_ASSET_PATH");
         if (envPath != null && envPath != "" && File.Exists(envPath)) {
             return envPath;
@@ -107,7 +107,7 @@ public static class MorphableWardrobe {
         return "";
     }
 
-    private static byte[] ReadBundleBytes(string path) {
+    private static byte[]? ReadBundleBytes(string? path) {
         if (path == null || path == "") { return null; }
         if (!path.EndsWith(".part0")) {
             return File.Exists(path) ? File.ReadAllBytes(path) : null;
@@ -141,13 +141,13 @@ public static class MorphableWardrobe {
         return MorphableWardrobe.ResolveAssetPath() != "";
     }
 
-    internal static WardrobeBundle OpenBundle() {
+    internal static WardrobeBundle? OpenBundle() {
         if (usePersistentCache && persistentBundle != null) {
             return persistentBundle;
         }
-        string path = MorphableWardrobe.ResolveAssetPath();
+        string? path = MorphableWardrobe.ResolveAssetPath();
         if (path == "") { return null; }
-        byte[] raw = MorphableWardrobe.ReadBundleBytes(path);
+        byte[]? raw = MorphableWardrobe.ReadBundleBytes(path);
         if (raw == null || raw.Length < 32) { return null; }
 
         int pos = 0;
@@ -285,7 +285,7 @@ public static class MorphableWardrobe {
         }
     }
 
-    internal static bool[] BuildMergedDeleteMask(WardrobeBundle bundle, List<string> garmentKeys, string shoeKey, int vertexCount) {
+    internal static bool[]? BuildMergedDeleteMask(WardrobeBundle bundle, List<string> garmentKeys, string shoeKey, int vertexCount) {
         if (bundle == null) { return null; }
         bool[] mask = new bool[vertexCount];
         bool any = false;
@@ -303,7 +303,7 @@ public static class MorphableWardrobe {
     }
 
     private static bool OrItemDeleteMask(WardrobeBundle bundle, string key, bool[] outMask, int vertexCount) {
-        WardrobeItemEntry ie = null;
+        WardrobeItemEntry ie;
         if (!bundle.Items.TryGetValue(key, out ie) || ie.DeleteMaskOffset < 0) {
             return false;
         }
@@ -318,7 +318,7 @@ public static class MorphableWardrobe {
         return true;
     }
 
-    internal static PbrTextureSet LoadSkinTextureSet(WardrobeBundle bundle, MorphableContext ctx,
+    internal static PbrTextureSet? LoadSkinTextureSet(WardrobeBundle? bundle, MorphableContext ctx,
                                                      HumanoidParams p, out int refSkinSrgb, out int refLipSrgb) {
         refSkinSrgb = 0xCFA28D;
         refLipSrgb = 0xB56A65;
@@ -355,11 +355,11 @@ public static class MorphableWardrobe {
 
         int w = 0;
         int h = 0;
-        byte[] albPng = MorphableWardrobe.SliceBundleTexPng(bundle, albKey, out w, out h);
+        byte[]? albPng = MorphableWardrobe.SliceBundleTexPng(bundle, albKey, out w, out h);
         int nw = 0; int nh = 0;
-        byte[] nrmPng = MorphableWardrobe.SliceBundleTexPng(bundle, "skin_nrm", out nw, out nh);
+        byte[]? nrmPng = MorphableWardrobe.SliceBundleTexPng(bundle, "skin_nrm", out nw, out nh);
         int ow = 0; int oh = 0;
-        byte[] ormPng = MorphableWardrobe.SliceBundleTexPng(bundle, "skin_orm", out ow, out oh);
+        byte[]? ormPng = MorphableWardrobe.SliceBundleTexPng(bundle, "skin_orm", out ow, out oh);
         if (albPng == null || w <= 0 || h <= 0) { return null; }
 
         return PbrTextureSet.FromEncodedPngs(
@@ -369,7 +369,7 @@ public static class MorphableWardrobe {
             (ormPng != null && ow == w && oh == h) ? ormPng : null);
     }
 
-    internal static PbrTextureSet LoadEyeTextureSet(WardrobeBundle bundle, int irisRgb, bool clayMode) {
+    internal static PbrTextureSet? LoadEyeTextureSet(WardrobeBundle? bundle, int irisRgb, bool clayMode) {
         if (bundle == null || clayMode) { return null; }
         int r = (irisRgb >> 16) & 255;
         int g = (irisRgb >> 8) & 255;
@@ -388,13 +388,13 @@ public static class MorphableWardrobe {
 
         int w = 0;
         int h = 0;
-        byte[] eyePng = MorphableWardrobe.SliceBundleTexPng(bundle, eyeKey, out w, out h);
+        byte[]? eyePng = MorphableWardrobe.SliceBundleTexPng(bundle, eyeKey, out w, out h);
         if (eyePng == null || w <= 0 || h <= 0) { return null; }
 
         return PbrTextureSet.FromEncodedPngs("CC0_" + eyeKey, w, h, eyePng, null, null);
     }
 
-    internal static Mesh3D Build3DFiberBrowsAndLashes(WardrobeBundle bundle, MorphableContext ctx,
+    internal static Mesh3D Build3DFiberBrowsAndLashes(WardrobeBundle? bundle, MorphableContext ctx,
                                                       HumanoidParams p, string browKey, string lashKey) {
         if (bundle == null || p.ClayMode) { return new Mesh3D(); }
         List<Mesh3D> list = new List<Mesh3D>(2);
@@ -406,13 +406,13 @@ public static class MorphableWardrobe {
             ? HumanoidDetailBuilder.ShiftSrgb(p.HairRgb, 0.80f)
             : 0x1A1114;
 
-        PbrTextureSet unusedTex = null;
+        PbrTextureSet unusedTex;
         bool unusedAlpha = false;
         bool unusedDouble = false;
-        Mesh3D unusedLapel = null;
-        Mesh3D unusedTie = null;
+        Mesh3D unusedLapel;
+        Mesh3D unusedTie;
 
-        Mesh3D browMesh = MorphableWardrobe.FitAndSkinBundleItem(
+        Mesh3D? browMesh = MorphableWardrobe.FitAndSkinBundleItem(
             bundle, browKey, ctx, p, rawBrow, false, false, 0.0f,
             out unusedTex, out unusedAlpha, out unusedDouble, out unusedLapel, out unusedTie);
         if (browMesh != null && browMesh.IndexCount() > 0) {
@@ -420,7 +420,7 @@ public static class MorphableWardrobe {
         }
 
         if (p.EyeBlink < 0.72f) {
-            Mesh3D lashMesh = MorphableWardrobe.FitAndSkinBundleItem(
+            Mesh3D? lashMesh = MorphableWardrobe.FitAndSkinBundleItem(
                 bundle, lashKey, ctx, p, lashCol, false, false, 0.0f,
                 out unusedTex, out unusedAlpha, out unusedDouble, out unusedLapel, out unusedTie);
             if (lashMesh != null && lashMesh.IndexCount() > 0) {
@@ -430,7 +430,7 @@ public static class MorphableWardrobe {
         return MorphableHuman.PackMeshes(list);
     }
 
-    internal static void EmitHairAndWardrobeFromBundle(HumanoidModel model, WardrobeBundle bundle,
+    internal static void EmitHairAndWardrobeFromBundle(HumanoidModel model, WardrobeBundle? bundle,
                                                        MorphableContext ctx, HumanoidParams p,
                                                        string hairKey, List<string> garmentKeys, string shoeKey,
                                                        Mesh3D conformalScalpCap) {
@@ -441,12 +441,12 @@ public static class MorphableWardrobe {
                 model.EmitTexturedPart("HairStrand_Scalp", conformalScalpCap, scalpRgb, 0.54f, 0.0f, null, false, false);
             }
             if (hairKey != null && hairKey != "") {
-                PbrTextureSet hairTex = null;
+                PbrTextureSet hairTex;
                 bool hairAlpha = false;
                 bool hairDouble = true;
-                Mesh3D unusedA = null;
-                Mesh3D unusedB = null;
-                Mesh3D hairMesh = MorphableWardrobe.FitAndSkinBundleItem(
+                Mesh3D unusedA;
+                Mesh3D unusedB;
+                Mesh3D? hairMesh = MorphableWardrobe.FitAndSkinBundleItem(
                     bundle, hairKey, ctx, p, p.HairRgb, false, false, 0.0004f * ctx.FinalScale,
                     out hairTex, out hairAlpha, out hairDouble, out unusedA, out unusedB);
                 if (hairMesh != null && hairMesh.IndexCount() > 0) {
@@ -461,15 +461,15 @@ public static class MorphableWardrobe {
             string gKey = garmentKeys[i];
             bool isSuit = (gKey == "suit_male" || gKey == "suit_female");
             bool isLower = (gKey == "pants_wool");
-            PbrTextureSet gTex = null;
+            PbrTextureSet gTex;
             bool gAlpha = false;
             bool gDouble = false;
-            Mesh3D lapelMesh = null;
-            Mesh3D tieMesh = null;
+            Mesh3D lapelMesh;
+            Mesh3D tieMesh;
 
             float clearance = (isLower ? 0.0014f : 0.0013f) * ctx.FinalScale;
-            Mesh3D gMesh = MorphableWardrobe.FitAndSkinBundleItem(
-                bundle, gKey, ctx, p, isLower ? p.BottomRgb : p.TopRgb, isSuit, false, clearance,
+            Mesh3D? gMesh = MorphableWardrobe.FitAndSkinBundleItem(
+                bundle!, gKey, ctx, p, isLower ? p.BottomRgb : p.TopRgb, isSuit, false, clearance,
                 out gTex, out gAlpha, out gDouble, out lapelMesh, out tieMesh);
 
             string partName = isLower ? "LowerGarment" : (gKey == "dress_full" ? "SkirtPleats" : "UpperGarment");
@@ -490,13 +490,13 @@ public static class MorphableWardrobe {
 
         // 3. Real CC0 3D Footwear (`shoes_oxford`, `shoes_sneaker`, `shoes_flats`) planted flush on Y = 0.0f!
         if (shoeKey != null && shoeKey != "") {
-            PbrTextureSet sTex = null;
+            PbrTextureSet sTex;
             bool sAlpha = false;
             bool sDouble = false;
-            Mesh3D u1 = null;
-            Mesh3D u2 = null;
-            Mesh3D shoeMesh = MorphableWardrobe.FitAndSkinBundleItem(
-                bundle, shoeKey, ctx, p, p.ShoeRgb, false, true, 0.0008f * ctx.FinalScale,
+            Mesh3D u1;
+            Mesh3D u2;
+            Mesh3D? shoeMesh = MorphableWardrobe.FitAndSkinBundleItem(
+                bundle!, shoeKey, ctx, p, p.ShoeRgb, false, true, 0.0008f * ctx.FinalScale,
                 out sTex, out sAlpha, out sDouble, out u1, out u2);
             if (shoeMesh != null && shoeMesh.IndexCount() > 0) {
                 float shoeRough = shoeKey == "shoes_sneaker" ? 0.56f : 0.38f;
@@ -507,13 +507,13 @@ public static class MorphableWardrobe {
 
         // 4. Optional User-Supplied External `.mhclo` + `.obj` Community Assets
         if (p.CustomMhcloPaths != null) {
-            for (int c = 0; c < p.CustomMhcloPaths.Count; c = c + 1) {
+            for (int c = 0; c < p.CustomMhcloPaths!.Count; c = c + 1) {
                 MorphableWardrobe.EmitExternalMhclo(model, p.CustomMhcloPaths[c], c, ctx, p);
             }
         }
     }
 
-    private static Mesh3D FitAndSkinBundleItem(WardrobeBundle bundle, string itemKey,
+    private static Mesh3D? FitAndSkinBundleItem(WardrobeBundle? bundle, string itemKey,
                                                MorphableContext ctx, HumanoidParams p,
                                                int primarySrgb, bool splitSuitLapelAndTie,
                                                bool plantSoleToZero, float minBodyClearanceM,
@@ -525,7 +525,7 @@ public static class MorphableWardrobe {
         outLapelMesh = null;
         outTieMesh = null;
 
-        WardrobeItemEntry ie = null;
+        WardrobeItemEntry ie;
         if (bundle == null || !bundle.Items.TryGetValue(itemKey, out ie)) {
             return null;
         }
@@ -636,7 +636,7 @@ public static class MorphableWardrobe {
         }
 
         // Precompute linear RGB tint per role (0=Untinted, 1=TopRgb, 2=BottomRgb, 3=AccentRgb, 4=ShoeRgb, 5=HairRgb/primarySrgb)
-        Vector3[] roleColors = MorphableWardrobe.BuildRoleColorTable(p, primarySrgb, hasAlbedoTex);
+        Vector3[]? roleColors = MorphableWardrobe.BuildRoleColorTable(p, primarySrgb, hasAlbedoTex);
 
         Mesh3D mainDst = new Mesh3D();
         Dictionary<long, int> mainMap = new Dictionary<long, int>();
@@ -671,7 +671,7 @@ public static class MorphableWardrobe {
                 }
             }
 
-            Vector3 col = role < roleColors.Length ? roleColors[role] : roleColors[0];
+            Vector3 col = role < roleColors!.Length ? roleColors[role] : roleColors[0];
             MorphableWardrobe.EmitSafeItemTriangle(
                 targetMesh, targetMap, posedVerts, vNormals, uvs,
                 p0, t0, p1, t1, p2, t2, role, col);
@@ -903,7 +903,7 @@ public static class MorphableWardrobe {
         return id;
     }
 
-    private static Vector3[] BuildRoleColorTable(HumanoidParams p, int primarySrgb, bool hasAlbedoTex) {
+    private static Vector3[]? BuildRoleColorTable(HumanoidParams p, int primarySrgb, bool hasAlbedoTex) {
         Vector3[] tbl = new Vector3[6];
         if (p.ClayMode) {
             Vector3 clay = new Vector3(
@@ -928,14 +928,14 @@ public static class MorphableWardrobe {
         return tbl;
     }
 
-    private static Vector3 SrgbToTintedLinear(int srgb, float gain, float floorAdd) {
+    private static Vector3? SrgbToTintedLinear(int srgb, float gain, float floorAdd) {
         return new Vector3(
             Math.Clamp(HumanoidHeadBuilder.LinearChannel(srgb >> 16) * gain + floorAdd, 0.0f, 1.35f),
             Math.Clamp(HumanoidHeadBuilder.LinearChannel(srgb >> 8) * gain + floorAdd * 0.85f, 0.0f, 1.35f),
             Math.Clamp(HumanoidHeadBuilder.LinearChannel(srgb) * gain + floorAdd * 0.75f, 0.0f, 1.35f));
     }
 
-    private static PbrTextureSet LoadItemTextureSet(WardrobeBundle bundle, WardrobeItemEntry ie) {
+    private static PbrTextureSet? LoadItemTextureSet(WardrobeBundle bundle, WardrobeItemEntry ie) {
         if (ie.CachedTexSet != null) { return ie.CachedTexSet; }
         if (ie.AlbLength <= 0 && ie.NrmLength <= 0 && ie.OrmLength <= 0) { return null; }
 
@@ -943,36 +943,36 @@ public static class MorphableWardrobe {
         int h = ie.TexHeight;
         if (w <= 0 || h <= 0) { return null; }
 
-        byte[] albPng = ie.AlbLength > 0 ? MorphableWardrobe.SliceRawBytes(bundle.Raw, ie.AlbOffset, ie.AlbLength) : null;
-        byte[] nrmPng = ie.NrmLength > 0 ? MorphableWardrobe.SliceRawBytes(bundle.Raw, ie.NrmOffset, ie.NrmLength) : null;
-        byte[] ormPng = ie.OrmLength > 0 ? MorphableWardrobe.SliceRawBytes(bundle.Raw, ie.OrmOffset, ie.OrmLength) : null;
+        byte[]? albPng = ie.AlbLength > 0 ? MorphableWardrobe.SliceRawBytes(bundle.Raw, ie.AlbOffset, ie.AlbLength) : null;
+        byte[]? nrmPng = ie.NrmLength > 0 ? MorphableWardrobe.SliceRawBytes(bundle.Raw, ie.NrmOffset, ie.NrmLength) : null;
+        byte[]? ormPng = ie.OrmLength > 0 ? MorphableWardrobe.SliceRawBytes(bundle.Raw, ie.OrmOffset, ie.OrmLength) : null;
         if (albPng == null && nrmPng == null && ormPng == null) { return null; }
 
-        PbrTextureSet ts = PbrTextureSet.FromEncodedPngs("CC0_" + ie.Key, w, h, albPng, nrmPng, ormPng);
+        PbrTextureSet ts = PbrTextureSet.FromEncodedPngs("CC0_" + ie.Key, w, h, albPng!, nrmPng, ormPng);
         if (usePersistentCache) {
             ie.CachedTexSet = ts;
         }
         return ts;
     }
 
-    private static byte[] SliceBundleTexPng(WardrobeBundle bundle, string key, out int w, out int h) {
+    private static byte[]? SliceBundleTexPng(WardrobeBundle bundle, string key, out int w, out int h) {
         w = 0;
         h = 0;
-        WardrobeTexEntry te = null;
-        if (!bundle.Textures.TryGetValue(key, out te)) { return null; }
+        WardrobeTexEntry te;
+        if (!bundle.Textures!.TryGetValue(key, out te)) { return null; }
         w = te.Width;
         h = te.Height;
         if (te.RawPng != null) {
             return te.RawPng;
         }
-        byte[] pngSlice = MorphableWardrobe.SliceRawBytes(bundle.Raw, te.PngOffset, te.PngLength);
+        byte[]? pngSlice = MorphableWardrobe.SliceRawBytes(bundle.Raw, te.PngOffset, te.PngLength);
         if (usePersistentCache && pngSlice != null) {
             te.RawPng = pngSlice;
         }
         return pngSlice;
     }
 
-    private static byte[] SliceRawBytes(byte[] src, int offset, int length) {
+    private static byte[]? SliceRawBytes(byte[] src, int offset, int length) {
         if (length <= 0 || offset < 0 || offset + length > src.Length) { return null; }
         byte[] slice = new byte[length];
         NativeMemory.Copy((nint)slice, (nint)src + (nint)offset, length);

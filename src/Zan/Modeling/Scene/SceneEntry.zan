@@ -11,12 +11,12 @@ public sealed class SceneEntry {
     public List<int> Children = new List<int>();
     public Transform3D LocalTransform = Transform3D.Identity;
     public int MaterialIndex = -1;
-    public Mesh3D Mesh;
-    public SkinnedMesh3D SkinnedMesh;
-    public Skeleton Rig;
+    public Mesh3D? Mesh;
+    public SkinnedMesh3D? SkinnedMesh;
+    public Skeleton? Rig;
 
     // Hardware / multi-core instancing: when non-null and Count > 0, Mesh is instanced at Compose(WorldTransform, InstanceTransforms[k]).
-    public List<Transform3D> InstanceTransforms;
+    public List<Transform3D> InstanceTransforms = new List<Transform3D>();
 
     // Digital Twin semantic equipment identity & live MES/PLC status summary
     public string SemanticId = "";

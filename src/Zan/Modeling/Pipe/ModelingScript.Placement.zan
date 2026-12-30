@@ -31,7 +31,7 @@ public static partial class ModelingScript {
             throw new ArgumentException("on(@anchor, [face], [offset]) expects 1..3 arguments");
         }
         List<PartRecord> anchorParts = ModelingScript.LookupAnchorRegister(ctx, rawArgs[0]);
-        float[] aMin; float[] aMax;
+        float[] aMin = new float[3]; float[] aMax = new float[3];
         ModelingScript.ComputeGroupBounds(anchorParts, out aMin, out aMax);
         float[] sMin; float[] sMax;
         ModelingScript.ComputeGroupBounds(parts, out sMin, out sMax);
@@ -106,8 +106,8 @@ public static partial class ModelingScript {
         }
 
         bool hasAnchor = false;
-        float[] aMin = null;
-        float[] aMax = null;
+        float[] aMin = new float[3];
+        float[] aMax = new float[3];
         double scalarTarget = 0.0;
         if (rawArgs.Count >= 3) {
             string arg2 = rawArgs[2].Trim();
@@ -192,7 +192,7 @@ public static partial class ModelingScript {
                 : baseRec.Mesh;
             List<PartRecord> working = new List<PartRecord>();
             working.Add(new PartRecord(baseRec.Name, target, baseRec.Color, baseRec.MaterialSlot,
-                                       baseRec.FaceTags, ctx.UnitName, ctx.UnitScaleToMeters));
+                                       baseRec.FaceTags!, ctx.UnitName, ctx.UnitScaleToMeters));
 
             for (int p = 0; p < pairCount; p = p + 1) {
                 double tx = coords[p * 2] - cutMidX;
@@ -211,20 +211,20 @@ public static partial class ModelingScript {
                         PartRecord wRec = working[w];
                         List<CadSurfaceTag> palette = new List<CadSurfaceTag>();
                         palette.Add(CadSurfaceTag.Unclassified());
-                        int[] payA = ModelingScript.EncodeFaceTags(wRec.FaceTags, wRec.TriangleCount(), palette);
-                        int[] payB = ModelingScript.EncodeFaceTags(placedCutter.FaceTags, placedCutter.TriangleCount(), palette);
+                        int[]? payA = ModelingScript.EncodeFaceTags(wRec.FaceTags, wRec.TriangleCount(), palette);
+                        int[]? payB = ModelingScript.EncodeFaceTags(placedCutter.FaceTags!, placedCutter.TriangleCount(), palette);
 
                         List<int[]> outPayloads;
                         List<Mesh3D> resMeshes = MeshBoolean.ApplyPartsTagged(
                             wRec.Mesh, payA, placedCutter.Mesh, payB, CsgOp.Subtract, out outPayloads, 35.0f);
                         for (int r = 0; r < resMeshes.Count; r = r + 1) {
-                            CadSurfaceTag[] decoded = ModelingScript.DecodeFaceTags(
+                            CadSurfaceTag[]? decoded = ModelingScript.DecodeFaceTags(
                                 r < outPayloads.Count ? outPayloads[r] : null,
                                 resMeshes[r].IndexCount() / 3,
                                 palette);
                             int outCol = resMeshes[r].Colored() ? 0 : baseRec.Color;
                             nextChunks.Add(new PartRecord(baseRec.Name, resMeshes[r], outCol, baseRec.MaterialSlot,
-                                                          decoded, ctx.UnitName, ctx.UnitScaleToMeters));
+                                                          decoded!, ctx.UnitName, ctx.UnitScaleToMeters));
                         }
                     }
                     working = nextChunks;
@@ -261,7 +261,7 @@ public static partial class ModelingScript {
         if (!ModelingScript.IsValidIdentifier(clean)) {
             throw new ArgumentException("expected @anchor part/register name, got '" + rawToken + "'");
         }
-        List<PartRecord> found = null;
+        List<PartRecord> found;
         if (!ctx.Registers.TryGetValue(clean, out found) || found == null || found.Count == 0) {
             throw new ArgumentException("unknown or empty anchor '@" + clean + "'");
         }
@@ -316,7 +316,7 @@ public static partial class ModelingScript {
             }
 
             parts[k].Mesh = dst;
-            parts[k].FaceTags = ModelingScript.TransformFaceTags(parts[k].FaceTags, "move", delta);
+            parts[k].FaceTags = ModelingScript.TransformFaceTags(parts[k].FaceTags!, "move", delta);
             parts[k].RecomputeBounds();
         }
     }

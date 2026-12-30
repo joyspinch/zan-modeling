@@ -192,7 +192,7 @@ public static class ModelingQualityGate {
         int minParts = 6,
         int minTextureDim = 1024,
         bool requireBakedPbrMaps = true) {
-        if (creature == null || creature.Parts == null || creature.Parts.Count == 0) {
+        if (creature == null || creature.Parts == null || creature.Parts!.Count == 0) {
             ModelingQualityReport empty = new ModelingQualityReport();
             empty.AssetName = creature != null && creature.Name != "" ? creature.Name : "HeroCreature";
             empty.AddIssue("CreatureModel is null or contains no mesh parts.");
@@ -204,10 +204,10 @@ public static class ModelingQualityGate {
         int sockCount = creature.Sockets != null ? creature.Sockets.Count : 0;
         ModelingQualityReport report = ModelingQualityGate.CheckOrganicCreature(
             creature.Name, primaryMesh, primaryTex,
-            creature.Parts.Count, sockCount,
+            creature.Parts!.Count, sockCount,
             minTriangles, minDominantComponentRatio, minUvCoverage, requireBakedPbrMaps);
-        if (creature.Parts.Count < minParts) {
-            report.AddIssue("Hero creature part count (" + creature.Parts.Count.ToString()
+        if (creature.Parts!.Count < minParts) {
+            report.AddIssue("Hero creature part count (" + creature.Parts!.Count.ToString()
                 + ") is below AAA layering floor (" + minParts.ToString() + ").");
         }
         if (requireBakedPbrMaps) {
@@ -219,7 +219,7 @@ public static class ModelingQualityGate {
                     + ") is below AAA floor (" + minTextureDim.ToString() + ").");
             }
         }
-        if (creature.Rig == null || creature.Rig.Count() < 8) {
+        if (creature.Rig == null || creature.Rig!.Count() < 8) {
             report.AddIssue("Hero creature is missing an articulated skeleton (>= 8 bones).");
         }
         if (sockCount < 2) {

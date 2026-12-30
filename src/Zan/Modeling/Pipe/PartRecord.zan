@@ -15,12 +15,12 @@ public sealed class PartRecord {
     public float SmartMaterialTile = 0.0f;
     public string Unit = "m";
     public double UnitScaleToMeters = 1.0;
-    public CadSurfaceTag[] FaceTags;
+    public CadSurfaceTag[]? FaceTags;
     public float[] Min = new float[3];
     public float[] Max = new float[3];
 
     public PartRecord(string name, Mesh3D mesh, int color = 0, int materialSlot = -1,
-                      CadSurfaceTag[] faceTags = null, string unit = "m", double unitScaleToMeters = 1.0) {
+                      CadSurfaceTag[]? faceTags = null, string unit = "m", double unitScaleToMeters = 1.0) {
         if (mesh == null) { throw new ArgumentNullException("mesh"); }
         this.Name = name == null || name == "" ? "part" : name;
         this.Mesh = mesh;
@@ -38,14 +38,14 @@ public sealed class PartRecord {
     }
 
     public bool HasAnalyticTags() {
-        return this.FaceTags != null && this.FaceTags.Length == this.TriangleCount();
+        return this.FaceTags != null && this.FaceTags!.Length == this.TriangleCount();
     }
 
     public int CountFacesOfKind(CadSurfaceKind kind) {
         if (!this.HasAnalyticTags()) { return 0; }
         int target = (int)kind;
         int cnt = 0;
-        for (int i = 0; i < this.FaceTags.Length; i = i + 1) {
+        for (int i = 0; i < this.FaceTags!.Length; i = i + 1) {
             if (this.FaceTags[i].Kind == target) { cnt = cnt + 1; }
         }
         return cnt;
@@ -55,7 +55,7 @@ public sealed class PartRecord {
         if (!this.HasAnalyticTags()) { return 0; }
         int target = (int)kind;
         HashSet<int> seen = new HashSet<int>();
-        for (int i = 0; i < this.FaceTags.Length; i = i + 1) {
+        for (int i = 0; i < this.FaceTags!.Length; i = i + 1) {
             if (this.FaceTags[i].Kind == target && this.FaceTags[i].GroupId > 0) {
                 seen.Add(this.FaceTags[i].GroupId);
             }
@@ -82,9 +82,9 @@ public sealed class PartRecord {
     }
 
     public PartRecord CloneWithRemappedGroups(Mesh3D newMesh, ref int nextGroupId) {
-        CadSurfaceTag[] newTags = null;
+        CadSurfaceTag[]? newTags = null;
         int triCount = newMesh.IndexCount() / 3;
-        if (this.FaceTags != null && this.FaceTags.Length == triCount) {
+        if (this.FaceTags != null && this.FaceTags!.Length == triCount) {
             newTags = new CadSurfaceTag[triCount];
             Dictionary<int, int> groupMap = new Dictionary<int, int>();
             for (int i = 0; i < triCount; i = i + 1) {
@@ -102,7 +102,7 @@ public sealed class PartRecord {
                 }
             }
         }
-        PartRecord cloned = new PartRecord(this.Name, newMesh, this.Color, this.MaterialSlot, newTags, this.Unit, this.UnitScaleToMeters);
+        PartRecord cloned = new PartRecord(this.Name, newMesh, this.Color, this.MaterialSlot, newTags!, this.Unit, this.UnitScaleToMeters);
         cloned.SmartMaterial = this.SmartMaterial;
         cloned.SmartMaterialTile = this.SmartMaterialTile;
         return cloned;

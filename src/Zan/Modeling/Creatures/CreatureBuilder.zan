@@ -167,7 +167,7 @@ public static class CreatureBuilder {
         return ImageGuidedSculptor.MirrorSymmetryX(CreatureAnatomyKit.MergeMeshes(lids), true);
     }
 
-    private static Mesh3D BuildWolfManeAndSpines(Mesh3D bodyMesh, float s) {
+    private static Mesh3D BuildWolfManeAndSpines(Mesh3D? bodyMesh, float s) {
         List<Mesh3D> all = new List<Mesh3D>(6);
         // Swept-back feral fur-crest stamp (wider, lower-profile, sharply swept back along spine)
         Vector3[] crestPts = new Vector3[] {
@@ -187,7 +187,7 @@ public static class CreatureBuilder {
             new Vector3(0.0f, 0.90f * s, -0.34f * s)
         };
         all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
-            bodyMesh, maneTuftStamp, centerMane, 12, 1.15f, 0.55f, -0.016f * s));
+            bodyMesh!, maneTuftStamp, centerMane, 12, 1.15f, 0.55f, -0.016f * s));
 
         // Flanking layered neck ruff & shoulder hackles for lush alpha-wolf silhouette
         for (int side = -1; side <= 1; side = side + 2) {
@@ -198,12 +198,12 @@ public static class CreatureBuilder {
                 new Vector3(sx * 0.24f * s, 0.92f * s, 0.18f * s)
             };
             all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
-                bodyMesh, maneTuftStamp, ruffRow, 6, 1.05f, 0.72f, -0.014f * s));
+                bodyMesh!, maneTuftStamp, ruffRow, 6, 1.05f, 0.72f, -0.014f * s));
         }
         return CreatureAnatomyKit.MergeMeshes(all);
     }
 
-    private static Mesh3D BuildWolfArmorAndSpurs(Mesh3D bodyMesh, float s) {
+    private static Mesh3D BuildWolfArmorAndSpurs(Mesh3D? bodyMesh, float s) {
         List<Mesh3D> all = new List<Mesh3D>(10);
         Mesh3D plateStamp = CreatureAnatomyKit.BuildArmorOsteodermStamp(s);
 
@@ -216,7 +216,7 @@ public static class CreatureBuilder {
                 new Vector3(sx * 0.26f * s, 0.80f * s, 0.06f * s)
             };
             all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
-                bodyMesh, plateStamp, shoulderRow, 4, 1.15f, 0.85f, -0.016f * s));
+                bodyMesh!, plateStamp, shoulderRow, 4, 1.15f, 0.85f, -0.016f * s));
         }
 
         // Sharp elbow & hock spurs matching asymmetric predatory pose
@@ -380,8 +380,8 @@ public static class CreatureBuilder {
         Mesh3D highBody = highParts[0];
 
         // Layer 3B: Chiseled fur displacement + 1024x1024 High-to-Low PBR Smart Material Baking (matte velvety fur)
-        Mesh3D bodyMesh;
-        PbrTextureSet bodyTextures = null;
+        Mesh3D? bodyMesh;
+        PbrTextureSet? bodyTextures = null;
         if (bakePbr) {
             Mesh3D sculptedHigh = SurfaceReliefSculptor.ApplyTriplanarAlphaRelief(
                 highBody, SurfaceReliefSculptor.PatternChiseledFur, 0.0048f * s, 0.056f * s, 40.0f);
@@ -422,7 +422,7 @@ public static class CreatureBuilder {
         } else {
             bodyMesh = MeshSimplifier.Simplify(highBody, 5200, 1.0e9f, 42.0f);
         }
-        model.AddPart("Body", bodyMesh, bodyColor, 0.78f, 0.02f, bodyTextures, false);
+        model.AddPart("Body", bodyMesh, bodyColor, 0.78f, 0.02f, bodyTextures!, false);
 
         PbrTextureSet hornTex = bakePbr
             ? CreatureTextureFactory.BuildHornBonePbr(0x231E1A, accentColor, 512)
@@ -833,7 +833,7 @@ public static class CreatureBuilder {
     }
 
     // Real 3D silhouette osteoderm armor plates & limb spurs across brow, snout, shoulders, elbows & hocks
-    private static Mesh3D BuildDragonArmorPlates(Mesh3D bodyMesh, float s) {
+    private static Mesh3D BuildDragonArmorPlates(Mesh3D? bodyMesh, float s) {
         List<Mesh3D> all = new List<Mesh3D>(12);
         Mesh3D plateStamp = CreatureBuilder.BuildArmorOsteodermStamp(s);
         Mesh3D spikeStamp = CreatureBuilder.BuildDorsalSpineStamp(s);
@@ -845,7 +845,7 @@ public static class CreatureBuilder {
             new Vector3(0.0f, 1.85f * s, 0.94f * s)
         };
         all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
-            bodyMesh, plateStamp, snoutCrest, 5, 0.65f, 0.95f, -0.008f * s));
+            bodyMesh!, plateStamp, snoutCrest, 5, 0.65f, 0.95f, -0.008f * s));
 
         // 2. Twin armored brow ridges + shoulder pauldron rows + lateral flank scale ridges
         for (int side = -1; side <= 1; side = side + 2) {
@@ -856,7 +856,7 @@ public static class CreatureBuilder {
                 new Vector3(sx * 0.098f * s, 1.845f * s, 0.89f * s)
             };
             all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
-                bodyMesh, plateStamp, browRow, 4, 0.55f, 0.85f, -0.006f * s));
+                bodyMesh!, plateStamp, browRow, 4, 0.55f, 0.85f, -0.006f * s));
 
             Vector3[] shoulderPauldron = new Vector3[] {
                 new Vector3(sx * 0.30f * s, 1.24f * s, 0.42f * s),
@@ -864,7 +864,7 @@ public static class CreatureBuilder {
                 new Vector3(sx * 0.32f * s, 1.10f * s, 0.12f * s)
             };
             all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
-                bodyMesh, plateStamp, shoulderPauldron, 5, 1.35f, 1.05f, -0.012f * s));
+                bodyMesh!, plateStamp, shoulderPauldron, 5, 1.35f, 1.05f, -0.012f * s));
 
             Vector3[] flankRidge = new Vector3[] {
                 new Vector3(sx * 0.28f * s, 1.02f * s,  0.14f * s),
@@ -872,7 +872,7 @@ public static class CreatureBuilder {
                 new Vector3(sx * 0.26f * s, 0.84f * s, -0.44f * s)
             };
             all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
-                bodyMesh, plateStamp, flankRidge, 6, 1.05f, 0.85f, -0.010f * s));
+                bodyMesh!, plateStamp, flankRidge, 6, 1.05f, 0.85f, -0.010f * s));
         }
 
         // 3. Sharp elbow & hock spurs matching asymmetric hero pose
@@ -897,7 +897,7 @@ public static class CreatureBuilder {
         };
         all.Add(ImageGuidedSculptor.MirrorSymmetryX(
             SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
-                bodyMesh, spikeStamp, neckSideR, 3, 0.58f, 0.45f, -0.008f * s), true));
+                bodyMesh!, spikeStamp, neckSideR, 3, 0.58f, 0.45f, -0.008f * s), true));
 
         return CreatureBuilder.MergeMeshes(all);
     }
@@ -1090,8 +1090,8 @@ public static class CreatureBuilder {
         Mesh3D highBody = highParts[0];
 
         // Layer 3B: Deep hexagonal dragon-scale relief + 1024x1024 High-to-Low PBR Smart Material Baking
-        Mesh3D bodyMesh;
-        PbrTextureSet bodyTextures = null;
+        Mesh3D? bodyMesh;
+        PbrTextureSet? bodyTextures = null;
         if (bakePbr) {
             Mesh3D sculptedHigh = SurfaceReliefSculptor.ApplyTriplanarAlphaRelief(
                 highBody, SurfaceReliefSculptor.PatternReptileHex, 0.0052f * s, 0.068f * s, 40.0f);
@@ -1132,7 +1132,7 @@ public static class CreatureBuilder {
         } else {
             bodyMesh = MeshSimplifier.Simplify(highBody, 6400, 1.0e9f, 42.0f);
         }
-        model.AddPart("DragonBody", bodyMesh, scaleColor, 0.50f, 0.16f, bodyTextures, false);
+        model.AddPart("DragonBody", bodyMesh, scaleColor, 0.50f, 0.16f, bodyTextures!, false);
 
         // Generate reusable procedural PBR textures for secondary anatomical layers
         PbrTextureSet wingTex = bakePbr
@@ -1220,7 +1220,7 @@ public static class CreatureBuilder {
         };
         Mesh3D spineStamp = CreatureBuilder.BuildDorsalSpineStamp(s);
         Mesh3D dorsalSpines = SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
-            bodyMesh, spineStamp, spineCurve, 26, 1.28f, 0.46f, -0.012f * s);
+            bodyMesh!, spineStamp, spineCurve, 26, 1.28f, 0.46f, -0.012f * s);
         model.AddPart("DorsalSpines", dorsalSpines, hornColor, 0.38f, 0.16f, hornTex, false);
 
         // Layer 2G: Independent Razor-Sharp Obsidian/Bone Claws (12 paw talons + 2 wing-wrist spurs)
@@ -1390,7 +1390,7 @@ public static class CreatureBuilder {
         return CreatureAnatomyKit.MergeMeshes(list);
     }
 
-    private static Mesh3D BuildBruteArmorPlates(Mesh3D bodyMesh, float s) {
+    private static Mesh3D BuildBruteArmorPlates(Mesh3D? bodyMesh, float s) {
         List<Mesh3D> all = new List<Mesh3D>(12);
         Mesh3D plateStamp = CreatureAnatomyKit.BuildArmorOsteodermStamp(s * 1.45f);
 
@@ -1402,7 +1402,7 @@ public static class CreatureBuilder {
             new Vector3(-0.52f * s, 1.34f * s,  0.05f * s)
         };
         all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
-            bodyMesh, plateStamp, leftPauldronA, 5, 1.55f, 1.25f, -0.016f * s));
+            bodyMesh!, plateStamp, leftPauldronA, 5, 1.55f, 1.25f, -0.016f * s));
 
         Vector3[] leftPauldronB = new Vector3[] {
             new Vector3(-0.36f * s, 1.60f * s, -0.02f * s),
@@ -1410,7 +1410,7 @@ public static class CreatureBuilder {
             new Vector3(-0.54f * s, 1.40f * s, -0.04f * s)
         };
         all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
-            bodyMesh, plateStamp, leftPauldronB, 4, 1.40f, 1.10f, -0.016f * s));
+            bodyMesh!, plateStamp, leftPauldronB, 4, 1.40f, 1.10f, -0.016f * s));
 
         // Lighter rugged right shoulder guard (+X: leaves weapon-swing arm agile)
         Vector3[] rightPauldron = new Vector3[] {
@@ -1419,7 +1419,7 @@ public static class CreatureBuilder {
             new Vector3(0.54f * s, 1.45f * s,  0.04f * s)
         };
         all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
-            bodyMesh, plateStamp, rightPauldron, 4, 1.30f, 1.05f, -0.016f * s));
+            bodyMesh!, plateStamp, rightPauldron, 4, 1.30f, 1.05f, -0.016f * s));
 
         // Heavy armored forearm bracers on both arms
         Vector3[] leftBracer = new Vector3[] {
@@ -1428,7 +1428,7 @@ public static class CreatureBuilder {
             new Vector3(-0.56f * s, 0.84f * s, 0.24f * s)
         };
         all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
-            bodyMesh, plateStamp, leftBracer, 4, 1.05f, 0.95f, -0.012f * s));
+            bodyMesh!, plateStamp, leftBracer, 4, 1.05f, 0.95f, -0.012f * s));
 
         Vector3[] rightBracer = new Vector3[] {
             new Vector3(0.64f * s, 1.16f * s, 0.12f * s),
@@ -1436,7 +1436,7 @@ public static class CreatureBuilder {
             new Vector3(0.66f * s, 0.96f * s, 0.30f * s)
         };
         all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
-            bodyMesh, plateStamp, rightBracer, 4, 1.05f, 0.95f, -0.012f * s));
+            bodyMesh!, plateStamp, rightBracer, 4, 1.05f, 0.95f, -0.012f * s));
 
         // Armored knee guards matching asymmetric stance
         Vector3[] leftKnee = new Vector3[] {
@@ -1444,19 +1444,19 @@ public static class CreatureBuilder {
             new Vector3(-0.26f * s, 0.44f * s, 0.24f * s)
         };
         all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
-            bodyMesh, plateStamp, leftKnee, 2, 1.15f, 1.00f, -0.012f * s));
+            bodyMesh!, plateStamp, leftKnee, 2, 1.15f, 1.00f, -0.012f * s));
 
         Vector3[] rightKnee = new Vector3[] {
             new Vector3(0.28f * s, 0.54f * s, 0.05f * s),
             new Vector3(0.28f * s, 0.44f * s, 0.04f * s)
         };
         all.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
-            bodyMesh, plateStamp, rightKnee, 2, 1.15f, 1.00f, -0.012f * s));
+            bodyMesh!, plateStamp, rightKnee, 2, 1.15f, 1.00f, -0.012f * s));
 
         return CreatureAnatomyKit.MergeMeshes(all);
     }
 
-    private static Mesh3D BuildBruteShoulderSpikes(Mesh3D bodyMesh, float s) {
+    private static Mesh3D BuildBruteShoulderSpikes(Mesh3D? bodyMesh, float s) {
         List<Mesh3D> list = new List<Mesh3D>(12);
         // Fierce war-pauldron iron spikes jutting outward/upward from left heavy pauldron
         list.Add(CreatureAnatomyKit.BuildCurvedTalon(
@@ -1491,7 +1491,7 @@ public static class CreatureBuilder {
         };
         Mesh3D spineStamp = CreatureAnatomyKit.BuildDorsalSpineStamp(s * 0.92f);
         list.Add(SurfaceDetailTransfer.ScatterAlongCurveOnSurface(
-            bodyMesh, spineStamp, backCurve, 6, 1.05f, 0.65f, -0.014f * s));
+            bodyMesh!, spineStamp, backCurve, 6, 1.05f, 0.65f, -0.014f * s));
 
         return CreatureAnatomyKit.MergeMeshes(list);
     }
@@ -1688,8 +1688,8 @@ public static class CreatureBuilder {
         Mesh3D highBody = highParts[0];
 
         // Layer 3B: Craggy monster hide relief + 1024x1024 High-to-Low PBR Smart Material Baking
-        Mesh3D bodyMesh;
-        PbrTextureSet bodyTextures = null;
+        Mesh3D? bodyMesh;
+        PbrTextureSet? bodyTextures = null;
         if (bakePbr) {
             Mesh3D sculptedHigh = SurfaceReliefSculptor.ApplyTriplanarAlphaRelief(
                 highBody, SurfaceReliefSculptor.PatternReptileHex, 0.0038f * s, 0.065f * s, 40.0f);
@@ -1730,7 +1730,7 @@ public static class CreatureBuilder {
         } else {
             bodyMesh = MeshSimplifier.Simplify(highBody, 5600, 1.0e9f, 42.0f);
         }
-        model.AddPart("MonsterBody", bodyMesh, skinColor, 0.78f, 0.03f, bodyTextures, false);
+        model.AddPart("MonsterBody", bodyMesh, skinColor, 0.78f, 0.03f, bodyTextures!, false);
 
         PbrTextureSet hornTex = bakePbr
             ? CreatureTextureFactory.BuildHornBonePbr(0x261E16, hornColor, 512)

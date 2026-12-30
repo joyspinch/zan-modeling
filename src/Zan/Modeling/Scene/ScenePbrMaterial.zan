@@ -25,7 +25,7 @@ public sealed class ScenePbrMaterial {
     // When true, packed ORM G/B channels act as [0..1] micro-multipliers scaled by Roughness/Metallic
     // (matching standard glTF 2.0 roughnessFactor * orm.g semantics for shared micro-surface maps).
     public bool ScaleOrmWithFactors = false;
-    public PbrTextureSet Textures = null;
+    public PbrTextureSet? Textures = null;
 
     public static ScenePbrMaterial FromSrgb(string name, int rgb, float roughness = 0.7f,
                                             float metallic = 0.0f, bool doubleSided = false) {
@@ -43,7 +43,7 @@ public sealed class ScenePbrMaterial {
 
     public static ScenePbrMaterial FromClearcoat(string name, int rgb, float baseRoughness, float baseMetallic,
                                                  float clearcoat = 1.0f, float clearcoatRoughness = 0.04f,
-                                                 PbrTextureSet textures = null) {
+                                                 PbrTextureSet? textures = null) {
         ScenePbrMaterial mat = ScenePbrMaterial.FromSrgb(
             name, textures != null ? 0xFFFFFF : rgb, baseRoughness, baseMetallic, false);
         mat.Clearcoat = Math.Clamp(clearcoat, 0.0f, 1.0f);
@@ -53,7 +53,7 @@ public sealed class ScenePbrMaterial {
     }
 
     public static ScenePbrMaterial FromGlazing(string name, int tintSrgb = 0x1A303A, float opacity = 0.38f,
-                                               float roughness = 0.025f, PbrTextureSet textures = null) {
+                                               float roughness = 0.025f, PbrTextureSet? textures = null) {
         ScenePbrMaterial mat = ScenePbrMaterial.FromSrgb(
             name, textures != null ? 0xFFFFFF : tintSrgb, roughness, 0.0f, true);
         mat.BaseColorA = textures != null ? 1.0f : Math.Clamp(opacity, 0.05f, 1.0f);
@@ -75,7 +75,7 @@ public sealed class ScenePbrMaterial {
     }
 
     public static ScenePbrMaterial FromCloth(string name, int clothSrgb, float roughness = 0.82f,
-                                             float sheen = 0.65f, PbrTextureSet textures = null) {
+                                             float sheen = 0.65f, PbrTextureSet? textures = null) {
         ScenePbrMaterial mat = ScenePbrMaterial.FromSrgb(
             name, textures != null ? 0xFFFFFF : clothSrgb, roughness, 0.0f, false);
         mat.Sheen = Math.Clamp(sheen, 0.0f, 1.0f);

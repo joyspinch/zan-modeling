@@ -14,7 +14,7 @@ namespace Zan.Modeling.Creatures;
 public sealed class CreatureModel {
     public string Name = "Creature";
     public CreatureArchetype Archetype = CreatureArchetype.QuadrupedBeast;
-    public List<Mesh3D> Parts = new List<Mesh3D>();
+    public List<Mesh3D>? Parts = new List<Mesh3D>();
     public List<string> PartNames = new List<string>();
     public List<int> PartColors = new List<int>();
     public List<float> PartRoughness = new List<float>();
@@ -23,14 +23,14 @@ public sealed class CreatureModel {
     public List<bool> PartDoubleSided = new List<bool>();
     public List<float> PartEmissiveStrength = new List<float>();
     public Dictionary<string, Vector3> Sockets = new Dictionary<string, Vector3>();
-    public Skeleton Rig;
-    public SkinnedMesh3D SkinnedBody;
-    public GameAssetPackage BakedPackage;
+    public Skeleton? Rig;
+    public SkinnedMesh3D? SkinnedBody;
+    public GameAssetPackage? BakedPackage;
 
-    public void AddPart(string name, Mesh3D mesh, int srgb, float roughness, float metallic,
-                        PbrTextureSet textures = null, bool doubleSided = false, float emissiveStrength = 0.0f) {
+    public void AddPart(string name, Mesh3D? mesh, int srgb, float roughness, float metallic,
+                        PbrTextureSet? textures = null, bool doubleSided = false, float emissiveStrength = 0.0f) {
         if (mesh == null || mesh.IndexCount() == 0) { return; }
-        this.Parts.Add(mesh);
+        this.Parts!.Add(mesh);
         this.PartNames.Add(name != null && name != "" ? name : "Part");
         this.PartColors.Add(srgb);
         this.PartRoughness.Add(roughness);
@@ -53,7 +53,7 @@ public sealed class CreatureModel {
 
     public int TotalVertices() {
         int sum = 0;
-        for (int i = 0; i < this.Parts.Count; i = i + 1) {
+        for (int i = 0; i < this.Parts!.Count; i = i + 1) {
             sum = sum + this.Parts[i].VertexCount();
         }
         return sum;
@@ -61,7 +61,7 @@ public sealed class CreatureModel {
 
     public int TotalTriangles() {
         int sum = 0;
-        for (int i = 0; i < this.Parts.Count; i = i + 1) {
+        for (int i = 0; i < this.Parts!.Count; i = i + 1) {
             sum = sum + this.Parts[i].IndexCount() / 3;
         }
         return sum;
@@ -70,7 +70,7 @@ public sealed class CreatureModel {
     // Combines all static parts into a single Mesh3D (useful for voxel fusion, skinning, or baking).
     public Mesh3D CombineParts() {
         Mesh3D merged = new Mesh3D();
-        for (int p = 0; p < this.Parts.Count; p = p + 1) {
+        for (int p = 0; p < this.Parts!.Count; p = p + 1) {
             Mesh3D src = this.Parts[p];
             if (src == null || src.VertexCount() == 0) { continue; }
             if (merged.VertexCount() + src.VertexCount() >= 65500) { break; }
@@ -103,7 +103,7 @@ public sealed class CreatureModel {
         foreach (KeyValuePair<string, Vector3> kv in this.Sockets) {
             lod.Sockets[kv.Key] = kv.Value;
         }
-        for (int i = 0; i < this.Parts.Count; i = i + 1) {
+        for (int i = 0; i < this.Parts!.Count; i = i + 1) {
             Mesh3D m = r >= 0.999f ? this.Parts[i] : MeshSimplifier.SimplifyRatio(this.Parts[i], r, 45.0f);
             float em = i < this.PartEmissiveStrength.Count ? this.PartEmissiveStrength[i] : 0.0f;
             lod.AddPart(this.PartNames[i], m, this.PartColors[i], this.PartRoughness[i],

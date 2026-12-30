@@ -17,8 +17,8 @@ public static class ThreeViewPipeBuilder {
     private sealed class ViewMask {
         public int Width;
         public int Height;
-        public bool[] Mask;
-        public byte[] Rgb;
+        public bool[] Mask = new bool[0];
+        public byte[] Rgb = new byte[0];
     }
 
     public static ThreeViewResult ReconstructFromPreviewPng(byte[] fourQuadPreviewPng, int maxStations = 36,
@@ -68,15 +68,15 @@ public static class ThreeViewPipeBuilder {
 
         int stations = Math.Clamp(maxStations, 6, 96);
         string bestPipe = "";
-        List<Mesh3D> bestParts = null;
-        List<int> bestColors = null;
+        List<Mesh3D>? bestParts = null;
+        List<int>? bestColors = null;
         float bestMeanIoU = -1.0f;
         float bestF = 0.0f;
         float bestS = 0.0f;
         float bestT = 0.0f;
-        bool[] bestPredF = null;
-        bool[] bestPredS = null;
-        bool[] bestPredT = null;
+        bool[] bestPredF = new bool[0];
+        bool[] bestPredS = new bool[0];
+        bool[] bestPredT = new bool[0];
 
         if (axis == "z") {
             double[] exps = new double[] { 2.0, 3.2, 5.0, 8.0, 12.0 };
@@ -663,13 +663,13 @@ public static class ThreeViewPipeBuilder {
         return sb.ToString();
     }
 
-    private static void EvaluateOrthogonalIoU(List<Mesh3D> parts, List<int> colors,
+    private static void EvaluateOrthogonalIoU(List<Mesh3D>? parts, List<int>? colors,
                                               ViewMask fRef, ViewMask sRef, ViewMask tRef,
                                               out float fIoU, out float sIoU, out float tIoU,
                                               out bool[] fPred, out bool[] sPred, out bool[] tPred) {
         float[] min = new float[] { float.MaxValue, float.MaxValue, float.MaxValue };
         float[] max = new float[] { -float.MaxValue, -float.MaxValue, -float.MaxValue };
-        for (int k = 0; k < parts.Count; k = k + 1) {
+        for (int k = 0; k < parts!.Count; k = k + 1) {
             float[] v = parts[k].VertexArray();
             int step = parts[k].StrideFloats();
             for (int i = 0; i < v.Length; i = i + step) {
@@ -695,14 +695,14 @@ public static class ThreeViewPipeBuilder {
             raster.ClearLights();
 
             fIoU = ThreeViewPipeBuilder.RenderOrthoAndIoU(raster, rw, rh, parts, colors, box, 0.0, 0.0, fRef, out fPred);
-            sIoU = ThreeViewPipeBuilder.RenderOrthoAndIoU(raster, rw, rh, parts, colors, box, Math.PI * 0.5, 0.0, sRef, out sPred);
-            tIoU = ThreeViewPipeBuilder.RenderOrthoAndIoU(raster, rw, rh, parts, colors, box, Math.PI * 0.5, Math.PI * 0.5, tRef, out tPred);
+            sIoU = ThreeViewPipeBuilder.RenderOrthoAndIoU(raster, rw, rh, parts!, colors!, box, Math.PI * 0.5, 0.0, sRef, out sPred);
+            tIoU = ThreeViewPipeBuilder.RenderOrthoAndIoU(raster, rw, rh, parts!, colors!, box, Math.PI * 0.5, Math.PI * 0.5, tRef, out tPred);
         } finally {
             raster.Dispose();
         }
     }
 
-    private static float RenderOrthoAndIoU(SoftRaster3D raster, int rw, int rh, List<Mesh3D> parts, List<int> colors,
+    private static float RenderOrthoAndIoU(SoftRaster3D raster, int rw, int rh, List<Mesh3D>? parts, List<int>? colors,
                                            double[] box, double yaw, double pitch, ViewMask refView, out bool[] predResized) {
         float c = (float)Math.Cos(yaw);
         float s = (float)Math.Sin(yaw);
@@ -723,7 +723,7 @@ public static class ThreeViewPipeBuilder {
         });
         raster.Clear(0xFF000000);
 
-        for (int k = 0; k < parts.Count; k = k + 1) {
+        for (int k = 0; k < parts!.Count; k = k + 1) {
             float[] v = parts[k].VertexArray();
             ushort[] ix = parts[k].IndexArray();
             int step = parts[k].StrideFloats();

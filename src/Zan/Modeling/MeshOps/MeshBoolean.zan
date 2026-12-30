@@ -48,7 +48,7 @@ internal sealed class BspPoly {
         return new BspPoly(copy, this.Nx, this.Ny, this.Nz, this.W, this.TagPayload);
     }
 
-    public static BspPoly FromTriangle(BspVertex a, BspVertex b, BspVertex c, int tagPayload) {
+    public static BspPoly? FromTriangle(BspVertex a, BspVertex b, BspVertex c, int tagPayload) {
         double ux = b.X - a.X; double uy = b.Y - a.Y; double uz = b.Z - a.Z;
         double vx = c.X - a.X; double vy = c.Y - a.Y; double vz = c.Z - a.Z;
         double cx = uy * vz - uz * vy;
@@ -313,15 +313,15 @@ public static class MeshBoolean {
 
     // Performs CSG boolean while propagating per-triangle integer payloads (`(slot << 1) | flippedBit`).
     // Bit 0 of each returned payload toggles whenever a face's orientation is inverted (e.g. inner cavity walls from Subtract).
-    public static List<Mesh3D> ApplyPartsTagged(Mesh3D meshA, int[] triPayloadsA,
-                                                Mesh3D meshB, int[] triPayloadsB,
+    public static List<Mesh3D> ApplyPartsTagged(Mesh3D meshA, int[]? triPayloadsA,
+                                                Mesh3D meshB, int[]? triPayloadsB,
                                                 CsgOp op, out List<int[]> outChunkPayloads,
                                                 float creaseAngleDeg = 35.0f, int maxVertsPerChunk = 60000) {
         if (meshA == null || meshB == null) { throw new ArgumentNullException("meshA/meshB"); }
         outChunkPayloads = new List<int[]>();
         bool colored = meshA.Colored() || meshB.Colored();
         List<BspPoly> pa = MeshBoolean.MeshToPolys(meshA, triPayloadsA);
-        List<BspPoly> pb = MeshBoolean.MeshToPolys(meshB, triPayloadsB);
+        List<BspPoly> pb = MeshBoolean.MeshToPolys(meshB, triPayloadsB!);
 
         if (pa.Count == 0) {
             List<Mesh3D> fb = new List<Mesh3D>();
@@ -335,7 +335,7 @@ public static class MeshBoolean {
             List<Mesh3D> fa = new List<Mesh3D>();
             if (op != CsgOp.Intersect) {
                 fa.Add(meshA);
-                outChunkPayloads.Add(MeshBoolean.CopyOrZeroPayloads(triPayloadsA, meshA.IndexCount() / 3));
+                outChunkPayloads.Add(MeshBoolean.CopyOrZeroPayloads(triPayloadsA!, meshA.IndexCount() / 3));
             }
             return fa;
         }
@@ -494,7 +494,7 @@ public static class MeshBoolean {
         return MeshBoolean.PolysToMeshes(res, colored, creaseAngleDeg, maxVertsPerChunk, out outChunkPayloads);
     }
 
-    private static int[] CopyOrZeroPayloads(int[] src, int triCount) {
+    private static int[] CopyOrZeroPayloads(int[]? src, int triCount) {
         int[] dst = new int[triCount];
         if (src != null) {
             int n = Math.Min(src.Length, triCount);
@@ -546,7 +546,7 @@ public static class MeshBoolean {
         }
     }
 
-    private static List<BspPoly> MeshToPolys(Mesh3D m, int[] triPayloads) {
+    private static List<BspPoly> MeshToPolys(Mesh3D m, int[]? triPayloads) {
         int triCount = m.IndexCount() / 3;
         List<BspPoly> list = new List<BspPoly>(triCount);
         float[] v = m.VertexArray();
@@ -560,7 +560,7 @@ public static class MeshBoolean {
             BspVertex vb = MeshBoolean.ReadVert(v, (int)ix[bi + 1] * step, col);
             BspVertex vc = MeshBoolean.ReadVert(v, (int)ix[bi + 2] * step, col);
             int payload = hasTags ? triPayloads[t] : 0;
-            BspPoly poly = BspPoly.FromTriangle(va, vb, vc, payload);
+            BspPoly? poly = BspPoly.FromTriangle(va, vb, vc, payload);
             if (poly != null) { list.Add(poly); }
         }
         return list;
@@ -713,7 +713,7 @@ public static class MeshBoolean {
             for (int dy = -1; dy <= 1; dy = dy + 1) {
                 for (int dz = -1; dz <= 1; dz = dz + 1) {
                     long hk = MeshBoolean.GridKey(gx + dx, gy + dy, gz + dz);
-                    List<int> bucket = null;
+                    List<int> bucket;
                     if (grid.TryGetValue(hk, out bucket)) {
                         for (int b = 0; b < bucket.Count; b = b + 1) {
                             int id = bucket[b];
@@ -734,7 +734,7 @@ public static class MeshBoolean {
         cy.Add(y);
         cz.Add(z);
         long ownKey = MeshBoolean.GridKey(gx, gy, gz);
-        List<int> ownBucket = null;
+        List<int> ownBucket;
         if (!grid.TryGetValue(ownKey, out ownBucket)) {
             ownBucket = new List<int>(4);
             grid[ownKey] = ownBucket;
@@ -793,8 +793,8 @@ public static class MeshBoolean {
             int[] ids = polyIds[p];
             int m = ids.Length;
             bool modified = false;
-            List<BspVertex> newV = null;
-            List<int> newIds = null;
+            List<BspVertex>? newV = null;
+            List<int>? newIds = null;
 
             for (int i = 0; i < m; i = i + 1) {
                 int j = (i + 1) % m;
@@ -808,8 +808,8 @@ public static class MeshBoolean {
 
                 if (fCnt <= rCnt) {
                     if (modified) {
-                        newV.Add(poly.Verts[i]);
-                        newIds.Add(u);
+                        newV!.Add(poly.Verts[i]);
+                        newIds!.Add(u);
                     }
                     continue;
                 }
@@ -820,8 +820,8 @@ public static class MeshBoolean {
                 double lenSq = dx * dx + dy * dy + dz * dz;
                 if (lenSq <= epsSq * 4.0) {
                     if (modified) {
-                        newV.Add(poly.Verts[i]);
-                        newIds.Add(u);
+                        newV!.Add(poly.Verts[i]);
+                        newIds!.Add(u);
                     }
                     continue;
                 }
@@ -830,8 +830,8 @@ public static class MeshBoolean {
                 double loY = Math.Min(uy, vy) - eps; double hiY = Math.Max(uy, vy) + eps;
                 double loZ = Math.Min(uz, vz) - eps; double hiZ = Math.Max(uz, vz) + eps;
 
-                List<double> splitT = null;
-                List<int> splitW = null;
+                List<double>? splitT = null;
+                List<int>? splitW = null;
                 for (int c = 0; c < candVerts.Count; c = c + 1) {
                     int w = candVerts[c];
                     if (w == u || w == v) { continue; }
@@ -853,14 +853,14 @@ public static class MeshBoolean {
                             splitW = new List<int>(4);
                         }
                         splitT.Add(t);
-                        splitW.Add(w);
+                        splitW!.Add(w);
                     }
                 }
 
                 if (splitT == null) {
                     if (modified) {
-                        newV.Add(poly.Verts[i]);
-                        newIds.Add(u);
+                        newV!.Add(poly.Verts[i]);
+                        newIds!.Add(u);
                     }
                     continue;
                 }
@@ -875,8 +875,8 @@ public static class MeshBoolean {
                     }
                 }
 
-                newV.Add(poly.Verts[i]);
-                newIds.Add(u);
+                newV!.Add(poly.Verts[i]);
+                newIds!.Add(u);
 
                 // Insertion sort intermediate vertices by ascending parameter t along edge u -> v.
                 for (int a = 1; a < splitT.Count; a = a + 1) {
@@ -902,15 +902,15 @@ public static class MeshBoolean {
                     mid.X = cx[w];
                     mid.Y = cy[w];
                     mid.Z = cz[w];
-                    newV.Add(mid);
-                    newIds.Add(w);
+                    newV!.Add(mid);
+                    newIds!.Add(w);
                     lastId = w;
                 }
             }
 
             if (modified) {
-                polys[p] = new BspPoly(newV.ToArray(), poly.Nx, poly.Ny, poly.Nz, poly.W, poly.TagPayload);
-                polyIds[p] = newIds.ToArray();
+                polys[p] = new BspPoly(newV!.ToArray(), poly.Nx, poly.Ny, poly.Nz, poly.W, poly.TagPayload);
+                polyIds[p] = newIds!.ToArray();
             }
         }
     }

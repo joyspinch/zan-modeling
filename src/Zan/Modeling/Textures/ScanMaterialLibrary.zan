@@ -45,9 +45,9 @@ public sealed class ScanMaterialLibrary {
         return "assets/materials/cc0_scans";
     }
 
-    public bool HasMaterial(string name) {
+    public bool HasMaterial(string? name) {
         if (name == null || name == "") { return false; }
-        PbrTextureSet existing = null;
+        PbrTextureSet existing;
         if (this.cache.TryGetValue(name, out existing) && existing != null) { return true; }
         string dir = Path.Combine(this.rootDir, name);
         return File.Exists(Path.Combine(dir, "albedo.png"))
@@ -78,11 +78,11 @@ public sealed class ScanMaterialLibrary {
         this.heightCache.Remove(name);
     }
 
-    public PbrTextureSet Load(string name) {
+    public PbrTextureSet Load(string? name) {
         if (name == null || name == "") {
             throw new ArgumentException("Material name cannot be empty.");
         }
-        PbrTextureSet cached = null;
+        PbrTextureSet cached;
         if (this.cache.TryGetValue(name, out cached) && cached != null) {
             return cached;
         }
@@ -119,7 +119,7 @@ public sealed class ScanMaterialLibrary {
         PbrTextureSet scan = this.Load(name);
         width = scan.Width;
         height = scan.Height;
-        float[] cached = null;
+        float[] cached;
         if (this.heightCache.TryGetValue(name, out cached) && cached != null && cached.Length == width * height) {
             return cached;
         }
@@ -138,9 +138,9 @@ public sealed class ScanMaterialLibrary {
         int n = w * h;
         if (w <= 0 || h <= 0) { return new float[0]; }
 
-        byte[] nrm = scan.NormalRgba;
-        byte[] orm = scan.OrmRgba;
-        byte[] alb = scan.AlbedoRgba;
+        byte[]? nrm = scan.NormalRgba;
+        byte[]? orm = scan.OrmRgba;
+        byte[]? alb = scan.AlbedoRgba;
 
         float[] gx = new float[n];
         float[] gy = new float[n];
@@ -268,7 +268,7 @@ public sealed class ScanMaterialLibrary {
     }
 
     // Tileable bilinear RGBA sample normalized to [0..1], writing r/g/b into outRgb[0..2].
-    public static void SampleTileBilinear(byte[] rgba, int w, int h, float u, float v, float[] outRgb) {
+    public static void SampleTileBilinear(byte[]? rgba, int w, int h, float u, float v, float[] outRgb) {
         if (rgba == null || w <= 0 || h <= 0 || outRgb == null || outRgb.Length < 3) {
             if (outRgb != null && outRgb.Length >= 3) {
                 outRgb[0] = 0.5f; outRgb[1] = 0.5f; outRgb[2] = 0.5f;

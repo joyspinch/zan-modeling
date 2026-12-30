@@ -25,10 +25,10 @@ public static partial class GpuPbrSceneRenderer {
     private const int VertexStrideFloats = 16; // pos3 + nrm3 + uv2 + tan4 + col4 = 64 bytes
 
     private sealed class SharedMeshTemplate {
-        public Mesh3D Mesh;
-        public Vector4[] LocalTangents;
-        public int[] ManagedIndices;
-        public int[] FlippedIndices;
+        public Mesh3D? Mesh;
+        public Vector4[] LocalTangents = new Vector4[0];
+        public int[] ManagedIndices = new int[0];
+        public int[] FlippedIndices = new int[0];
         public nint Indices32;
         public nint FlippedIndices32;
         public int IndexCount;
@@ -36,13 +36,13 @@ public static partial class GpuPbrSceneRenderer {
 
     private sealed class PreparedDraw {
         public nint Verts64;
-        public float[] ManagedVerts;
+        public float[] ManagedVerts = new float[0];
         public int VertexCount;
         public nint Indices32;
         public bool OwnsIndices32 = true;
-        public int[] ManagedIndices;
+        public int[] ManagedIndices = new int[0];
         public int IndexCount;
-        public ScenePbrMaterial Material;
+        public ScenePbrMaterial? Material;
         public Vector3 Center;
         public Vector3 WorldMin;
         public Vector3 WorldMax;
@@ -50,10 +50,10 @@ public static partial class GpuPbrSceneRenderer {
     }
 
     private sealed class ProjectedDraw {
-        public float[] Sx;
-        public float[] Sy;
-        public float[] Sz;
-        public float[] InvW;
+        public float[] Sx = new float[0];
+        public float[] Sy = new float[0];
+        public float[] Sz = new float[0];
+        public float[]? InvW;
         public int MinY;
         public int MaxY;
     }
@@ -61,10 +61,10 @@ public static partial class GpuPbrSceneRenderer {
     private static string envCacheLock = "Zan.Modeling.Preview.GpuPbrSceneRenderer.envCacheLock";
     private static bool persistentCacheEnabled = false;
     private static string cachedHdrPath = "";
-    private static float[] cachedHdrData = null;
+    private static float[]? cachedHdrData = null;
     private static int cachedHdrW = 0;
     private static int cachedHdrH = 0;
-    private static List<byte[]> cachedFastEnvMips = null;
+    private static List<byte[]>? cachedFastEnvMips = null;
 
     public static void SetPersistentCache(bool enable) {
         lock (GpuPbrSceneRenderer.envCacheLock) {
@@ -199,13 +199,13 @@ public static partial class GpuPbrSceneRenderer {
     }
 
     public static byte[] RenderScene(SceneBuilder scene, ModelViewOptions options = null) {
-        int[] unusedArgb = null;
+        int[] unusedArgb;
         return GpuPbrSceneRenderer.RenderSceneCore(scene, options, true, null, out unusedArgb);
     }
 
     // Zero-PNG-overhead direct 0xFFRRGGBB pixel render for real-time Zan.Gui 3D viewports.
-    public static int[] RenderSceneArgb(SceneBuilder scene, ModelViewOptions options = null, int[] reuseArgb = null) {
-        int[] outArgb = null;
+    public static int[] RenderSceneArgb(SceneBuilder scene, ModelViewOptions options = null, int[]? reuseArgb = null) {
+        int[] outArgb;
         GpuPbrSceneRenderer.RenderSceneCore(scene, options, false, reuseArgb, out outArgb);
         return outArgb;
     }
@@ -235,7 +235,7 @@ public static partial class GpuPbrSceneRenderer {
         return m;
     }
 
-    private static byte[] RenderSceneCore(SceneBuilder scene, ModelViewOptions options, bool encodePng, int[] reuseArgb, out int[] outArgb) {
+    private static byte[] RenderSceneCore(SceneBuilder scene, ModelViewOptions options, bool encodePng, int[]? reuseArgb, out int[] outArgb) {
         outArgb = reuseArgb;
         if (scene == null || scene.Entries.Count == 0) {
             throw new ArgumentException("SceneBuilder must contain at least one entry.");
@@ -259,7 +259,7 @@ public static partial class GpuPbrSceneRenderer {
 
         for (int i = 0; i < scene.Entries.Count; i = i + 1) {
             SceneEntry e = scene.Entries[i];
-            if (e.Mesh == null || e.Mesh.IndexCount() < 3 || e.Mesh.VertexCount() < 3) { continue; }
+            if (e.Mesh == null || e.Mesh!.IndexCount() < 3 || e.Mesh!.VertexCount() < 3) { continue; }
             int mIdx = (e.MaterialIndex >= 0 && e.MaterialIndex < scene.Materials.Count) ? e.MaterialIndex : -1;
             ScenePbrMaterial mat = mIdx >= 0 ? scene.Materials[mIdx] : new ScenePbrMaterial();
             if (hlMatCache != null) {
@@ -272,7 +272,7 @@ public static partial class GpuPbrSceneRenderer {
                     guard = guard + 1;
                 }
                 if (effSid == hlId && !(mat.EmissiveR > 0.8f || mat.EmissiveG > 0.8f || mat.EmissiveB > 0.8f)) {
-                    ScenePbrMaterial hlMat = null;
+                    ScenePbrMaterial hlMat;
                     if (!hlMatCache.TryGetValue(mIdx, out hlMat)) {
                         hlMat = GpuPbrSceneRenderer.CloneHighlightedMaterial(mat);
                         hlMatCache[mIdx] = hlMat;
@@ -282,16 +282,16 @@ public static partial class GpuPbrSceneRenderer {
             }
 
             if (!opt.ClayMode && mat.Textures != null) {
-                PbrTextureSet ts = mat.Textures;
+                PbrTextureSet? ts = mat.Textures;
                 bool seen = false;
                 for (int u = 0; u < uniqueTexSets.Count; u = u + 1) {
                     if ((object)uniqueTexSets[u] == (object)ts) { seen = true; break; }
                 }
                 if (!seen) {
                     uniqueTexSets.Add(ts);
-                    if (ts.AlbedoRgba == null && ts.HasAlbedo()) { decodeJobSets.Add(ts); decodeJobChannels.Add(0); }
-                    if (ts.NormalRgba == null && ts.HasNormal()) { decodeJobSets.Add(ts); decodeJobChannels.Add(1); }
-                    if (ts.OrmRgba == null && ts.HasOrm())       { decodeJobSets.Add(ts); decodeJobChannels.Add(2); }
+                    if (ts!.AlbedoRgba == null && ts!.HasAlbedo()) { decodeJobSets.Add(ts); decodeJobChannels.Add(0); }
+                    if (ts!.NormalRgba == null && ts!.HasNormal()) { decodeJobSets.Add(ts); decodeJobChannels.Add(1); }
+                    if (ts!.OrmRgba == null && ts!.HasOrm())       { decodeJobSets.Add(ts); decodeJobChannels.Add(2); }
                 }
             }
 
@@ -343,7 +343,7 @@ public static partial class GpuPbrSceneRenderer {
                         found = sharedTemplates.Count - 1;
                     }
                     ScenePbrMaterial jm = jobMats[k];
-                    if (needUnmanaged || (!opt.ClayMode && jm.Textures != null && jm.Textures.NormalRgba != null)) {
+                    if (needUnmanaged || (!opt.ClayMode && jm.Textures != null && jm.Textures!.NormalRgba != null)) {
                         tplNeedTan[found] = true;
                     }
                     Transform3D jw = jobWorlds[k];
@@ -561,11 +561,11 @@ public static partial class GpuPbrSceneRenderer {
 
 #if (MACOS || IOS) && ARM64
             bool metalDone = false;
-            byte[] gpuPng = GpuPbrSceneRenderer.TryRenderMetal(
+            byte[]? gpuPng = GpuPbrSceneRenderer.TryRenderMetal(
                 draws, opt, viewProjCol, lightVpCol, camEye, right, up, forward, fx, fy, nearZ, farZ, sunDir, rimDir,
                 encodePng, reuseArgb, out outArgb, out metalDone);
             if (metalDone) {
-                return gpuPng;
+                return gpuPng!;
             }
 #endif
             return GpuPbrSceneRenderer.RenderVisBufferPbrCpu(
@@ -584,8 +584,8 @@ public static partial class GpuPbrSceneRenderer {
     }
 
     private static void BuildSharedMeshTemplate(SharedMeshTemplate tpl, bool needTan, bool needFlip, bool allocUnmanaged) {
-        Mesh3D src = tpl.Mesh;
-        ushort[] ix = src.IndexArray();
+        Mesh3D? src = tpl.Mesh;
+        ushort[] ix = src!.IndexArray();
         int keptCount = (ix.Length / 3) * 3;
         tpl.IndexCount = keptCount;
         if (keptCount < 3) { return; }
@@ -615,11 +615,11 @@ public static partial class GpuPbrSceneRenderer {
             }
         }
         if (needTan) {
-            tpl.LocalTangents = GlbExporter.ComputeMeshTangents(src.VertexArray(), src.StrideFloats(), src.VertexCount(), ix);
+            tpl.LocalTangents = GlbExporter.ComputeMeshTangents(src!.VertexArray(), src!.StrideFloats(), src!.VertexCount(), ix);
         }
     }
 
-    private static PreparedDraw PrepareWorldDraw(Mesh3D src, Transform3D world, ScenePbrMaterial mat,
+    private static PreparedDraw? PrepareWorldDraw(Mesh3D src, Transform3D world, ScenePbrMaterial mat,
                                                  SharedMeshTemplate tpl, ModelViewOptions opt, bool allocUnmanaged,
                                                  ref Vector3 minB, ref Vector3 maxB) {
         float[] v = src.VertexArray();
@@ -764,7 +764,7 @@ public static partial class GpuPbrSceneRenderer {
         minB = Vector3.Min(minB, localMin);
         maxB = Vector3.Max(maxB, localMax);
 
-        bool needTangents = !opt.ClayMode && mat.Textures != null && mat.Textures.NormalRgba != null;
+        bool needTangents = !opt.ClayMode && mat.Textures != null && mat.Textures!.NormalRgba != null;
         Vector4[] tans = (needTangents || allocUnmanaged)
             ? GlbExporter.ComputeMeshTangents(worldV, 12, vCount, shortIdx)
             : null;
@@ -810,7 +810,7 @@ public static partial class GpuPbrSceneRenderer {
                                                 Vector3 camEye, Vector3 right, Vector3 up, Vector3 forward,
                                                 float fx, float fy, float nearZ, float farZ,
                                                 Vector3 sunDir, Vector3 rimDir,
-                                                bool encodePng, int[] reuseArgb, out int[] outArgb) {
+                                                bool encodePng, int[]? reuseArgb, out int[] outArgb) {
         int ss = opt.InteractiveFast ? 1 : 2;
         int rw = opt.Width * ss;
         int rh = opt.Height * ss;
@@ -823,12 +823,12 @@ public static partial class GpuPbrSceneRenderer {
         bool[] isTwoPassCard = new bool[draws.Count];
         bool anySssDraw = false;
         for (int i = 0; i < draws.Count; i = i + 1) {
-            ScenePbrMaterial dm = draws[i].Material;
-            if (!opt.ClayMode && dm.Subsurface > 0.05f && !dm.AlphaBlend) {
+            ScenePbrMaterial? dm = draws[i].Material;
+            if (!opt.ClayMode && dm!.Subsurface > 0.05f && !dm!.AlphaBlend) {
                 anySssDraw = true;
             }
-            if (!opt.ClayMode && dm.AlphaBlend) {
-                if (dm.Clearcoat < 0.50f && dm.Textures != null && dm.Textures.AlbedoRgba != null) {
+            if (!opt.ClayMode && dm!.AlphaBlend) {
+                if (dm!.Clearcoat < 0.50f && dm!.Textures != null && dm!.Textures!.AlbedoRgba != null) {
                     // AAA Two-Pass Alpha-Card Architecture: solid strand core (alpha >= 0.78) writes VisBuffer + ShadowMap
                     // with 1x deferred shading & true inter-lock depth occlusion; feathered tips (0.012 < alpha < 0.78) blend in Pass 2!
                     isTwoPassCard[i] = true;
@@ -852,10 +852,10 @@ public static partial class GpuPbrSceneRenderer {
         if (opt.CastShadows) {
             for (int k = 0; k < opaqueList.Count; k = k + 1) {
                 int di = opaqueList[k];
-                if (draws[di].Material.CastShadows) { shadowCasterList.Add(di); }
+                if (draws[di].Material!.CastShadows) { shadowCasterList.Add(di); }
             }
         }
-        float[] shadowDepth = null;
+        float[]? shadowDepth = null;
         if (opt.CastShadows && shadowCasterList.Count > 0) {
             ProjectedDraw[] shProj = new ProjectedDraw[shadowCasterList.Count];
             Parallel.ForRange(0, shadowCasterList.Count, (int ks, int ke) => {
@@ -879,7 +879,7 @@ public static partial class GpuPbrSceneRenderer {
                         ProjectedDraw pr = shProj[k];
                         if (pr.MaxY < y0 || pr.MinY > bandMaxY) { continue; }
                         GpuPbrSceneRenderer.RasterizeShadowDrawBand(
-                            draws[di], pr, isTwoPassCard[di], shadowDepth, y0, bandMaxY);
+                            draws[di], pr, isTwoPassCard[di], shadowDepth!, y0, bandMaxY);
                     }
                 }
             });
@@ -997,7 +997,7 @@ public static partial class GpuPbrSceneRenderer {
 
                     float outAlpha;
                     Vector3 hdrLit = GpuPbrSceneRenderer.ShadeFragmentHdr(
-                        wPos, wNrm, uvU, uvV, wTan, vCol, pd.Material, opt,
+                        wPos, wNrm, uvU, uvV, wTan, vCol, pd.Material!, opt,
                         camEye, forward, sunDir, rimDir, lightVpCol, shadowDepth, shadowTexel,
                         x, y, vogelX, vogelY, envMips, out outAlpha);
 
@@ -1005,7 +1005,7 @@ public static partial class GpuPbrSceneRenderer {
                     hdr2x[dst + 1] = hdrLit.Y;
                     hdr2x[dst + 2] = hdrLit.Z;
                     if (sssMask2x != null) {
-                        sssMask2x[idx] = pd.Material.Subsurface;
+                        sssMask2x[idx] = pd.Material!.Subsurface;
                     }
                 }
             }
@@ -1036,7 +1036,7 @@ public static partial class GpuPbrSceneRenderer {
                         if (pr.MaxY < y0 || pr.MinY > bandMaxY) { continue; }
                         GpuPbrSceneRenderer.RasterizeForwardGlassDrawHdrBand(
                             draws[gi], pr, isTwoPassCard[gi], opt, lightVpCol, rw, y0, bandMaxY, mainDepth, hdr2x,
-                            camEye, forward, sunDir, rimDir, shadowDepth, shadowTexel, vogelX, vogelY, envMips);
+                            camEye, forward, sunDir, rimDir, shadowDepth!, shadowTexel, vogelX, vogelY, envMips);
                     }
                 }
             });
@@ -1106,7 +1106,7 @@ public static partial class GpuPbrSceneRenderer {
                     // Planar Glossy Clearcoat Epoxy Floor Screen-Space Reflection (SSR)
                     if (doFloorSsr && visId > 0) {
                         PreparedDraw floorPd = draws[visId - 1];
-                        if (floorPd.Material.Clearcoat >= 0.42f && floorPd.WorldMax.Y <= 0.08f
+                        if (floorPd.Material!.Clearcoat >= 0.42f && floorPd.WorldMax.Y <= 0.08f
                             && (floorPd.WorldMax.Y - floorPd.WorldMin.Y) <= 0.18f) {
                             float ndcX = (((float)x + 0.5f) * invOutW) * 2.0f - 1.0f;
                             Vector3 ray = Vector3.Normalize(Vector3.Add(
@@ -1150,7 +1150,7 @@ public static partial class GpuPbrSceneRenderer {
                                                         (hdr2x[c0 + 1] * 0.40f + (hdr2x[cL + 1] + hdr2x[cR + 1] + hdr2x[cU + 1] + hdr2x[cD + 1]) * 0.15f),
                                                         (hdr2x[c0 + 2] * 0.40f + (hdr2x[cL + 2] + hdr2x[cR + 2] + hdr2x[cU + 2] + hdr2x[cD + 2]) * 0.15f));
                                                     float omCos = Math.Clamp(1.0f + ray.Y, 0.0f, 1.0f);
-                                                    float fres = (0.14f + 0.42f * omCos * omCos * omCos) * floorPd.Material.Clearcoat;
+                                                    float fres = (0.14f + 0.42f * omCos * omCos * omCos) * floorPd.Material!.Clearcoat;
                                                     float distFade = (float)Math.Exp((double)(-dStep * 0.24f));
                                                     float edgeX = Math.Clamp(Math.Min(sxF, (float)rw - sxF) * (1.0f / 48.0f), 0.0f, 1.0f);
                                                     float edgeY = Math.Clamp(Math.Min(syF, (float)rh - syF) * (1.0f / 48.0f), 0.0f, 1.0f);
@@ -1564,7 +1564,7 @@ public static partial class GpuPbrSceneRenderer {
     private static Vector3 ShadeFragmentHdr(Vector3 wPos, Vector3 rawNrm, float u, float v, Vector4 wTan, Vector4 vCol,
                                             ScenePbrMaterial m, ModelViewOptions opt,
                                             Vector3 camEye, Vector3 forward, Vector3 sunDir, Vector3 rimDir,
-                                            float[] lightVpCol, float[] shadowDepth, float shadowTexel,
+                                            float[] lightVpCol, float[]? shadowDepth, float shadowTexel,
                                             int screenX, int screenY, float[] vogelX, float[] vogelY,
                                             List<byte[]> envMips, out float outAlpha) {
         Vector3 viewDir = opt.Perspective ? Vector3.Normalize(Vector3.Subtract(camEye, wPos)) : Vector3.Normalize(forward);
@@ -1585,9 +1585,9 @@ public static partial class GpuPbrSceneRenderer {
             tVec = Vector3.UnitX;
         }
 
-        PbrTextureSet ts = (!opt.ClayMode) ? m.Textures : null;
+        PbrTextureSet? ts = (!opt.ClayMode) ? m.Textures : null;
         if (ts != null && ts.NormalRgba != null && tLenSq > 1.0e-8f) {
-            Vector4 tnSample = GpuPbrSceneRenderer.SampleTexBilinear(ts.NormalRgba, ts.Width, ts.Height, u, v);
+            Vector4 tnSample = GpuPbrSceneRenderer.SampleTexBilinear(ts.NormalRgba, ts.GetNormalWidth(), ts.GetNormalHeight(), u, v);
             float tnx = (tnSample.X * 2.0f - 1.0f) * m.NormalScale;
             float tny = (tnSample.Y * 2.0f - 1.0f) * m.NormalScale;
             float tnz = Math.Max(tnSample.Z * 2.0f - 1.0f, 0.08f);
@@ -1599,7 +1599,7 @@ public static partial class GpuPbrSceneRenderer {
         Vector3 baseCol = new Vector3(vCol.X * m.BaseColorR, vCol.Y * m.BaseColorG, vCol.Z * m.BaseColorB);
         float baseAlpha = vCol.W * m.BaseColorA;
         if (ts != null && ts.AlbedoRgba != null) {
-            Vector4 alb = GpuPbrSceneRenderer.SampleTexBilinear(ts.AlbedoRgba, ts.Width, ts.Height, u, v);
+            Vector4 alb = GpuPbrSceneRenderer.SampleTexBilinear(ts.AlbedoRgba, ts.GetAlbedoWidth(), ts.GetAlbedoHeight(), u, v);
             float ax = alb.X > 0.0f ? alb.X : 0.0f;
             float ay = alb.Y > 0.0f ? alb.Y : 0.0f;
             float az = alb.Z > 0.0f ? alb.Z : 0.0f;
@@ -1614,7 +1614,7 @@ public static partial class GpuPbrSceneRenderer {
         float rough = m.Roughness;
         float metal = m.Metallic;
         if (ts != null && ts.OrmRgba != null) {
-            Vector4 orm = GpuPbrSceneRenderer.SampleTexBilinear(ts.OrmRgba, ts.Width, ts.Height, u, v);
+            Vector4 orm = GpuPbrSceneRenderer.SampleTexBilinear(ts.OrmRgba!, ts.GetOrmWidth(), ts.GetOrmHeight(), u, v);
             ao = orm.X;
             if (m.ScaleOrmWithFactors) {
                 rough = m.Roughness * orm.Y;
@@ -1971,9 +1971,9 @@ public static partial class GpuPbrSceneRenderer {
         float[] sx = pr.Sx; float[] sy = pr.Sy; float[] sz = pr.Sz;
         float fBandMinY = (float)bandMinY;
         float fBandMaxY = (float)(bandMaxY + 1);
-        byte[] cardAlb = alphaCutoutCard ? pd.Material.Textures.AlbedoRgba : null;
-        int cardW = cardAlb != null ? pd.Material.Textures.Width : 0;
-        int cardH = cardAlb != null ? pd.Material.Textures.Height : 0;
+        byte[]? cardAlb = alphaCutoutCard ? pd.Material!.Textures!.AlbedoRgba : null;
+        int cardW = cardAlb != null ? pd.Material!.Textures!.GetAlbedoWidth() : 0;
+        int cardH = cardAlb != null ? pd.Material!.Textures!.GetAlbedoHeight() : 0;
 
         for (int t = 0; t + 2 < ix.Length; t = t + 3) {
             int v0 = ix[t]; int v1 = ix[t + 1]; int v2 = ix[t + 2];
@@ -2033,14 +2033,14 @@ public static partial class GpuPbrSceneRenderer {
         int[] ix = pd.ManagedIndices;
         float[] mv = pd.ManagedVerts;
         int triCount = ix.Length / 3;
-        float[] sx = pr.Sx; float[] sy = pr.Sy; float[] sz = pr.Sz; float[] iw = pr.InvW;
+        float[] sx = pr.Sx; float[] sy = pr.Sy; float[] sz = pr.Sz; float[]? iw = pr.InvW;
         int dPlus1 = drawIdx + 1;
         float fBandMinY = (float)bandMinY;
         float fBandMaxY = (float)(bandMaxY + 1);
-        byte[] cardAlb = alphaCutoutCard ? pd.Material.Textures.AlbedoRgba : null;
-        int cardW = cardAlb != null ? pd.Material.Textures.Width : 0;
-        int cardH = cardAlb != null ? pd.Material.Textures.Height : 0;
-        float cardScaleA = pd.Material.BaseColorA;
+        byte[]? cardAlb = alphaCutoutCard ? pd.Material!.Textures!.AlbedoRgba : null;
+        int cardW = cardAlb != null ? pd.Material!.Textures!.GetAlbedoWidth() : 0;
+        int cardH = cardAlb != null ? pd.Material!.Textures!.GetAlbedoHeight() : 0;
+        float cardScaleA = pd.Material!.BaseColorA;
 
         for (int t = 0; t < triCount; t = t + 1) {
             int b3 = t * 3;
@@ -2118,16 +2118,16 @@ public static partial class GpuPbrSceneRenderer {
         float[] mv = pd.ManagedVerts;
         int[] ix = pd.ManagedIndices;
         int triCount = ix.Length / 3;
-        float[] sx = pr.Sx; float[] sy = pr.Sy; float[] sz = pr.Sz; float[] iw = pr.InvW;
+        float[] sx = pr.Sx; float[] sy = pr.Sy; float[] sz = pr.Sz; float[]? iw = pr.InvW;
         float fBandMinY = (float)bandMinY;
         float fBandMaxY = (float)(bandMaxY + 1);
 
-        ScenePbrMaterial mat = pd.Material;
-        bool doubleSided = mat.DoubleSided;
-        byte[] cardAlbRgba = (!opt.ClayMode && mat.Clearcoat < 0.50f && mat.Textures != null) ? mat.Textures.AlbedoRgba : null;
-        int cardTexW = cardAlbRgba != null ? mat.Textures.Width : 0;
-        int cardTexH = cardAlbRgba != null ? mat.Textures.Height : 0;
-        float cardAlphaScale = mat.BaseColorA;
+        ScenePbrMaterial? mat = pd.Material;
+        bool doubleSided = mat!.DoubleSided;
+        byte[]? cardAlbRgba = (!opt.ClayMode && mat!.Clearcoat < 0.50f && mat!.Textures != null) ? mat!.Textures!.AlbedoRgba : null;
+        int cardTexW = cardAlbRgba != null ? mat!.Textures!.GetAlbedoWidth() : 0;
+        int cardTexH = cardAlbRgba != null ? mat!.Textures!.GetAlbedoHeight() : 0;
+        float cardAlphaScale = mat!.BaseColorA;
         float zBias = twoPassFringeOnly ? -1.0e-5f : 0.0f;
 
         for (int t = 0; t < triCount; t = t + 1) {
@@ -2209,7 +2209,7 @@ public static partial class GpuPbrSceneRenderer {
 
                         float alpha;
                         Vector3 glassHdr = GpuPbrSceneRenderer.ShadeFragmentHdr(
-                            wPos, wNrm, uvU, uvV, wTan, vCol, mat, opt,
+                            wPos, wNrm, uvU, uvV, wTan, vCol, mat!, opt,
                             camEye, forward, sunDir, rimDir, lightVpCol, shadowDepth, shadowTexel,
                             px, py, vogelX, vogelY, envMips, out alpha);
                         if (alpha <= 0.004f) { continue; }
@@ -2267,7 +2267,7 @@ public static partial class GpuPbrSceneRenderer {
               + (float)rgba[p11] * tx * ty) * (1.0f / 255.0f);
     }
 
-    private static Vector4 SampleTexBilinear(byte[] rgba, int w, int h, float u, float v) {
+    private static Vector4 SampleTexBilinear(byte[]? rgba, int w, int h, float u, float v) {
         int iu = (int)u;
         int iv = (int)v;
         float wu = u - (float)(u < (float)iu ? iu - 1 : iu);
@@ -2497,7 +2497,7 @@ public static partial class GpuPbrSceneRenderer {
             return GpuPbrSceneRenderer.BuildDarkShowroomHdriMips(sunDir, rimDir, camForward);
         }
         bool cacheOn = false;
-        List<byte[]> fastCached = null;
+        List<byte[]>? fastCached = null;
         lock (GpuPbrSceneRenderer.envCacheLock) {
             cacheOn = persistentCacheEnabled;
             if (opt != null && opt.InteractiveFast && cacheOn && cachedFastEnvMips != null && cachedFastEnvMips.Count == EnvMipLevels) {
@@ -2512,7 +2512,7 @@ public static partial class GpuPbrSceneRenderer {
             lock (GpuPbrSceneRenderer.envCacheLock) {
                 if (persistentCacheEnabled) {
                     if (cachedFastEnvMips != null && cachedFastEnvMips.Count == EnvMipLevels) {
-                        return cachedFastEnvMips;
+                        return cachedFastEnvMips!;
                     }
                     cachedFastEnvMips = builtFast;
                 }
@@ -2523,7 +2523,7 @@ public static partial class GpuPbrSceneRenderer {
             ? opt.EnvironmentHdrPath
             : RadianceHdr.ResolveDefaultStudioHdrPath();
         if (hdrPath != "") {
-            float[] hdrData = null;
+            float[]? hdrData = null;
             int hw = 0;
             int hh = 0;
             lock (GpuPbrSceneRenderer.envCacheLock) {
@@ -2547,7 +2547,7 @@ public static partial class GpuPbrSceneRenderer {
                 }
             }
             if (hdrData != null && hw >= 8 && hh >= 4) {
-                List<byte[]> realMips = RadianceHdr.BuildPrefilteredMipsFromHdr(
+                List<byte[]>? realMips = RadianceHdr.BuildPrefilteredMipsFromHdr(
                     hdrData, hw, hh, sunDir, EnvBaseWidth, EnvBaseHeight, EnvMipLevels);
                 if (realMips != null && realMips.Count == EnvMipLevels) {
                     return realMips;

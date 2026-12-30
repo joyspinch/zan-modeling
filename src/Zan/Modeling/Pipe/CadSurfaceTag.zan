@@ -148,7 +148,7 @@ public struct CadSurfaceTag {
         return c;
     }
 
-    public CadSurfaceTag Scale(double sx, double sy, double sz) {
+    public CadSurfaceTag? Scale(double sx, double sy, double sz) {
         if (this.Kind == (int)CadSurfaceKind.Unclassified) { return this; }
         CadSurfaceTag c = this;
         c.Ox = this.Ox * sx;
@@ -198,7 +198,7 @@ public struct CadSurfaceTag {
         return CadSurfaceTag.Unclassified();
     }
 
-    public static CadSurfaceTag[] BuildForPrimitive(Mesh3D mesh, string op, double[] a, ref int nextGroupId) {
+    public static CadSurfaceTag[]? BuildForPrimitive(Mesh3D mesh, string op, double[] a, ref int nextGroupId) {
         if (mesh == null) { return null; }
         int triCount = mesh.IndexCount() / 3;
         if (triCount <= 0) { return null; }

@@ -21,7 +21,7 @@ public static class ThreeMfExporter {
 
     private sealed class ArchiveFile {
         public string Path = "";
-        public byte[] Data;
+        public byte[] Data = new byte[0];
         public uint Crc32;
         public int LocalOffset;
     }
@@ -202,7 +202,7 @@ public static class ThreeMfExporter {
                 for (int oy = -1; oy <= 1 && found < 0; oy = oy + 1) {
                     for (int oz = -1; oz <= 1 && found < 0; oz = oz + 1) {
                         long hKey = ThreeMfExporter.PackCellKey(cx + ox, cy + oy, cz + oz);
-                        List<int> bucket = null;
+                        List<int> bucket;
                         if (grid.TryGetValue(hKey, out bucket)) {
                             for (int b = 0; b < bucket.Count; b = b + 1) {
                                 int cand = bucket[b];
@@ -223,7 +223,7 @@ public static class ThreeMfExporter {
                 found = outVerts.Count;
                 outVerts.Add(mp);
                 long ownKey = ThreeMfExporter.PackCellKey(cx, cy, cz);
-                List<int> ownBucket = null;
+                List<int> ownBucket;
                 if (!grid.TryGetValue(ownKey, out ownBucket)) {
                     ownBucket = new List<int>(4);
                     grid[ownKey] = ownBucket;
@@ -253,8 +253,8 @@ public static class ThreeMfExporter {
         }
 
         Dictionary<string, byte[]> files = ThreeMfExporter.ExtractZipStoreEntries(archiveBytes);
-        byte[] ctBytes = null;
-        byte[] relBytes = null;
+        byte[] ctBytes;
+        byte[] relBytes;
         if (!files.TryGetValue("[Content_Types].xml", out ctBytes) || ctBytes == null) {
             throw new IOException("3MF package missing [Content_Types].xml");
         }
@@ -275,7 +275,7 @@ public static class ThreeMfExporter {
             }
         }
 
-        byte[] modelBytes = null;
+        byte[] modelBytes;
         if (!files.TryGetValue(modelTarget, out modelBytes) || modelBytes == null) {
             throw new IOException("3MF package missing model entry '" + modelTarget + "'");
         }
@@ -416,10 +416,10 @@ public static class ThreeMfExporter {
                 string iTag = bSec.Substring(isIdx, ieIdx - isIdx + 1);
                 int refObjId = 0;
                 if (int.TryParse(ThreeMfExporter.ReadXmlAttr(iTag, "objectid"), out refObjId)) {
-                    Parsed3MfObject po = null;
+                    Parsed3MfObject po;
                     if (objectsById.TryGetValue(refObjId, out po) && po != null) {
-                        double[] mat12 = ThreeMfExporter.ParseOptionalTransform12(ThreeMfExporter.ReadXmlAttr(iTag, "transform"));
-                        PartRecord rec = ThreeMfExporter.InstantiatePartFrom3MfObject(
+                        double[]? mat12 = ThreeMfExporter.ParseOptionalTransform12(ThreeMfExporter.ReadXmlAttr(iTag, "transform"));
+                        PartRecord? rec = ThreeMfExporter.InstantiatePartFrom3MfObject(
                             po, mat12, invertZUpToYUp, unitCode, unitScale, matColors, matSlots, result.Count);
                         result.Add(rec);
                     }
@@ -434,7 +434,7 @@ public static class ThreeMfExporter {
         return result;
     }
 
-    private static PartRecord InstantiatePartFrom3MfObject(Parsed3MfObject po, double[] mat12,
+    private static PartRecord? InstantiatePartFrom3MfObject(Parsed3MfObject po, double[]? mat12,
                                                            bool invertZUpToYUp, string unitCode, double unitScale,
                                                            Dictionary<long, int> matColors,
                                                            Dictionary<long, int> matSlots, int fallbackIdx) {
@@ -472,7 +472,7 @@ public static class ThreeMfExporter {
         return new PartRecord(name, shaded, col, matSlot, null, unitCode, unitScale);
     }
 
-    private static double[] ParseOptionalTransform12(string attr) {
+    private static double[]? ParseOptionalTransform12(string attr) {
         if (attr == null || attr.Trim() == "") { return null; }
         List<string> toks = attr.Trim().Split(' ');
         List<double> nums = new List<double>(12);

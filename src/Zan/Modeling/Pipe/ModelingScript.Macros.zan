@@ -12,8 +12,8 @@ public static partial class ModelingScript {
 
     private sealed class MacroDef {
         public string Name = "";
-        public string[] ParamNames;
-        public string[] DefaultExprs;
+        public string[] ParamNames = new string[0];
+        public string[] DefaultExprs = new string[0];
         public int RequiredCount;
         public string BodyPipeline = "";
     }
@@ -104,7 +104,7 @@ public static partial class ModelingScript {
 
     private static bool TryApplyMacro(EvalContext ctx, List<PartRecord> parts, int existingVertices,
                                       string op, List<string> rawArgs) {
-        MacroDef macro = null;
+        MacroDef macro;
         if (!ctx.Macros.TryGetValue(op, out macro) || macro == null) {
             return false;
         }
@@ -220,7 +220,7 @@ public static partial class ModelingScript {
             throw new ArgumentException("invalid inline pipeline: " + pipeText);
         }
         int savedMat = ctx.CurrentMaterial;
-        SdfVolume savedSdf = ctx.ActiveSdf;
+        SdfVolume? savedSdf = ctx.ActiveSdf;
         ctx.CurrentMaterial = -1;
         ctx.ActiveSdf = null;
 
@@ -230,7 +230,7 @@ public static partial class ModelingScript {
                 ModelingScript.ApplyStep(ctx, subParts, existingVertices, steps[i].Trim());
             }
             if (ctx.ActiveSdf != null && subParts.Count == 0) {
-                List<Mesh3D> autoSdf = ctx.ActiveSdf.BuildHighResParts(0.015f, 0.5f, 2, true, 0.5f);
+                List<Mesh3D> autoSdf = ctx.ActiveSdf!.BuildHighResParts(0.015f, 0.5f, 2, true, 0.5f);
                 for (int k = 0; k < autoSdf.Count; k = k + 1) {
                     subParts.Add(new PartRecord("sdf_" + k.ToString(), autoSdf[k], 0, ctx.CurrentMaterial,
                                                 null, ctx.UnitName, ctx.UnitScaleToMeters));

@@ -19,7 +19,7 @@ public static class RailwayEnvironment {
     public const float ContactWireHeight = 5.300f; // Standard high-speed contact wire height above rail top
 
     public static void AddTrackAndCatenary(SceneBuilder scene, float zMin, float zMax,
-                                           int mastCount = 3, PbrTextureSet brushedSteel = null) {
+                                           int mastCount = 3, PbrTextureSet? brushedSteel = null) {
         if (scene == null) { throw new ArgumentNullException("scene"); }
         if (zMax <= zMin + 1.0f) { throw new ArgumentException("zMax must exceed zMin by at least 1.0 m."); }
 

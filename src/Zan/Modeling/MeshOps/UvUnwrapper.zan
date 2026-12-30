@@ -29,21 +29,21 @@ public static class UvUnwrapper {
 
     private sealed class ChartPlan {
         public int ChartCount;
-        public List<List<int>> Charts;
-        public Vector3[] AxisU;
-        public Vector3[] AxisV;
-        public float[] MinU;
-        public float[] MinV;
-        public float[] Width;
-        public float[] Height;
-        public float[] PlacedX;
-        public float[] PlacedY;
-        public bool[] Rotated;
+        public List<List<int>> Charts = new List<List<int>>();
+        public Vector3[] AxisU = new Vector3[0];
+        public Vector3[] AxisV = new Vector3[0];
+        public float[] MinU = new float[0];
+        public float[] MinV = new float[0];
+        public float[] Width = new float[0];
+        public float[] Height = new float[0];
+        public float[] PlacedX = new float[0];
+        public float[] PlacedY = new float[0];
+        public bool[] Rotated = new bool[0];
         public float WorldToUv;
     }
 
     // Automatically unwraps a static Mesh3D into a non-overlapping, uniform-texel-density [0..1] UV atlas.
-    public static Mesh3D AutoUnwrap(Mesh3D src, float angleThresholdDeg = 62.0f,
+    public static Mesh3D AutoUnwrap(Mesh3D? src, float angleThresholdDeg = 62.0f,
                                     int targetTexSize = 512, int gutterPixels = 4) {
         if (src == null) { throw new ArgumentNullException("src"); }
         if (src.VertexCount() < 3 || src.IndexCount() < 3) { return src; }
@@ -54,7 +54,7 @@ public static class UvUnwrapper {
         int vCount = src.VertexCount();
         bool colored = src.Colored();
 
-        ChartPlan plan = UvUnwrapper.BuildChartPlan(v, step, vCount, ix, angleThresholdDeg, targetTexSize, gutterPixels);
+        ChartPlan? plan = UvUnwrapper.BuildChartPlan(v, step, vCount, ix, angleThresholdDeg, targetTexSize, gutterPixels);
         if (plan == null || plan.ChartCount <= 0) { return src; }
 
         Mesh3D dst = new Mesh3D();
@@ -117,7 +117,7 @@ public static class UvUnwrapper {
         int step = 16;
         int vCount = src.VertexCount();
 
-        ChartPlan plan = UvUnwrapper.BuildChartPlan(v, step, vCount, ix, angleThresholdDeg, targetTexSize, gutterPixels);
+        ChartPlan? plan = UvUnwrapper.BuildChartPlan(v, step, vCount, ix, angleThresholdDeg, targetTexSize, gutterPixels);
         if (plan == null || plan.ChartCount <= 0) { return src; }
 
         SkinnedMesh3D dst = new SkinnedMesh3D();
@@ -189,7 +189,7 @@ public static class UvUnwrapper {
         return (float)sum;
     }
 
-    private static ChartPlan BuildChartPlan(float[] v, int step, int vCount, ushort[] ix,
+    private static ChartPlan? BuildChartPlan(float[] v, int step, int vCount, ushort[] ix,
                                             float angleThresholdDeg, int targetTexSize, int gutterPixels) {
         int triCount = ix.Length / 3;
         if (triCount <= 0) { return null; }
@@ -257,7 +257,7 @@ public static class UvUnwrapper {
                 int[] ev = new int[] { w1, w2, w0 };
                 for (int e = 0; e < 3; e = e + 1) {
                     long ek = UvUnwrapper.UndirectedEdgeKey(eu[e], ev[e]);
-                    List<int> inc = null;
+                    List<int> inc;
                     if (!edgeToTris.TryGetValue(ek, out inc)) { continue; }
                     for (int k = 0; k < inc.Count; k = k + 1) {
                         int nb = inc[k];
@@ -292,7 +292,7 @@ public static class UvUnwrapper {
                     int[] ev = new int[] { w1, w2, w0 };
                     for (int e = 0; e < 3; e = e + 1) {
                         long ek = UvUnwrapper.UndirectedEdgeKey(eu[e], ev[e]);
-                        List<int> inc = null;
+                        List<int> inc;
                         if (!edgeToTris.TryGetValue(ek, out inc)) { continue; }
                         for (int j = 0; j < inc.Count; j = j + 1) {
                             int nbTri = inc[j];
@@ -372,8 +372,8 @@ public static class UvUnwrapper {
                     continue;
                 }
 
-                List<int> bestA = null;
-                List<int> bestB = null;
+                List<int>? bestA = null;
+                List<int>? bestB = null;
                 Vector3 bestNA = n;
                 Vector3 bestNB = n;
                 float bestSplitArea = aspect >= 4.0f ? (boxArea * 1.02f) : (boxArea * 0.92f);
@@ -736,7 +736,7 @@ public static class UvUnwrapper {
 
     private static void AddEdgeTri(Dictionary<long, List<int>> map, int a, int b, int triIdx) {
         long key = UvUnwrapper.UndirectedEdgeKey(a, b);
-        List<int> list = null;
+        List<int> list;
         if (!map.TryGetValue(key, out list)) {
             list = new List<int>(2);
             map[key] = list;

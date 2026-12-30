@@ -590,10 +590,10 @@ public sealed class SdfVolume {
     // Extracts raw 32-bit positions & outward-oriented triangle indices (e.g., for skeletal skinning & custom AO baking).
     public void BuildRawSurface(float voxelSize, float featureSharpness, int taubinPasses,
                                 out Vector3[] outVerts, out int[] outTris) {
-        List<Vector3> vertPos = null;
-        List<Vector3> vertNorm = null;
-        List<Vector3> vertCol = null;
-        int[] cleanIdx = null;
+        List<Vector3> vertPos;
+        List<Vector3> vertNorm;
+        List<Vector3> vertCol;
+        int[] cleanIdx;
         this.ExtractUnifiedSurface32(voxelSize, featureSharpness, taubinPasses, false,
                                      out vertPos, out vertNorm, out vertCol, out cleanIdx);
         outVerts = vertPos.ToArray();
@@ -614,10 +614,10 @@ public sealed class SdfVolume {
         if (!float.IsFinite(uvScale) || uvScale <= 0.0f) {
             throw new ArgumentException("uvScale must be positive and finite.");
         }
-        List<Vector3> vertPos = null;
-        List<Vector3> vertNorm = null;
-        List<Vector3> vertCol = null;
-        int[] cleanIdx = null;
+        List<Vector3> vertPos;
+        List<Vector3> vertNorm;
+        List<Vector3> vertCol;
+        int[] cleanIdx;
         this.ExtractUnifiedSurface32(voxelSize, featureSharpness, taubinPasses, colored,
                                      out vertPos, out vertNorm, out vertCol, out cleanIdx);
 
