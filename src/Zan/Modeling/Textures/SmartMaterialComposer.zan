@@ -1,5 +1,4 @@
 using System;
-using System.Threading;
 using Zan.Game.Render3D;
 
 namespace Zan.Modeling.Textures;
@@ -101,401 +100,7 @@ public static class SmartMaterialComposer {
         byte[]? bakedNrmArr = baked.NormalRgba;
 
         Action<int, int> composeRows = (int y0, int y1) => {
-            // Thread-local scratch buffers (zero per-pixel allocations).
-            float[] baseAlb = new float[3];
-            float[] baseNrm = new float[3];
-            float[] baseOrm = new float[3];
-            float[] microNrm = new float[3];
-            float[] microOrm = new float[3];
-            float[] cavAlb = new float[3];
-            float[] cavNrm = new float[3];
-            float[] cavOrm = new float[3];
-            float[] topAlb = new float[3];
-            float[] topNrm = new float[3];
-            float[] topOrm = new float[3];
-            float[] gndAlb = new float[3];
-            float[] gndNrm = new float[3];
-            float[] gndOrm = new float[3];
-            float[] tmpRgb = new float[3];
-
-            for (int y = y0; y < y1; y = y + 1) {
-                float vNorm = ((float)y + 0.5f) / (float)h;
-                float v = vNorm * tile;
-                float vm = v * microScale + 0.613f;
-                int row = y * w;
-                for (int x = 0; x < w; x = x + 1) {
-                    float uNorm = ((float)x + 0.5f) / (float)w;
-                    float u = uNorm * tile;
-                    float um = u * microScale + 0.371f;
-                    int idx = row + x;
-                    int p = idx * 4;
-
-                    float wx = 0.0f; float wy = 0.0f; float wz = 0.0f;
-                    float wnx = 0.0f; float wny = 1.0f; float wnz = 0.0f;
-                    float wtx = 1.0f; float wty = 0.0f; float wtz = 0.0f;
-                    float wbx = 0.0f; float wby = 0.0f; float wbz = 1.0f;
-                    float triWX = 0.0f; float triWY = 1.0f; float triWZ = 0.0f;
-
-                    if (hasWorld) {
-                        wx = wPosX[idx]; wy = wPosY[idx]; wz = wPosZ[idx];
-                        wnx = wNrmX[idx]; wny = wNrmY[idx]; wnz = wNrmZ[idx];
-                        float nl = (float)Math.Sqrt((double)(wnx * wnx + wny * wny + wnz * wnz));
-                        if (nl > 1.0e-6f) {
-                            float invNl = 1.0f / nl;
-                            wnx = wnx * invNl; wny = wny * invNl; wnz = wnz * invNl;
-                        } else {
-                            wnx = 0.0f; wny = 1.0f; wnz = 0.0f;
-                        }
-                        if (hasTbn) {
-                            wtx = wTanX[idx]; wty = wTanY[idx]; wtz = wTanZ[idx];
-                            wbx = wBitX[idx]; wby = wBitY[idx]; wbz = wBitZ[idx];
-                        } else {
-                            float upX = Math.Abs(wny) < 0.9f ? 0.0f : 1.0f;
-                            float upY = Math.Abs(wny) < 0.9f ? 1.0f : 0.0f;
-                            wtx = upY * wnz;
-                            wty = -upX * wnz;
-                            wtz = upX * wny - upY * wnx;
-                            float tl = (float)Math.Sqrt((double)(wtx * wtx + wty * wty + wtz * wtz));
-                            if (tl > 1.0e-6f) { float invTl = 1.0f / tl; wtx = wtx * invTl; wty = wty * invTl; wtz = wtz * invTl; }
-                            wbx = wny * wtz - wnz * wty;
-                            wby = wnz * wtx - wnx * wtz;
-                            wbz = wnx * wty - wny * wtx;
-                        }
-                        if (useTriplanar) {
-                            float ax = (float)Math.Pow((double)Math.Abs(wnx), (double)triSharp);
-                            float ay = (float)Math.Pow((double)Math.Abs(wny), (double)triSharp);
-                            float az = (float)Math.Pow((double)Math.Abs(wnz), (double)triSharp);
-                            float wSum = ax + ay + az;
-                            if (wSum > 1.0e-7f) {
-                                float invSum = 1.0f / wSum;
-                                triWX = ax * invSum;
-                                triWY = ay * invSum;
-                                triWZ = az * invSum;
-                            }
-                        }
-                    }
-
-                    // Layer 1: Base CC0 photoscan (seamless world-space triplanar or UV fallback).
-                    float snx; float sny; float snz;
-                    if (useTriplanar) {
-                        SmartMaterialComposer.SampleTriplanarRgb(baseScan.AlbedoRgba, baseScan.Width, baseScan.Height,
-                            wx, wy, wz, triWX, triWY, triWZ, invWorldMeters, tmpRgb, baseAlb);
-                        SmartMaterialComposer.SampleTriplanarRgb(baseScan.OrmRgba, baseScan.Width, baseScan.Height,
-                            wx, wy, wz, triWX, triWY, triWZ, invWorldMeters, tmpRgb, baseOrm);
-                        SmartMaterialComposer.SampleTriplanarTangentNormal(baseScan.NormalRgba, baseScan.Width, baseScan.Height,
-                            wx, wy, wz, wnx, wny, wnz, wtx, wty, wtz, wbx, wby, wbz,
-                            triWX, triWY, triWZ, invWorldMeters, nrmStr, tmpRgb, baseNrm);
-                        snx = baseNrm[0];
-                        sny = baseNrm[1];
-                        snz = baseNrm[2];
-                    } else {
-                        ScanMaterialLibrary.SampleTileBilinear(baseScan.AlbedoRgba, baseScan.Width, baseScan.Height, u, v, baseAlb);
-                        ScanMaterialLibrary.SampleTileBilinear(baseScan.NormalRgba, baseScan.Width, baseScan.Height, u, v, baseNrm);
-                        ScanMaterialLibrary.SampleTileBilinear(baseScan.OrmRgba!, baseScan.Width, baseScan.Height, u, v, baseOrm);
-                        snx = (baseNrm[0] * 2.0f - 1.0f) * nrmStr;
-                        sny = (baseNrm[1] * 2.0f - 1.0f) * nrmStr;
-                        snz = baseNrm[2] * 2.0f - 1.0f;
-                        if (snz < 0.05f) { snz = 0.05f; }
-                    }
-
-                    float r = Math.Clamp(baseAlb[0] * recipe.TintR, 0.0f, 1.0f);
-                    float g = Math.Clamp(baseAlb[1] * recipe.TintG, 0.0f, 1.0f);
-                    float b = Math.Clamp(baseAlb[2] * recipe.TintB, 0.0f, 1.0f);
-
-                    float scanAo = baseOrm[0];
-                    float rough = Math.Clamp(baseOrm[1] * roughScale, 0.04f, 0.98f);
-                    float metal = recipe.MetallicOverride >= 0.0f ? Math.Clamp(recipe.MetallicOverride, 0.0f, 1.0f) : baseOrm[2];
-
-                    // Layer 1b: High-frequency micro-detail normal & roughness breakup.
-                    if (microStr > 0.001f) {
-                        if (useTriplanar) {
-                            float microInv = invWorldMeters * microScale;
-                            SmartMaterialComposer.SampleTriplanarRgb(baseScan.OrmRgba!, baseScan.Width, baseScan.Height,
-                                wx + 0.371f, wy + 0.613f, wz + 0.197f, triWX, triWY, triWZ, microInv, tmpRgb, microOrm);
-                            SmartMaterialComposer.SampleTriplanarTangentNormal(baseScan.NormalRgba!, baseScan.Width, baseScan.Height,
-                                wx + 0.371f, wy + 0.613f, wz + 0.197f, wnx, wny, wnz, wtx, wty, wtz, wbx, wby, wbz,
-                                triWX, triWY, triWZ, microInv, nrmStr * microStr * 0.65f, tmpRgb, microNrm);
-                            snx = snx + microNrm[0];
-                            sny = sny + microNrm[1];
-                        } else {
-                            ScanMaterialLibrary.SampleTileBilinear(baseScan.NormalRgba!, baseScan.Width, baseScan.Height, um, vm, microNrm);
-                            ScanMaterialLibrary.SampleTileBilinear(baseScan.OrmRgba!, baseScan.Width, baseScan.Height, um, vm, microOrm);
-                            snx = snx + (microNrm[0] * 2.0f - 1.0f) * nrmStr * microStr * 0.65f;
-                            sny = sny + (microNrm[1] * 2.0f - 1.0f) * nrmStr * microStr * 0.65f;
-                        }
-                        rough = Math.Clamp(rough + (microOrm[1] - 0.5f) * microStr * 0.24f, 0.04f, 0.98f);
-                        float microVar = 1.0f + (microOrm[0] - 0.5f) * microStr * 0.16f;
-                        r = Math.Clamp(r * microVar, 0.0f, 1.0f);
-                        g = Math.Clamp(g * microVar, 0.0f, 1.0f);
-                        b = Math.Clamp(b * microVar, 0.0f, 1.0f);
-                    }
-
-                    // Layer 1c: 3D world-space folded Damascus steel bands (etched dark layers vs bright high-carbon layers).
-                    if (damascusStr > 0.001f) {
-                        float dx = hasWorld ? wx : u;
-                        float dy = hasWorld ? wy : v;
-                        float dz = hasWorld ? wz : 0.0f;
-                        float warp1 = SmartMaterialComposer.Fbm3(dx * 5.2f + 1.3f, dy * 3.1f + 2.7f, dz * 5.2f - 0.9f, 701);
-                        float warp2 = SmartMaterialComposer.Fbm3(dx * 11.4f - 3.1f, dy * 6.8f + 4.2f, dz * 11.4f + 1.7f, 733);
-                        float phase = (dx * 0.85f + dy * 0.28f + dz * 0.65f) * damascusScale + warp1 * 14.5f + warp2 * 5.2f;
-                        float wave = (float)Math.Sin((double)phase) * 0.5f + 0.5f;
-                        float band = wave * wave * (3.0f - 2.0f * wave);
-                        float darkF = 0.56f + 0.58f * band;
-                        float blendD = damascusStr;
-                        r = Math.Clamp(r * (1.0f - blendD + blendD * darkF), 0.0f, 1.0f);
-                        g = Math.Clamp(g * (1.0f - blendD + blendD * darkF), 0.0f, 1.0f);
-                        b = Math.Clamp(b * (1.0f - blendD + blendD * (darkF * 1.03f)), 0.0f, 1.0f);
-                        rough = Math.Clamp(rough + (0.5f - band) * blendD * 0.18f, 0.05f, 0.96f);
-                        float dSlope = (float)Math.Cos((double)phase) * blendD * 0.14f;
-                        snx = snx + dSlope;
-                        sny = sny + dSlope * 0.45f;
-                    }
-
-                    // Layer 1d: Directional whetstone grind / brushed metal anisotropic micro-grain.
-                    if (brushStr > 0.001f) {
-                        float bu = hasWorld ? ((wx + wz) * 1.0f) : u;
-                        float bv = hasWorld ? wy : v;
-                        float rAcross = bu * brushCos - bv * brushSin;
-                        float rAlong = bu * brushSin + bv * brushCos;
-                        float g1 = SmartMaterialComposer.ValueNoise2(rAcross * brushFreq, rAlong * (brushFreq * 0.045f), 811);
-                        float g2 = SmartMaterialComposer.ValueNoise2(rAcross * (brushFreq * 1.85f) + 7.3f, rAlong * (brushFreq * 0.075f), 853);
-                        float grain = (g1 * 0.65f + g2 * 0.35f) - 0.5f;
-                        float sheenMod = 1.0f + grain * brushStr * 0.22f;
-                        r = Math.Clamp(r * sheenMod, 0.0f, 1.0f);
-                        g = Math.Clamp(g * sheenMod, 0.0f, 1.0f);
-                        b = Math.Clamp(b * sheenMod, 0.0f, 1.0f);
-                        rough = Math.Clamp(rough - grain * brushStr * 0.16f, 0.04f, 0.96f);
-                        snx = snx + (grain * brushCos) * brushStr * 0.36f;
-                        sny = sny - (grain * brushSin) * brushStr * 0.36f;
-                    }
-
-                    // Procedural multi-scale grunge & fine directional battle scratches (world-space when available).
-                    float grungeMask;
-                    if (hasWorld) {
-                        float g3 = SmartMaterialComposer.Fbm3(wx * 3.8f + 1.7f, wy * 3.8f + 3.1f, wz * 3.8f - 2.3f, 41);
-                        float fg3 = SmartMaterialComposer.ValueNoise3(wx * 14.5f + 5.3f, wy * 14.5f + 9.2f, wz * 14.5f - 4.1f, 97);
-                        grungeMask = Math.Clamp(g3 * 0.70f + fg3 * 0.30f, 0.0f, 1.0f);
-                    } else {
-                        float grunge = SmartMaterialComposer.Fbm2(u * 4.5f + 1.7f, v * 4.5f + 3.1f, 41);
-                        float fineGrunge = SmartMaterialComposer.ValueNoise2(u * 18.0f + 5.3f, v * 18.0f + 9.2f, 97);
-                        grungeMask = Math.Clamp(grunge * 0.70f + fineGrunge * 0.30f, 0.0f, 1.0f);
-                    }
-
-                    if (scratchStr > 0.001f) {
-                        float su = useTriplanar ? ((wx + wz) * invWorldMeters) : u;
-                        float sv = useTriplanar ? (wy * invWorldMeters) : v;
-                        float sc1 = SmartMaterialComposer.ScratchSignal(su, sv, 46.0f, 4.8f, 0.58f, 131);
-                        float sc2 = SmartMaterialComposer.ScratchSignal(su, sv, 38.0f, 4.2f, -0.92f, 277);
-                        float scratch = Math.Clamp((sc1 > sc2 ? sc1 : sc2) * scratchStr, 0.0f, 1.0f);
-                        if (scratch > 0.01f) {
-                            r = r + (recipe.EdgeWearR - r) * scratch * 0.28f;
-                            g = g + (recipe.EdgeWearG - g) * scratch * 0.28f;
-                            b = b + (recipe.EdgeWearB - b) * scratch * 0.28f;
-                            rough = Math.Clamp(rough + (recipe.EdgeWearRoughness - rough) * scratch * 0.85f, 0.04f, 0.98f);
-                            snx = snx + (sc1 - sc2) * scratchStr * 0.72f;
-                            sny = sny - (sc1 + sc2) * scratchStr * 0.45f;
-                        }
-                    }
-
-                    float rawAo = (aoArr != null && idx < aoArr.Length) ? Math.Clamp(aoArr[idx], 0.0f, 1.0f) : 1.0f;
-                    float meshAo = (float)Math.Pow((double)rawAo, (double)aoContrast);
-                    float curv = (curvArr != null && idx < curvArr.Length) ? Math.Clamp(curvArr[idx], -1.0f, 1.0f) : 0.0f;
-
-                    // Layer 2: Crevice / cavity grime, moss & rust deposit.
-                    float aoMask = 1.0f - meshAo;
-                    float concMask = curv > 0.0f ? curv : 0.0f;
-                    float cavRaw = (aoMask * recipe.CavityAoBias + concMask * recipe.CavityCurvatureBias) * cavStr;
-                    float cavMask = Math.Clamp(cavRaw * (0.68f + 0.64f * grungeMask), 0.0f, 1.0f);
-                    if (cavScan != null && cavMask > 0.001f) {
-                        float cnx; float cny; float cnz;
-                        if (useTriplanar) {
-                            SmartMaterialComposer.SampleTriplanarRgb(cavScan.AlbedoRgba, cavScan.Width, cavScan.Height,
-                                wx, wy, wz, triWX, triWY, triWZ, invWorldMeters, tmpRgb, cavAlb);
-                            SmartMaterialComposer.SampleTriplanarRgb(cavScan.OrmRgba!, cavScan.Width, cavScan.Height,
-                                wx, wy, wz, triWX, triWY, triWZ, invWorldMeters, tmpRgb, cavOrm);
-                            SmartMaterialComposer.SampleTriplanarTangentNormal(cavScan.NormalRgba!, cavScan.Width, cavScan.Height,
-                                wx, wy, wz, wnx, wny, wnz, wtx, wty, wtz, wbx, wby, wbz,
-                                triWX, triWY, triWZ, invWorldMeters, nrmStr, tmpRgb, cavNrm);
-                            cnx = cavNrm[0]; cny = cavNrm[1]; cnz = cavNrm[2];
-                        } else {
-                            ScanMaterialLibrary.SampleTileBilinear(cavScan.AlbedoRgba, cavScan.Width, cavScan.Height, u, v, cavAlb);
-                            ScanMaterialLibrary.SampleTileBilinear(cavScan.NormalRgba!, cavScan.Width, cavScan.Height, u, v, cavNrm);
-                            ScanMaterialLibrary.SampleTileBilinear(cavScan.OrmRgba!, cavScan.Width, cavScan.Height, u, v, cavOrm);
-                            cnx = (cavNrm[0] * 2.0f - 1.0f) * nrmStr;
-                            cny = (cavNrm[1] * 2.0f - 1.0f) * nrmStr;
-                            cnz = cavNrm[2] * 2.0f - 1.0f;
-                        }
-                        r = r + (cavAlb[0] - r) * cavMask;
-                        g = g + (cavAlb[1] - g) * cavMask;
-                        b = b + (cavAlb[2] - b) * cavMask;
-                        scanAo = scanAo + (cavOrm[0] - scanAo) * cavMask;
-                        rough = rough + (cavOrm[1] - rough) * cavMask;
-                        metal = metal + (cavOrm[2] - metal) * cavMask;
-                        snx = snx + (cnx - snx) * cavMask;
-                        sny = sny + (cny - sny) * cavMask;
-                        snz = snz + (cnz - snz) * cavMask;
-                    } else if (cavMask > 0.001f) {
-                        float darken = 1.0f - cavMask * 0.52f;
-                        r = r * darken;
-                        g = g * darken;
-                        b = b * darken;
-                        rough = Math.Clamp(rough + cavMask * 0.28f, 0.04f, 0.98f);
-                    }
-
-                    // Layer 2b (Phase 2): World-space directional weathering.
-                    if (hasWorld) {
-                        // 2b-1: Top-down moss / dust accumulation on upward-facing surfaces (WorldNrm.Y > threshold).
-                        if (topStr > 0.001f && wny > topThr) {
-                            float topRamp = Math.Clamp((wny - topThr) / Math.Max(0.05f, 1.0f - topThr), 0.0f, 1.0f);
-                            float topNoise = SmartMaterialComposer.Fbm3(wx * 2.8f + 4.1f, wy * 2.8f, wz * 2.8f - 3.7f, 503);
-                            float topMask = Math.Clamp(topRamp * topRamp * (0.45f + 0.95f * topNoise) * topStr, 0.0f, 1.0f);
-                            if (topMask > 0.001f) {
-                                if (topScan != null) {
-                                    SmartMaterialComposer.SampleTriplanarRgb(topScan.AlbedoRgba, topScan.Width, topScan.Height,
-                                        wx, wy, wz, triWX, triWY, triWZ, invWorldMeters, tmpRgb, topAlb);
-                                    SmartMaterialComposer.SampleTriplanarRgb(topScan.OrmRgba!, topScan.Width, topScan.Height,
-                                        wx, wy, wz, triWX, triWY, triWZ, invWorldMeters, tmpRgb, topOrm);
-                                    SmartMaterialComposer.SampleTriplanarTangentNormal(topScan.NormalRgba!, topScan.Width, topScan.Height,
-                                        wx, wy, wz, wnx, wny, wnz, wtx, wty, wtz, wbx, wby, wbz,
-                                        triWX, triWY, triWZ, invWorldMeters, nrmStr, tmpRgb, topNrm);
-                                    r = r + (topAlb[0] - r) * topMask;
-                                    g = g + (topAlb[1] - g) * topMask;
-                                    b = b + (topAlb[2] - b) * topMask;
-                                    scanAo = scanAo + (topOrm[0] - scanAo) * topMask;
-                                    rough = rough + (topOrm[1] - rough) * topMask;
-                                    metal = metal + (topOrm[2] - metal) * topMask;
-                                    snx = snx + (topNrm[0] - snx) * topMask;
-                                    sny = sny + (topNrm[1] - sny) * topMask;
-                                    snz = snz + (topNrm[2] - snz) * topMask;
-                                } else {
-                                    r = r + (recipe.TopTintR - r) * topMask * 0.80f;
-                                    g = g + (recipe.TopTintG - g) * topMask * 0.80f;
-                                    b = b + (recipe.TopTintB - b) * topMask * 0.80f;
-                                    rough = Math.Clamp(rough + topMask * 0.16f, 0.04f, 0.98f);
-                                    metal = metal * (1.0f - topMask * 0.35f);
-                                }
-                            }
-                        }
-
-                        // 2b-2: Bottom ground-contact mud grime & rising dampness near BoundsMinY.
-                        if (gndStr > 0.001f || gndDamp > 0.001f) {
-                            float hNorm = Math.Clamp((wy - boundsMinY) * invYSpan, 0.0f, 1.0f);
-                            if (hNorm < gndHeight) {
-                                float tGnd = 1.0f - (hNorm / gndHeight);
-                                float gndFalloff = tGnd * tGnd;
-                                float gndNoise = SmartMaterialComposer.Fbm3(wx * 3.4f - 2.1f, wy * 5.0f, wz * 3.4f + 6.3f, 577);
-                                float gndMask = Math.Clamp(gndFalloff * (0.55f + 0.85f * gndNoise) * gndStr, 0.0f, 1.0f);
-                                if (gndMask > 0.001f) {
-                                    if (groundScan != null) {
-                                        SmartMaterialComposer.SampleTriplanarRgb(groundScan.AlbedoRgba, groundScan.Width, groundScan.Height,
-                                            wx, wy, wz, triWX, triWY, triWZ, invWorldMeters, tmpRgb, gndAlb);
-                                        SmartMaterialComposer.SampleTriplanarRgb(groundScan.OrmRgba!, groundScan.Width, groundScan.Height,
-                                            wx, wy, wz, triWX, triWY, triWZ, invWorldMeters, tmpRgb, gndOrm);
-                                        SmartMaterialComposer.SampleTriplanarTangentNormal(groundScan.NormalRgba!, groundScan.Width, groundScan.Height,
-                                            wx, wy, wz, wnx, wny, wnz, wtx, wty, wtz, wbx, wby, wbz,
-                                            triWX, triWY, triWZ, invWorldMeters, nrmStr, tmpRgb, gndNrm);
-                                        r = r + (gndAlb[0] - r) * gndMask;
-                                        g = g + (gndAlb[1] - g) * gndMask;
-                                        b = b + (gndAlb[2] - b) * gndMask;
-                                        scanAo = scanAo + (gndOrm[0] - scanAo) * gndMask;
-                                        rough = rough + (gndOrm[1] - rough) * gndMask;
-                                        metal = metal + (gndOrm[2] - metal) * gndMask;
-                                        snx = snx + (gndNrm[0] - snx) * gndMask;
-                                        sny = sny + (gndNrm[1] - sny) * gndMask;
-                                        snz = snz + (gndNrm[2] - snz) * gndMask;
-                                    } else {
-                                        float dark = 1.0f - gndMask * 0.55f;
-                                        r = r * dark;
-                                        g = g * dark * 0.96f;
-                                        b = b * dark * 0.90f;
-                                        rough = Math.Clamp(rough + gndMask * 0.25f, 0.04f, 0.98f);
-                                        metal = metal * (1.0f - gndMask * 0.80f);
-                                    }
-                                }
-                                // Rising dampness darkens porous surfaces and lowers roughness for wet sheen.
-                                if (gndDamp > 0.001f) {
-                                    float damp = Math.Clamp(gndFalloff * (0.65f + 0.55f * gndNoise) * gndDamp, 0.0f, 1.0f);
-                                    float wetDark = 1.0f - damp * 0.24f;
-                                    r = r * wetDark;
-                                    g = g * wetDark;
-                                    b = b * wetDark;
-                                    rough = Math.Clamp(rough * (1.0f - damp * 0.50f), 0.06f, 0.98f);
-                                }
-                            }
-                        }
-
-                        // 2b-3: Vertical rain / rust / runoff streaks on upright faces (|WorldNrm.Y| < 0.65).
-                        if (streakStr > 0.001f) {
-                            float sideMask = Math.Clamp(1.0f - Math.Abs(wny) * 1.45f, 0.0f, 1.0f);
-                            if (sideMask > 0.01f) {
-                                float sNoise = SmartMaterialComposer.Fbm3(wx * 12.5f + 1.3f, wy * 1.7f, wz * 12.5f - 2.7f, 619);
-                                float streakRaw = Math.Clamp((sNoise - 0.44f) * 2.2f, 0.0f, 1.0f);
-                                float streakMask = Math.Clamp(streakRaw * sideMask * streakStr * (0.45f + 0.55f * (1.0f - meshAo)), 0.0f, 0.85f);
-                                if (streakMask > 0.001f) {
-                                    r = r + (recipe.StreakR - r) * streakMask;
-                                    g = g + (recipe.StreakG - g) * streakMask;
-                                    b = b + (recipe.StreakB - b) * streakMask;
-                                    rough = Math.Clamp(rough + streakMask * 0.20f, 0.04f, 0.98f);
-                                    metal = metal * (1.0f - streakMask * 0.55f);
-                                }
-                            }
-                        }
-                    }
-
-                    // Layer 3: Grunge-broken convex sharp-edge wear.
-                    float conv = curv < 0.0f ? -curv : 0.0f;
-                    float edgeMask = 0.0f;
-                    if (conv > edgeThr && edgeStr > 0.001f) {
-                        float t = Math.Clamp((conv - edgeThr) / (1.0f - edgeThr), 0.0f, 1.0f);
-                        float crisp = t * t * (3.0f - 2.0f * t);
-                        float mod = (1.0f - edgeBreakup) + edgeBreakup * Math.Clamp((grungeMask - 0.18f) * 1.65f, 0.0f, 1.0f);
-                        edgeMask = Math.Clamp(crisp * mod * edgeStr * (0.30f + 0.70f * rawAo), 0.0f, 1.0f);
-                    }
-                    if (edgeMask > 0.001f) {
-                        r = r + (recipe.EdgeWearR - r) * edgeMask;
-                        g = g + (recipe.EdgeWearG - g) * edgeMask;
-                        b = b + (recipe.EdgeWearB - b) * edgeMask;
-                        rough = rough + (recipe.EdgeWearRoughness - rough) * edgeMask;
-                        metal = metal + (recipe.EdgeWearMetallic - metal) * edgeMask;
-                    }
-
-                    // Layer 4: High-contrast crevice AO albedo grounding + packed ORM.
-                    float finalAo = Math.Clamp(meshAo * (0.38f + 0.62f * scanAo), 0.0f, 1.0f);
-                    float aoAlbBoost = 0.58f + 0.42f * meshAo;
-                    outAlb[p + 0] = SmartMaterialComposer.ToByte(r * aoAlbBoost);
-                    outAlb[p + 1] = SmartMaterialComposer.ToByte(g * aoAlbBoost);
-                    outAlb[p + 2] = SmartMaterialComposer.ToByte(b * aoAlbBoost);
-                    outAlb[p + 3] = 255;
-
-                    // Layer 5: Whiteout tangent-space normal blend: baked geometric normal + multi-scale scanned normal.
-                    float bnx = 0.0f;
-                    float bny = 0.0f;
-                    float bnz = 1.0f;
-                    if (bakedNrmArr != null && p + 2 < bakedNrmArr.Length) {
-                        bnx = ((float)bakedNrmArr[p + 0] / 255.0f) * 2.0f - 1.0f;
-                        bny = ((float)bakedNrmArr[p + 1] / 255.0f) * 2.0f - 1.0f;
-                        bnz = ((float)bakedNrmArr[p + 2] / 255.0f) * 2.0f - 1.0f;
-                        if (bnz < 0.05f) { bnz = 0.05f; }
-                    }
-                    float fnx = bnx + snx;
-                    float fny = bny + sny;
-                    float fnz = bnz * snz;
-                    float invLen = 1.0f / (float)Math.Sqrt((double)(fnx * fnx + fny * fny + fnz * fnz + 1.0e-8f));
-                    fnx = fnx * invLen;
-                    fny = fny * invLen;
-                    fnz = fnz * invLen;
-
-                    outNrm[p + 0] = SmartMaterialComposer.ToByte(fnx * 0.5f + 0.5f);
-                    outNrm[p + 1] = SmartMaterialComposer.ToByte(fny * 0.5f + 0.5f);
-                    outNrm[p + 2] = SmartMaterialComposer.ToByte(fnz * 0.5f + 0.5f);
-                    outNrm[p + 3] = 255;
-
-                    outOrm[p + 0] = SmartMaterialComposer.ToByte(finalAo);
-                    outOrm[p + 1] = SmartMaterialComposer.ToByte(Math.Clamp(rough, 0.04f, 0.98f));
-                    outOrm[p + 2] = SmartMaterialComposer.ToByte(Math.Clamp(metal, 0.0f, 1.0f));
-                    outOrm[p + 3] = 255;
-                }
-            }
+            ComposeMaterialRows(y0, y1, baked, recipe, w, h, baseScan, cavScan, topScan, groundScan, outAlb, outNrm, outOrm, hasWorld, hasTbn, useTriplanar, tile, invWorldMeters, triSharp, microScale, microStr, nrmStr, cavStr, edgeStr, edgeThr, edgeBreakup, scratchStr, aoContrast, roughScale, topStr, topThr, gndStr, gndHeight, gndDamp, streakStr, brushStr, brushFreq, brushCos, brushSin, damascusStr, damascusScale, boundsMinY, invYSpan, wPosX, wPosY, wPosZ, wNrmX, wNrmY, wNrmZ, wTanX, wTanY, wTanZ, wBitX, wBitY, wBitZ, aoArr, curvArr, bakedNrmArr);
         };
 
         if (h >= 16 && Parallel.ProcessorCount > 1) {
@@ -505,6 +110,408 @@ public static class SmartMaterialComposer {
         }
 
         return new PbrTextureSet(recipe.Name, w, h, outAlb, outNrm, outOrm);
+    }
+
+    private static void ComposeMaterialRows(int y0, int y1, MeshBakedMaps baked, SmartMaterialRecipe recipe, int w, int h, PbrTextureSet baseScan, PbrTextureSet? cavScan, PbrTextureSet? topScan, PbrTextureSet? groundScan, byte[] outAlb, byte[] outNrm, byte[] outOrm, bool hasWorld, bool hasTbn, bool useTriplanar, float tile, float invWorldMeters, float triSharp, float microScale, float microStr, float nrmStr, float cavStr, float edgeStr, float edgeThr, float edgeBreakup, float scratchStr, float aoContrast, float roughScale, float topStr, float topThr, float gndStr, float gndHeight, float gndDamp, float streakStr, float brushStr, float brushFreq, float brushCos, float brushSin, float damascusStr, float damascusScale, float boundsMinY, float invYSpan, float[] wPosX, float[] wPosY, float[] wPosZ, float[] wNrmX, float[] wNrmY, float[] wNrmZ, float[]? wTanX, float[]? wTanY, float[]? wTanZ, float[]? wBitX, float[]? wBitY, float[]? wBitZ, float[] aoArr, float[] curvArr, byte[]? bakedNrmArr) {
+        // Thread-local scratch buffers (zero per-pixel allocations).
+        float[] baseAlb = new float[3];
+        float[] baseNrm = new float[3];
+        float[] baseOrm = new float[3];
+        float[] microNrm = new float[3];
+        float[] microOrm = new float[3];
+        float[] cavAlb = new float[3];
+        float[] cavNrm = new float[3];
+        float[] cavOrm = new float[3];
+        float[] topAlb = new float[3];
+        float[] topNrm = new float[3];
+        float[] topOrm = new float[3];
+        float[] gndAlb = new float[3];
+        float[] gndNrm = new float[3];
+        float[] gndOrm = new float[3];
+        float[] tmpRgb = new float[3];
+
+        for (int y = y0; y < y1; y = y + 1) {
+            float vNorm = ((float)y + 0.5f) / (float)h;
+            float v = vNorm * tile;
+            float vm = v * microScale + 0.613f;
+            int row = y * w;
+            for (int x = 0; x < w; x = x + 1) {
+                float uNorm = ((float)x + 0.5f) / (float)w;
+                float u = uNorm * tile;
+                float um = u * microScale + 0.371f;
+                int idx = row + x;
+                int p = idx * 4;
+
+                float wx = 0.0f; float wy = 0.0f; float wz = 0.0f;
+                float wnx = 0.0f; float wny = 1.0f; float wnz = 0.0f;
+                float wtx = 1.0f; float wty = 0.0f; float wtz = 0.0f;
+                float wbx = 0.0f; float wby = 0.0f; float wbz = 1.0f;
+                float triWX = 0.0f; float triWY = 1.0f; float triWZ = 0.0f;
+
+                if (hasWorld) {
+                    wx = wPosX[idx]; wy = wPosY[idx]; wz = wPosZ[idx];
+                    wnx = wNrmX[idx]; wny = wNrmY[idx]; wnz = wNrmZ[idx];
+                    float nl = (float)Math.Sqrt((double)(wnx * wnx + wny * wny + wnz * wnz));
+                    if (nl > 1.0e-6f) {
+                        float invNl = 1.0f / nl;
+                        wnx = wnx * invNl; wny = wny * invNl; wnz = wnz * invNl;
+                    } else {
+                        wnx = 0.0f; wny = 1.0f; wnz = 0.0f;
+                    }
+                    if (hasTbn) {
+                        wtx = wTanX[idx]; wty = wTanY[idx]; wtz = wTanZ[idx];
+                        wbx = wBitX[idx]; wby = wBitY[idx]; wbz = wBitZ[idx];
+                    } else {
+                        float upX = Math.Abs(wny) < 0.9f ? 0.0f : 1.0f;
+                        float upY = Math.Abs(wny) < 0.9f ? 1.0f : 0.0f;
+                        wtx = upY * wnz;
+                        wty = -upX * wnz;
+                        wtz = upX * wny - upY * wnx;
+                        float tl = (float)Math.Sqrt((double)(wtx * wtx + wty * wty + wtz * wtz));
+                        if (tl > 1.0e-6f) { float invTl = 1.0f / tl; wtx = wtx * invTl; wty = wty * invTl; wtz = wtz * invTl; }
+                        wbx = wny * wtz - wnz * wty;
+                        wby = wnz * wtx - wnx * wtz;
+                        wbz = wnx * wty - wny * wtx;
+                    }
+                    if (useTriplanar) {
+                        float ax = (float)Math.Pow((double)Math.Abs(wnx), (double)triSharp);
+                        float ay = (float)Math.Pow((double)Math.Abs(wny), (double)triSharp);
+                        float az = (float)Math.Pow((double)Math.Abs(wnz), (double)triSharp);
+                        float wSum = ax + ay + az;
+                        if (wSum > 1.0e-7f) {
+                            float invSum = 1.0f / wSum;
+                            triWX = ax * invSum;
+                            triWY = ay * invSum;
+                            triWZ = az * invSum;
+                        }
+                    }
+                }
+
+                // Layer 1: Base CC0 photoscan (seamless world-space triplanar or UV fallback).
+                float snx; float sny; float snz;
+                if (useTriplanar) {
+                    SmartMaterialComposer.SampleTriplanarRgb(baseScan.AlbedoRgba, baseScan.Width, baseScan.Height,
+                        wx, wy, wz, triWX, triWY, triWZ, invWorldMeters, tmpRgb, baseAlb);
+                    SmartMaterialComposer.SampleTriplanarRgb(baseScan.OrmRgba, baseScan.Width, baseScan.Height,
+                        wx, wy, wz, triWX, triWY, triWZ, invWorldMeters, tmpRgb, baseOrm);
+                    SmartMaterialComposer.SampleTriplanarTangentNormal(baseScan.NormalRgba, baseScan.Width, baseScan.Height,
+                        wx, wy, wz, wnx, wny, wnz, wtx, wty, wtz, wbx, wby, wbz,
+                        triWX, triWY, triWZ, invWorldMeters, nrmStr, tmpRgb, baseNrm);
+                    snx = baseNrm[0];
+                    sny = baseNrm[1];
+                    snz = baseNrm[2];
+                } else {
+                    ScanMaterialLibrary.SampleTileBilinear(baseScan.AlbedoRgba, baseScan.Width, baseScan.Height, u, v, baseAlb);
+                    ScanMaterialLibrary.SampleTileBilinear(baseScan.NormalRgba, baseScan.Width, baseScan.Height, u, v, baseNrm);
+                    ScanMaterialLibrary.SampleTileBilinear(baseScan.OrmRgba!, baseScan.Width, baseScan.Height, u, v, baseOrm);
+                    snx = (baseNrm[0] * 2.0f - 1.0f) * nrmStr;
+                    sny = (baseNrm[1] * 2.0f - 1.0f) * nrmStr;
+                    snz = baseNrm[2] * 2.0f - 1.0f;
+                    if (snz < 0.05f) { snz = 0.05f; }
+                }
+
+                float r = Math.Clamp(baseAlb[0] * recipe.TintR, 0.0f, 1.0f);
+                float g = Math.Clamp(baseAlb[1] * recipe.TintG, 0.0f, 1.0f);
+                float b = Math.Clamp(baseAlb[2] * recipe.TintB, 0.0f, 1.0f);
+
+                float scanAo = baseOrm[0];
+                float rough = Math.Clamp(baseOrm[1] * roughScale, 0.04f, 0.98f);
+                float metal = recipe.MetallicOverride >= 0.0f ? Math.Clamp(recipe.MetallicOverride, 0.0f, 1.0f) : baseOrm[2];
+
+                // Layer 1b: High-frequency micro-detail normal & roughness breakup.
+                if (microStr > 0.001f) {
+                    if (useTriplanar) {
+                        float microInv = invWorldMeters * microScale;
+                        SmartMaterialComposer.SampleTriplanarRgb(baseScan.OrmRgba!, baseScan.Width, baseScan.Height,
+                            wx + 0.371f, wy + 0.613f, wz + 0.197f, triWX, triWY, triWZ, microInv, tmpRgb, microOrm);
+                        SmartMaterialComposer.SampleTriplanarTangentNormal(baseScan.NormalRgba!, baseScan.Width, baseScan.Height,
+                            wx + 0.371f, wy + 0.613f, wz + 0.197f, wnx, wny, wnz, wtx, wty, wtz, wbx, wby, wbz,
+                            triWX, triWY, triWZ, microInv, nrmStr * microStr * 0.65f, tmpRgb, microNrm);
+                        snx = snx + microNrm[0];
+                        sny = sny + microNrm[1];
+                    } else {
+                        ScanMaterialLibrary.SampleTileBilinear(baseScan.NormalRgba!, baseScan.Width, baseScan.Height, um, vm, microNrm);
+                        ScanMaterialLibrary.SampleTileBilinear(baseScan.OrmRgba!, baseScan.Width, baseScan.Height, um, vm, microOrm);
+                        snx = snx + (microNrm[0] * 2.0f - 1.0f) * nrmStr * microStr * 0.65f;
+                        sny = sny + (microNrm[1] * 2.0f - 1.0f) * nrmStr * microStr * 0.65f;
+                    }
+                    rough = Math.Clamp(rough + (microOrm[1] - 0.5f) * microStr * 0.24f, 0.04f, 0.98f);
+                    float microVar = 1.0f + (microOrm[0] - 0.5f) * microStr * 0.16f;
+                    r = Math.Clamp(r * microVar, 0.0f, 1.0f);
+                    g = Math.Clamp(g * microVar, 0.0f, 1.0f);
+                    b = Math.Clamp(b * microVar, 0.0f, 1.0f);
+                }
+
+                // Layer 1c: 3D world-space folded Damascus steel bands (etched dark layers vs bright high-carbon layers).
+                if (damascusStr > 0.001f) {
+                    float dx = hasWorld ? wx : u;
+                    float dy = hasWorld ? wy : v;
+                    float dz = hasWorld ? wz : 0.0f;
+                    float warp1 = SmartMaterialComposer.Fbm3(dx * 5.2f + 1.3f, dy * 3.1f + 2.7f, dz * 5.2f - 0.9f, 701);
+                    float warp2 = SmartMaterialComposer.Fbm3(dx * 11.4f - 3.1f, dy * 6.8f + 4.2f, dz * 11.4f + 1.7f, 733);
+                    float phase = (dx * 0.85f + dy * 0.28f + dz * 0.65f) * damascusScale + warp1 * 14.5f + warp2 * 5.2f;
+                    float wave = (float)Math.Sin((double)phase) * 0.5f + 0.5f;
+                    float band = wave * wave * (3.0f - 2.0f * wave);
+                    float darkF = 0.56f + 0.58f * band;
+                    float blendD = damascusStr;
+                    r = Math.Clamp(r * (1.0f - blendD + blendD * darkF), 0.0f, 1.0f);
+                    g = Math.Clamp(g * (1.0f - blendD + blendD * darkF), 0.0f, 1.0f);
+                    b = Math.Clamp(b * (1.0f - blendD + blendD * (darkF * 1.03f)), 0.0f, 1.0f);
+                    rough = Math.Clamp(rough + (0.5f - band) * blendD * 0.18f, 0.05f, 0.96f);
+                    float dSlope = (float)Math.Cos((double)phase) * blendD * 0.14f;
+                    snx = snx + dSlope;
+                    sny = sny + dSlope * 0.45f;
+                }
+
+                // Layer 1d: Directional whetstone grind / brushed metal anisotropic micro-grain.
+                if (brushStr > 0.001f) {
+                    float bu = hasWorld ? ((wx + wz) * 1.0f) : u;
+                    float bv = hasWorld ? wy : v;
+                    float rAcross = bu * brushCos - bv * brushSin;
+                    float rAlong = bu * brushSin + bv * brushCos;
+                    float g1 = SmartMaterialComposer.ValueNoise2(rAcross * brushFreq, rAlong * (brushFreq * 0.045f), 811);
+                    float g2 = SmartMaterialComposer.ValueNoise2(rAcross * (brushFreq * 1.85f) + 7.3f, rAlong * (brushFreq * 0.075f), 853);
+                    float grain = (g1 * 0.65f + g2 * 0.35f) - 0.5f;
+                    float sheenMod = 1.0f + grain * brushStr * 0.22f;
+                    r = Math.Clamp(r * sheenMod, 0.0f, 1.0f);
+                    g = Math.Clamp(g * sheenMod, 0.0f, 1.0f);
+                    b = Math.Clamp(b * sheenMod, 0.0f, 1.0f);
+                    rough = Math.Clamp(rough - grain * brushStr * 0.16f, 0.04f, 0.96f);
+                    snx = snx + (grain * brushCos) * brushStr * 0.36f;
+                    sny = sny - (grain * brushSin) * brushStr * 0.36f;
+                }
+
+                // Procedural multi-scale grunge & fine directional battle scratches (world-space when available).
+                float grungeMask;
+                if (hasWorld) {
+                    float g3 = SmartMaterialComposer.Fbm3(wx * 3.8f + 1.7f, wy * 3.8f + 3.1f, wz * 3.8f - 2.3f, 41);
+                    float fg3 = SmartMaterialComposer.ValueNoise3(wx * 14.5f + 5.3f, wy * 14.5f + 9.2f, wz * 14.5f - 4.1f, 97);
+                    grungeMask = Math.Clamp(g3 * 0.70f + fg3 * 0.30f, 0.0f, 1.0f);
+                } else {
+                    float grunge = SmartMaterialComposer.Fbm2(u * 4.5f + 1.7f, v * 4.5f + 3.1f, 41);
+                    float fineGrunge = SmartMaterialComposer.ValueNoise2(u * 18.0f + 5.3f, v * 18.0f + 9.2f, 97);
+                    grungeMask = Math.Clamp(grunge * 0.70f + fineGrunge * 0.30f, 0.0f, 1.0f);
+                }
+
+                if (scratchStr > 0.001f) {
+                    float su = useTriplanar ? ((wx + wz) * invWorldMeters) : u;
+                    float sv = useTriplanar ? (wy * invWorldMeters) : v;
+                    float sc1 = SmartMaterialComposer.ScratchSignal(su, sv, 46.0f, 4.8f, 0.58f, 131);
+                    float sc2 = SmartMaterialComposer.ScratchSignal(su, sv, 38.0f, 4.2f, -0.92f, 277);
+                    float scratch = Math.Clamp((sc1 > sc2 ? sc1 : sc2) * scratchStr, 0.0f, 1.0f);
+                    if (scratch > 0.01f) {
+                        r = r + (recipe.EdgeWearR - r) * scratch * 0.28f;
+                        g = g + (recipe.EdgeWearG - g) * scratch * 0.28f;
+                        b = b + (recipe.EdgeWearB - b) * scratch * 0.28f;
+                        rough = Math.Clamp(rough + (recipe.EdgeWearRoughness - rough) * scratch * 0.85f, 0.04f, 0.98f);
+                        snx = snx + (sc1 - sc2) * scratchStr * 0.72f;
+                        sny = sny - (sc1 + sc2) * scratchStr * 0.45f;
+                    }
+                }
+
+                float rawAo = (aoArr != null && idx < aoArr.Length) ? Math.Clamp(aoArr[idx], 0.0f, 1.0f) : 1.0f;
+                float meshAo = (float)Math.Pow((double)rawAo, (double)aoContrast);
+                float curv = (curvArr != null && idx < curvArr.Length) ? Math.Clamp(curvArr[idx], -1.0f, 1.0f) : 0.0f;
+
+                // Layer 2: Crevice / cavity grime, moss & rust deposit.
+                float aoMask = 1.0f - meshAo;
+                float concMask = curv > 0.0f ? curv : 0.0f;
+                float cavRaw = (aoMask * recipe.CavityAoBias + concMask * recipe.CavityCurvatureBias) * cavStr;
+                float cavMask = Math.Clamp(cavRaw * (0.68f + 0.64f * grungeMask), 0.0f, 1.0f);
+                if (cavScan != null && cavMask > 0.001f) {
+                    float cnx; float cny; float cnz;
+                    if (useTriplanar) {
+                        SmartMaterialComposer.SampleTriplanarRgb(cavScan.AlbedoRgba, cavScan.Width, cavScan.Height,
+                            wx, wy, wz, triWX, triWY, triWZ, invWorldMeters, tmpRgb, cavAlb);
+                        SmartMaterialComposer.SampleTriplanarRgb(cavScan.OrmRgba!, cavScan.Width, cavScan.Height,
+                            wx, wy, wz, triWX, triWY, triWZ, invWorldMeters, tmpRgb, cavOrm);
+                        SmartMaterialComposer.SampleTriplanarTangentNormal(cavScan.NormalRgba!, cavScan.Width, cavScan.Height,
+                            wx, wy, wz, wnx, wny, wnz, wtx, wty, wtz, wbx, wby, wbz,
+                            triWX, triWY, triWZ, invWorldMeters, nrmStr, tmpRgb, cavNrm);
+                        cnx = cavNrm[0]; cny = cavNrm[1]; cnz = cavNrm[2];
+                    } else {
+                        ScanMaterialLibrary.SampleTileBilinear(cavScan.AlbedoRgba, cavScan.Width, cavScan.Height, u, v, cavAlb);
+                        ScanMaterialLibrary.SampleTileBilinear(cavScan.NormalRgba!, cavScan.Width, cavScan.Height, u, v, cavNrm);
+                        ScanMaterialLibrary.SampleTileBilinear(cavScan.OrmRgba!, cavScan.Width, cavScan.Height, u, v, cavOrm);
+                        cnx = (cavNrm[0] * 2.0f - 1.0f) * nrmStr;
+                        cny = (cavNrm[1] * 2.0f - 1.0f) * nrmStr;
+                        cnz = cavNrm[2] * 2.0f - 1.0f;
+                    }
+                    r = r + (cavAlb[0] - r) * cavMask;
+                    g = g + (cavAlb[1] - g) * cavMask;
+                    b = b + (cavAlb[2] - b) * cavMask;
+                    scanAo = scanAo + (cavOrm[0] - scanAo) * cavMask;
+                    rough = rough + (cavOrm[1] - rough) * cavMask;
+                    metal = metal + (cavOrm[2] - metal) * cavMask;
+                    snx = snx + (cnx - snx) * cavMask;
+                    sny = sny + (cny - sny) * cavMask;
+                    snz = snz + (cnz - snz) * cavMask;
+                } else if (cavMask > 0.001f) {
+                    float darken = 1.0f - cavMask * 0.52f;
+                    r = r * darken;
+                    g = g * darken;
+                    b = b * darken;
+                    rough = Math.Clamp(rough + cavMask * 0.28f, 0.04f, 0.98f);
+                }
+
+                // Layer 2b (Phase 2): World-space directional weathering.
+                ComposeMaterialPixelTail(baked, recipe, topScan, groundScan, outAlb, outNrm, outOrm, hasWorld, invWorldMeters, nrmStr, edgeStr, edgeThr, edgeBreakup, topStr, topThr, gndStr, gndHeight, gndDamp, streakStr, boundsMinY, invYSpan, bakedNrmArr, topAlb, topNrm, topOrm, gndAlb, gndNrm, gndOrm, tmpRgb, p, wx, wy, wz, wnx, wny, wnz, wtx, wty, wtz, wbx, wby, wbz, triWX, triWY, triWZ, snx, sny, snz, r, g, b, scanAo, rough, metal, grungeMask, rawAo, meshAo, curv);
+            }
+        }
+    }
+
+    private static void ComposeMaterialPixelTail(MeshBakedMaps baked, SmartMaterialRecipe recipe, PbrTextureSet? topScan, PbrTextureSet? groundScan, byte[] outAlb, byte[] outNrm, byte[] outOrm, bool hasWorld, float invWorldMeters, float nrmStr, float edgeStr, float edgeThr, float edgeBreakup, float topStr, float topThr, float gndStr, float gndHeight, float gndDamp, float streakStr, float boundsMinY, float invYSpan, byte[]? bakedNrmArr, float[] topAlb, float[] topNrm, float[] topOrm, float[] gndAlb, float[] gndNrm, float[] gndOrm, float[] tmpRgb, int p, float wx, float wy, float wz, float wnx, float wny, float wnz, float wtx, float wty, float wtz, float wbx, float wby, float wbz, float triWX, float triWY, float triWZ, float snx, float sny, float snz, float r, float g, float b, float scanAo, float rough, float metal, float grungeMask, float rawAo, float meshAo, float curv) {
+        if (hasWorld) {
+            // 2b-1: Top-down moss / dust accumulation on upward-facing surfaces (WorldNrm.Y > threshold).
+            if (topStr > 0.001f && wny > topThr) {
+                float topRamp = Math.Clamp((wny - topThr) / Math.Max(0.05f, 1.0f - topThr), 0.0f, 1.0f);
+                float topNoise = SmartMaterialComposer.Fbm3(wx * 2.8f + 4.1f, wy * 2.8f, wz * 2.8f - 3.7f, 503);
+                float topMask = Math.Clamp(topRamp * topRamp * (0.45f + 0.95f * topNoise) * topStr, 0.0f, 1.0f);
+                if (topMask > 0.001f) {
+                    if (topScan != null) {
+                        SmartMaterialComposer.SampleTriplanarRgb(topScan.AlbedoRgba, topScan.Width, topScan.Height,
+                            wx, wy, wz, triWX, triWY, triWZ, invWorldMeters, tmpRgb, topAlb);
+                        SmartMaterialComposer.SampleTriplanarRgb(topScan.OrmRgba!, topScan.Width, topScan.Height,
+                            wx, wy, wz, triWX, triWY, triWZ, invWorldMeters, tmpRgb, topOrm);
+                        SmartMaterialComposer.SampleTriplanarTangentNormal(topScan.NormalRgba!, topScan.Width, topScan.Height,
+                            wx, wy, wz, wnx, wny, wnz, wtx, wty, wtz, wbx, wby, wbz,
+                            triWX, triWY, triWZ, invWorldMeters, nrmStr, tmpRgb, topNrm);
+                        r = r + (topAlb[0] - r) * topMask;
+                        g = g + (topAlb[1] - g) * topMask;
+                        b = b + (topAlb[2] - b) * topMask;
+                        scanAo = scanAo + (topOrm[0] - scanAo) * topMask;
+                        rough = rough + (topOrm[1] - rough) * topMask;
+                        metal = metal + (topOrm[2] - metal) * topMask;
+                        snx = snx + (topNrm[0] - snx) * topMask;
+                        sny = sny + (topNrm[1] - sny) * topMask;
+                        snz = snz + (topNrm[2] - snz) * topMask;
+                    } else {
+                        r = r + (recipe.TopTintR - r) * topMask * 0.80f;
+                        g = g + (recipe.TopTintG - g) * topMask * 0.80f;
+                        b = b + (recipe.TopTintB - b) * topMask * 0.80f;
+                        rough = Math.Clamp(rough + topMask * 0.16f, 0.04f, 0.98f);
+                        metal = metal * (1.0f - topMask * 0.35f);
+                    }
+                }
+            }
+
+            // 2b-2: Bottom ground-contact mud grime & rising dampness near BoundsMinY.
+            if (gndStr > 0.001f || gndDamp > 0.001f) {
+                float hNorm = Math.Clamp((wy - boundsMinY) * invYSpan, 0.0f, 1.0f);
+                if (hNorm < gndHeight) {
+                    float tGnd = 1.0f - (hNorm / gndHeight);
+                    float gndFalloff = tGnd * tGnd;
+                    float gndNoise = SmartMaterialComposer.Fbm3(wx * 3.4f - 2.1f, wy * 5.0f, wz * 3.4f + 6.3f, 577);
+                    float gndMask = Math.Clamp(gndFalloff * (0.55f + 0.85f * gndNoise) * gndStr, 0.0f, 1.0f);
+                    if (gndMask > 0.001f) {
+                        if (groundScan != null) {
+                            SmartMaterialComposer.SampleTriplanarRgb(groundScan.AlbedoRgba, groundScan.Width, groundScan.Height,
+                                wx, wy, wz, triWX, triWY, triWZ, invWorldMeters, tmpRgb, gndAlb);
+                            SmartMaterialComposer.SampleTriplanarRgb(groundScan.OrmRgba!, groundScan.Width, groundScan.Height,
+                                wx, wy, wz, triWX, triWY, triWZ, invWorldMeters, tmpRgb, gndOrm);
+                            SmartMaterialComposer.SampleTriplanarTangentNormal(groundScan.NormalRgba!, groundScan.Width, groundScan.Height,
+                                wx, wy, wz, wnx, wny, wnz, wtx, wty, wtz, wbx, wby, wbz,
+                                triWX, triWY, triWZ, invWorldMeters, nrmStr, tmpRgb, gndNrm);
+                            r = r + (gndAlb[0] - r) * gndMask;
+                            g = g + (gndAlb[1] - g) * gndMask;
+                            b = b + (gndAlb[2] - b) * gndMask;
+                            scanAo = scanAo + (gndOrm[0] - scanAo) * gndMask;
+                            rough = rough + (gndOrm[1] - rough) * gndMask;
+                            metal = metal + (gndOrm[2] - metal) * gndMask;
+                            snx = snx + (gndNrm[0] - snx) * gndMask;
+                            sny = sny + (gndNrm[1] - sny) * gndMask;
+                            snz = snz + (gndNrm[2] - snz) * gndMask;
+                        } else {
+                            float dark = 1.0f - gndMask * 0.55f;
+                            r = r * dark;
+                            g = g * dark * 0.96f;
+                            b = b * dark * 0.90f;
+                            rough = Math.Clamp(rough + gndMask * 0.25f, 0.04f, 0.98f);
+                            metal = metal * (1.0f - gndMask * 0.80f);
+                        }
+                    }
+                    // Rising dampness darkens porous surfaces and lowers roughness for wet sheen.
+                    if (gndDamp > 0.001f) {
+                        float damp = Math.Clamp(gndFalloff * (0.65f + 0.55f * gndNoise) * gndDamp, 0.0f, 1.0f);
+                        float wetDark = 1.0f - damp * 0.24f;
+                        r = r * wetDark;
+                        g = g * wetDark;
+                        b = b * wetDark;
+                        rough = Math.Clamp(rough * (1.0f - damp * 0.50f), 0.06f, 0.98f);
+                    }
+                }
+            }
+
+            // 2b-3: Vertical rain / rust / runoff streaks on upright faces (|WorldNrm.Y| < 0.65).
+            if (streakStr > 0.001f) {
+                float sideMask = Math.Clamp(1.0f - Math.Abs(wny) * 1.45f, 0.0f, 1.0f);
+                if (sideMask > 0.01f) {
+                    float sNoise = SmartMaterialComposer.Fbm3(wx * 12.5f + 1.3f, wy * 1.7f, wz * 12.5f - 2.7f, 619);
+                    float streakRaw = Math.Clamp((sNoise - 0.44f) * 2.2f, 0.0f, 1.0f);
+                    float streakMask = Math.Clamp(streakRaw * sideMask * streakStr * (0.45f + 0.55f * (1.0f - meshAo)), 0.0f, 0.85f);
+                    if (streakMask > 0.001f) {
+                        r = r + (recipe.StreakR - r) * streakMask;
+                        g = g + (recipe.StreakG - g) * streakMask;
+                        b = b + (recipe.StreakB - b) * streakMask;
+                        rough = Math.Clamp(rough + streakMask * 0.20f, 0.04f, 0.98f);
+                        metal = metal * (1.0f - streakMask * 0.55f);
+                    }
+                }
+            }
+        }
+
+        // Layer 3: Grunge-broken convex sharp-edge wear.
+        float conv = curv < 0.0f ? -curv : 0.0f;
+        float edgeMask = 0.0f;
+        if (conv > edgeThr && edgeStr > 0.001f) {
+            float t = Math.Clamp((conv - edgeThr) / (1.0f - edgeThr), 0.0f, 1.0f);
+            float crisp = t * t * (3.0f - 2.0f * t);
+            float mod = (1.0f - edgeBreakup) + edgeBreakup * Math.Clamp((grungeMask - 0.18f) * 1.65f, 0.0f, 1.0f);
+            edgeMask = Math.Clamp(crisp * mod * edgeStr * (0.30f + 0.70f * rawAo), 0.0f, 1.0f);
+        }
+        if (edgeMask > 0.001f) {
+            r = r + (recipe.EdgeWearR - r) * edgeMask;
+            g = g + (recipe.EdgeWearG - g) * edgeMask;
+            b = b + (recipe.EdgeWearB - b) * edgeMask;
+            rough = rough + (recipe.EdgeWearRoughness - rough) * edgeMask;
+            metal = metal + (recipe.EdgeWearMetallic - metal) * edgeMask;
+        }
+
+        // Layer 4: High-contrast crevice AO albedo grounding + packed ORM.
+        float finalAo = Math.Clamp(meshAo * (0.38f + 0.62f * scanAo), 0.0f, 1.0f);
+        float aoAlbBoost = 0.58f + 0.42f * meshAo;
+        outAlb[p + 0] = SmartMaterialComposer.ToByte(r * aoAlbBoost);
+        outAlb[p + 1] = SmartMaterialComposer.ToByte(g * aoAlbBoost);
+        outAlb[p + 2] = SmartMaterialComposer.ToByte(b * aoAlbBoost);
+        outAlb[p + 3] = 255;
+
+        // Layer 5: Whiteout tangent-space normal blend: baked geometric normal + multi-scale scanned normal.
+        float bnx = 0.0f;
+        float bny = 0.0f;
+        float bnz = 1.0f;
+        if (bakedNrmArr != null && p + 2 < bakedNrmArr.Length) {
+            bnx = ((float)bakedNrmArr[p + 0] / 255.0f) * 2.0f - 1.0f;
+            bny = ((float)bakedNrmArr[p + 1] / 255.0f) * 2.0f - 1.0f;
+            bnz = ((float)bakedNrmArr[p + 2] / 255.0f) * 2.0f - 1.0f;
+            if (bnz < 0.05f) { bnz = 0.05f; }
+        }
+        float fnx = bnx + snx;
+        float fny = bny + sny;
+        float fnz = bnz * snz;
+        float invLen = 1.0f / (float)Math.Sqrt((double)(fnx * fnx + fny * fny + fnz * fnz + 1.0e-8f));
+        fnx = fnx * invLen;
+        fny = fny * invLen;
+        fnz = fnz * invLen;
+
+        outNrm[p + 0] = SmartMaterialComposer.ToByte(fnx * 0.5f + 0.5f);
+        outNrm[p + 1] = SmartMaterialComposer.ToByte(fny * 0.5f + 0.5f);
+        outNrm[p + 2] = SmartMaterialComposer.ToByte(fnz * 0.5f + 0.5f);
+        outNrm[p + 3] = 255;
+
+        outOrm[p + 0] = SmartMaterialComposer.ToByte(finalAo);
+        outOrm[p + 1] = SmartMaterialComposer.ToByte(Math.Clamp(rough, 0.04f, 0.98f));
+        outOrm[p + 2] = SmartMaterialComposer.ToByte(Math.Clamp(metal, 0.0f, 1.0f));
+        outOrm[p + 3] = 255;
     }
 
     // One-call convenience pipeline: bake AO/curvature/normal/world-space buffers from highPoly onto lowPoly,

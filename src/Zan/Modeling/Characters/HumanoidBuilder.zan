@@ -453,6 +453,35 @@ public static class HumanoidBuilder {
         int tRings = lowPoly ? 22 : Math.Clamp((int)(56.0f * detail), 42, 84);
         int tSides = lowPoly ? 28 : 56;
 
+        BuildLayeredCoatGarment(model, p, h, shoulderY, chestY, waistY, hipY, lowPoly, isLayeredCoat, isAthletic, neckW, chestW, waistW, hipW, depthScale, bustRelief, torsoBotY, coreTorsoTopY, torsoTopY, neckSlopeTorsoY, upChestY, torsoStations, torsoLoft, tRings, tSides);
+        if (!lowPoly && p.GarmentMicroDetails && !isAthletic) {
+            // Under a suit/blazer (`isLayeredCoat`), the leather belt wraps the trousers *inside* the jacket skirt,
+            // peeking naturally only through the front cutaway V-opening rather than strapping over the outside of the coat!
+            double beltY = (double)hipY + (double)h * (isLayeredCoat ? 0.020 : 0.026);
+            int beltPts = isLayeredCoat ? 19 : 57;
+            double beltMaxA = isLayeredCoat ? 0.30 : Pi;
+            double beltLift = isLayeredCoat ? 0.0016 : 0.0046;
+            Vector3[] beltPath = new Vector3[beltPts];
+            for (int i = 0; i < beltPts; i = i + 1) {
+                double a = ((double)i / (double)(beltPts - 1) * 2.0 - 1.0) * beltMaxA;
+                beltPath[i] = HumanoidBuilder.ClothPoint(torsoLoft, beltY, a, beltLift);
+            }
+            HumanoidHeadBuilder.EmitPart(model, "Belt",
+                HumanoidDetailBuilder.ColorizeWorldMesh(
+                    HumanoidDetailBuilder.BuildWorldStrand(beltPath, h * (isLayeredCoat ? 0.0052f : 0.0062f), h * (isLayeredCoat ? 0.0052f : 0.0062f), Vector3.UnitY, 10),
+                    p.BeltRgb, p.ClayMode),
+                p.BeltRgb, 0.44f, 0.08f);
+
+            Vector3 bPos = HumanoidBuilder.ClothPoint(torsoLoft, beltY, 0.0, isLayeredCoat ? 0.0042 : 0.0092);
+            HumanoidHeadBuilder.EmitPart(model, "BeltBuckle",
+                HumanoidDetailBuilder.ColorizeWorldMesh(
+                    HumanoidHeadBuilder.BuildCanonicalOval(bPos, h * 0.0105, h * 0.0076, h * 0.0036, 0.0, 16),
+                    p.AccentRgb, p.ClayMode),
+                p.AccentRgb, 0.22f, 0.86f);
+        }
+    }
+
+    private static void BuildLayeredCoatGarment(HumanoidModel model, HumanoidParams p, float h, float shoulderY, float chestY, float waistY, float hipY, bool lowPoly, bool isLayeredCoat, bool isAthletic, double neckW, double chestW, double waistW, double hipW, double depthScale, double[] bustRelief, double torsoBotY, double coreTorsoTopY, double torsoTopY, double neckSlopeTorsoY, double upChestY, double[] torsoStations, RegisteredLoft3D torsoLoft, int tRings, int tSides) {
         if (isLayeredCoat) {
             double[] shirtStations = new double[torsoStations.Length];
             for (int i = 0; i < torsoStations.Length; i = i + 5) {
@@ -780,31 +809,6 @@ public static class HumanoidBuilder {
             }
         }
 
-        if (!lowPoly && p.GarmentMicroDetails && !isAthletic) {
-            // Under a suit/blazer (`isLayeredCoat`), the leather belt wraps the trousers *inside* the jacket skirt,
-            // peeking naturally only through the front cutaway V-opening rather than strapping over the outside of the coat!
-            double beltY = (double)hipY + (double)h * (isLayeredCoat ? 0.020 : 0.026);
-            int beltPts = isLayeredCoat ? 19 : 57;
-            double beltMaxA = isLayeredCoat ? 0.30 : Pi;
-            double beltLift = isLayeredCoat ? 0.0016 : 0.0046;
-            Vector3[] beltPath = new Vector3[beltPts];
-            for (int i = 0; i < beltPts; i = i + 1) {
-                double a = ((double)i / (double)(beltPts - 1) * 2.0 - 1.0) * beltMaxA;
-                beltPath[i] = HumanoidBuilder.ClothPoint(torsoLoft, beltY, a, beltLift);
-            }
-            HumanoidHeadBuilder.EmitPart(model, "Belt",
-                HumanoidDetailBuilder.ColorizeWorldMesh(
-                    HumanoidDetailBuilder.BuildWorldStrand(beltPath, h * (isLayeredCoat ? 0.0052f : 0.0062f), h * (isLayeredCoat ? 0.0052f : 0.0062f), Vector3.UnitY, 10),
-                    p.BeltRgb, p.ClayMode),
-                p.BeltRgb, 0.44f, 0.08f);
-
-            Vector3 bPos = HumanoidBuilder.ClothPoint(torsoLoft, beltY, 0.0, isLayeredCoat ? 0.0042 : 0.0092);
-            HumanoidHeadBuilder.EmitPart(model, "BeltBuckle",
-                HumanoidDetailBuilder.ColorizeWorldMesh(
-                    HumanoidHeadBuilder.BuildCanonicalOval(bPos, h * 0.0105, h * 0.0076, h * 0.0036, 0.0, 16),
-                    p.AccentRgb, p.ClayMode),
-                p.AccentRgb, 0.22f, 0.86f);
-        }
     }
 
     // Surface-conforming silk bamboo stalk, sweeping bamboo leaves, and five-petal plum blossoms across Qipao front

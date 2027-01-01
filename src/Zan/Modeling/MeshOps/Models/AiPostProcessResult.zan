@@ -1,4 +1,3 @@
-using System;
 using Zan.Game.Animation;
 using Zan.Game.Render3D;
 using Zan.Json;
@@ -9,21 +8,23 @@ namespace Zan.Modeling.MeshOps;
 
 // Result of AiMeshPostProcessor / AiGlbSanitizer: holds cleaned manifold high-poly source, QEM multi-LOD chain,
 // auto-unwrapped or preserved PBR texture set, optional auto-rigged SkinnedMesh3D + Skeleton,
-// a ready-to-export/render SceneBuilder, and before/after topology repair telemetry.
+// a ready-to-export/render SceneBuilder, and unified before/after topology & baking telemetry.
 public sealed class AiPostProcessResult {
     public string Name = "AiAsset";
-    public Mesh3D CleanedHighMesh;
-    public Mesh3D Lod0;
-    public Mesh3D Lod1;
-    public Mesh3D Lod2;
-    public Skeleton Rig;
-    public SkinnedMesh3D SkinnedLod0;
-    public PbrTextureSet BakedTextures;
-    public SceneBuilder Scene;
+    public Mesh3D? CleanedHighMesh;
+    public Mesh3D? Lod0;
+    public Mesh3D? Lod1;
+    public Mesh3D? Lod2;
+    public Skeleton? Rig;
+    public SkinnedMesh3D? SkinnedLod0;
+    public PbrTextureSet? BakedTextures;
+    public SceneBuilder? Scene;
 
     public int InputVertices;
     public int InputTriangles;
+    public int InputRawIslands;
     public int InputIslands;
+    public int InputOpenBoundaryEdges;
     public int InputNonManifoldEdges;
     public int WeldedVertices;
     public int DegenerateTrianglesRemoved;
@@ -32,11 +33,15 @@ public sealed class AiPostProcessResult {
     public int FlippedComponentsFixed;
     public int OutputVertices;
     public int OutputTriangles;
+    public int OutputRawIslands;
     public int OutputIslands;
+    public int OutputOpenBoundaryEdges;
     public int OutputNonManifoldEdges;
     public int Lod1Triangles;
     public int Lod2Triangles;
     public int BoneCount;
+    public int BakeValidTexels;
+    public int BakeCageHits;
     public bool GeneratedAtlasUvs;
     public bool PreservedOriginalTextures;
 
@@ -45,7 +50,9 @@ public sealed class AiPostProcessResult {
         obj.PutStr("name", this.Name != null ? this.Name : "AiAsset");
         obj.PutInt("inputVertices", this.InputVertices);
         obj.PutInt("inputTriangles", this.InputTriangles);
+        obj.PutInt("inputRawIslands", this.InputRawIslands);
         obj.PutInt("inputIslands", this.InputIslands);
+        obj.PutInt("inputOpenBoundaryEdges", this.InputOpenBoundaryEdges);
         obj.PutInt("inputNonManifoldEdges", this.InputNonManifoldEdges);
         obj.PutInt("weldedVertices", this.WeldedVertices);
         obj.PutInt("degenerateTrianglesRemoved", this.DegenerateTrianglesRemoved);
@@ -54,16 +61,26 @@ public sealed class AiPostProcessResult {
         obj.PutInt("flippedComponentsFixed", this.FlippedComponentsFixed);
         obj.PutInt("outputVertices", this.OutputVertices);
         obj.PutInt("outputTriangles", this.OutputTriangles);
+        obj.PutInt("outputRawIslands", this.OutputRawIslands);
         obj.PutInt("outputIslands", this.OutputIslands);
+        obj.PutInt("outputOpenBoundaryEdges", this.OutputOpenBoundaryEdges);
         obj.PutInt("outputNonManifoldEdges", this.OutputNonManifoldEdges);
         obj.PutInt("lod1Triangles", this.Lod1Triangles);
         obj.PutInt("lod2Triangles", this.Lod2Triangles);
         obj.PutInt("boneCount", this.BoneCount);
+        obj.PutInt("bakeValidTexels", this.BakeValidTexels);
+        obj.PutInt("bakeCageHits", this.BakeCageHits);
         obj.PutBool("generatedAtlasUvs", this.GeneratedAtlasUvs);
         obj.PutBool("preservedOriginalTextures", this.PreservedOriginalTextures);
         if (this.BakedTextures != null) {
-            obj.PutInt("bakedTextureWidth", this.BakedTextures.Width);
-            obj.PutInt("bakedTextureHeight", this.BakedTextures.Height);
+            obj.PutInt("bakedTextureWidth", this.BakedTextures!.Width);
+            obj.PutInt("bakedTextureHeight", this.BakedTextures!.Height);
+            obj.PutInt("albedoWidth", this.BakedTextures!.GetAlbedoWidth());
+            obj.PutInt("albedoHeight", this.BakedTextures!.GetAlbedoHeight());
+            obj.PutInt("normalWidth", this.BakedTextures!.GetNormalWidth());
+            obj.PutInt("normalHeight", this.BakedTextures!.GetNormalHeight());
+            obj.PutInt("ormWidth", this.BakedTextures!.GetOrmWidth());
+            obj.PutInt("ormHeight", this.BakedTextures!.GetOrmHeight());
         }
         return obj.ToJson();
     }

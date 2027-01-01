@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
-using System.Text;
 using Zan.Drawing.Imaging;
 using Zan.Drawing.Imaging.Codecs;
 using Zan.Game.Render3D;

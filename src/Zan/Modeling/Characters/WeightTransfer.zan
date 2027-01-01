@@ -1,0 +1,310 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Animation;
+using Zan.Game.Render3D;
+using Zan.Modeling.Inspection;
+using Zan.Modeling.MeshOps;
+
+namespace Zan.Modeling.Characters;
+
+// Pure-Zan Master-to-Target Skin Weight Transfer, Rigid Prop Binding, and Pose/Ground Normalization.
+// Transfers production-tuned 4-bone weights from a golden master SkinnedMesh3D onto any arbitrary
+// retopologized/AI-generated target Mesh3D via BVH closest-triangle barycentric projection + welded
+// manifold Laplacian smoothing, eliminating rubber deformation and cross-limb bleed.
+public static class WeightTransfer {
+    // Normalizes a static Mesh3D to the universal game asset coordinate convention:
+    // - Scales uniformly so (maxY - minY) == targetHeightM when targetHeightM > 0.
+    // - Shifts vertically so minY == groundY (default 0.0m).
+    // - Optionally centers X and Z bounding-box midpoints onto 0.0.
+    public static Mesh3D NormalizePoseAndGround(Mesh3D? src, float targetHeightM = 0.0f,
+                                                float groundY = 0.0f, bool centerXZ = true) {
+        if (src == null) { throw new ArgumentNullException("src"); }
+        Mesh3D dst = new Mesh3D();
+        int vc = src.VertexCount();
+        int ic = src.IndexCount();
+        if (vc <= 0 || ic < 3) { return dst; }
+
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+
+        float minX = float.MaxValue; float maxX = -float.MaxValue;
+        float minY = float.MaxValue; float maxY = -float.MaxValue;
+        float minZ = float.MaxValue; float maxZ = -float.MaxValue;
+        for (int i = 0; i < vc; i = i + 1) {
+            int o = i * step;
+            float x = v[o + 0]; float y = v[o + 1]; float z = v[o + 2];
+            if (x < minX) { minX = x; } if (x > maxX) { maxX = x; }
+            if (y < minY) { minY = y; } if (y > maxY) { maxY = y; }
+            if (z < minZ) { minZ = z; } if (z > maxZ) { maxZ = z; }
+        }
+
+        float curH = maxY - minY;
+        float scale = (targetHeightM > 1.0e-5f && curH > 1.0e-5f) ? (targetHeightM / curH) : 1.0f;
+        float cx = centerXZ ? (0.5f * (minX + maxX)) : 0.0f;
+        float cz = centerXZ ? (0.5f * (minZ + maxZ)) : 0.0f;
+
+        for (int i = 0; i < vc; i = i + 1) {
+            int o = i * step;
+            float nx = (v[o + 0] - cx) * scale;
+            float ny = (v[o + 1] - minY) * scale + groundY;
+            float nz = (v[o + 2] - cz) * scale;
+            dst.Vertex(nx, ny, nz, v[o + 3], v[o + 4], v[o + 5], v[o + 6], v[o + 7]);
+        }
+        for (int t = 0; t + 2 < ic; t = t + 3) {
+            dst.Triangle((int)ix[t + 0], (int)ix[t + 1], (int)ix[t + 2]);
+        }
+        return dst;
+    }
+
+    // Rigidly binds every vertex of a detached hard-surface asset (weapon, helmet, shield, pauldron)
+    // to a single bone with weight 1.0, guaranteeing zero rubber/elastic deformation under any animation.
+    public static SkinnedMesh3D BindRigid(Mesh3D? prop, int boneIndex, int boneCount) {
+        if (prop == null) { throw new ArgumentNullException("prop"); }
+        if (boneCount <= 0 || boneIndex < 0 || boneIndex >= boneCount) {
+            throw new ArgumentOutOfRangeException("boneIndex");
+        }
+        SkinnedMesh3D dst = new SkinnedMesh3D();
+        int vc = prop.VertexCount();
+        int ic = prop.IndexCount();
+        if (vc <= 0 || ic < 3) { return dst; }
+
+        float[] v = prop.VertexArray();
+        ushort[] ix = prop.IndexArray();
+        int step = prop.StrideFloats();
+
+        for (int i = 0; i < vc; i = i + 1) {
+            int o = i * step;
+            dst.Vertex(
+                v[o + 0], v[o + 1], v[o + 2],
+                v[o + 3], v[o + 4], v[o + 5],
+                v[o + 6], v[o + 7],
+                boneIndex, 0, 0, 0,
+                1.0f, 0.0f, 0.0f, 0.0f);
+        }
+        for (int t = 0; t + 2 < ic; t = t + 3) {
+            dst.Triangle((int)ix[t + 0], (int)ix[t + 1], (int)ix[t + 2]);
+        }
+        return dst;
+    }
+
+    // Transfers 4-bone skinning weights from a golden `master` SkinnedMesh3D onto `target` Mesh3D.
+    // - Uses FlatTriBvh.ClosestPointTriangle + barycentric interpolation on welded target vertices
+    //   so UV/hard-edge seam duplicates always receive identical weights (zero seam tearing).
+    // - Optional `smoothIterations` applies gentle manifold Laplacian smoothing on welded adjacency
+    //   while anchoring close-surface projections so limb separation stays crisp.
+    public static SkinnedMesh3D TransferFromMaster(Mesh3D? target, SkinnedMesh3D? master, Skeleton rig,
+                                                   int smoothIterations = 3) {
+        if (target == null) { throw new ArgumentNullException("target"); }
+        if (master == null) { throw new ArgumentNullException("master"); }
+        if (rig == null) { throw new ArgumentNullException("rig"); }
+
+        SkinnedMesh3D dst = new SkinnedMesh3D();
+        int vCount = target.VertexCount();
+        int iCount = target.IndexCount();
+        if (vCount <= 0 || iCount < 3) { return dst; }
+
+        int boneCount = rig.Count();
+        if (boneCount <= 0) {
+            throw new ArgumentException("Skeleton must contain at least one bone.");
+        }
+        if (master.VertexCount() <= 0 || master.IndexCount() < 3) {
+            throw new ArgumentException("Master SkinnedMesh3D is empty.");
+        }
+
+        // 1. Build BVH over master bind-pose geometry.
+        Mesh3D masterStatic = AutoRigger.ExtractStaticBindMesh(master);
+        FlatTriBvh masterBvh = new FlatTriBvh(masterStatic);
+        float[] mv = master.VertexArray();
+        ushort[] mix = master.IndexArray();
+
+        // 2. Weld target vertex positions so UV/normal seam copies share exact weights.
+        float[] tv = target.VertexArray();
+        ushort[] tix = target.IndexArray();
+        int step = target.StrideFloats();
+        int triCount = iCount / 3;
+
+        int[] vToW;
+        List<Vector3> wPos = MeshRefiner.WeldPositions(tv, step, vCount, out vToW);
+        int wCount = wPos.Count;
+
+        // Accumulate average vertex normals per welded position for normal-compatible surface projection.
+        Vector3[] wNrm = new Vector3[wCount];
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            int wi = vToW[i];
+            wNrm[wi] = Vector3.Add(wNrm[wi], new Vector3(tv[o + 3], tv[o + 4], tv[o + 5]));
+        }
+        for (int w = 0; w < wCount; w = w + 1) {
+            float len = wNrm[w].Length();
+            if (len > 1.0e-6f) { wNrm[w] = Vector3.Multiply(wNrm[w], 1.0f / len); }
+        }
+
+        // 3. Project every welded target vertex onto the closest normal-compatible triangle of master.
+        float[] weights = new float[wCount * boneCount];
+        for (int w = 0; w < wCount; w = w + 1) {
+            Vector3 p = wPos[w];
+            Vector3 n = wNrm[w];
+            int origTri = -1;
+            float bu = 0.0f;
+            float bv = 0.0f;
+            if (n.LengthSquared() > 0.25f) {
+                masterBvh.ClosestPointTriangleNormalAware(
+                    p.X, p.Y, p.Z, n.X, n.Y, n.Z, 0.10f, 1.0e20f, out origTri, out bu, out bv);
+            }
+            if (origTri < 0) {
+                masterBvh.ClosestPointTriangle(p.X, p.Y, p.Z, 1.0e20f, out origTri, out bu, out bv);
+            }
+
+            int row = w * boneCount;
+            if (origTri < 0 || origTri * 3 + 2 >= mix.Length) {
+                weights[row + 0] = 1.0f;
+                continue;
+            }
+
+            float wA = Math.Clamp(1.0f - bu - bv, 0.0f, 1.0f);
+            float wB = Math.Clamp(bu, 0.0f, 1.0f);
+            float wC = Math.Clamp(bv, 0.0f, 1.0f);
+
+            int m0 = (int)mix[origTri * 3 + 0];
+            int m1 = (int)mix[origTri * 3 + 1];
+            int m2 = (int)mix[origTri * 3 + 2];
+
+            WeightTransfer.AccumulateMasterVertex(mv, m0, wA, weights, row, boneCount);
+            WeightTransfer.AccumulateMasterVertex(mv, m1, wB, weights, row, boneCount);
+            WeightTransfer.AccumulateMasterVertex(mv, m2, wC, weights, row, boneCount);
+
+            float sum = 0.0f;
+            for (int b = 0; b < boneCount; b = b + 1) { sum = sum + weights[row + b]; }
+            if (sum > 1.0e-12f) {
+                float inv = 1.0f / sum;
+                for (int b = 0; b < boneCount; b = b + 1) { weights[row + b] = weights[row + b] * inv; }
+            } else {
+                weights[row + 0] = 1.0f;
+            }
+        }
+
+        // 4. Optional manifold Laplacian smoothing on welded adjacency (anchored to preserve sharp boundaries).
+        int iters = Math.Clamp(smoothIterations, 0, 16);
+        if (iters > 0) {
+            List<int>[] adj = new List<int>[wCount];
+            for (int w = 0; w < wCount; w = w + 1) { adj[w] = new List<int>(6); }
+            for (int t = 0; t < triCount; t = t + 1) {
+                int a = vToW[(int)tix[t * 3 + 0]];
+                int b = vToW[(int)tix[t * 3 + 1]];
+                int c = vToW[(int)tix[t * 3 + 2]];
+                if (a != b) { WeightTransfer.AddUnique(adj[a], b); WeightTransfer.AddUnique(adj[b], a); }
+                if (b != c) { WeightTransfer.AddUnique(adj[b], c); WeightTransfer.AddUnique(adj[c], b); }
+                if (c != a) { WeightTransfer.AddUnique(adj[c], a); WeightTransfer.AddUnique(adj[a], c); }
+            }
+
+            float[] origWeights = new float[weights.Length];
+            for (int i = 0; i < weights.Length; i = i + 1) { origWeights[i] = weights[i]; }
+            float[] nextWeights = new float[weights.Length];
+
+            for (int it = 0; it < iters; it = it + 1) {
+                for (int w = 0; w < wCount; w = w + 1) {
+                    int row = w * boneCount;
+                    List<int> nbs = adj[w];
+                    int deg = nbs.Count;
+                    if (deg <= 0) {
+                        for (int b = 0; b < boneCount; b = b + 1) { nextWeights[row + b] = weights[row + b]; }
+                        continue;
+                    }
+                    float invDeg = 1.0f / (float)deg;
+                    float sum = 0.0f;
+                    for (int b = 0; b < boneCount; b = b + 1) {
+                        float nbAvg = 0.0f;
+                        for (int k = 0; k < deg; k = k + 1) {
+                            nbAvg = nbAvg + weights[nbs[k] * boneCount + b];
+                        }
+                        nbAvg = nbAvg * invDeg;
+                        float val = 0.50f * weights[row + b] + 0.30f * nbAvg + 0.20f * origWeights[row + b];
+                        if (val < 0.0f) { val = 0.0f; }
+                        nextWeights[row + b] = val;
+                        sum = sum + val;
+                    }
+                    if (sum > 1.0e-12f) {
+                        float inv = 1.0f / sum;
+                        for (int b = 0; b < boneCount; b = b + 1) { nextWeights[row + b] = nextWeights[row + b] * inv; }
+                    }
+                }
+                float[] swap = weights;
+                weights = nextWeights;
+                nextWeights = swap;
+            }
+        }
+
+        // 5. Prune to top-4 bones per welded vertex and renormalize strictly to 1.0.
+        int[] topB = new int[wCount * 4];
+        float[] topW = new float[wCount * 4];
+        for (int w = 0; w < wCount; w = w + 1) {
+            int row = w * boneCount;
+            int b0 = 0; int b1 = 0; int b2 = 0; int b3 = 0;
+            float w0 = -1.0f; float w1 = -1.0f; float w2 = -1.0f; float w3 = -1.0f;
+            for (int b = 0; b < boneCount; b = b + 1) {
+                float val = weights[row + b];
+                if (val > w0) {
+                    w3 = w2; b3 = b2; w2 = w1; b2 = b1; w1 = w0; b1 = b0; w0 = val; b0 = b;
+                } else if (val > w1) {
+                    w3 = w2; b3 = b2; w2 = w1; b2 = b1; w1 = val; b1 = b;
+                } else if (val > w2) {
+                    w3 = w2; b3 = b2; w2 = val; b2 = b;
+                } else if (val > w3) {
+                    w3 = val; b3 = b;
+                }
+            }
+            if (w0 < 0.0f) { w0 = 1.0f; b0 = 0; }
+            if (w1 < 1.0e-4f) { w1 = 0.0f; b1 = 0; }
+            if (w2 < 1.0e-4f) { w2 = 0.0f; b2 = 0; }
+            if (w3 < 1.0e-4f) { w3 = 0.0f; b3 = 0; }
+            float wSum = w0 + w1 + w2 + w3;
+            if (wSum > 1.0e-8f) {
+                float invS = 1.0f / wSum;
+                w0 = w0 * invS; w1 = w1 * invS; w2 = w2 * invS; w3 = w3 * invS;
+            } else {
+                w0 = 1.0f; w1 = 0.0f; w2 = 0.0f; w3 = 0.0f;
+            }
+            int o4 = w * 4;
+            topB[o4 + 0] = b0; topB[o4 + 1] = b1; topB[o4 + 2] = b2; topB[o4 + 3] = b3;
+            topW[o4 + 0] = w0; topW[o4 + 1] = w1; topW[o4 + 2] = w2; topW[o4 + 3] = w3;
+        }
+
+        // 6. Emit SkinnedMesh3D preserving all target vertices, normals, UVs, and triangles.
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * step;
+            int o4 = vToW[i] * 4;
+            dst.Vertex(
+                tv[o + 0], tv[o + 1], tv[o + 2],
+                tv[o + 3], tv[o + 4], tv[o + 5],
+                tv[o + 6], tv[o + 7],
+                topB[o4 + 0], topB[o4 + 1], topB[o4 + 2], topB[o4 + 3],
+                topW[o4 + 0], topW[o4 + 1], topW[o4 + 2], topW[o4 + 3]);
+        }
+        for (int t = 0; t < triCount; t = t + 1) {
+            dst.Triangle((int)tix[t * 3 + 0], (int)tix[t * 3 + 1], (int)tix[t * 3 + 2]);
+        }
+        return dst;
+    }
+
+    private static void AccumulateMasterVertex(float[] mv, int mvIdx, float baryW,
+                                               float[] weights, int row, int boneCount) {
+        if (baryW <= 1.0e-6f) { return; }
+        int mo = mvIdx * 16;
+        for (int j = 0; j < 4; j = j + 1) {
+            int bi = (int)(mv[mo + 8 + j] + 0.5f);
+            float bw = mv[mo + 12 + j];
+            if (bi >= 0 && bi < boneCount && bw > 0.0f) {
+                weights[row + bi] = weights[row + bi] + baryW * bw;
+            }
+        }
+    }
+
+    private static void AddUnique(List<int> list, int val) {
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i] == val) { return; }
+        }
+        list.Add(val);
+    }
+}

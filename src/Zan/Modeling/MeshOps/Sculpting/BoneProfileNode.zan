@@ -1,9 +1,5 @@
 using System;
-using System.Collections.Generic;
 using System.Numerics;
-using Zan.Game.Animation;
-using Zan.Game.Render3D;
-using Zan.Modeling.MeshOps;
 namespace Zan.Modeling.MeshOps.Sculpting;
 
 // Defines a single skeletal joint cross-section along an organic bone chain (spine, limb, neck, tail, horn, branch).

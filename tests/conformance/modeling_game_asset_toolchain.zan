@@ -1,0 +1,278 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Animation;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.Characters;
+using Zan.Modeling.Inspection;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.MeshOps.Sculpting;
+using Zan.Modeling.Textures;
+
+namespace ModelingGameAssetToolchainTest;
+
+public static class Program {
+    private static void AppendTranslated(Mesh3D dst, Mesh3D src, float dx, float dy, float dz) {
+        int baseV = dst.VertexCount();
+        float[] v = src.VertexArray();
+        ushort[] ix = src.IndexArray();
+        int step = src.StrideFloats();
+        for (int i = 0; i < src.VertexCount(); i = i + 1) {
+            int o = i * step;
+            dst.Vertex(v[o] + dx, v[o + 1] + dy, v[o + 2] + dz,
+                       v[o + 3], v[o + 4], v[o + 5], v[o + 6], v[o + 7]);
+        }
+        for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+            dst.Triangle(baseV + (int)ix[t], baseV + (int)ix[t + 1], baseV + (int)ix[t + 2]);
+        }
+    }
+
+    private static Transform3D LocalPos(float x, float y, float z) {
+        return new Transform3D(new Vector3(x, y, z), Quaternion.Identity, Vector3.One);
+    }
+
+    private static Skeleton BuildHumanoidRig() {
+        Skeleton rig = new Skeleton();
+        rig.AddBone("Pelvis", -1, Program.LocalPos(0.0f, 0.90f, 0.0f));
+        rig.AddBone("Spine", 0, Program.LocalPos(0.0f, 0.45f, 0.0f));
+        rig.AddBone("Head", 1, Program.LocalPos(0.0f, 0.35f, 0.0f));
+        rig.AddBone("LeftLeg", 0, Program.LocalPos(-0.18f, -0.05f, 0.0f));
+        rig.AddBone("RightLeg", 0, Program.LocalPos(0.18f, -0.05f, 0.0f));
+        rig.AddBone("LeftFoot", 3, Program.LocalPos(0.0f, -0.80f, 0.0f));
+        rig.AddBone("RightFoot", 4, Program.LocalPos(0.0f, -0.80f, 0.0f));
+        rig.RefreshBind();
+        return rig;
+    }
+
+    private static Quaternion AxisAngle(float ax, float ay, float az, float rad) {
+        float half = rad * 0.5f;
+        float s = (float)Math.Sin((double)half);
+        float c = (float)Math.Cos((double)half);
+        return new Quaternion(ax * s, ay * s, az * s, c);
+    }
+
+    private static Skeleton BuildStridePoseRig() {
+        Skeleton posed = Program.BuildHumanoidRig();
+        // Extreme full-stride run: left leg +55 deg forward, right leg -45 deg back, spine leaned +15 deg.
+        Quaternion qLeft = Program.AxisAngle(1.0f, 0.0f, 0.0f, 0.96f);
+        Quaternion qRight = Program.AxisAngle(1.0f, 0.0f, 0.0f, -0.78f);
+        Quaternion qSpine = Program.AxisAngle(1.0f, 0.0f, 0.0f, 0.26f);
+        posed.SetLocalPose(3, new Transform3D(new Vector3(-0.18f, -0.05f, 0.0f), qLeft, Vector3.One));
+        posed.SetLocalPose(4, new Transform3D(new Vector3(0.18f, -0.05f, 0.0f), qRight, Vector3.One));
+        posed.SetLocalPose(1, new Transform3D(new Vector3(0.0f, 0.45f, 0.0f), qSpine, Vector3.One));
+        posed.ComputeWorldPoses();
+        return posed;
+    }
+
+    private static Skeleton Build90DegSpineRig() {
+        Skeleton posed = Program.BuildHumanoidRig();
+        Quaternion q90 = Program.AxisAngle(0.0f, 0.0f, 1.0f, 1.5707963f);
+        posed.SetLocalPose(1, new Transform3D(new Vector3(0.0f, 0.45f, 0.0f), q90, Vector3.One));
+        posed.ComputeWorldPoses();
+        return posed;
+    }
+
+    private static Mesh3D BuildBodyMesh(float shellPad, float subEdge) {
+        Mesh3D m = new Mesh3D();
+        // Torso + Head + Two separated legs (total height ~1.78m, minY = 0.0m).
+        Program.AppendTranslated(m, MeshSculptor.SubdivideByMaxEdge(Shapes.BeveledBox(0.46f + shellPad, 0.72f, 0.26f + shellPad, 0.03f), subEdge, 2, 42.0f), 0.0f, 1.24f, 0.0f);
+        Program.AppendTranslated(m, MeshSculptor.SubdivideByMaxEdge(Shapes.BeveledBox(0.22f + shellPad, 0.22f, 0.22f + shellPad, 0.03f), subEdge, 1, 42.0f), 0.0f, 1.67f, 0.0f);
+        Program.AppendTranslated(m, MeshSculptor.SubdivideByMaxEdge(Shapes.BeveledBox(0.16f + shellPad, 0.88f, 0.16f + shellPad, 0.02f), subEdge, 2, 42.0f), -0.18f, 0.44f, 0.0f);
+        Program.AppendTranslated(m, MeshSculptor.SubdivideByMaxEdge(Shapes.BeveledBox(0.16f + shellPad, 0.88f, 0.16f + shellPad, 0.02f), subEdge, 2, 42.0f), 0.18f, 0.44f, 0.0f);
+        return m;
+    }
+
+    public static void Main() {
+        try {
+            // === TEST 1: NormalizePoseAndGround ===
+            Mesh3D misaligned = new Mesh3D();
+            Program.AppendTranslated(misaligned, Program.BuildBodyMesh(0.02f, 0.22f), 0.65f, 0.42f, -0.35f);
+            Mesh3D normalized = WeightTransfer.NormalizePoseAndGround(misaligned, 1.78f, 0.0f, true);
+
+            float[] nv = normalized.VertexArray();
+            int nStep = normalized.StrideFloats();
+            float nMinY = float.MaxValue; float nMaxY = -float.MaxValue;
+            float nMinX = float.MaxValue; float nMaxX = -float.MaxValue;
+            for (int i = 0; i < normalized.VertexCount(); i = i + 1) {
+                int o = i * nStep;
+                if (nv[o + 1] < nMinY) { nMinY = nv[o + 1]; }
+                if (nv[o + 1] > nMaxY) { nMaxY = nv[o + 1]; }
+                if (nv[o + 0] < nMinX) { nMinX = nv[o + 0]; }
+                if (nv[o + 0] > nMaxX) { nMaxX = nv[o + 0]; }
+            }
+            if (Math.Abs(nMinY) > 1.0e-3f || Math.Abs((nMaxY - nMinY) - 1.78f) > 1.0e-3f || Math.Abs(nMinX + nMaxX) > 1.0e-3f) {
+                Console.WriteLine($"FAIL_NORMALIZE: minY={nMinY} h={nMaxY - nMinY} cx={0.5f * (nMinX + nMaxX)}");
+                return;
+            }
+
+            // === TEST 2: WeightTransfer.TransferFromMaster (Master -> Different-Topology Shell Armor) ===
+            Skeleton rig = Program.BuildHumanoidRig();
+            Mesh3D masterGeo = WeightTransfer.NormalizePoseAndGround(Program.BuildBodyMesh(0.0f, 0.18f), 1.78f, 0.0f, true);
+            SkinnedMesh3D masterSkinned = AutoRigger.BindSkeleton(masterGeo, rig, 2.6f, 6, true);
+
+            SkinnedMesh3D armorSkinned = WeightTransfer.TransferFromMaster(normalized, masterSkinned, rig, 2);
+            if (armorSkinned.VertexCount() != normalized.VertexCount() || armorSkinned.IndexCount() != normalized.IndexCount()) {
+                Console.WriteLine("FAIL_TRANSFER_COUNT");
+                return;
+            }
+
+            // Check zero cross-thigh weight bleed on transferred armor.
+            float[] av = armorSkinned.VertexArray();
+            int lLegCnt = 0; int lLegOk = 0;
+            int rLegCnt = 0; int rLegOk = 0;
+            for (int i = 0; i < armorSkinned.VertexCount(); i = i + 1) {
+                int o = i * 16;
+                float x = av[o + 0]; float y = av[o + 1];
+                float lW = 0.0f; float rW = 0.0f;
+                for (int j = 0; j < 4; j = j + 1) {
+                    int bi = (int)(av[o + 8 + j] + 0.5f);
+                    float bw = av[o + 12 + j];
+                    if (bi == 3 || bi == 5) { lW = lW + bw; }
+                    if (bi == 4 || bi == 6) { rW = rW + bw; }
+                }
+                if (x < -0.10f && y < 0.70f) {
+                    lLegCnt = lLegCnt + 1;
+                    if (lW > 0.85f && rW < 0.08f) { lLegOk = lLegOk + 1; }
+                } else if (x > 0.10f && y < 0.70f) {
+                    rLegCnt = rLegCnt + 1;
+                    if (rW > 0.85f && lW < 0.08f) { rLegOk = rLegOk + 1; }
+                }
+            }
+            if (lLegCnt < 10 || lLegOk * 10 < lLegCnt * 9 || rLegCnt < 10 || rLegOk * 10 < rLegCnt * 9) {
+                Console.WriteLine($"FAIL_TRANSFER_BLEED: L={lLegOk}/{lLegCnt} R={rLegOk}/{rLegCnt}");
+                return;
+            }
+
+            // === TEST 3: WeightTransfer.BindRigid (Exact 1.000x Rigidity Under 90-Degree Rotation) ===
+            Mesh3D sword = Shapes.BeveledBox(0.08f, 1.10f, 0.03f, 0.008f);
+            SkinnedMesh3D rigidSword = WeightTransfer.BindRigid(sword, 1, rig.Count());
+            Skeleton rot90 = Program.Build90DegSpineRig();
+            float swordStretch; int swordTri; int swordStretched;
+            AssetStandardGate.MeasurePoseEdgeStretch(rigidSword, rot90, out swordStretch, out swordTri, out swordStretched, 1.01f);
+            if (swordStretch > 1.002f || swordStretched != 0) {
+                Console.WriteLine($"FAIL_RIGID_DEFORM: stretch={swordStretch} count={swordStretched}");
+                return;
+            }
+
+            // === TEST 4: AlbedoDelighter + CalibrateOrm (Synthetic Hunyuan3D Dirty Albedo Repair) ===
+            int texW = 64; int texH = 64;
+            byte[] dirtyAlbedo = new byte[texW * texH * 4];
+            byte[] aoMap = new byte[texW * texH * 4];
+            byte[] flatNormal = new byte[texW * texH * 4];
+            byte[] rawOrm = new byte[texW * texH * 4];
+
+            for (int y = 0; y < texH; y = y + 1) {
+                for (int x = 0; x < texW; x = x + 1) {
+                    int p = (y * texW + x) * 4;
+                    flatNormal[p + 0] = 128; flatNormal[p + 1] = 128; flatNormal[p + 2] = 255; flatNormal[p + 3] = 255;
+                    rawOrm[p + 0] = 200; rawOrm[p + 1] = 10; rawOrm[p + 2] = 255; rawOrm[p + 3] = 255;
+
+                    if (x < 32 && y < 32) {
+                        // Quadrant 1: crushed dark crevice (baked shadow, low AO = 0.25)
+                        dirtyAlbedo[p + 0] = 10; dirtyAlbedo[p + 1] = 4; dirtyAlbedo[p + 2] = 2; dirtyAlbedo[p + 3] = 255;
+                        aoMap[p + 0] = 64; aoMap[p + 1] = 64; aoMap[p + 2] = 64; aoMap[p + 3] = 255;
+                    } else if (x >= 32 && y < 32) {
+                        // Quadrant 2: blown-out fake specular highlight
+                        dirtyAlbedo[p + 0] = 252; dirtyAlbedo[p + 1] = 250; dirtyAlbedo[p + 2] = 246; dirtyAlbedo[p + 3] = 255;
+                        aoMap[p + 0] = 255; aoMap[p + 1] = 255; aoMap[p + 2] = 255; aoMap[p + 3] = 255;
+                    } else {
+                        // Quadrants 3 & 4: clean warm midtone
+                        dirtyAlbedo[p + 0] = 150; dirtyAlbedo[p + 1] = 60; dirtyAlbedo[p + 2] = 40; dirtyAlbedo[p + 3] = 255;
+                        aoMap[p + 0] = 255; aoMap[p + 1] = 255; aoMap[p + 2] = 255; aoMap[p + 3] = 255;
+                    }
+                }
+            }
+
+            // Confirm dirty Albedo FAILS gate BEFORE delighting.
+            PbrTextureSet dirtyPbr = new PbrTextureSet("Dirty", texW, texH, dirtyAlbedo, flatNormal, rawOrm);
+            AssetStandardReport dirtyRep = AssetStandardGate.AuditSkinnedAsset(
+                "DirtyAlbedoTest", armorSkinned, rig, dirtyPbr, 1.78f, 0.02f, 0.0f, 0.01f, 15000);
+            if (dirtyRep.Passed() || dirtyRep.CrushedBlackRatio < 0.20f || dirtyRep.BlownHighlightRatio < 0.20f) {
+                Console.WriteLine($"FAIL_NEG_DIRTY_ALBEDO: passed={dirtyRep.Passed()} dark={dirtyRep.CrushedBlackRatio} bright={dirtyRep.BlownHighlightRatio}");
+                return;
+            }
+
+            // Run AlbedoDelighter + CalibrateOrm.
+            byte[] cleanAlbedo = AlbedoDelighter.Delight(dirtyAlbedo, texW, texH, aoMap, texW, texH, 0.80f, 0.05f, 0.85f);
+            byte[] cleanOrm = AlbedoDelighter.CalibrateOrm(rawOrm, texW, texH, 0.25f, 0.90f, 0.0f, 0.85f, 0.20f);
+
+            // Verify hue preserved in lifted crevice (R > G > B) and clean midtone untouched.
+            int q1 = (8 * texW + 8) * 4;
+            int q3 = (48 * texW + 48) * 4;
+            if (!(cleanAlbedo[q1 + 0] > cleanAlbedo[q1 + 1] && cleanAlbedo[q1 + 1] > cleanAlbedo[q1 + 2])) {
+                Console.WriteLine($"FAIL_DELIGHT_HUE: {cleanAlbedo[q1]}/{cleanAlbedo[q1 + 1]}/{cleanAlbedo[q1 + 2]}");
+                return;
+            }
+            if (Math.Abs((int)cleanAlbedo[q3 + 0] - 150) > 2 || Math.Abs((int)cleanAlbedo[q3 + 1] - 60) > 2) {
+                Console.WriteLine($"FAIL_DELIGHT_MIDTONE_DRIFT: {cleanAlbedo[q3]}/{cleanAlbedo[q3 + 1]}");
+                return;
+            }
+            if (cleanOrm[1] < 60 || cleanOrm[2] > 220) {
+                Console.WriteLine($"FAIL_ORM_CALIB: rough={cleanOrm[1]} metal={cleanOrm[2]}");
+                return;
+            }
+
+            // === TEST 5: AssetStandardGate Negative (Adversarial) & Positive Enforcement ===
+            Skeleton strideRig = Program.BuildStridePoseRig();
+            List<Skeleton> auditPoses = new List<Skeleton>();
+            auditPoses.Add(strideRig);
+
+            // 5A. Positive full pass on clean asset (normalized + weight transferred + delighted + calibrated ORM + stride pose).
+            PbrTextureSet cleanPbr = new PbrTextureSet("Clean", texW, texH, cleanAlbedo, flatNormal, cleanOrm);
+            AssetStandardReport cleanRep = AssetStandardGate.AuditSkinnedAsset(
+                "CleanArmor", armorSkinned, rig, cleanPbr, 1.78f, 0.02f, 0.0f, 0.01f, 15000, 0, 0.05f, 0.85f, 0.05f, 2.2f, auditPoses);
+            if (!cleanRep.Passed()) {
+                Console.WriteLine("FAIL_POS_CLEAN: " + cleanRep.ToSummaryString());
+                return;
+            }
+
+            // 5B. Negative: floating misaligned mesh MUST FAIL grounding gate.
+            SkinnedMesh3D floatingSkinned = WeightTransfer.BindRigid(misaligned, 0, rig.Count());
+            AssetStandardReport floatRep = AssetStandardGate.AuditSkinnedAsset(
+                "FloatingArmor", floatingSkinned, rig, null, 1.78f, 0.02f, 0.0f, 0.01f, 15000);
+            if (floatRep.Passed()) {
+                Console.WriteLine("FAIL_NEG_FLOATING_PASSED");
+                return;
+            }
+
+            // 5C. Negative: intentionally corrupt 1 left-leg vertex to bind to RightLeg -> MUST FAIL stretch gate (> 2.2x)!
+            SkinnedMesh3D brokenSkinned = new SkinnedMesh3D();
+            float[] bv = armorSkinned.VertexArray();
+            ushort[] bix = armorSkinned.IndexArray();
+            bool corruptedOne = false;
+            for (int i = 0; i < armorSkinned.VertexCount(); i = i + 1) {
+                int o = i * 16;
+                int j0 = (int)(bv[o + 8] + 0.5f);
+                int j1 = (int)(bv[o + 9] + 0.5f);
+                int j2 = (int)(bv[o + 10] + 0.5f);
+                int j3 = (int)(bv[o + 11] + 0.5f);
+                float w0 = bv[o + 12]; float w1 = bv[o + 13]; float w2 = bv[o + 14]; float w3 = bv[o + 15];
+                if (!corruptedOne && bv[o + 0] < -0.15f && bv[o + 1] < 0.20f) {
+                    // Bind a left ankle vertex to RightLeg! Guaranteed massive rubber stretch in stride pose.
+                    j0 = 4; j1 = 0; j2 = 0; j3 = 0;
+                    w0 = 1.0f; w1 = 0.0f; w2 = 0.0f; w3 = 0.0f;
+                    corruptedOne = true;
+                }
+                brokenSkinned.Vertex(bv[o], bv[o + 1], bv[o + 2], bv[o + 3], bv[o + 4], bv[o + 5], bv[o + 6], bv[o + 7],
+                                     j0, j1, j2, j3, w0, w1, w2, w3);
+            }
+            for (int t = 0; t + 2 < bix.Length; t = t + 3) {
+                brokenSkinned.Triangle((int)bix[t], (int)bix[t + 1], (int)bix[t + 2]);
+            }
+
+            AssetStandardReport brokenRep = AssetStandardGate.AuditSkinnedAsset(
+                "BrokenSkinArmor", brokenSkinned, rig, cleanPbr, 1.78f, 0.02f, 0.0f, 0.01f, 15000, 0, 0.05f, 0.85f, 0.05f, 2.2f, auditPoses);
+            if (brokenRep.Passed() || brokenRep.MaxPoseEdgeStretch <= 2.2f || brokenRep.WorstStretchTriIndex < 0) {
+                Console.WriteLine($"FAIL_NEG_BROKEN_SKIN: passed={brokenRep.Passed()} stretch={brokenRep.MaxPoseEdgeStretch} tri={brokenRep.WorstStretchTriIndex}");
+                return;
+            }
+
+            Console.WriteLine("GAME_ASSET_TOOLCHAIN_OK | cleanStretch=" + cleanRep.MaxPoseEdgeStretch.ToString()
+                + " brokenStretch=" + brokenRep.MaxPoseEdgeStretch.ToString()
+                + " cleanLuma=" + cleanRep.MeanAlbedoLuma.ToString());
+        } catch (Exception ex) {
+            Console.WriteLine("FAIL_EXCEPTION: " + ex.Message);
+        }
+    }
+}

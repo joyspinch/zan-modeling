@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Numerics;
 using Zan.Game.Animation;
 using Zan.Game.Render3D;
-using Zan.Modeling;
 using Zan.Modeling.Characters;
 using Zan.Modeling.MeshOps;
 using Zan.Modeling.MeshOps.Sculpting;
@@ -380,7 +379,7 @@ public static class CreatureBuilder {
         Mesh3D highBody = highParts[0];
 
         // Layer 3B: Chiseled fur displacement + 1024x1024 High-to-Low PBR Smart Material Baking (matte velvety fur)
-        Mesh3D? bodyMesh;
+        Mesh3D? bodyMesh = null;
         PbrTextureSet? bodyTextures = null;
         if (bakePbr) {
             Mesh3D sculptedHigh = SurfaceReliefSculptor.ApplyTriplanarAlphaRelief(
@@ -1090,7 +1089,11 @@ public static class CreatureBuilder {
         Mesh3D highBody = highParts[0];
 
         // Layer 3B: Deep hexagonal dragon-scale relief + 1024x1024 High-to-Low PBR Smart Material Baking
-        Mesh3D? bodyMesh;
+        Mesh3D? bodyMesh = null;
+        return BuildWingedDragonTail(scaleColor, wingColor, hornColor, eyeColor, bindSkin, bakePbr, s, model, wSh, wEl, wWr, f1Tip, f2Tip, f3Tip, f4Tip, wFl, highBody, bodyMesh);
+    }
+
+    private static CreatureModel BuildWingedDragonTail(int scaleColor, int wingColor, int hornColor, int eyeColor, bool bindSkin, bool bakePbr, float s, CreatureModel model, Vector3 wSh, Vector3 wEl, Vector3 wWr, Vector3 f1Tip, Vector3 f2Tip, Vector3 f3Tip, Vector3 f4Tip, Vector3 wFl, Mesh3D highBody, Mesh3D? bodyMesh) {
         PbrTextureSet? bodyTextures = null;
         if (bakePbr) {
             Mesh3D sculptedHigh = SurfaceReliefSculptor.ApplyTriplanarAlphaRelief(
@@ -1688,7 +1691,7 @@ public static class CreatureBuilder {
         Mesh3D highBody = highParts[0];
 
         // Layer 3B: Craggy monster hide relief + 1024x1024 High-to-Low PBR Smart Material Baking
-        Mesh3D? bodyMesh;
+        Mesh3D? bodyMesh = null;
         PbrTextureSet? bodyTextures = null;
         if (bakePbr) {
             Mesh3D sculptedHigh = SurfaceReliefSculptor.ApplyTriplanarAlphaRelief(

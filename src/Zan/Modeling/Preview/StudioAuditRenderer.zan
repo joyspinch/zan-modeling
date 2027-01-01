@@ -77,6 +77,82 @@ public static class StudioAuditRenderer {
         return Png.Encode(totalW, totalH, rgba);
     }
 
+    // Bright Warm-Pearl Stylized Lookdev 3-Panel Sheet (New Guofeng Stylized Painterly PBR Standard):
+    // Replaces the moody dark studio void with a bright, clean softbox daylight backdrop so silk,
+    // jade, skin, and gold armor are audited cleanly without dark-studio horror distortion.
+    public static byte[] RenderStylizedLookdevSheet(
+        SceneBuilder scene,
+        Vector3 closeUpCenter,
+        float closeUpRadius,
+        int panelSize = 640,
+        int backgroundArgb = unchecked((int)0xFFEAE6DF),
+        float heroYawDeg = 28.0f,
+        float heroPitchDeg = 10.0f,
+        float closeUpYawDeg = 18.0f,
+        float closeUpPitchDeg = 6.0f,
+        float rearYawDeg = -142.0f,
+        float rearPitchDeg = 14.0f) {
+        if (scene == null) { throw new ArgumentNullException("scene"); }
+        int ps = Math.Clamp(panelSize, 128, 1024);
+
+        ModelViewOptions optHero = new ModelViewOptions();
+        optHero.Width = ps;
+        optHero.Height = ps;
+        optHero.YawDeg = heroYawDeg;
+        optHero.PitchDeg = heroPitchDeg;
+        optHero.FrameFill = 0.84f;
+        optHero.DarkStudioBackdrop = false;
+        optHero.SkyGradient = false;
+        optHero.BackgroundArgb = backgroundArgb;
+        int[] pHero = GpuPbrSceneRenderer.RenderSceneArgb(scene, optHero, null);
+
+        ModelViewOptions optClose = new ModelViewOptions();
+        optClose.Width = ps;
+        optClose.Height = ps;
+        optClose.YawDeg = closeUpYawDeg;
+        optClose.PitchDeg = closeUpPitchDeg;
+        optClose.HasFocus = true;
+        optClose.FocusCenter = closeUpCenter;
+        optClose.FocusRadius = Math.Max(0.05f, closeUpRadius);
+        optClose.FrameFill = 0.86f;
+        optClose.DarkStudioBackdrop = false;
+        optClose.SkyGradient = false;
+        optClose.BackgroundArgb = backgroundArgb;
+        int[] pClose = GpuPbrSceneRenderer.RenderSceneArgb(scene, optClose, null);
+
+        ModelViewOptions optRear = new ModelViewOptions();
+        optRear.Width = ps;
+        optRear.Height = ps;
+        optRear.YawDeg = rearYawDeg;
+        optRear.PitchDeg = rearPitchDeg;
+        optRear.FrameFill = 0.84f;
+        optRear.DarkStudioBackdrop = false;
+        optRear.SkyGradient = false;
+        optRear.BackgroundArgb = backgroundArgb;
+        int[] pRear = GpuPbrSceneRenderer.RenderSceneArgb(scene, optRear, null);
+
+        int sep = 2;
+        int totalW = ps * 3 + sep * 2;
+        int totalH = ps;
+        byte[] rgba = new byte[totalW * totalH * 4];
+
+        for (int y = 0; y < totalH; y = y + 1) {
+            int rowBase = y * totalW;
+            for (int d = 0; d < sep; d = d + 1) {
+                int o1 = (rowBase + ps + d) * 4;
+                rgba[o1 + 0] = 204; rgba[o1 + 1] = 198; rgba[o1 + 2] = 190; rgba[o1 + 3] = 255;
+                int o2 = (rowBase + ps * 2 + sep + d) * 4;
+                rgba[o2 + 0] = 204; rgba[o2 + 1] = 198; rgba[o2 + 2] = 190; rgba[o2 + 3] = 255;
+            }
+        }
+
+        StudioAuditRenderer.BlitPanel(pHero, ps, ps, rgba, totalW, 0);
+        StudioAuditRenderer.BlitPanel(pClose, ps, ps, rgba, totalW, ps + sep);
+        StudioAuditRenderer.BlitPanel(pRear, ps, ps, rgba, totalW, ps * 2 + sep * 2);
+
+        return Png.Encode(totalW, totalH, rgba);
+    }
+
     // One-call convenience visual audit sheet for any CreatureModel (auto-wires PBR via SceneBuilder.AddCreature).
     public static byte[] RenderCreatureAuditSheet(
         CreatureModel creature,

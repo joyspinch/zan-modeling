@@ -10,16 +10,22 @@ public sealed class PbrTextureSet {
     public string Name = "TextureSet";
     public int Width;
     public int Height;
-    public byte[] AlbedoRgba;
-    public byte[] NormalRgba;
-    public byte[] OrmRgba;
+    public int AlbedoWidth;
+    public int AlbedoHeight;
+    public int NormalWidth;
+    public int NormalHeight;
+    public int OrmWidth;
+    public int OrmHeight;
+    public byte[]? AlbedoRgba;
+    public byte[]? NormalRgba;
+    public byte[]? OrmRgba;
 
-    private byte[] cachedAlbedoPng;
-    private byte[] cachedNormalPng;
-    private byte[] cachedOrmPng;
+    private byte[]? cachedAlbedoPng;
+    private byte[]? cachedNormalPng;
+    private byte[]? cachedOrmPng;
 
     public PbrTextureSet(string name, int width, int height,
-                         byte[] albedoRgba, byte[] normalRgba, byte[] ormRgba) {
+                         byte[]? albedoRgba, byte[]? normalRgba, byte[]? ormRgba) {
         if (width < 1 || width > 4096 || height < 1 || height > 4096) {
             throw new ArgumentOutOfRangeException("Texture dimensions must be in [1, 4096].");
         }
@@ -36,50 +42,69 @@ public sealed class PbrTextureSet {
         this.Name = (name != null && name != "") ? name : "TextureSet";
         this.Width = width;
         this.Height = height;
+        this.AlbedoWidth = width;
+        this.AlbedoHeight = height;
+        this.NormalWidth = width;
+        this.NormalHeight = height;
+        this.OrmWidth = width;
+        this.OrmHeight = height;
         this.AlbedoRgba = albedoRgba;
         this.NormalRgba = normalRgba;
         this.OrmRgba = ormRgba;
     }
 
     public static PbrTextureSet FromEncodedPngs(string name, int width, int height,
-                                                byte[] albedoPng, byte[] normalPng, byte[] ormPng) {
+                                                byte[]? albedoPng, byte[]? normalPng, byte[]? ormPng) {
         PbrTextureSet ts = new PbrTextureSet(name, width, height, null, null, null);
         ts.SetPreEncodedPngs(albedoPng, normalPng, ormPng);
         return ts;
     }
 
+    public int GetAlbedoWidth() { return this.AlbedoWidth > 0 ? this.AlbedoWidth : this.Width; }
+    public int GetAlbedoHeight() { return this.AlbedoHeight > 0 ? this.AlbedoHeight : this.Height; }
+    public int GetNormalWidth() { return this.NormalWidth > 0 ? this.NormalWidth : this.Width; }
+    public int GetNormalHeight() { return this.NormalHeight > 0 ? this.NormalHeight : this.Height; }
+    public int GetOrmWidth() { return this.OrmWidth > 0 ? this.OrmWidth : this.Width; }
+    public int GetOrmHeight() { return this.OrmHeight > 0 ? this.OrmHeight : this.Height; }
+
     public bool HasAlbedo() {
-        return this.AlbedoRgba != null || (this.cachedAlbedoPng != null && this.cachedAlbedoPng.Length > 0);
+        return this.AlbedoRgba != null || (this.cachedAlbedoPng != null && this.cachedAlbedoPng!.Length > 0);
     }
 
     public bool HasNormal() {
-        return this.NormalRgba != null || (this.cachedNormalPng != null && this.cachedNormalPng.Length > 0);
+        return this.NormalRgba != null || (this.cachedNormalPng != null && this.cachedNormalPng!.Length > 0);
     }
 
     public bool HasOrm() {
-        return this.OrmRgba != null || (this.cachedOrmPng != null && this.cachedOrmPng.Length > 0);
+        return this.OrmRgba != null || (this.cachedOrmPng != null && this.cachedOrmPng!.Length > 0);
     }
 
     public void DecodeChannel(int channel) {
         if (channel == 0) {
-            if (this.AlbedoRgba == null && this.cachedAlbedoPng != null && this.cachedAlbedoPng.Length > 0) {
-                DecodedImage img = PngCodec.Decode(this.cachedAlbedoPng);
-                if (img != null && img.Pixels != null && img.Width == this.Width && img.Height == this.Height) {
+            if (this.AlbedoRgba == null && this.cachedAlbedoPng != null && this.cachedAlbedoPng!.Length > 0) {
+                DecodedImage img = PngCodec.Decode(this.cachedAlbedoPng!);
+                if (img != null && img.Pixels != null && img.Width >= 1 && img.Width <= 4096 && img.Height >= 1 && img.Height <= 4096) {
                     this.AlbedoRgba = img.Pixels;
+                    this.AlbedoWidth = img.Width;
+                    this.AlbedoHeight = img.Height;
                 }
             }
         } else if (channel == 1) {
-            if (this.NormalRgba == null && this.cachedNormalPng != null && this.cachedNormalPng.Length > 0) {
-                DecodedImage img = PngCodec.Decode(this.cachedNormalPng);
-                if (img != null && img.Pixels != null && img.Width == this.Width && img.Height == this.Height) {
+            if (this.NormalRgba == null && this.cachedNormalPng != null && this.cachedNormalPng!.Length > 0) {
+                DecodedImage img = PngCodec.Decode(this.cachedNormalPng!);
+                if (img != null && img.Pixels != null && img.Width >= 1 && img.Width <= 4096 && img.Height >= 1 && img.Height <= 4096) {
                     this.NormalRgba = img.Pixels;
+                    this.NormalWidth = img.Width;
+                    this.NormalHeight = img.Height;
                 }
             }
         } else if (channel == 2) {
-            if (this.OrmRgba == null && this.cachedOrmPng != null && this.cachedOrmPng.Length > 0) {
-                DecodedImage img = PngCodec.Decode(this.cachedOrmPng);
-                if (img != null && img.Pixels != null && img.Width == this.Width && img.Height == this.Height) {
+            if (this.OrmRgba == null && this.cachedOrmPng != null && this.cachedOrmPng!.Length > 0) {
+                DecodedImage img = PngCodec.Decode(this.cachedOrmPng!);
+                if (img != null && img.Pixels != null && img.Width >= 1 && img.Width <= 4096 && img.Height >= 1 && img.Height <= 4096) {
                     this.OrmRgba = img.Pixels;
+                    this.OrmWidth = img.Width;
+                    this.OrmHeight = img.Height;
                 }
             }
         }
@@ -91,7 +116,7 @@ public sealed class PbrTextureSet {
         this.DecodeChannel(2);
     }
 
-    public void SetPreEncodedPngs(byte[] albedoPng, byte[] normalPng, byte[] ormPng) {
+    public void SetPreEncodedPngs(byte[]? albedoPng, byte[]? normalPng, byte[]? ormPng) {
         this.cachedAlbedoPng = albedoPng;
         this.cachedNormalPng = normalPng;
         this.cachedOrmPng = ormPng;
@@ -103,24 +128,37 @@ public sealed class PbrTextureSet {
         this.cachedOrmPng = null;
     }
 
-    public byte[] GetAlbedoPng() {
+    public byte[]? GetAlbedoPng() {
         if (this.cachedAlbedoPng != null) { return this.cachedAlbedoPng; }
         if (this.AlbedoRgba == null) { return null; }
-        this.cachedAlbedoPng = Png.Encode(this.Width, this.Height, this.AlbedoRgba);
+        this.cachedAlbedoPng = Png.Encode(this.GetAlbedoWidth(), this.GetAlbedoHeight(), this.AlbedoRgba!);
         return this.cachedAlbedoPng;
     }
 
-    public byte[] GetNormalPng() {
+    public byte[]? GetNormalPng() {
         if (this.cachedNormalPng != null) { return this.cachedNormalPng; }
         if (this.NormalRgba == null) { return null; }
-        this.cachedNormalPng = Png.Encode(this.Width, this.Height, this.NormalRgba);
+        this.cachedNormalPng = PbrTextureSet.EncodeRgbaAsRgb24Png(this.GetNormalWidth(), this.GetNormalHeight(), this.NormalRgba);
         return this.cachedNormalPng;
     }
 
-    public byte[] GetOrmPng() {
+    public byte[]? GetOrmPng() {
         if (this.cachedOrmPng != null) { return this.cachedOrmPng; }
         if (this.OrmRgba == null) { return null; }
-        this.cachedOrmPng = Png.Encode(this.Width, this.Height, this.OrmRgba);
+        this.cachedOrmPng = PbrTextureSet.EncodeRgbaAsRgb24Png(this.GetOrmWidth(), this.GetOrmHeight(), this.OrmRgba!);
         return this.cachedOrmPng;
+    }
+
+    public static byte[] EncodeRgbaAsRgb24Png(int width, int height, byte[]? rgba) {
+        int pixels = width * height;
+        byte[] rgb = new byte[pixels * 3];
+        for (int i = 0; i < pixels; i = i + 1) {
+            int sp = i * 4;
+            int dp = i * 3;
+            rgb[dp + 0] = rgba[sp + 0];
+            rgb[dp + 1] = rgba[sp + 1];
+            rgb[dp + 2] = rgba[sp + 2];
+        }
+        return Png.EncodeRgb(width, height, rgb);
     }
 }

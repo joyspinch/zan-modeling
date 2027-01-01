@@ -26,14 +26,14 @@ public static class MultiViewSdfReconstructor {
     private sealed class CroppedView {
         public int Width;
         public int Height;
-        public byte[] Rgba;
-        public bool[] FgMask;
-        public byte[] LabelRgba;
-        public float[] Relief;
+        public byte[] Rgba = new byte[0];
+        public bool[] FgMask = new bool[0];
+        public byte[] LabelRgba = new byte[0];
+        public float[] Relief = new float[0];
     }
 
     private sealed class SemanticPartSpec {
-        public string Name;
+        public string Name = "";
         public int LabelRgb;
         public float Roughness;
         public float Metallic;
@@ -47,17 +47,17 @@ public static class MultiViewSdfReconstructor {
         }
 
         CroppedView cvFront = MultiViewSdfReconstructor.CropAlignedView(
-            views.Front, views.FrontLabels, views.FrontRelief, views.InferReliefFromColor);
+            views.Front, views.FrontLabels, views.FrontRelief!, views.InferReliefFromColor);
         CroppedView cvSide = MultiViewSdfReconstructor.CropAlignedView(
-            views.Side, views.SideLabels, views.SideRelief, views.InferReliefFromColor);
+            views.Side!, views.SideLabels!, views.SideRelief!, views.InferReliefFromColor);
         CroppedView cvBack = views.Back != null
-            ? MultiViewSdfReconstructor.CropAlignedView(views.Back, views.BackLabels, views.BackRelief, views.InferReliefFromColor)
+            ? MultiViewSdfReconstructor.CropAlignedView(views.Back!, views.BackLabels!, views.BackRelief!, views.InferReliefFromColor)
             : null;
         CroppedView cvRight = views.RightSide != null
-            ? MultiViewSdfReconstructor.CropAlignedView(views.RightSide, views.RightSideLabels, views.RightSideRelief, views.InferReliefFromColor)
+            ? MultiViewSdfReconstructor.CropAlignedView(views.RightSide!, views.RightSideLabels!, views.RightSideRelief!, views.InferReliefFromColor)
             : null;
         CroppedView cvTop = views.Top != null
-            ? MultiViewSdfReconstructor.CropAlignedView(views.Top, views.TopLabels, views.TopRelief, views.InferReliefFromColor)
+            ? MultiViewSdfReconstructor.CropAlignedView(views.Top!, views.TopLabels!, views.TopRelief!, views.InferReliefFromColor)
             : null;
 
         Vector3 dims = (views.TargetSize.X > 0.0f && views.TargetSize.Y > 0.0f && views.TargetSize.Z > 0.0f)
@@ -72,7 +72,7 @@ public static class MultiViewSdfReconstructor {
         result.SizeY = dims.Y;
         result.SizeZ = dims.Z;
         result.PropModel = new GamePropModel();
-        result.PropModel.Name = "MultiViewReconstructed";
+        result.PropModel!.Name = "MultiViewReconstructed";
 
         List<Mesh3D> allLowMeshes = new List<Mesh3D>();
         int voxelRes = Math.Clamp(views.VoxelResolution, 24, 128);
@@ -89,9 +89,9 @@ public static class MultiViewSdfReconstructor {
 
             bool[] mFront = MultiViewSdfReconstructor.ExtractPartMask(cvFront, spec.LabelRgb, useLabel, spec.FillInteriorHoles, dilatePx);
             bool[] mSide = MultiViewSdfReconstructor.ExtractPartMask(cvSide, spec.LabelRgb, useLabel, spec.FillInteriorHoles, dilatePx);
-            bool[] mBack = cvBack != null ? MultiViewSdfReconstructor.ExtractPartMask(cvBack, spec.LabelRgb, useLabel, spec.FillInteriorHoles, dilatePx) : null;
-            bool[] mRight = cvRight != null ? MultiViewSdfReconstructor.ExtractPartMask(cvRight, spec.LabelRgb, useLabel, spec.FillInteriorHoles, dilatePx) : null;
-            bool[] mTop = cvTop != null ? MultiViewSdfReconstructor.ExtractPartMask(cvTop, spec.LabelRgb, useLabel, spec.FillInteriorHoles, dilatePx) : null;
+            bool[]? mBack = cvBack != null ? MultiViewSdfReconstructor.ExtractPartMask(cvBack, spec.LabelRgb, useLabel, spec.FillInteriorHoles, dilatePx) : null;
+            bool[]? mRight = cvRight != null ? MultiViewSdfReconstructor.ExtractPartMask(cvRight, spec.LabelRgb, useLabel, spec.FillInteriorHoles, dilatePx) : null;
+            bool[]? mTop = cvTop != null ? MultiViewSdfReconstructor.ExtractPartMask(cvTop, spec.LabelRgb, useLabel, spec.FillInteriorHoles, dilatePx) : null;
 
             if (!MultiViewSdfReconstructor.HasAnyTrue(mFront) && !MultiViewSdfReconstructor.HasAnyTrue(mSide)) {
                 continue;
@@ -117,26 +117,39 @@ public static class MultiViewSdfReconstructor {
 
             int domSrgb = MultiViewSdfReconstructor.DominantMaskColor(cvFront, mFront, cvSide, mSide);
 
-            Mesh3D highPoly = MultiViewSdfReconstructor.ExtractVisualHullSurfaceNets(
-                views, !views.SplitPartsByLabels, dims, voxelRes, views.SymmetricX, spec.Roundness, domSrgb,
+            bool useSymX = views.SymmetricX;
+            if (views.AutoSymmetricX) {
+                float symIoU = MultiViewSdfReconstructor.ComputeFrontSymmetryIoU(mFront, cvFront.Width, cvFront.Height);
+                useSymX = (symIoU >= 0.975f);
+            }
+
+            Mesh3D? highPoly = MultiViewSdfReconstructor.ExtractVisualHullSurfaceNets(
+                views, !views.SplitPartsByLabels, dims, voxelRes, useSymX, spec.Roundness, domSrgb,
                 cvFront, mFront, sdfFront,
                 cvSide, mSide, sdfSide,
                 cvBack, mBack, sdfBack,
                 cvRight, mRight, sdfRight,
                 cvTop, mTop, sdfTop);
             if (highPoly == null || highPoly.IndexCount() < 12) { continue; }
+            highPoly = MultiViewSdfReconstructor.PruneMicroShells(highPoly, 0.015f);
 
-            highPoly = MeshRefiner.TaubinSmooth(highPoly, 3, 0.42f, -0.44f, 55.0f);
+            if (views.HardSurfaceMode) {
+                highPoly = MeshRefiner.TaubinSmooth(highPoly, 1, 0.18f, -0.19f, 28.0f);
+            } else {
+                highPoly = MeshRefiner.TaubinSmooth(highPoly!, 3, 0.42f, -0.44f, 55.0f);
+            }
 
             if (views.ReliefStrength > 1.0e-5f) {
                 highPoly = MultiViewSdfReconstructor.ApplyMultiViewRelief(
                     highPoly, dims, views.ReliefStrength, cvFront, cvSide, cvBack, cvRight, cvTop);
             }
 
-            int partTargetTris = Math.Min(targetTris, Math.Max(120, highPoly.IndexCount() / 3));
+            int partTargetTris = Math.Min(targetTris, Math.Max(120, highPoly!.IndexCount() / 3));
+            float uvSplitDeg = views.HardSurfaceMode ? 42.0f : 62.0f;
+            float shrinkBlend = views.HardSurfaceMode ? 0.85f : 0.70f;
             GameAssetPackage pkg = GameAssetPipeline.BuildFromHighPoly(
-                highPoly, spec.Name, partTargetTris, null, texSize,
-                62.0f, 0.70f, 0.0f, aoRays, spec.Roughness, spec.Metallic);
+                highPoly!, spec.Name, partTargetTris, null, texSize,
+                uvSplitDeg, shrinkBlend, 0.0f, aoRays, spec.Roughness, spec.Metallic);
 
             PbrTextureSet projectedPbr = MultiViewTextureProjector.ProjectDeLitPbr(
                 pkg.Lod0, pkg.BakedMaps, views, dims, spec.Name,
@@ -167,8 +180,8 @@ public static class MultiViewSdfReconstructor {
             pr.LowPoly = pkg.Lod0;
             pr.Textures = projectedPbr;
             pr.BakedMaps = pkg.BakedMaps;
-            pr.HighPolyTriangles = highPoly.IndexCount() / 3;
-            pr.LowPolyTriangles = pkg.Lod0.IndexCount() / 3;
+            pr.HighPolyTriangles = highPoly!.IndexCount() / 3;
+            pr.LowPolyTriangles = pkg.Lod0!.IndexCount() / 3;
             pr.UvCoverage = pkg.UvCoverage;
             pr.FrontIoU = pFi;
             pr.SideIoU = pSi;
@@ -176,12 +189,12 @@ public static class MultiViewSdfReconstructor {
             pr.TopIoU = pTi;
             pr.MeanIoU = pSum / (float)pCnt;
 
-            result.Parts.Add(pr);
+            result.Parts!.Add(pr);
             result.TotalHighPolyTriangles = result.TotalHighPolyTriangles + pr.HighPolyTriangles;
             result.TotalLowPolyTriangles = result.TotalLowPolyTriangles + pr.LowPolyTriangles;
             allLowMeshes.Add(pkg.Lod0);
 
-            result.PropModel.AddPart(spec.Name, pkg.Lod0, domSrgb, spec.Roughness, spec.Metallic,
+            result.PropModel!.AddPart(spec.Name, pkg.Lod0, domSrgb, spec.Roughness, spec.Metallic,
                                      Vector3.Zero, projectedPbr);
         }
 
@@ -211,11 +224,11 @@ public static class MultiViewSdfReconstructor {
         return result;
     }
 
-    private static CroppedView CropAlignedView(DecodedImage img, DecodedImage labelImg,
+    private static CroppedView CropAlignedView(DecodedImage? img, DecodedImage? labelImg,
                                                DecodedImage reliefImg, bool inferRelief) {
-        int w = img.Width;
-        int h = img.Height;
-        byte[] px = img.Pixels;
+        int w = img!.Width;
+        int h = img!.Height;
+        byte[] px = img!.Pixels;
 
         bool hasAlpha = false;
         for (int i = 0; i < w * h; i = i + 1) {
@@ -279,10 +292,10 @@ public static class MultiViewSdfReconstructor {
                 cv.Rgba[dIdx * 4 + 2] = px[sIdx * 4 + 2];
                 cv.Rgba[dIdx * 4 + 3] = px[sIdx * 4 + 3];
                 if (hasLab) {
-                    cv.LabelRgba[dIdx * 4 + 0] = labelImg.Pixels[sIdx * 4 + 0];
-                    cv.LabelRgba[dIdx * 4 + 1] = labelImg.Pixels[sIdx * 4 + 1];
-                    cv.LabelRgba[dIdx * 4 + 2] = labelImg.Pixels[sIdx * 4 + 2];
-                    cv.LabelRgba[dIdx * 4 + 3] = labelImg.Pixels[sIdx * 4 + 3];
+                    cv.LabelRgba[dIdx * 4 + 0] = labelImg!.Pixels[sIdx * 4 + 0];
+                    cv.LabelRgba[dIdx * 4 + 1] = labelImg!.Pixels[sIdx * 4 + 1];
+                    cv.LabelRgba[dIdx * 4 + 2] = labelImg!.Pixels[sIdx * 4 + 2];
+                    cv.LabelRgba[dIdx * 4 + 3] = labelImg!.Pixels[sIdx * 4 + 3];
                 }
             }
         }
@@ -757,14 +770,14 @@ public static class MultiViewSdfReconstructor {
         return defaultRoundness;
     }
 
-    private static Mesh3D ExtractVisualHullSurfaceNets(
+    private static Mesh3D? ExtractVisualHullSurfaceNets(
             OrthoViewSet views, bool perRowSemanticRoundness,
             Vector3 dims, int voxelRes, bool symmetricX, float roundness, int domSrgb,
             CroppedView cvFront, bool[] mFront, float[] sdfFront,
             CroppedView cvSide, bool[] mSide, float[] sdfSide,
-            CroppedView cvBack, bool[] mBack, float[] sdfBack,
-            CroppedView cvRight, bool[] mRight, float[] sdfRight,
-            CroppedView cvTop, bool[] mTop, float[] sdfTop) {
+            CroppedView cvBack, bool[]? mBack, float[] sdfBack,
+            CroppedView cvRight, bool[]? mRight, float[] sdfRight,
+            CroppedView cvTop, bool[]? mTop, float[] sdfTop) {
 
         float fx0; float fx1; float fy0; float fy1;
         MultiViewSdfReconstructor.MaskBoundsNorm(mFront, cvFront.Width, cvFront.Height, out fx0, out fx1, out fy0, out fy1);
@@ -1025,6 +1038,93 @@ public static class MultiViewSdfReconstructor {
             }
         }
 
+        // Resolve 2D checkerboard face saddles (+ - / - +) so every grid face has 0 or 2 sign-changing edges
+        // (eliminating all degree-4 non-manifold dual edges in Surface Nets). Monotonic (neg -> pos) guarantees termination.
+        return ExtractVisualHullSurfaceNetsTail(vx, vy, vz, minV, gMin, nx, ny, nz, field);
+    }
+
+    private static Mesh3D? ExtractVisualHullSurfaceNetsTail(float vx, float vy, float vz, float minV, Vector3 gMin, int nx, int ny, int nz, float[] field) {
+        float saddleEps = minV * 0.02f;
+        for (int pass = 0; pass < 16; pass = pass + 1) {
+            int fixedCount = 0;
+            // XY faces
+            for (int k = 1; k < nz - 1; k = k + 1) {
+                for (int j = 0; j < ny - 1; j = j + 1) {
+                    for (int i = 0; i < nx - 1; i = i + 1) {
+                        int i00 = (k * ny + j) * nx + i;
+                        int i10 = i00 + 1;
+                        int i01 = i00 + nx;
+                        int i11 = i01 + 1;
+                        bool n00 = field[i00] < 0.0f;
+                        bool n10 = field[i10] < 0.0f;
+                        bool n01 = field[i01] < 0.0f;
+                        bool n11 = field[i11] < 0.0f;
+                        if (n00 == n11 && n10 == n01 && n00 != n10) {
+                            if (n00) {
+                                int victim = field[i00] > field[i11] ? i00 : i11;
+                                field[victim] = saddleEps;
+                            } else {
+                                int victim = field[i10] > field[i01] ? i10 : i01;
+                                field[victim] = saddleEps;
+                            }
+                            fixedCount = fixedCount + 1;
+                        }
+                    }
+                }
+            }
+            // YZ faces
+            for (int k = 0; k < nz - 1; k = k + 1) {
+                for (int j = 0; j < ny - 1; j = j + 1) {
+                    for (int i = 1; i < nx - 1; i = i + 1) {
+                        int i00 = (k * ny + j) * nx + i;
+                        int i10 = i00 + nx;
+                        int i01 = i00 + nx * ny;
+                        int i11 = i01 + nx;
+                        bool n00 = field[i00] < 0.0f;
+                        bool n10 = field[i10] < 0.0f;
+                        bool n01 = field[i01] < 0.0f;
+                        bool n11 = field[i11] < 0.0f;
+                        if (n00 == n11 && n10 == n01 && n00 != n10) {
+                            if (n00) {
+                                int victim = field[i00] > field[i11] ? i00 : i11;
+                                field[victim] = saddleEps;
+                            } else {
+                                int victim = field[i10] > field[i01] ? i10 : i01;
+                                field[victim] = saddleEps;
+                            }
+                            fixedCount = fixedCount + 1;
+                        }
+                    }
+                }
+            }
+            // XZ faces
+            for (int k = 0; k < nz - 1; k = k + 1) {
+                for (int j = 1; j < ny - 1; j = j + 1) {
+                    for (int i = 0; i < nx - 1; i = i + 1) {
+                        int i00 = (k * ny + j) * nx + i;
+                        int i10 = i00 + 1;
+                        int i01 = i00 + nx * ny;
+                        int i11 = i01 + 1;
+                        bool n00 = field[i00] < 0.0f;
+                        bool n10 = field[i10] < 0.0f;
+                        bool n01 = field[i01] < 0.0f;
+                        bool n11 = field[i11] < 0.0f;
+                        if (n00 == n11 && n10 == n01 && n00 != n10) {
+                            if (n00) {
+                                int victim = field[i00] > field[i11] ? i00 : i11;
+                                field[victim] = saddleEps;
+                            } else {
+                                int victim = field[i10] > field[i01] ? i10 : i01;
+                                field[victim] = saddleEps;
+                            }
+                            fixedCount = fixedCount + 1;
+                        }
+                    }
+                }
+            }
+            if (fixedCount == 0) { break; }
+        }
+
         // Surface Nets dual extraction
         int cx = nx - 1;
         int cy = ny - 1;
@@ -1107,7 +1207,11 @@ public static class MultiViewSdfReconstructor {
                             int c10 = cellVert[((k - 1) * cy + j) * cx + i];
                             int c11 = cellVert[(k * cy + j) * cx + i];
                             int c01 = cellVert[(k * cy + (j - 1)) * cx + i];
-                            MultiViewSdfReconstructor.EmitDualQuad(mesh, verts, norms, c00, c10, c11, c01);
+                            if (neg0) {
+                                MultiViewSdfReconstructor.EmitDualQuad(mesh, verts, c00, c10, c11, c01);
+                            } else {
+                                MultiViewSdfReconstructor.EmitDualQuad(mesh, verts, c00, c01, c11, c10);
+                            }
                         }
                     }
                     if (i >= 1 && k >= 1) {
@@ -1117,7 +1221,11 @@ public static class MultiViewSdfReconstructor {
                             int c01 = cellVert[(k * cy + j) * cx + (i - 1)];
                             int c11 = cellVert[(k * cy + j) * cx + i];
                             int c10 = cellVert[((k - 1) * cy + j) * cx + i];
-                            MultiViewSdfReconstructor.EmitDualQuad(mesh, verts, norms, c00, c01, c11, c10);
+                            if (neg0) {
+                                MultiViewSdfReconstructor.EmitDualQuad(mesh, verts, c00, c01, c11, c10);
+                            } else {
+                                MultiViewSdfReconstructor.EmitDualQuad(mesh, verts, c00, c10, c11, c01);
+                            }
                         }
                     }
                     if (i >= 1 && j >= 1) {
@@ -1127,7 +1235,11 @@ public static class MultiViewSdfReconstructor {
                             int c10 = cellVert[(k * cy + (j - 1)) * cx + i];
                             int c11 = cellVert[(k * cy + j) * cx + i];
                             int c01 = cellVert[(k * cy + j) * cx + (i - 1)];
-                            MultiViewSdfReconstructor.EmitDualQuad(mesh, verts, norms, c00, c10, c11, c01);
+                            if (neg0) {
+                                MultiViewSdfReconstructor.EmitDualQuad(mesh, verts, c00, c10, c11, c01);
+                            } else {
+                                MultiViewSdfReconstructor.EmitDualQuad(mesh, verts, c00, c01, c11, c10);
+                            }
                         }
                     }
                 }
@@ -1137,40 +1249,28 @@ public static class MultiViewSdfReconstructor {
         return mesh;
     }
 
-    private static void EmitDualQuad(Mesh3D mesh, List<Vector3> pos, List<Vector3> nrm,
+    private static void EmitDualQuad(Mesh3D mesh, List<Vector3> pos,
                                      int a, int b, int c, int d) {
         if (a < 0 || b < 0 || c < 0 || d < 0) { return; }
         float ac = Vector3.Subtract(pos[a], pos[c]).LengthSquared();
         float bd = Vector3.Subtract(pos[b], pos[d]).LengthSquared();
         if (ac <= bd) {
-            MultiViewSdfReconstructor.EmitOrientedTri(mesh, pos, nrm, a, b, c);
-            MultiViewSdfReconstructor.EmitOrientedTri(mesh, pos, nrm, a, c, d);
-        } else {
-            MultiViewSdfReconstructor.EmitOrientedTri(mesh, pos, nrm, a, b, d);
-            MultiViewSdfReconstructor.EmitOrientedTri(mesh, pos, nrm, b, c, d);
-        }
-    }
-
-    private static void EmitOrientedTri(Mesh3D mesh, List<Vector3> pos, List<Vector3> nrm, int a, int b, int c) {
-        if (a == b || b == c || a == c) { return; }
-        Vector3 cross = Vector3.Cross(Vector3.Subtract(pos[b], pos[a]), Vector3.Subtract(pos[c], pos[a]));
-        if (cross.LengthSquared() <= 1.0e-15f) { return; }
-        Vector3 avgN = Vector3.Add(Vector3.Add(nrm[a], nrm[b]), nrm[c]);
-        if (Vector3.Dot(cross, avgN) < 0.0f) {
-            mesh.Triangle(a, c, b);
-        } else {
             mesh.Triangle(a, b, c);
+            mesh.Triangle(a, c, d);
+        } else {
+            mesh.Triangle(a, b, d);
+            mesh.Triangle(b, c, d);
         }
     }
 
-    private static Mesh3D ApplyMultiViewRelief(Mesh3D src, Vector3 dims, float strength,
+    private static Mesh3D ApplyMultiViewRelief(Mesh3D? src, Vector3 dims, float strength,
                                                CroppedView f, CroppedView s,
                                                CroppedView b, CroppedView r, CroppedView t) {
-        float[] v = src.VertexArray();
-        ushort[] ix = src.IndexArray();
-        int step = src.StrideFloats();
-        int vCount = src.VertexCount();
-        bool colored = src.Colored();
+        float[] v = src!.VertexArray();
+        ushort[] ix = src!.IndexArray();
+        int step = src!.StrideFloats();
+        int vCount = src!.VertexCount();
+        bool colored = src!.Colored();
 
         float minDim = Math.Min(dims.X, Math.Min(dims.Y, dims.Z));
         float amp = strength * minDim;
@@ -1331,8 +1431,8 @@ public static class MultiViewSdfReconstructor {
     private static void EvaluateOrthogonalIoU(List<Mesh3D> meshes, Vector3 dims,
                                               CroppedView cvF, bool[] mF,
                                               CroppedView cvS, bool[] mS,
-                                              CroppedView cvB, bool[] mB,
-                                              CroppedView cvT, bool[] mT,
+                                              CroppedView cvB, bool[]? mB,
+                                              CroppedView cvT, bool[]? mT,
                                               out float fIoU, out float sIoU, out float bIoU, out float tIoU,
                                               out bool[] pF, out bool[] pS, out bool[] pB, out bool[] pT) {
         fIoU = 0.0f; sIoU = 0.0f; bIoU = 0.0f; tIoU = 0.0f;
@@ -1494,5 +1594,106 @@ public static class MultiViewSdfReconstructor {
                 rgba[off + 3] = 255;
             }
         }
+    }
+
+    private static float ComputeFrontSymmetryIoU(bool[] mask, int w, int h) {
+        if (mask == null || w <= 0 || h <= 0) { return 0.0f; }
+        int inter = 0;
+        int uni = 0;
+        for (int y = 0; y < h; y = y + 1) {
+            int row = y * w;
+            for (int x = 0; x < w; x = x + 1) {
+                bool a = mask[row + x];
+                bool b = mask[row + (w - 1 - x)];
+                if (a && b) { inter = inter + 1; }
+                if (a || b) { uni = uni + 1; }
+            }
+        }
+        return uni > 0 ? (float)inter / (float)uni : 0.0f;
+    }
+
+    // Removes tiny disconnected Surface Nets dust shells (< minFraction of largest edge-connected shell).
+    private static Mesh3D PruneMicroShells(Mesh3D? src, float minFraction) {
+        if (src == null) { return src!; }
+        int vc = src.VertexCount();
+        ushort[] ix = src.IndexArray();
+        int tc = ix.Length / 3;
+        if (vc == 0 || tc < 12) { return src; }
+
+        int[] parent = new int[tc];
+        for (int t = 0; t < tc; t = t + 1) { parent[t] = t; }
+        Dictionary<long, int> edgeOwner = new Dictionary<long, int>(tc * 2);
+
+        for (int t = 0; t < tc; t = t + 1) {
+            int a = (int)ix[t * 3];
+            int b = (int)ix[t * 3 + 1];
+            int c = (int)ix[t * 3 + 2];
+            int[] ea = new int[] { a, b, c };
+            int[] eb = new int[] { b, c, a };
+            for (int e = 0; e < 3; e = e + 1) {
+                int lo = ea[e] < eb[e] ? ea[e] : eb[e];
+                int hi = ea[e] < eb[e] ? eb[e] : ea[e];
+                long ek = ((long)lo << 32) | (long)(uint)hi;
+                int other = 0;
+                if (edgeOwner.TryGetValue(ek, out other)) {
+                    int r1 = MultiViewSdfReconstructor.UfFind(parent, other);
+                    int r2 = MultiViewSdfReconstructor.UfFind(parent, t);
+                    if (r1 != r2) { parent[r2] = r1; }
+                } else {
+                    edgeOwner[ek] = t;
+                }
+            }
+        }
+
+        Dictionary<int, int> rootTris = new Dictionary<int, int>();
+        int maxTris = 0;
+        for (int t = 0; t < tc; t = t + 1) {
+            int r = MultiViewSdfReconstructor.UfFind(parent, t);
+            int cnt = 0;
+            if (rootTris.TryGetValue(r, out cnt)) { cnt = cnt + 1; } else { cnt = 1; }
+            rootTris[r] = cnt;
+            if (cnt > maxTris) { maxTris = cnt; }
+        }
+        if (rootTris.Count <= 1) { return src; }
+
+        int thresh = Math.Max(8, (int)((float)maxTris * minFraction));
+        float[] v = src.VertexArray();
+        int step = src.StrideFloats();
+        Mesh3D dst = new Mesh3D();
+        int[] vMap = new int[vc];
+        for (int i = 0; i < vc; i = i + 1) { vMap[i] = -1; }
+
+        for (int t = 0; t < tc; t = t + 1) {
+            int r = MultiViewSdfReconstructor.UfFind(parent, t);
+            int cnt = 0;
+            if (!rootTris.TryGetValue(r, out cnt) || cnt < thresh) { continue; }
+            int a = (int)ix[t * 3];
+            int b = (int)ix[t * 3 + 1];
+            int c = (int)ix[t * 3 + 2];
+            int[] orig = new int[] { a, b, c };
+            int[] mapped = new int[3];
+            for (int j = 0; j < 3; j = j + 1) {
+                int oi = orig[j];
+                if (vMap[oi] < 0) {
+                    int o = oi * step;
+                    vMap[oi] = dst.Vertex(v[o], v[o + 1], v[o + 2], v[o + 3], v[o + 4], v[o + 5], v[o + 6], v[o + 7]);
+                }
+                mapped[j] = vMap[oi];
+            }
+            dst.Triangle(mapped[0], mapped[1], mapped[2]);
+        }
+        return dst.IndexCount() >= 12 ? dst : src;
+    }
+
+    private static int UfFind(int[] parent, int x) {
+        int r = x;
+        while (parent[r] != r) { r = parent[r]; }
+        int cur = x;
+        while (parent[cur] != r) {
+            int nxt = parent[cur];
+            parent[cur] = r;
+            cur = nxt;
+        }
+        return r;
     }
 }

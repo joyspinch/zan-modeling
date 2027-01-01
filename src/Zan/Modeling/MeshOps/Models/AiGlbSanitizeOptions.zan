@@ -2,7 +2,8 @@ namespace Zan.Modeling.MeshOps;
 
 // Configuration for lossless-texture AI GLB sanitization (UV-preserving topology welding,
 // stray-debris removal, cross-seam Taubin denoising, seam-preserving QEM decimation,
-// pixel-level ORM de-glare remapping, and optional 23-bone humanoid AutoRigger skinning).
+// pixel-level ORM calibration or material-separating luster restoration, missing detail normal
+// synthesis, and optional 23-bone humanoid AutoRigger skinning).
 public sealed class AiGlbSanitizeOptions {
     public int TargetTriangles = 24000;
     public float NormalizeHeight = 0.0f;
@@ -22,4 +23,31 @@ public sealed class AiGlbSanitizeOptions {
     public int BakeHighPolyNormalResolution = 0;
     public bool AutoRigHumanoid = false;
     public bool GenerateSubLods = false;
+
+    // Physically-based AI-3D PBR luster restoration (replaces legacy matte-clamp ORM remap):
+    // separates dielectric cloth/skin (metal -> 0.0, satin roughness) from gold/steel trim
+    // (metal -> 0.92, crisp roughness 0.16..0.32), synthesizes missing local-cavity AO, and
+    // optionally generates a Scharr tangent-space micro-detail normal map when Normal is absent.
+    public bool RestoreAiPbrLuster = false;
+    public bool SynthesizeMissingNormal = false;
+    public float DetailNormalStrength = 1.8f;
+    public float ClothSheen = 0.0f;
+
+    // Production preset for AI-generated game character/armor/prop GLBs (Hunyuan3D / Tripo):
+    // disables legacy matte de-glare clamp, enables material-separating PBR luster restoration,
+    // synthesizes tangent-space micro-detail normals when missing, and enables subtle cloth sheen.
+    public static AiGlbSanitizeOptions ForGameAsset(int targetTriangles = 14000, float normalizeHeight = 1.68f) {
+        AiGlbSanitizeOptions opts = new AiGlbSanitizeOptions();
+        opts.TargetTriangles = targetTriangles;
+        opts.NormalizeHeight = normalizeHeight;
+        opts.PreserveOriginalTextures = true;
+        opts.RemapRoughnessMin = -1.0f;
+        opts.RemapMetallicMax = -1.0f;
+        opts.OrmMaxResolution = 1024;
+        opts.RestoreAiPbrLuster = true;
+        opts.SynthesizeMissingNormal = true;
+        opts.DetailNormalStrength = 1.8f;
+        opts.ClothSheen = 0.40f;
+        return opts;
+    }
 }

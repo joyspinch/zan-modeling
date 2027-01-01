@@ -455,6 +455,10 @@ public static class FactoryBuilding {
                 trussInst.Add(new Transform3D(new Vector3(0.0f, eh, z), Quaternion.Identity, Vector3.One));
             }
         }
+        return AddHallTail(scene, cutawayFrontRight, id, wx, lz, eh, bays, root, matLineYellow, matColumnBlue, matTrussSteel, matWallPanel, matWallDado, matWallAccent, matShutter, matCraneYellow, matDarkSteel, matGlass, matHighBayLed, halfW, halfL, colLeft, colRight, colGuard, leftCols, rightCols, colGuards, trussInst, riseY);
+    }
+
+    private static int AddHallTail(SceneBuilder scene, bool cutawayFrontRight, string id, float wx, float lz, float eh, int bays, int root, int matLineYellow, int matColumnBlue, int matTrussSteel, int matWallPanel, int matWallDado, int matWallAccent, int matShutter, int matCraneYellow, int matDarkSteel, int matGlass, int matHighBayLed, float halfW, float halfL, Mesh3D colLeft, Mesh3D colRight, Mesh3D colGuard, List<Transform3D> leftCols, List<Transform3D> rightCols, List<Transform3D> colGuards, List<Transform3D> trussInst, float riseY) {
         scene.AddInstancedMesh(id + "_ColumnsWest", colLeft, leftCols, matColumnBlue, root);
         scene.AddInstancedMesh(id + "_ColumnsEast", colRight, rightCols, matColumnBlue, root);
         scene.AddInstancedMesh(id + "_ColumnSafetyPlinths", colGuard, colGuards, matLineYellow, root);

@@ -1,0 +1,61 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace Zan.Modeling.Inspection;
+
+// Machine-verifiable audit report emitted by AssetStandardGate per GAME_ASSET_CONSTITUTION.md §8.
+public sealed class AssetStandardReport {
+    public string AssetName = "Asset";
+    public int VertexCount;
+    public int TriangleCount;
+    public float MinY;
+    public float MaxY;
+    public float HeightM;
+    public int NonManifoldEdgeCount;
+    public int BadWeightVertexCount;
+    public float MeanAlbedoLuma;
+    public float CrushedBlackRatio;
+    public float BlownHighlightRatio;
+    public float MaxPoseEdgeStretch = 1.0f;
+    public int WorstStretchTriIndex = -1;
+    public int StretchedTriCount;
+    public List<string> Issues = new List<string>();
+
+    public bool Passed() { return this.Issues.Count == 0; }
+
+    public void AddIssue(string msg) {
+        if (msg != null && msg != "") {
+            this.Issues.Add(msg);
+        }
+    }
+
+    public string ToSummaryString() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(this.Passed() ? "PASS " : "FAIL ");
+        sb.Append(this.AssetName);
+        sb.Append(" | tris=");
+        sb.Append(this.TriangleCount.ToString());
+        sb.Append(" minY=");
+        sb.Append(this.MinY.ToString());
+        sb.Append(" h=");
+        sb.Append(this.HeightM.ToString());
+        sb.Append(" nonManifold=");
+        sb.Append(this.NonManifoldEdgeCount.ToString());
+        sb.Append(" badWeights=");
+        sb.Append(this.BadWeightVertexCount.ToString());
+        sb.Append(" meanLuma=");
+        sb.Append(this.MeanAlbedoLuma.ToString());
+        sb.Append(" maxStretch=");
+        sb.Append(this.MaxPoseEdgeStretch.ToString());
+        if (this.Issues.Count > 0) {
+            sb.Append(" | issues=");
+            sb.Append(this.Issues.Count.ToString());
+            for (int i = 0; i < this.Issues.Count; i = i + 1) {
+                sb.Append("\n  - ");
+                sb.Append(this.Issues[i]);
+            }
+        }
+        return sb.ToString();
+    }
+}

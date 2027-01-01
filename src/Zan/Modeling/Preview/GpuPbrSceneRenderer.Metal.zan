@@ -1,11 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
-using System.Runtime.InteropServices;
-using System.Threading;
 using Zan.Drawing.Imaging;
-using Zan.Game.Animation;
-using Zan.Game.Render3D;
 using Zan.Modeling.Scene;
 using Zan.Modeling.Textures;
 
@@ -212,6 +208,10 @@ public static partial class GpuPbrSceneRenderer {
 #endif
 
     public static string BuildStudioPbrMsl() {
+        return BuildStudioPbrMslPart1() + BuildStudioPbrMslPart2();
+    }
+
+    private static string BuildStudioPbrMslPart1() {
         return "#include <metal_stdlib>\n"
              + "using namespace metal;\n"
              + "struct Vertex64 {\n"
@@ -263,8 +263,13 @@ public static partial class GpuPbrSceneRenderer {
              + "    0.070 * x.r + 0.878 * x.g + 0.052 * x.b,\n"
              + "    0.074 * x.r + 0.078 * x.g + 0.848 * x.b);\n"
              + "  float3 t = saturate((ins * (2.36 * ins + 0.045)) / (ins * (2.28 * ins + 0.72) + 0.16));\n"
-             + "  float lum = dot(t, float3(0.2126, 0.7152, 0.0722));\n"
-             + "  float3 outLin = saturate(float3(lum) + (t - float3(lum)) * 1.05);\n"
+             + "  float3 u = saturate(float3(\n"
+             + "     1.132131 * t.r - 0.088308 * t.g - 0.043824 * t.b,\n"
+             + "    -0.063882 * t.r + 1.111157 * t.g - 0.047276 * t.b,\n"
+             + "    -0.068485 * t.r - 0.068745 * t.g + 1.137229 * t.b));\n"
+             + "  u = pow(u, float3(1.06));\n"
+             + "  float lum = dot(u, float3(0.2126, 0.7152, 0.0722));\n"
+             + "  float3 outLin = saturate(float3(lum) + (u - float3(lum)) * 1.06);\n"
              + "  return pow(outLin, float3(1.0 / 2.2));\n"
              + "}\n"
              + "struct SkyOut { float4 pos [[position]]; float2 ndc; };\n"
@@ -476,7 +481,7 @@ public static partial class GpuPbrSceneRenderer {
              + "  }\n"
              + "  if (sheen > 0.01) {\n"
              + "    float rimSheen = pow(1.0 - ndv, 4.0) * sheen * (isHair ? 0.09 : 0.16) * (0.35 + 0.65 * ndl * shadowVis);\n"
-             + "    float3 sheenTint = isHair ? (baseCol * float3(1.45, 1.38, 1.30) + float3(0.016, 0.014, 0.013)) : (baseCol * 0.88 + float3(0.032));\n"
+             + "    float3 sheenTint = isHair ? (baseCol * float3(1.45, 1.38, 1.30) + float3(0.016, 0.014, 0.013)) : (baseCol * 1.18 + float3(0.004));\n"
              + "    direct += sheenTint * rimSheen * sunRad;\n"
              + "    if (isHair && tLen > 1e-4) {\n"
              + "      float3 tS1 = normalize(B - N * 0.10);\n"
@@ -484,8 +489,11 @@ public static partial class GpuPbrSceneRenderer {
              + "      float s1 = sqrt(max(0.0, 1.0 - dot(tS1, H) * dot(tS1, H)));\n"
              + "      float s2 = sqrt(max(0.0, 1.0 - dot(tS2, H) * dot(tS2, H)));\n"
              + "      float kk1 = pow(s1, 84.0) * 0.055 * ndl * shadowVis;\n"
-             + "      float kk2 = pow(s2, 24.0) * 0.36 * ndl * shadowVis;\n"
-             + "      direct += (float3(kk1 * 0.62) + kk2 * (baseCol * float3(1.85, 1.68, 1.50) + float3(0.018, 0.013, 0.011))) * sunRad;\n"
+             + "      float kk2 = pow(s2, 24.0) * 0.36 * ndl * shadowVis;\n";
+    }
+
+    private static string BuildStudioPbrMslPart2() {
+             return "      direct += (float3(kk1 * 0.62) + kk2 * (baseCol * float3(1.85, 1.68, 1.50) + float3(0.018, 0.013, 0.011))) * sunRad;\n"
              + "    }\n"
              + "  }\n"
              + "  float3 rimL = normalize(fcb.uRimDirSsao.xyz);\n"
@@ -742,20 +750,20 @@ public static partial class GpuPbrSceneRenderer {
              + "    for (int k = 0; k < 8; k++) {\n"
              + "      float3 bc1 = uHdr2x.sample(uLinClamp, centerUv + ring8[k] * (2.2 * pxToUv)).rgb;\n"
              + "      float m1 = max(bc1.r, max(bc1.g, bc1.b));\n"
-             + "      if (m1 > 1.16) { bloomAcc += min(bc1 * min(1.0, (m1 - 1.16) / (m1 + 0.42)), float3(4.2)) * 0.052; }\n"
+             + "      if (m1 > 1.75) { bloomAcc += min(bc1 * min(1.0, (m1 - 1.75) / (m1 + 0.50)), float3(4.2)) * 0.052; }\n"
              + "      float3 bc2 = uHdr2x.sample(uLinClamp, centerUv + ring8[k] * (5.2 * pxToUv)).rgb;\n"
              + "      float m2 = max(bc2.r, max(bc2.g, bc2.b));\n"
-             + "      if (m2 > 1.16) { bloomAcc += min(bc2 * min(1.0, (m2 - 1.16) / (m2 + 0.42)), float3(4.2)) * 0.036; }\n"
+             + "      if (m2 > 1.75) { bloomAcc += min(bc2 * min(1.0, (m2 - 1.75) / (m2 + 0.50)), float3(4.2)) * 0.036; }\n"
              + "    }\n"
              + "    for (int k = 0; k < 12; k++) {\n"
              + "      float3 bc3 = uHdr2x.sample(uLinClamp, centerUv + ring12[k] * (9.5 * pxToUv)).rgb;\n"
              + "      float m3 = max(bc3.r, max(bc3.g, bc3.b));\n"
-             + "      if (m3 > 1.16) { bloomAcc += min(bc3 * min(1.0, (m3 - 1.16) / (m3 + 0.42)), float3(4.2)) * 0.016; }\n"
+             + "      if (m3 > 1.75) { bloomAcc += min(bc3 * min(1.0, (m3 - 1.75) / (m3 + 0.50)), float3(4.2)) * 0.016; }\n"
              + "      float3 bc4 = uHdr2x.sample(uLinClamp, centerUv + ring12[k] * (15.5 * pxToUv)).rgb;\n"
              + "      float m4 = max(bc4.r, max(bc4.g, bc4.b));\n"
-             + "      if (m4 > 1.16) { bloomAcc += min(bc4 * min(1.0, (m4 - 1.16) / (m4 + 0.42)), float3(4.2)) * 0.008; }\n"
+             + "      if (m4 > 1.75) { bloomAcc += min(bc4 * min(1.0, (m4 - 1.75) / (m4 + 0.50)), float3(4.2)) * 0.008; }\n"
              + "    }\n"
-             + "    hdrAvg += bloomAcc * 0.48;\n"
+             + "    hdrAvg += bloomAcc * 0.20;\n"
              + "  }\n"
              + "  return float4(agxFilmicTonemapSrgb(hdrAvg), 1.0);\n"
              + "}\n";
@@ -1047,275 +1055,7 @@ public static partial class GpuPbrSceneRenderer {
             List<int> opaqueList = new List<int>(dCount);
             List<int> glassList = new List<int>();
 
-            nint mcbScratch = NativeMemory.Alloc(64);
-            if (mcbScratch == (nint)0) { return null; }
-            try {
-            for (int i = 0; i < dCount; i = i + 1) {
-                PreparedDraw pd = draws[i];
-                ScenePbrMaterial? m = pd.Material;
-                bool isAlpha = !opt.ClayMode && m!.AlphaBlend;
-                bool inView = !GpuPbrSceneRenderer.IsAabbOutsideClipFrustum(pd.WorldMin, pd.WorldMax, viewProjCol);
-                bool inShadow = opt.CastShadows && m!.CastShadows && !isAlpha && !GpuPbrSceneRenderer.IsAabbOutsideClipFrustum(pd.WorldMin, pd.WorldMax, lightVpCol);
-                if (!inView && !inShadow) { continue; }
-
-                vbObjs[i] = NativeMemory.Invoke<nint>(fnSend, dev, selNewBufBytes, pd.Verts64, (ulong)(pd.VertexCount * 64), 0UL);
-                allocatedObjs.Add(vbObjs[i]);
-
-                nint cachedIb = (nint)0;
-                if (!sharedIbMap.TryGetValue(pd.Indices32, out cachedIb)) {
-                    cachedIb = NativeMemory.Invoke<nint>(fnSend, dev, selNewBufBytes, pd.Indices32, (ulong)(pd.IndexCount * 4), 0UL);
-                    allocatedObjs.Add(cachedIb);
-                    sharedIbMap[pd.Indices32] = cachedIb;
-                }
-                ibObjs[i] = cachedIb;
-
-                if (inShadow) { shadowOpaqueList.Add(i); }
-                if (inView) {
-                    if (isAlpha) { glassList.Add(i); }
-                    else { opaqueList.Add(i); }
-                } else {
-                    continue;
-                }
-
-                int matSlot = -1;
-                for (int sm = 0; sm < sharedMats.Count; sm = sm + 1) {
-                    if ((object)sharedMats[sm] == (object)m) { matSlot = sm; break; }
-                }
-                if (matSlot < 0) {
-                    nint albT = whiteTex;
-                    nint nrmT = flatNormTex;
-                    nint ormT = defOrmTex;
-                    int texMask = (m!.DoubleSided ? 8 : 0) | (m!.ScaleOrmWithFactors ? 16 : 0);
-
-                    if (!opt.ClayMode && m!.Textures != null) {
-                        int found = -1;
-                        for (int s = 0; s < uploadedSets.Count; s = s + 1) {
-                            if ((object)uploadedSets[s] == (object)m!.Textures) { found = s; break; }
-                        }
-                        if (found < 0) {
-                            PbrTextureSet? ts = m!.Textures;
-                            nint aObj = ts!.AlbedoRgba != null ? GpuPbrSceneRenderer.UploadTex2D(dev, ts!.GetAlbedoWidth(), ts!.GetAlbedoHeight(), ts!.AlbedoRgba) : whiteTex;
-                            nint nObj = ts!.NormalRgba != null ? GpuPbrSceneRenderer.UploadTex2D(dev, ts!.GetNormalWidth(), ts!.GetNormalHeight(), ts!.NormalRgba) : flatNormTex;
-                            nint oObj = ts!.OrmRgba != null ? GpuPbrSceneRenderer.UploadTex2D(dev, ts!.GetOrmWidth(), ts!.GetOrmHeight(), ts!!.OrmRgba) : defOrmTex;
-                            if (aObj != whiteTex) { allocatedObjs.Add(aObj); }
-                            if (nObj != flatNormTex) { allocatedObjs.Add(nObj); }
-                            if (oObj != defOrmTex) { allocatedObjs.Add(oObj); }
-                            uploadedSets.Add(ts);
-                            setAlbTex.Add(aObj);
-                            setNrmTex.Add(nObj);
-                            setOrmTex.Add(oObj);
-                            found = uploadedSets.Count - 1;
-                        }
-                        albT = setAlbTex[found];
-                        nrmT = setNrmTex[found];
-                        ormT = setOrmTex[found];
-                        if (m!.Textures!.AlbedoRgba != null) { texMask = texMask | 1; }
-                        if (m!.Textures!.NormalRgba != null) { texMask = texMask | 2; }
-                        if (m!.Textures!.OrmRgba != null) { texMask = texMask | 4; }
-                    }
-
-                    NativeMemory.Fill(mcbScratch, 0, 64);
-                    NativeMemory.At<float>(mcbScratch, 0L) = m!.BaseColorR;
-                    NativeMemory.At<float>(mcbScratch, 1L) = m!.BaseColorG;
-                    NativeMemory.At<float>(mcbScratch, 2L) = m!.BaseColorB;
-                    NativeMemory.At<float>(mcbScratch, 3L) = m!.BaseColorA;
-                    NativeMemory.At<float>(mcbScratch, 4L) = m!.Roughness;
-                    NativeMemory.At<float>(mcbScratch, 5L) = m!.Metallic;
-                    NativeMemory.At<float>(mcbScratch, 6L) = m!.Clearcoat;
-                    NativeMemory.At<float>(mcbScratch, 7L) = m!.ClearcoatRoughness;
-                    NativeMemory.At<float>(mcbScratch, 8L) = m!.Subsurface;
-                    NativeMemory.At<float>(mcbScratch, 9L) = m!.Sheen;
-                    NativeMemory.At<float>(mcbScratch, 10L) = m!.NormalScale;
-                    NativeMemory.At<float>(mcbScratch, 11L) = m!.AlphaBlend ? 1.0f : 0.0f;
-                    NativeMemory.At<float>(mcbScratch, 12L) = m!.EmissiveR;
-                    NativeMemory.At<float>(mcbScratch, 13L) = m!.EmissiveG;
-                    NativeMemory.At<float>(mcbScratch, 14L) = m!.EmissiveB;
-                    NativeMemory.At<float>(mcbScratch, 15L) = (float)texMask;
-
-                    nint mcbObj = NativeMemory.Invoke<nint>(fnSend, dev, selNewBufBytes, mcbScratch, 64UL, 0UL);
-                    allocatedObjs.Add(mcbObj);
-
-                    sharedMats.Add(m);
-                    sharedMcbList.Add(mcbObj);
-                    sharedAlbList.Add(albT);
-                    sharedNrmList.Add(nrmT);
-                    sharedOrmList.Add(ormT);
-                    matSlot = sharedMats.Count - 1;
-                }
-                drawAlb[i] = sharedAlbList[matSlot];
-                drawNrm[i] = sharedNrmList[matSlot];
-                drawOrm[i] = sharedOrmList[matSlot];
-                mcbObjs[i] = sharedMcbList[matSlot];
-            }
-            } finally {
-                NativeMemory.Free(mcbScratch);
-            }
-
-            for (int a = 0; a < glassList.Count; a = a + 1) {
-                for (int b = a + 1; b < glassList.Count; b = b + 1) {
-                    if (draws[glassList[b]].SortDepth > draws[glassList[a]].SortDepth) {
-                        int tmp = glassList[a]; glassList[a] = glassList[b]; glassList[b] = tmp;
-                    }
-                }
-            }
-
-            nint cb = NativeMemory.Invoke<nint>(fnSend, queue, selCmdBuffer);
-            if (cb == (nint)0) { return null; }
-
-            if (opt.CastShadows) {
-                nint shPass = NativeMemory.Invoke<nint>(fnSend, clsPassDesc, selRenderPassDesc);
-                nint sda = NativeMemory.Invoke<nint>(fnSend, shPass, selDepthAtt);
-                NativeMemory.InvokeVoid(fnSend, sda, selSetTexture, shadowDepthTex);
-                NativeMemory.InvokeVoid(fnSend, sda, selSetLoadAction, 2UL);
-                NativeMemory.InvokeVoid(fnSend, sda, selSetStoreAction, 1UL);
-                NativeMemory.InvokeVoid(fnSend, sda, selSetClearDepth, 1.0);
-
-                nint shEnc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, shPass);
-                if (shEnc != (nint)0) {
-                    NativeMemory.InvokeVoid(fnSend, shEnc, selSetPso, shadowPso);
-                    NativeMemory.InvokeVoid(fnSend, shEnc, selSetDss, opaqueDss);
-                    NativeMemory.InvokeVoid(fnSend, shEnc, selSetCullMode, 0UL);
-                    NativeMemory.InvokeVoid(fnSend, shEnc, selSetDepthBias, 1.5f, 2.0f, 0.0f);
-                    NativeMemory.InvokeVoid(fnSend, shEnc, selSetVb, frameCbBuf, 0UL, 1UL);
-                    for (int k = 0; k < shadowOpaqueList.Count; k = k + 1) {
-                        int di = shadowOpaqueList[k];
-                        NativeMemory.InvokeVoid(fnSend, shEnc, selSetVb, vbObjs[di], 0UL, 0UL);
-                        NativeMemory.InvokeVoid(fnSend, shEnc, selDrawIndexed, 3UL, (ulong)draws[di].IndexCount, 1UL, ibObjs[di], 0UL);
-                    }
-                    NativeMemory.InvokeVoid(fnSend, shEnc, selEndEncoding);
-                }
-            }
-
-            double bgLinR = (double)ScenePbrMaterial.SrgbChannelToLinear((opt.BackgroundArgb >> 16) & 255);
-            double bgLinG = (double)ScenePbrMaterial.SrgbChannelToLinear((opt.BackgroundArgb >> 8) & 255);
-            double bgLinB = (double)ScenePbrMaterial.SrgbChannelToLinear(opt.BackgroundArgb & 255);
-
-            nint ltPass = NativeMemory.Invoke<nint>(fnSend, clsPassDesc, selRenderPassDesc);
-            nint ca0 = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, ltPass, selColorAtts), selObjAtIdx, 0UL);
-            NativeMemory.InvokeVoid(fnSend, ca0, selSetTexture, colorTex);
-            NativeMemory.InvokeVoid(fnSend, ca0, selSetLoadAction, 2UL);
-            NativeMemory.InvokeVoid(fnSend, ca0, selSetStoreAction, 1UL);
-            NativeMemory.InvokeVoid(fnSend, ca0, selSetClearColor, bgLinR, bgLinG, bgLinB, 0.0);
-
-            nint mda = NativeMemory.Invoke<nint>(fnSend, ltPass, selDepthAtt);
-            NativeMemory.InvokeVoid(fnSend, mda, selSetTexture, mainDepthTex);
-            NativeMemory.InvokeVoid(fnSend, mda, selSetLoadAction, 2UL);
-            NativeMemory.InvokeVoid(fnSend, mda, selSetStoreAction, 1UL);
-            NativeMemory.InvokeVoid(fnSend, mda, selSetClearDepth, 1.0);
-
-            nint ltEnc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, ltPass);
-            if (ltEnc == (nint)0) { return null; }
-
-            if (opt.DarkStudioBackdrop || opt.SkyGradient) {
-                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetPso, skyPso);
-                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetDss, skyDss);
-                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetCullMode, 0UL);
-                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFb, frameCbBuf, 0UL, 0UL);
-                NativeMemory.InvokeVoid(fnSend, ltEnc, selDrawPrims, 3UL, 0UL, 3UL);
-            }
-
-            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetPso, opaquePso);
-            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetDss, opaqueDss);
-            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetCullMode, 0UL);
-            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetVb, frameCbBuf, 0UL, 1UL);
-            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFb, frameCbBuf, 0UL, 1UL);
-            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, shadowDepthTex, 3UL);
-            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, envTex, 4UL);
-
-            for (int k = 0; k < opaqueList.Count; k = k + 1) {
-                int di = opaqueList[k];
-                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetVb, vbObjs[di], 0UL, 0UL);
-                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFb, mcbObjs[di], 0UL, 2UL);
-                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, drawAlb[di], 0UL);
-                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, drawNrm[di], 1UL);
-                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, drawOrm[di], 2UL);
-                NativeMemory.InvokeVoid(fnSend, ltEnc, selDrawIndexed, 3UL, (ulong)draws[di].IndexCount, 1UL, ibObjs[di], 0UL);
-            }
-
-            if (glassList.Count > 0) {
-                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetPso, glassPso);
-                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetDss, glassDss);
-                for (int k = 0; k < glassList.Count; k = k + 1) {
-                    int di = glassList[k];
-                    NativeMemory.InvokeVoid(fnSend, ltEnc, selSetVb, vbObjs[di], 0UL, 0UL);
-                    NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFb, mcbObjs[di], 0UL, 2UL);
-                    NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, drawAlb[di], 0UL);
-                    NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, drawNrm[di], 1UL);
-                    NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, drawOrm[di], 2UL);
-                    NativeMemory.InvokeVoid(fnSend, ltEnc, selDrawIndexed, 3UL, (ulong)draws[di].IndexCount, 1UL, ibObjs[di], 0UL);
-                }
-            }
-            NativeMemory.InvokeVoid(fnSend, ltEnc, selEndEncoding);
-
-            nint postPass = NativeMemory.Invoke<nint>(fnSend, clsPassDesc, selRenderPassDesc);
-            nint pca0 = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, postPass, selColorAtts), selObjAtIdx, 0UL);
-            NativeMemory.InvokeVoid(fnSend, pca0, selSetTexture, resolvedTex);
-            NativeMemory.InvokeVoid(fnSend, pca0, selSetLoadAction, 2UL);
-            NativeMemory.InvokeVoid(fnSend, pca0, selSetStoreAction, 1UL);
-            NativeMemory.InvokeVoid(fnSend, pca0, selSetClearColor,
-                (double)((opt.BackgroundArgb >> 16) & 255) / 255.0,
-                (double)((opt.BackgroundArgb >> 8) & 255) / 255.0,
-                (double)(opt.BackgroundArgb & 255) / 255.0, 1.0);
-
-            nint postEnc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, postPass);
-            if (postEnc == (nint)0) { return null; }
-            NativeMemory.InvokeVoid(fnSend, postEnc, selSetPso, postPso);
-            NativeMemory.InvokeVoid(fnSend, postEnc, selSetCullMode, 0UL);
-            NativeMemory.InvokeVoid(fnSend, postEnc, selSetFb, frameCbBuf, 0UL, 0UL);
-            NativeMemory.InvokeVoid(fnSend, postEnc, selSetFragTex, colorTex, 0UL);
-            NativeMemory.InvokeVoid(fnSend, postEnc, selSetFragTex, mainDepthTex, 1UL);
-            NativeMemory.InvokeVoid(fnSend, postEnc, selDrawPrims, 3UL, 0UL, 3UL);
-            NativeMemory.InvokeVoid(fnSend, postEnc, selEndEncoding);
-
-            NativeMemory.InvokeVoid(fnSend, cb, selCommit);
-            NativeMemory.InvokeVoid(fnSend, cb, selWaitCompleted);
-
-            int totalPixels = opt.Width * opt.Height;
-            int totalBytes = totalPixels * 4;
-            nint rawOut = NativeMemory.Alloc((long)totalBytes);
-            nint region = NativeMemory.Alloc(48);
-            if (rawOut == (nint)0 || region == (nint)0) {
-                if (region != (nint)0) { NativeMemory.Free(region); }
-                if (rawOut != (nint)0) { NativeMemory.Free(rawOut); }
-                return null;
-            }
-            try {
-                try {
-                    NativeMemory.Write<ulong>(region + (nint)0, 0UL);
-                    NativeMemory.Write<ulong>(region + (nint)8, 0UL);
-                    NativeMemory.Write<ulong>(region + (nint)16, 0UL);
-                    NativeMemory.Write<ulong>(region + (nint)24, (ulong)opt.Width);
-                    NativeMemory.Write<ulong>(region + (nint)32, (ulong)opt.Height);
-                    NativeMemory.Write<ulong>(region + (nint)40, 1UL);
-                    NativeMemory.InvokeVoid(fnSend, resolvedTex, selGetBytes, rawOut, (ulong)(opt.Width * 4), region, 0UL);
-                } finally {
-                    NativeMemory.Free(region);
-                }
-
-                metalDone = true;
-                if (encodePng) {
-                    byte[] outRgba = new byte[totalBytes];
-                    for (int p = 0; p < totalBytes; p = p + 4) {
-                        outRgba[p] = NativeMemory.Read<byte>(rawOut + (nint)p);
-                        outRgba[p + 1] = NativeMemory.Read<byte>(rawOut + (nint)(p + 1));
-                        outRgba[p + 2] = NativeMemory.Read<byte>(rawOut + (nint)(p + 2));
-                        outRgba[p + 3] = 255;
-                    }
-                    return Png.Encode(opt.Width, opt.Height, outRgba);
-                }
-                int[] targetArgb = (reuseArgb != null && reuseArgb.Length >= totalPixels) ? reuseArgb : new int[totalPixels];
-                for (int px = 0; px < totalPixels; px = px + 1) {
-                    int p = px * 4;
-                    int r8 = (int)NativeMemory.Read<byte>(rawOut + (nint)p);
-                    int g8 = (int)NativeMemory.Read<byte>(rawOut + (nint)(p + 1));
-                    int b8 = (int)NativeMemory.Read<byte>(rawOut + (nint)(p + 2));
-                    targetArgb[px] = unchecked((int)0xFF000000) | (r8 << 16) | (g8 << 8) | b8;
-                }
-                outArgb = targetArgb;
-                return null;
-            } finally {
-                NativeMemory.Free(rawOut);
-            }
+            return EncodeAndReadbackMetalFrame(sharedIbMap, draws, opt, viewProjCol, lightVpCol, encodePng, reuseArgb, ref outArgb, ref metalDone, dev, queue, skyPso, shadowPso, opaquePso, glassPso, postPso, opaqueDss, glassDss, skyDss, colorTex, resolvedTex, mainDepthTex, shadowDepthTex, envTex, whiteTex, flatNormTex, defOrmTex, frameCbBuf, allocatedObjs, uploadedSets, setAlbTex, setNrmTex, setOrmTex, dCount, vbObjs, ibObjs, mcbObjs, drawAlb, drawNrm, drawOrm, sharedMats, sharedMcbList, sharedAlbList, sharedNrmList, sharedOrmList, shadowOpaqueList, opaqueList, glassList);
         } finally {
             for (int i = 0; i < allocatedObjs.Count; i = i + 1) {
                 if (allocatedObjs[i] != (nint)0) { NativeMemory.InvokeVoid(fnSend, allocatedObjs[i], selRelease); }
@@ -1343,6 +1083,278 @@ public static partial class GpuPbrSceneRenderer {
                 if (dev != (nint)0) { NativeMemory.InvokeVoid(fnSend, dev, selRelease); }
             }
             if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+    }
+
+    private static byte[]? EncodeAndReadbackMetalFrame(Dictionary<nint, nint> sharedIbMap, List<PreparedDraw> draws, ModelViewOptions opt, float[] viewProjCol, float[] lightVpCol, bool encodePng, int[]? reuseArgb, ref int[] outArgb, ref bool metalDone, nint dev, nint queue, nint skyPso, nint shadowPso, nint opaquePso, nint glassPso, nint postPso, nint opaqueDss, nint glassDss, nint skyDss, nint colorTex, nint resolvedTex, nint mainDepthTex, nint shadowDepthTex, nint envTex, nint whiteTex, nint flatNormTex, nint defOrmTex, nint frameCbBuf, List<nint> allocatedObjs, List<PbrTextureSet> uploadedSets, List<nint> setAlbTex, List<nint> setNrmTex, List<nint> setOrmTex, int dCount, nint[] vbObjs, nint[] ibObjs, nint[] mcbObjs, nint[] drawAlb, nint[] drawNrm, nint[] drawOrm, List<ScenePbrMaterial> sharedMats, List<nint> sharedMcbList, List<nint> sharedAlbList, List<nint> sharedNrmList, List<nint> sharedOrmList, List<int> shadowOpaqueList, List<int> opaqueList, List<int> glassList) {
+        nint mcbScratch = NativeMemory.Alloc(64);
+        if (mcbScratch == (nint)0) { return null; }
+        try {
+        for (int i = 0; i < dCount; i = i + 1) {
+            PreparedDraw pd = draws[i];
+            ScenePbrMaterial? m = pd.Material;
+            bool isAlpha = !opt.ClayMode && m!.AlphaBlend;
+            bool inView = !GpuPbrSceneRenderer.IsAabbOutsideClipFrustum(pd.WorldMin, pd.WorldMax, viewProjCol);
+            bool inShadow = opt.CastShadows && m!.CastShadows && !isAlpha && !GpuPbrSceneRenderer.IsAabbOutsideClipFrustum(pd.WorldMin, pd.WorldMax, lightVpCol);
+            if (!inView && !inShadow) { continue; }
+
+            vbObjs[i] = NativeMemory.Invoke<nint>(fnSend, dev, selNewBufBytes, pd.Verts64, (ulong)(pd.VertexCount * 64), 0UL);
+            allocatedObjs.Add(vbObjs[i]);
+
+            nint cachedIb = (nint)0;
+            if (!sharedIbMap.TryGetValue(pd.Indices32, out cachedIb)) {
+                cachedIb = NativeMemory.Invoke<nint>(fnSend, dev, selNewBufBytes, pd.Indices32, (ulong)(pd.IndexCount * 4), 0UL);
+                allocatedObjs.Add(cachedIb);
+                sharedIbMap[pd.Indices32] = cachedIb;
+            }
+            ibObjs[i] = cachedIb;
+
+            if (inShadow) { shadowOpaqueList.Add(i); }
+            if (inView) {
+                if (isAlpha) { glassList.Add(i); }
+                else { opaqueList.Add(i); }
+            } else {
+                continue;
+            }
+
+            int matSlot = -1;
+            for (int sm = 0; sm < sharedMats.Count; sm = sm + 1) {
+                if ((object)sharedMats[sm] == (object)m) { matSlot = sm; break; }
+            }
+            if (matSlot < 0) {
+                nint albT = whiteTex;
+                nint nrmT = flatNormTex;
+                nint ormT = defOrmTex;
+                int texMask = (m!.DoubleSided ? 8 : 0) | (m!.ScaleOrmWithFactors ? 16 : 0);
+
+                if (!opt.ClayMode && m!.Textures != null) {
+                    int found = -1;
+                    for (int s = 0; s < uploadedSets.Count; s = s + 1) {
+                        if ((object)uploadedSets[s] == (object)m!.Textures) { found = s; break; }
+                    }
+                    if (found < 0) {
+                        PbrTextureSet? ts = m!.Textures;
+                        nint aObj = ts!.AlbedoRgba != null ? GpuPbrSceneRenderer.UploadTex2D(dev, ts!.GetAlbedoWidth(), ts!.GetAlbedoHeight(), ts!.AlbedoRgba) : whiteTex;
+                        nint nObj = ts!.NormalRgba != null ? GpuPbrSceneRenderer.UploadTex2D(dev, ts!.GetNormalWidth(), ts!.GetNormalHeight(), ts!.NormalRgba) : flatNormTex;
+                        nint oObj = ts!.OrmRgba != null ? GpuPbrSceneRenderer.UploadTex2D(dev, ts!.GetOrmWidth(), ts!.GetOrmHeight(), ts!!.OrmRgba) : defOrmTex;
+                        if (aObj != whiteTex) { allocatedObjs.Add(aObj); }
+                        if (nObj != flatNormTex) { allocatedObjs.Add(nObj); }
+                        if (oObj != defOrmTex) { allocatedObjs.Add(oObj); }
+                        uploadedSets.Add(ts);
+                        setAlbTex.Add(aObj);
+                        setNrmTex.Add(nObj);
+                        setOrmTex.Add(oObj);
+                        found = uploadedSets.Count - 1;
+                    }
+                    albT = setAlbTex[found];
+                    nrmT = setNrmTex[found];
+                    ormT = setOrmTex[found];
+                    if (m!.Textures!.AlbedoRgba != null) { texMask = texMask | 1; }
+                    if (m!.Textures!.NormalRgba != null) { texMask = texMask | 2; }
+                    if (m!.Textures!.OrmRgba != null) { texMask = texMask | 4; }
+                }
+
+                NativeMemory.Fill(mcbScratch, 0, 64);
+                NativeMemory.At<float>(mcbScratch, 0L) = m!.BaseColorR;
+                NativeMemory.At<float>(mcbScratch, 1L) = m!.BaseColorG;
+                NativeMemory.At<float>(mcbScratch, 2L) = m!.BaseColorB;
+                NativeMemory.At<float>(mcbScratch, 3L) = m!.BaseColorA;
+                NativeMemory.At<float>(mcbScratch, 4L) = m!.Roughness;
+                NativeMemory.At<float>(mcbScratch, 5L) = m!.Metallic;
+                NativeMemory.At<float>(mcbScratch, 6L) = m!.Clearcoat;
+                NativeMemory.At<float>(mcbScratch, 7L) = m!.ClearcoatRoughness;
+                NativeMemory.At<float>(mcbScratch, 8L) = m!.Subsurface;
+                NativeMemory.At<float>(mcbScratch, 9L) = m!.Sheen;
+                NativeMemory.At<float>(mcbScratch, 10L) = m!.NormalScale;
+                NativeMemory.At<float>(mcbScratch, 11L) = m!.AlphaBlend ? 1.0f : 0.0f;
+                NativeMemory.At<float>(mcbScratch, 12L) = m!.EmissiveR;
+                NativeMemory.At<float>(mcbScratch, 13L) = m!.EmissiveG;
+                NativeMemory.At<float>(mcbScratch, 14L) = m!.EmissiveB;
+                NativeMemory.At<float>(mcbScratch, 15L) = (float)texMask;
+
+                nint mcbObj = NativeMemory.Invoke<nint>(fnSend, dev, selNewBufBytes, mcbScratch, 64UL, 0UL);
+                allocatedObjs.Add(mcbObj);
+
+                sharedMats.Add(m);
+                sharedMcbList.Add(mcbObj);
+                sharedAlbList.Add(albT);
+                sharedNrmList.Add(nrmT);
+                sharedOrmList.Add(ormT);
+                matSlot = sharedMats.Count - 1;
+            }
+            drawAlb[i] = sharedAlbList[matSlot];
+            drawNrm[i] = sharedNrmList[matSlot];
+            drawOrm[i] = sharedOrmList[matSlot];
+            mcbObjs[i] = sharedMcbList[matSlot];
+        }
+        } finally {
+            NativeMemory.Free(mcbScratch);
+        }
+
+        for (int a = 0; a < glassList.Count; a = a + 1) {
+            for (int b = a + 1; b < glassList.Count; b = b + 1) {
+                if (draws[glassList[b]].SortDepth > draws[glassList[a]].SortDepth) {
+                    int tmp = glassList[a]; glassList[a] = glassList[b]; glassList[b] = tmp;
+                }
+            }
+        }
+
+        nint cb = NativeMemory.Invoke<nint>(fnSend, queue, selCmdBuffer);
+        if (cb == (nint)0) { return null; }
+
+        if (opt.CastShadows) {
+            nint shPass = NativeMemory.Invoke<nint>(fnSend, clsPassDesc, selRenderPassDesc);
+            nint sda = NativeMemory.Invoke<nint>(fnSend, shPass, selDepthAtt);
+            NativeMemory.InvokeVoid(fnSend, sda, selSetTexture, shadowDepthTex);
+            NativeMemory.InvokeVoid(fnSend, sda, selSetLoadAction, 2UL);
+            NativeMemory.InvokeVoid(fnSend, sda, selSetStoreAction, 1UL);
+            NativeMemory.InvokeVoid(fnSend, sda, selSetClearDepth, 1.0);
+
+            nint shEnc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, shPass);
+            if (shEnc != (nint)0) {
+                NativeMemory.InvokeVoid(fnSend, shEnc, selSetPso, shadowPso);
+                NativeMemory.InvokeVoid(fnSend, shEnc, selSetDss, opaqueDss);
+                NativeMemory.InvokeVoid(fnSend, shEnc, selSetCullMode, 0UL);
+                NativeMemory.InvokeVoid(fnSend, shEnc, selSetDepthBias, 1.5f, 2.0f, 0.0f);
+                NativeMemory.InvokeVoid(fnSend, shEnc, selSetVb, frameCbBuf, 0UL, 1UL);
+                for (int k = 0; k < shadowOpaqueList.Count; k = k + 1) {
+                    int di = shadowOpaqueList[k];
+                    NativeMemory.InvokeVoid(fnSend, shEnc, selSetVb, vbObjs[di], 0UL, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, shEnc, selDrawIndexed, 3UL, (ulong)draws[di].IndexCount, 1UL, ibObjs[di], 0UL);
+                }
+                NativeMemory.InvokeVoid(fnSend, shEnc, selEndEncoding);
+            }
+        }
+
+        double bgLinR = (double)ScenePbrMaterial.SrgbChannelToLinear((opt.BackgroundArgb >> 16) & 255);
+        double bgLinG = (double)ScenePbrMaterial.SrgbChannelToLinear((opt.BackgroundArgb >> 8) & 255);
+        double bgLinB = (double)ScenePbrMaterial.SrgbChannelToLinear(opt.BackgroundArgb & 255);
+
+        nint ltPass = NativeMemory.Invoke<nint>(fnSend, clsPassDesc, selRenderPassDesc);
+        nint ca0 = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, ltPass, selColorAtts), selObjAtIdx, 0UL);
+        NativeMemory.InvokeVoid(fnSend, ca0, selSetTexture, colorTex);
+        NativeMemory.InvokeVoid(fnSend, ca0, selSetLoadAction, 2UL);
+        NativeMemory.InvokeVoid(fnSend, ca0, selSetStoreAction, 1UL);
+        NativeMemory.InvokeVoid(fnSend, ca0, selSetClearColor, bgLinR, bgLinG, bgLinB, 0.0);
+
+        nint mda = NativeMemory.Invoke<nint>(fnSend, ltPass, selDepthAtt);
+        NativeMemory.InvokeVoid(fnSend, mda, selSetTexture, mainDepthTex);
+        NativeMemory.InvokeVoid(fnSend, mda, selSetLoadAction, 2UL);
+        NativeMemory.InvokeVoid(fnSend, mda, selSetStoreAction, 1UL);
+        NativeMemory.InvokeVoid(fnSend, mda, selSetClearDepth, 1.0);
+
+        nint ltEnc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, ltPass);
+        if (ltEnc == (nint)0) { return null; }
+
+        if (opt.DarkStudioBackdrop || opt.SkyGradient) {
+            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetPso, skyPso);
+            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetDss, skyDss);
+            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetCullMode, 0UL);
+            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFb, frameCbBuf, 0UL, 0UL);
+            NativeMemory.InvokeVoid(fnSend, ltEnc, selDrawPrims, 3UL, 0UL, 3UL);
+        }
+
+        NativeMemory.InvokeVoid(fnSend, ltEnc, selSetPso, opaquePso);
+        NativeMemory.InvokeVoid(fnSend, ltEnc, selSetDss, opaqueDss);
+        NativeMemory.InvokeVoid(fnSend, ltEnc, selSetCullMode, 0UL);
+        NativeMemory.InvokeVoid(fnSend, ltEnc, selSetVb, frameCbBuf, 0UL, 1UL);
+        NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFb, frameCbBuf, 0UL, 1UL);
+        NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, shadowDepthTex, 3UL);
+        NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, envTex, 4UL);
+
+        for (int k = 0; k < opaqueList.Count; k = k + 1) {
+            int di = opaqueList[k];
+            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetVb, vbObjs[di], 0UL, 0UL);
+            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFb, mcbObjs[di], 0UL, 2UL);
+            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, drawAlb[di], 0UL);
+            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, drawNrm[di], 1UL);
+            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, drawOrm[di], 2UL);
+            NativeMemory.InvokeVoid(fnSend, ltEnc, selDrawIndexed, 3UL, (ulong)draws[di].IndexCount, 1UL, ibObjs[di], 0UL);
+        }
+
+        if (glassList.Count > 0) {
+            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetPso, glassPso);
+            NativeMemory.InvokeVoid(fnSend, ltEnc, selSetDss, glassDss);
+            for (int k = 0; k < glassList.Count; k = k + 1) {
+                int di = glassList[k];
+                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetVb, vbObjs[di], 0UL, 0UL);
+                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFb, mcbObjs[di], 0UL, 2UL);
+                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, drawAlb[di], 0UL);
+                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, drawNrm[di], 1UL);
+                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, drawOrm[di], 2UL);
+                NativeMemory.InvokeVoid(fnSend, ltEnc, selDrawIndexed, 3UL, (ulong)draws[di].IndexCount, 1UL, ibObjs[di], 0UL);
+            }
+        }
+        NativeMemory.InvokeVoid(fnSend, ltEnc, selEndEncoding);
+
+        nint postPass = NativeMemory.Invoke<nint>(fnSend, clsPassDesc, selRenderPassDesc);
+        nint pca0 = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, postPass, selColorAtts), selObjAtIdx, 0UL);
+        NativeMemory.InvokeVoid(fnSend, pca0, selSetTexture, resolvedTex);
+        NativeMemory.InvokeVoid(fnSend, pca0, selSetLoadAction, 2UL);
+        NativeMemory.InvokeVoid(fnSend, pca0, selSetStoreAction, 1UL);
+        NativeMemory.InvokeVoid(fnSend, pca0, selSetClearColor,
+            (double)((opt.BackgroundArgb >> 16) & 255) / 255.0,
+            (double)((opt.BackgroundArgb >> 8) & 255) / 255.0,
+            (double)(opt.BackgroundArgb & 255) / 255.0, 1.0);
+
+        nint postEnc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, postPass);
+        if (postEnc == (nint)0) { return null; }
+        NativeMemory.InvokeVoid(fnSend, postEnc, selSetPso, postPso);
+        NativeMemory.InvokeVoid(fnSend, postEnc, selSetCullMode, 0UL);
+        NativeMemory.InvokeVoid(fnSend, postEnc, selSetFb, frameCbBuf, 0UL, 0UL);
+        NativeMemory.InvokeVoid(fnSend, postEnc, selSetFragTex, colorTex, 0UL);
+        NativeMemory.InvokeVoid(fnSend, postEnc, selSetFragTex, mainDepthTex, 1UL);
+        NativeMemory.InvokeVoid(fnSend, postEnc, selDrawPrims, 3UL, 0UL, 3UL);
+        NativeMemory.InvokeVoid(fnSend, postEnc, selEndEncoding);
+
+        NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+        NativeMemory.InvokeVoid(fnSend, cb, selWaitCompleted);
+
+        int totalPixels = opt.Width * opt.Height;
+        int totalBytes = totalPixels * 4;
+        nint rawOut = NativeMemory.Alloc((long)totalBytes);
+        nint region = NativeMemory.Alloc(48);
+        if (rawOut == (nint)0 || region == (nint)0) {
+            if (region != (nint)0) { NativeMemory.Free(region); }
+            if (rawOut != (nint)0) { NativeMemory.Free(rawOut); }
+            return null;
+        }
+        try {
+            try {
+                NativeMemory.Write<ulong>(region + (nint)0, 0UL);
+                NativeMemory.Write<ulong>(region + (nint)8, 0UL);
+                NativeMemory.Write<ulong>(region + (nint)16, 0UL);
+                NativeMemory.Write<ulong>(region + (nint)24, (ulong)opt.Width);
+                NativeMemory.Write<ulong>(region + (nint)32, (ulong)opt.Height);
+                NativeMemory.Write<ulong>(region + (nint)40, 1UL);
+                NativeMemory.InvokeVoid(fnSend, resolvedTex, selGetBytes, rawOut, (ulong)(opt.Width * 4), region, 0UL);
+            } finally {
+                NativeMemory.Free(region);
+            }
+
+            metalDone = true;
+            if (encodePng) {
+                byte[] outRgba = new byte[totalBytes];
+                for (int p = 0; p < totalBytes; p = p + 4) {
+                    outRgba[p] = NativeMemory.Read<byte>(rawOut + (nint)p);
+                    outRgba[p + 1] = NativeMemory.Read<byte>(rawOut + (nint)(p + 1));
+                    outRgba[p + 2] = NativeMemory.Read<byte>(rawOut + (nint)(p + 2));
+                    outRgba[p + 3] = 255;
+                }
+                return Png.Encode(opt.Width, opt.Height, outRgba);
+            }
+            int[] targetArgb = (reuseArgb != null && reuseArgb.Length >= totalPixels) ? reuseArgb : new int[totalPixels];
+            for (int px = 0; px < totalPixels; px = px + 1) {
+                int p = px * 4;
+                int r8 = (int)NativeMemory.Read<byte>(rawOut + (nint)p);
+                int g8 = (int)NativeMemory.Read<byte>(rawOut + (nint)(p + 1));
+                int b8 = (int)NativeMemory.Read<byte>(rawOut + (nint)(p + 2));
+                targetArgb[px] = unchecked((int)0xFF000000) | (r8 << 16) | (g8 << 8) | b8;
+            }
+            outArgb = targetArgb;
+            return null;
+        } finally {
+            NativeMemory.Free(rawOut);
         }
     }
 

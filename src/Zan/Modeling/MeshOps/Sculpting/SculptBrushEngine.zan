@@ -30,12 +30,6 @@ public static class SculptBrushEngine {
         return t * t * (3.0f - 2.0f * t);
     }
 
-    private static long EdgeKey(int a, int b) {
-        int lo = Math.Min(a, b);
-        int hi = Math.Max(a, b);
-        return ((long)lo << 32) | (long)(uint)hi;
-    }
-
     // Localized Sculptris-Pro style adaptive subdivision: splits ONLY edges inside the target
     // sphere (center, radius) whose length exceeds maxEdgeLen, preserving watertightness via
     // welded-edge midpoint caching and respecting the 16-bit vertex budget.
@@ -86,7 +80,7 @@ public static class SculptBrushEngine {
         int[] vToW;
         List<Vector3> wPos = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
         int wCount = wPos.Count;
-        Vector3[] wNrm = SculptBrushEngine.ComputeWeldedNormals(wPos, vToW, ix);
+        Vector3[] wNrm = MeshSculptor.ComputeWeldedNormals(wPos, vToW, ix);
 
         float invR = 1.0f / radius;
         float pinch = Math.Clamp(pinchStrength, 0.0f, 0.85f);
@@ -146,7 +140,7 @@ public static class SculptBrushEngine {
         int[] vToW;
         List<Vector3> wPos = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
         int wCount = wPos.Count;
-        Vector3[] wNrm = SculptBrushEngine.ComputeWeldedNormals(wPos, vToW, ix);
+        Vector3[] wNrm = MeshSculptor.ComputeWeldedNormals(wPos, vToW, ix);
 
         float invR = 1.0f / radius;
         float flat = Math.Clamp(flattenTop, 0.0f, 0.85f);
@@ -195,7 +189,7 @@ public static class SculptBrushEngine {
         int[] vToW;
         List<Vector3> wPos = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
         int wCount = wPos.Count;
-        Vector3[] wNrm = SculptBrushEngine.ComputeWeldedNormals(wPos, vToW, ix);
+        Vector3[] wNrm = MeshSculptor.ComputeWeldedNormals(wPos, vToW, ix);
 
         float invR = 1.0f / radius;
         Vector3[] dispPos = new Vector3[wCount];
@@ -239,7 +233,7 @@ public static class SculptBrushEngine {
         int[] vToW;
         List<Vector3> wPos = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
         int wCount = wPos.Count;
-        Vector3[] wNrm = SculptBrushEngine.ComputeWeldedNormals(wPos, vToW, ix);
+        Vector3[] wNrm = MeshSculptor.ComputeWeldedNormals(wPos, vToW, ix);
 
         float invR = 1.0f / radius;
         float k = Math.Clamp(strength, 0.0f, 0.90f);
@@ -292,7 +286,7 @@ public static class SculptBrushEngine {
         int[] vToW;
         List<Vector3> wPos = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
         int wCount = wPos.Count;
-        Vector3[] wNrm = SculptBrushEngine.ComputeWeldedNormals(wPos, vToW, ix);
+        Vector3[] wNrm = MeshSculptor.ComputeWeldedNormals(wPos, vToW, ix);
 
         float invR = 1.0f / radius;
         Vector3 planeCenter = Vector3.Zero;
@@ -417,7 +411,7 @@ public static class SculptBrushEngine {
         int[] vToW;
         List<Vector3> wPos = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
         int wCount = wPos.Count;
-        Vector3[] wNrm = SculptBrushEngine.ComputeWeldedNormals(wPos, vToW, ix);
+        Vector3[] wNrm = MeshSculptor.ComputeWeldedNormals(wPos, vToW, ix);
 
         Vector3 right = MeshRefiner.SafeUnit(axisRight);
         Vector3 up = MeshRefiner.SafeUnit(axisUp);
@@ -490,7 +484,7 @@ public static class SculptBrushEngine {
         int[] vToW;
         List<Vector3> wPos = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
         int wCount = wPos.Count;
-        Vector3[] wNrm = SculptBrushEngine.ComputeWeldedNormals(wPos, vToW, ix);
+        Vector3[] wNrm = MeshSculptor.ComputeWeldedNormals(wPos, vToW, ix);
 
         float[] hSum = new float[wCount];
         int[] hCnt = new int[wCount];
@@ -637,140 +631,12 @@ public static class SculptBrushEngine {
             bool in1 = Vector3.Subtract(p1, center).LengthSquared() <= radSq;
             bool in2 = Vector3.Subtract(p2, center).LengthSquared() <= radSq;
             if (!in0 && !in1 && !in2) { continue; }
-            if ((in0 || in1) && Vector3.Subtract(p1, p0).LengthSquared() > maxLenSq) { splitWelded.Add(SculptBrushEngine.EdgeKey(w0, w1)); }
-            if ((in1 || in2) && Vector3.Subtract(p2, p1).LengthSquared() > maxLenSq) { splitWelded.Add(SculptBrushEngine.EdgeKey(w1, w2)); }
-            if ((in2 || in0) && Vector3.Subtract(p0, p2).LengthSquared() > maxLenSq) { splitWelded.Add(SculptBrushEngine.EdgeKey(w2, w0)); }
+            if ((in0 || in1) && Vector3.Subtract(p1, p0).LengthSquared() > maxLenSq) { splitWelded.Add(MeshSculptor.EdgeKey(w0, w1)); }
+            if ((in1 || in2) && Vector3.Subtract(p2, p1).LengthSquared() > maxLenSq) { splitWelded.Add(MeshSculptor.EdgeKey(w1, w2)); }
+            if ((in2 || in0) && Vector3.Subtract(p0, p2).LengthSquared() > maxLenSq) { splitWelded.Add(MeshSculptor.EdgeKey(w2, w0)); }
         }
         if (splitWelded.Count() == 0) { return src; }
-        if (vCount + splitWelded.Count() * 2 >= MaxUshortVertices - 16) { return src; }
-
-        Mesh3D dst = new Mesh3D();
-        for (int vi = 0; vi < vCount; vi = vi + 1) {
-            int o = vi * step;
-            if (colored) {
-                dst.VertexC(v[o], v[o + 1], v[o + 2], v[o + 3], v[o + 4], v[o + 5],
-                            v[o + 6], v[o + 7], v[o + 8], v[o + 9], v[o + 10], v[o + 11]);
-            } else {
-                dst.Vertex(v[o], v[o + 1], v[o + 2], v[o + 3], v[o + 4], v[o + 5],
-                           v[o + 6], v[o + 7]);
-            }
-        }
-
-        Dictionary<long, int> midCache = new Dictionary<long, int>();
-        for (int t = 0; t < triCount; t = t + 1) {
-            int i0 = (int)ix[t * 3 + 0];
-            int i1 = (int)ix[t * 3 + 1];
-            int i2 = (int)ix[t * 3 + 2];
-            bool s01 = splitWelded.Contains(SculptBrushEngine.EdgeKey(vToW[i0], vToW[i1]));
-            bool s12 = splitWelded.Contains(SculptBrushEngine.EdgeKey(vToW[i1], vToW[i2]));
-            bool s20 = splitWelded.Contains(SculptBrushEngine.EdgeKey(vToW[i2], vToW[i0]));
-            int mask = (s01 ? 1 : 0) | (s12 ? 2 : 0) | (s20 ? 4 : 0);
-            if (mask == 0) {
-                dst.Triangle(i0, i1, i2);
-            } else if (mask == 7) {
-                int m01 = SculptBrushEngine.MidVert(dst, midCache, v, step, colored, i0, i1);
-                int m12 = SculptBrushEngine.MidVert(dst, midCache, v, step, colored, i1, i2);
-                int m20 = SculptBrushEngine.MidVert(dst, midCache, v, step, colored, i2, i0);
-                dst.Triangle(i0, m01, m20);
-                dst.Triangle(i1, m12, m01);
-                dst.Triangle(i2, m20, m12);
-                dst.Triangle(m01, m12, m20);
-                didSplit = true;
-            } else if (mask == 1) {
-                int m01 = SculptBrushEngine.MidVert(dst, midCache, v, step, colored, i0, i1);
-                dst.Triangle(i0, m01, i2);
-                dst.Triangle(m01, i1, i2);
-                didSplit = true;
-            } else if (mask == 2) {
-                int m12 = SculptBrushEngine.MidVert(dst, midCache, v, step, colored, i1, i2);
-                dst.Triangle(i0, i1, m12);
-                dst.Triangle(i0, m12, i2);
-                didSplit = true;
-            } else if (mask == 4) {
-                int m20 = SculptBrushEngine.MidVert(dst, midCache, v, step, colored, i2, i0);
-                dst.Triangle(i0, i1, m20);
-                dst.Triangle(m20, i1, i2);
-                didSplit = true;
-            } else if (mask == 3) {
-                int m01 = SculptBrushEngine.MidVert(dst, midCache, v, step, colored, i0, i1);
-                int m12 = SculptBrushEngine.MidVert(dst, midCache, v, step, colored, i1, i2);
-                dst.Triangle(i1, m12, m01);
-                dst.Triangle(i0, m01, i2);
-                dst.Triangle(m01, m12, i2);
-                didSplit = true;
-            } else if (mask == 6) {
-                int m12 = SculptBrushEngine.MidVert(dst, midCache, v, step, colored, i1, i2);
-                int m20 = SculptBrushEngine.MidVert(dst, midCache, v, step, colored, i2, i0);
-                dst.Triangle(i2, m20, m12);
-                dst.Triangle(i0, i1, m12);
-                dst.Triangle(i0, m12, m20);
-                didSplit = true;
-            } else {
-                int m01 = SculptBrushEngine.MidVert(dst, midCache, v, step, colored, i0, i1);
-                int m20 = SculptBrushEngine.MidVert(dst, midCache, v, step, colored, i2, i0);
-                dst.Triangle(i0, m01, m20);
-                dst.Triangle(m01, i1, i2);
-                dst.Triangle(m01, i2, m20);
-                didSplit = true;
-            }
-        }
-        return dst;
-    }
-
-    private static int MidVert(Mesh3D dst, Dictionary<long, int> cache, float[] v, int step,
-                               bool colored, int ia, int ib) {
-        long key = SculptBrushEngine.EdgeKey(ia, ib);
-        int id = 0;
-        if (cache.TryGetValue(key, out id)) { return id; }
-        int oa = ia * step;
-        int ob = ib * step;
-        Vector3 n = MeshRefiner.SafeUnit(new Vector3(
-            v[oa + 3] + v[ob + 3], v[oa + 4] + v[ob + 4], v[oa + 5] + v[ob + 5]));
-        if (colored) {
-            id = dst.VertexC(
-                0.5f * (v[oa + 0] + v[ob + 0]),
-                0.5f * (v[oa + 1] + v[ob + 1]),
-                0.5f * (v[oa + 2] + v[ob + 2]),
-                n.X, n.Y, n.Z,
-                0.5f * (v[oa + 6] + v[ob + 6]),
-                0.5f * (v[oa + 7] + v[ob + 7]),
-                0.5f * (v[oa + 8] + v[ob + 8]),
-                0.5f * (v[oa + 9] + v[ob + 9]),
-                0.5f * (v[oa + 10] + v[ob + 10]),
-                0.5f * (v[oa + 11] + v[ob + 11]));
-        } else {
-            id = dst.Vertex(
-                0.5f * (v[oa + 0] + v[ob + 0]),
-                0.5f * (v[oa + 1] + v[ob + 1]),
-                0.5f * (v[oa + 2] + v[ob + 2]),
-                n.X, n.Y, n.Z,
-                0.5f * (v[oa + 6] + v[ob + 6]),
-                0.5f * (v[oa + 7] + v[ob + 7]));
-        }
-        cache[key] = id;
-        return id;
-    }
-
-    private static Vector3[] ComputeWeldedNormals(List<Vector3> wPos, int[] vToW, ushort[] ix) {
-        int wCount = wPos.Count;
-        Vector3[] acc = new Vector3[wCount];
-        int triCount = ix.Length / 3;
-        for (int t = 0; t < triCount; t = t + 1) {
-            int w0 = vToW[(int)ix[t * 3 + 0]];
-            int w1 = vToW[(int)ix[t * 3 + 1]];
-            int w2 = vToW[(int)ix[t * 3 + 2]];
-            if (w0 == w1 || w1 == w2 || w2 == w0) { continue; }
-            Vector3 cross = Vector3.Cross(
-                Vector3.Subtract(wPos[w1], wPos[w0]),
-                Vector3.Subtract(wPos[w2], wPos[w0]));
-            acc[w0] = Vector3.Add(acc[w0], cross);
-            acc[w1] = Vector3.Add(acc[w1], cross);
-            acc[w2] = Vector3.Add(acc[w2], cross);
-        }
-        for (int w = 0; w < wCount; w = w + 1) {
-            acc[w] = MeshRefiner.SafeUnit(acc[w]);
-        }
-        return acc;
+        return MeshSculptor.SubdivideMarkedEdges(src, v, ix, step, vCount, colored, vToW, splitWelded, out didSplit);
     }
 
     private static Mesh3D RebuildWithWeldedPositions(float[] v, int step, int vCount, bool colored,

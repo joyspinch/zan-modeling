@@ -451,6 +451,10 @@ public static class UvUnwrapper {
         }
 
         // 3. Per-chart tangent-plane minimum-area OBB orientation (12-angle rotating sweep).
+        return BuildChartPlanTail(v, step, ix, targetTexSize, gutterPixels, charts, chartNormals);
+    }
+
+    private static ChartPlan? BuildChartPlanTail(float[] v, int step, ushort[] ix, int targetTexSize, int gutterPixels, List<List<int>> charts, List<Vector3> chartNormals) {
         int cCount = charts.Count;
         Vector3[] axisU = new Vector3[cCount];
         Vector3[] axisV = new Vector3[cCount];

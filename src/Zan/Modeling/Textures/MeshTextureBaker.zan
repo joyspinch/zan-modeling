@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
-using System.Threading;
 using Zan.Game.Render3D;
 using Zan.Modeling.Inspection;
 using Zan.Modeling.MeshOps;
@@ -12,6 +11,8 @@ namespace Zan.Modeling.Textures;
 // Fibonacci-hemisphere Ambient Occlusion rays against FlatTriBvh in parallel, bakes discrete signed
 // curvature for crevice grime & convex edge-wear, dilates UV island gutters, and composites onto any PbrTextureSet.
 public static class MeshTextureBaker {
+    public static int LastBakeValidTexels = 0;
+    public static int LastBakeCageHits = 0;
     public static MeshBakedMaps BakeMeshAoAndCurvature(Mesh3D mesh, int width = 512, int height = 512,
                                                        int aoRays = 16, float aoRadius = 0.0f,
                                                        int dilationPixels = 4) {
@@ -352,8 +353,8 @@ public static class MeshTextureBaker {
         bool sameDim = (maps.Width == w && maps.Height == h);
         float invW = 1.0f / (float)w;
         float invH = 1.0f / (float)h;
-        byte[] srcAlb = baseTex.AlbedoRgba;
-        byte[] srcOrm = baseTex.OrmRgba;
+        byte[]? srcAlb = baseTex.AlbedoRgba;
+        byte[]? srcOrm = baseTex.OrmRgba;
 
         Action<int, int> compRows = (int y0, int y1) => {
             for (int y = y0; y < y1; y = y + 1) {
@@ -969,11 +970,11 @@ public static class MeshTextureBaker {
         baseTex.EnsurePixelsDecoded();
         byte[] bakedNrm = MeshTextureBaker.BakeNormalMapFromHighPoly(
             lowPoly, highPoly, baseTex.Width, baseTex.Height, cageDistance, dilationPixels);
-        byte[] albCopy = baseTex.AlbedoRgba != null ? new byte[baseTex.AlbedoRgba.Length] : null;
+        byte[]? albCopy = baseTex.AlbedoRgba != null ? new byte[baseTex.AlbedoRgba!.Length] : null;
         if (albCopy != null) {
             for (int i = 0; i < albCopy.Length; i = i + 1) { albCopy[i] = baseTex.AlbedoRgba[i]; }
         }
-        byte[] ormCopy = baseTex.OrmRgba != null ? new byte[baseTex.OrmRgba.Length] : null;
+        byte[]? ormCopy = baseTex.OrmRgba != null ? new byte[baseTex.OrmRgba!.Length] : null;
         if (ormCopy != null) {
             for (int i = 0; i < ormCopy.Length; i = i + 1) { ormCopy[i] = baseTex.OrmRgba[i]; }
         }
@@ -988,7 +989,7 @@ public static class MeshTextureBaker {
                                                  float cageDistance = 0.0f,
                                                  int aoRays = 16, float aoRadius = 0.0f,
                                                  int dilationPixels = 4,
-                                                 PbrTextureSet highPolyTextures = null,
+                                                 PbrTextureSet? highPolyTextures = null,
                                                  float defaultRoughness = 0.65f,
                                                  float defaultMetallic = 0.0f) {
         if (lowPoly == null) { throw new ArgumentNullException("lowPoly"); }
@@ -1026,8 +1027,8 @@ public static class MeshTextureBaker {
         }
 
         if (highPolyTextures != null) { highPolyTextures.EnsurePixelsDecoded(); }
-        byte[] hiTexAlb = highPolyTextures != null ? highPolyTextures.AlbedoRgba : null;
-        byte[] hiTexOrm = highPolyTextures != null ? highPolyTextures.OrmRgba : null;
+        byte[]? hiTexAlb = highPolyTextures != null ? highPolyTextures.AlbedoRgba : null;
+        byte[]? hiTexOrm = highPolyTextures != null ? highPolyTextures.OrmRgba : null;
         int hiTexW = highPolyTextures != null ? highPolyTextures.Width : 0;
         int hiTexH = highPolyTextures != null ? highPolyTextures.Height : 0;
 
@@ -1324,6 +1325,10 @@ public static class MeshTextureBaker {
             bakeRows(0, h);
         }
 
+        return DilateAndFinishBake(w, h, n, dilate, aoMap, curvMap, mask, outNrm, outAlb, outOrm, hiBvh, posX, posY, posZ, nrmX, nrmY, nrmZ, tanX, tanY, tanZ, bitX, bitY, bitZ);
+    }
+
+    private static MeshBakedMaps DilateAndFinishBake(int w, int h, int n, int dilate, float[] aoMap, float[] curvMap, byte[] mask, byte[] outNrm, byte[] outAlb, byte[] outOrm, FlatTriBvh hiBvh, float[] posX, float[] posY, float[] posZ, float[] nrmX, float[] nrmY, float[] nrmZ, float[] tanX, float[] tanY, float[] tanZ, float[] bitX, float[] bitY, float[] bitZ) {
         // 5. Parallel double-buffered UV gutter dilation across all baked & world-space G-buffer channels.
         if (dilate > 0) {
             byte[] workMask = new byte[n];
@@ -1480,7 +1485,7 @@ public static class MeshTextureBaker {
                                                               float cageDistance = 0.0f,
                                                               int aoRays = 16, float aoRadius = 0.0f,
                                                               int dilationPixels = 4,
-                                                              PbrTextureSet highPolyTextures = null,
+                                                              PbrTextureSet? highPolyTextures = null,
                                                               float defaultRoughness = 0.65f,
                                                               float defaultMetallic = 0.0f) {
         MeshBakedMaps maps = MeshTextureBaker.BakeFromHighPoly(
@@ -1496,7 +1501,7 @@ public static class MeshTextureBaker {
                                                  float cageDistance = 0.0f,
                                                  int aoRays = 16, float aoRadius = 0.0f,
                                                  int dilationPixels = 4,
-                                                 PbrTextureSet highPolyTextures = null,
+                                                 PbrTextureSet? highPolyTextures = null,
                                                  float defaultRoughness = 0.65f,
                                                  float defaultMetallic = 0.0f) {
         if (lowPolySkinned == null) { throw new ArgumentNullException("lowPolySkinned"); }
@@ -1513,7 +1518,7 @@ public static class MeshTextureBaker {
                                                               float cageDistance = 0.0f,
                                                               int aoRays = 16, float aoRadius = 0.0f,
                                                               int dilationPixels = 4,
-                                                              PbrTextureSet highPolyTextures = null,
+                                                              PbrTextureSet? highPolyTextures = null,
                                                               float defaultRoughness = 0.65f,
                                                               float defaultMetallic = 0.0f) {
         MeshBakedMaps maps = MeshTextureBaker.BakeFromHighPoly(

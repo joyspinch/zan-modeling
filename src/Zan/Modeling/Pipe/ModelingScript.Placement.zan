@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Numerics;
 using Zan.Game.Render3D;
 using Zan.Modeling.MeshOps;
 

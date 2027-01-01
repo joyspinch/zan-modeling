@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Numerics;
 using Zan.Game.Render3D;
 
+using Zan.Modeling.MeshOps.Sculpting;
+
 namespace Zan.Modeling.MeshOps;
 
 // Pure-Zan Blender / ZBrush / Houdini Hard-Surface Detailing & Solidify Engine:
@@ -208,7 +210,7 @@ public static class HardSurfaceDetailer {
         int[] vToW;
         List<Vector3> wPos = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
         int wCount = wPos.Count;
-        Vector3[] wNrm = HardSurfaceDetailer.ComputeWeldedNormals(wPos, vToW, ix);
+        Vector3[] wNrm = MeshSculptor.ComputeWeldedNormals(wPos, vToW, ix);
 
         float flatW = Math.Max(0.0002f, grooveHalfWidth);
         float bevW = Math.Max(0.0002f, bevelWidth);
@@ -270,7 +272,7 @@ public static class HardSurfaceDetailer {
         int[] vToW;
         List<Vector3> wPos = MeshRefiner.WeldPositions(v, step, vCount, out vToW);
         int wCount = wPos.Count;
-        Vector3[] wNrm = HardSurfaceDetailer.ComputeWeldedNormals(wPos, vToW, ix);
+        Vector3[] wNrm = MeshSculptor.ComputeWeldedNormals(wPos, vToW, ix);
 
         // Count undirected welded edge references to identify open boundary edges (count == 1)
         Dictionary<long, int> edgeCounts = new Dictionary<long, int>();
@@ -329,15 +331,9 @@ public static class HardSurfaceDetailer {
         return dst.Vertex(p.X, p.Y, p.Z, n.X, n.Y, n.Z, v[o + 6], v[o + 7]);
     }
 
-    private static long EdgeKey(int a, int b) {
-        int lo = Math.Min(a, b);
-        int hi = Math.Max(a, b);
-        return ((long)lo << 32) | (long)(uint)hi;
-    }
-
     private static void CollectUniqueEdge(HashSet<long> seen, List<int> ends, int a, int b) {
         if (a == b) { return; }
-        long k = HardSurfaceDetailer.EdgeKey(a, b);
+        long k = MeshSculptor.EdgeKey(a, b);
         if (!seen.Contains(k)) {
             seen.Add(k);
             ends.Add(a);
@@ -346,7 +342,7 @@ public static class HardSurfaceDetailer {
     }
 
     private static void IncEdge(Dictionary<long, int> counts, int a, int b) {
-        long k = HardSurfaceDetailer.EdgeKey(a, b);
+        long k = MeshSculptor.EdgeKey(a, b);
         int cur = 0;
         if (counts.TryGetValue(k, out cur)) {
             counts[k] = cur + 1;
@@ -357,7 +353,7 @@ public static class HardSurfaceDetailer {
 
     private static void StitchBoundaryEdge(Mesh3D dst, Dictionary<long, int> counts,
                                            int[] outerId, int[] innerId, int wa, int wb) {
-        long k = HardSurfaceDetailer.EdgeKey(wa, wb);
+        long k = MeshSculptor.EdgeKey(wa, wb);
         int c = 0;
         if (counts.TryGetValue(k, out c) && c == 1) {
             dst.Triangle(outerId[wa], innerId[wa], innerId[wb]);
@@ -382,25 +378,4 @@ public static class HardSurfaceDetailer {
         return (float)Math.Sqrt((double)bestSq);
     }
 
-    private static Vector3[] ComputeWeldedNormals(List<Vector3> wPos, int[] vToW, ushort[] ix) {
-        int wCount = wPos.Count;
-        Vector3[] acc = new Vector3[wCount];
-        int triCount = ix.Length / 3;
-        for (int t = 0; t < triCount; t = t + 1) {
-            int w0 = vToW[(int)ix[t * 3 + 0]];
-            int w1 = vToW[(int)ix[t * 3 + 1]];
-            int w2 = vToW[(int)ix[t * 3 + 2]];
-            if (w0 == w1 || w1 == w2 || w2 == w0) { continue; }
-            Vector3 cross = Vector3.Cross(
-                Vector3.Subtract(wPos[w1], wPos[w0]),
-                Vector3.Subtract(wPos[w2], wPos[w0]));
-            acc[w0] = Vector3.Add(acc[w0], cross);
-            acc[w1] = Vector3.Add(acc[w1], cross);
-            acc[w2] = Vector3.Add(acc[w2], cross);
-        }
-        for (int w = 0; w < wCount; w = w + 1) {
-            acc[w] = MeshRefiner.SafeUnit(acc[w]);
-        }
-        return acc;
-    }
 }

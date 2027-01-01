@@ -438,6 +438,10 @@ public static partial class ModelingScript {
             }
             return;
         }
+        ApplyStepTail(ctx, parts, existingVertices, op, rawArgs);
+    }
+
+    private static void ApplyStepTail(EvalContext ctx, List<PartRecord> parts, int existingVertices, string op, List<string> rawArgs) {
         if (op == "smart_material") {
             if (rawArgs.Count < 1 || rawArgs.Count > 2) {
                 throw new ArgumentException("smart_material(\"preset\", [tileScale]) expects 1..2 arguments");

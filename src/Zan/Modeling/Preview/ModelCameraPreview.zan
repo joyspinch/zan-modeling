@@ -315,6 +315,10 @@ public static class ModelCameraPreview {
         }
 
         // Optional 1536x1536 Sun Orthographic Shadow Map Pass
+        return RenderTail(opt, right, forward, up, sunDir, sunRight, sunUp, sx0, sx1, sy0, sy1, sz0, sz1, midZ, usePersp, fy, fx, camDist, perspA, perspB, scaleY, scaleX, depthScale, mvp, camTarget, shadedVerts, meshIndices);
+    }
+
+    private static byte[] RenderTail(ModelViewOptions opt, Vector3 right, Vector3 forward, Vector3 up, Vector3 sunDir, Vector3 sunRight, Vector3 sunUp, float sx0, float sx1, float sy0, float sy1, float sz0, float sz1, float midZ, bool usePersp, float fy, float fx, float camDist, float perspA, float perspB, float scaleY, float scaleX, float depthScale, float[]? mvp, Vector3 camTarget, List<float[]> shadedVerts, List<int[]> meshIndices) {
         float sScaleX = 1.92f / Math.Max(0.04f, sx1 - sx0);
         float sScaleY = 1.92f / Math.Max(0.04f, sy1 - sy0);
         float sScaleZ = 1.88f / Math.Max(0.04f, sz1 - sz0);

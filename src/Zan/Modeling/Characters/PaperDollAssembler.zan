@@ -1,0 +1,136 @@
+using System;
+using System.Numerics;
+using Zan.Game.Render3D;
+
+namespace Zan.Modeling.Characters;
+
+// Pure-Zan Tier-1 Modular Paper-Doll (Body-Part Replacement) Splitter & Assembler:
+// Implements zero-clipping character dress-up by partitioning any normalized A-Pose full character
+// cleanly along the standard neck cut plane into replaceable `BaseHead` (head + hair) and
+// `BodyOutfit` (torso + limbs + full outfit) meshes that share one universal Humanoid skeleton
+// and rigid socket slots (weapon, crown, back accessory, waist pendant).
+public static class PaperDollAssembler {
+    // Default neck cut height ratio relative to total character height (0.835 * 1.68m ≈ 1.403m).
+    public static float DefaultNeckCutRatio = 0.835f;
+
+    // Splits a normalized full-character Mesh3D along the horizontal neck plane `neckCutY`
+    // into `headMesh` (triangles whose centroid Y >= neckCutY) and `bodyOutfitMesh`
+    // (triangles whose centroid Y < neckCutY), compacting vertex arrays and preserving exact
+    // normals, UVs, and winding order with zero vertex corruption.
+    public static void SplitHeadAndBodyOutfit(Mesh3D? fullCharacter, float neckCutY,
+                                              out Mesh3D headMesh, out Mesh3D bodyOutfitMesh,
+                                              out int headTris, out int bodyTris) {
+        if (fullCharacter == null) { throw new ArgumentNullException("fullCharacter"); }
+        headMesh = new Mesh3D();
+        bodyOutfitMesh = new Mesh3D();
+        headTris = 0;
+        bodyTris = 0;
+
+        int vc = fullCharacter.VertexCount();
+        int ic = fullCharacter.IndexCount();
+        if (vc <= 0 || ic < 3) { return; }
+
+        float[] v = fullCharacter.VertexArray();
+        ushort[] ix = fullCharacter.IndexArray();
+        int step = fullCharacter.StrideFloats();
+
+        int[] headMap = new int[vc];
+        int[] bodyMap = new int[vc];
+        for (int i = 0; i < vc; i = i + 1) {
+            headMap[i] = -1;
+            bodyMap[i] = -1;
+        }
+        int headNext = 0;
+        int bodyNext = 0;
+
+        for (int t = 0; t + 2 < ic; t = t + 3) {
+            int i0 = (int)ix[t + 0];
+            int i1 = (int)ix[t + 1];
+            int i2 = (int)ix[t + 2];
+            if (i0 < 0 || i0 >= vc || i1 < 0 || i1 >= vc || i2 < 0 || i2 >= vc) { continue; }
+
+            float cy = (v[i0 * step + 1] + v[i1 * step + 1] + v[i2 * step + 1]) * (1.0f / 3.0f);
+            if (cy >= neckCutY) {
+                int a = PaperDollAssembler.EmitVertex(v, step, i0, headMap, headMesh, ref headNext);
+                int b = PaperDollAssembler.EmitVertex(v, step, i1, headMap, headMesh, ref headNext);
+                int c = PaperDollAssembler.EmitVertex(v, step, i2, headMap, headMesh, ref headNext);
+                headMesh.Triangle(a, b, c);
+                headTris = headTris + 1;
+            } else {
+                int a = PaperDollAssembler.EmitVertex(v, step, i0, bodyMap, bodyOutfitMesh, ref bodyNext);
+                int b = PaperDollAssembler.EmitVertex(v, step, i1, bodyMap, bodyOutfitMesh, ref bodyNext);
+                int c = PaperDollAssembler.EmitVertex(v, step, i2, bodyMap, bodyOutfitMesh, ref bodyNext);
+                bodyOutfitMesh.Triangle(a, b, c);
+                bodyTris = bodyTris + 1;
+            }
+        }
+    }
+
+    // Computes axis-aligned bounding box of a Mesh3D for automatic neck-cut height & socket alignment.
+    public static void MeasureBounds(Mesh3D? mesh, out Vector3 minB, out Vector3 maxB) {
+        minB = Vector3.Zero;
+        maxB = Vector3.Zero;
+        if (mesh == null) { return; }
+        int vc = mesh.VertexCount();
+        if (vc <= 0) { return; }
+        float[] v = mesh.VertexArray();
+        int step = mesh.StrideFloats();
+        float x0 = float.MaxValue; float x1 = -float.MaxValue;
+        float y0 = float.MaxValue; float y1 = -float.MaxValue;
+        float z0 = float.MaxValue; float z1 = -float.MaxValue;
+        for (int i = 0; i < vc; i = i + 1) {
+            int o = i * step;
+            float x = v[o + 0]; float y = v[o + 1]; float z = v[o + 2];
+            if (x < x0) { x0 = x; } if (x > x1) { x1 = x; }
+            if (y < y0) { y0 = y; } if (y > y1) { y1 = y; }
+            if (z < z0) { z0 = z; } if (z > z1) { z1 = z; }
+        }
+        minB = new Vector3(x0, y0, z0);
+        maxB = new Vector3(x1, y1, z1);
+    }
+
+    // Computes the recommended neck cut Y coordinate from a character mesh's bounding height.
+    public static float ComputeDefaultNeckCutY(Mesh3D? fullCharacter, float ratio = 0.835f) {
+        Vector3 minB; Vector3 maxB;
+        PaperDollAssembler.MeasureBounds(fullCharacter, out minB, out maxB);
+        float h = Math.Max(0.01f, maxB.Y - minB.Y);
+        return minB.Y + h * Math.Clamp(ratio, 0.72f, 0.92f);
+    }
+
+    // Measures the horizontal center (X, Z) and lowest Y of a neck seam ring (lowest 5% of head or highest 5% of body)
+    // so an independently authored BaseHead can snap cleanly onto any swapped BodyOutfit collar.
+    public static Vector3 MeasureTopRingAnchor(Mesh3D? bodyOutfit, float topBandHeight = 0.04f) {
+        Vector3 minB; Vector3 maxB;
+        PaperDollAssembler.MeasureBounds(bodyOutfit, out minB, out maxB);
+        if (bodyOutfit == null || bodyOutfit.VertexCount() <= 0) { return Vector3.Zero; }
+        float threshY = maxB.Y - Math.Max(0.005f, topBandHeight);
+        float[] v = bodyOutfit.VertexArray();
+        int step = bodyOutfit.StrideFloats();
+        int vc = bodyOutfit.VertexCount();
+        double sx = 0.0; double sy = 0.0; double sz = 0.0;
+        int cnt = 0;
+        for (int i = 0; i < vc; i = i + 1) {
+            int o = i * step;
+            if (v[o + 1] >= threshY) {
+                sx = sx + (double)v[o + 0];
+                sy = sy + (double)v[o + 1];
+                sz = sz + (double)v[o + 2];
+                cnt = cnt + 1;
+            }
+        }
+        if (cnt <= 0) { return new Vector3(0.5f * (minB.X + maxB.X), maxB.Y, 0.5f * (minB.Z + maxB.Z)); }
+        double inv = 1.0 / (double)cnt;
+        return new Vector3((float)(sx * inv), (float)(sy * inv), (float)(sz * inv));
+    }
+
+    private static int EmitVertex(float[] v, int step, int srcIdx, int[] map, Mesh3D dst, ref int nextId) {
+        int existing = map[srcIdx];
+        if (existing >= 0) { return existing; }
+        int o = srcIdx * step;
+        dst.Vertex(v[o + 0], v[o + 1], v[o + 2], v[o + 3], v[o + 4], v[o + 5], v[o + 6], v[o + 7]);
+        int id = nextId;
+        nextId = nextId + 1;
+        map[srcIdx] = id;
+        return id;
+    }
+}

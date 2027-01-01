@@ -1,0 +1,625 @@
+using System;
+
+namespace Zan.Modeling.Textures;
+
+// Pure-Zan AI-3D Albedo De-lighting, PBR Luster Restoration & Detail Normal Synthesis toolkit.
+// Removes baked dark crevice shadows (via inverse-AO linear compensation) and fake specular
+// blowouts from Hunyuan3D / image-to-3D textures while preserving hue/chroma, restores physically
+// separated dielectric/metallic ORM luster, and synthesizes micro-detail tangent-space normals
+// when AI GLBs lack a Normal map.
+public static class AlbedoDelighter {
+    // De-lights an RGBA8 sRGB Albedo buffer in linear space using an optional AO or ORM map (R channel = AO).
+    // - aoLiftStrength: [0..1] fraction of inverse-AO shadow removal applied to dark crevices (default 0.75).
+    // - minLuma / maxLuma: target sRGB Rec.709 luminance bounds (default [0.05, 0.85]).
+    public static byte[] Delight(byte[]? albedoRgba, int width, int height,
+                                 byte[]? aoOrOrmRgba = null, int aoWidth = 0, int aoHeight = 0,
+                                 float aoLiftStrength = 0.75f,
+                                 float minLuma = 0.05f, float maxLuma = 0.85f) {
+        if (albedoRgba == null) { throw new ArgumentNullException("albedoRgba"); }
+        if (width < 1 || height < 1 || albedoRgba.Length != width * height * 4) {
+            throw new ArgumentException("Albedo dimensions and byte length mismatch.");
+        }
+        bool hasAo = aoOrOrmRgba != null && aoWidth >= 1 && aoHeight >= 1
+                     && aoOrOrmRgba!.Length == aoWidth * aoHeight * 4;
+        float liftStr = Math.Clamp(aoLiftStrength, 0.0f, 1.0f);
+        float loLuma = Math.Clamp(minLuma, 0.0f, 0.45f);
+        float hiLuma = Math.Clamp(maxLuma, loLuma + 0.05f, 1.0f);
+
+        byte[] dst = new byte[albedoRgba.Length];
+        for (int y = 0; y < height; y = y + 1) {
+            int ay = hasAo ? Math.Clamp((y * aoHeight) / height, 0, aoHeight - 1) : 0;
+            for (int x = 0; x < width; x = x + 1) {
+                int p = (y * width + x) * 4;
+                float sr = (float)albedoRgba[p + 0] / 255.0f;
+                float sg = (float)albedoRgba[p + 1] / 255.0f;
+                float sb = (float)albedoRgba[p + 2] / 255.0f;
+
+                // 1. Inverse-AO shadow lifting in linear light (preserves exact chromaticity/hue).
+                if (hasAo && liftStr > 1.0e-4f) {
+                    int ax = Math.Clamp((x * aoWidth) / width, 0, aoWidth - 1);
+                    float ao = (float)aoOrOrmRgba![(ay * aoWidth + ax) * 4 + 0] / 255.0f;
+                    if (ao < 0.995f) {
+                        float lr = AlbedoDelighter.SrgbToLinear(sr);
+                        float lg = AlbedoDelighter.SrgbToLinear(sg);
+                        float lb = AlbedoDelighter.SrgbToLinear(sb);
+
+                        float safeAo = Math.Max(0.20f, ao);
+                        float invAo = Math.Min(3.2f, 1.0f / safeAo);
+                        float gain = 1.0f + liftStr * (invAo - 1.0f);
+
+                        sr = AlbedoDelighter.LinearToSrgb(Math.Clamp(lr * gain, 0.0f, 1.0f));
+                        sg = AlbedoDelighter.LinearToSrgb(Math.Clamp(lg * gain, 0.0f, 1.0f));
+                        sb = AlbedoDelighter.LinearToSrgb(Math.Clamp(lb * gain, 0.0f, 1.0f));
+                    }
+                }
+
+                // 2. Hue-preserving sRGB luminance clamping to [loLuma, hiLuma].
+                float luma = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb;
+                if (luma > hiLuma && luma > 1.0e-5f) {
+                    float scale = hiLuma / luma;
+                    sr = sr * scale;
+                    sg = sg * scale;
+                    sb = sb * scale;
+                } else if (luma < loLuma) {
+                    if (luma > 1.0e-4f) {
+                        float scale = loLuma / luma;
+                        sr = Math.Clamp(sr * scale, 0.0f, 1.0f);
+                        sg = Math.Clamp(sg * scale, 0.0f, 1.0f);
+                        sb = Math.Clamp(sb * scale, 0.0f, 1.0f);
+                    } else {
+                        sr = loLuma;
+                        sg = loLuma;
+                        sb = loLuma;
+                    }
+                }
+
+                dst[p + 0] = (byte)Math.Clamp((int)(sr * 255.0f + 0.5f), 0, 255);
+                dst[p + 1] = (byte)Math.Clamp((int)(sg * 255.0f + 0.5f), 0, 255);
+                dst[p + 2] = (byte)Math.Clamp((int)(sb * 255.0f + 0.5f), 0, 255);
+                dst[p + 3] = albedoRgba[p + 3];
+            }
+        }
+        return dst;
+    }
+
+    // New Guofeng Stylized Painterly AI-Albedo Revitalizer:
+    // 1. Suppresses baked white specular glare on chromatic fabrics (restoring bleached salmon/pink
+    //    back to rich imperial dye saturation) without touching genuine white silk or bright gold.
+    // 2. Lifts crushed dark blood-brown AI shadows with a clean cool-plum hue shift (zero dirty mud).
+    // 3. Brightens muddy grey-white shadows on ivory/white silk while keeping crisp dark seams.
+    public static byte[] DelightStylizedPainterly(byte[]? albedoRgba, int width, int height,
+                                                  float glareSuppress = 0.65f,
+                                                  float shadowLift = 0.45f,
+                                                  float whiteCleanLift = 0.35f) {
+        if (albedoRgba == null) { throw new ArgumentNullException("albedoRgba"); }
+        if (width < 1 || height < 1 || albedoRgba.Length != width * height * 4) {
+            throw new ArgumentException("Albedo dimensions and byte length mismatch.");
+        }
+        float gSup = Math.Clamp(glareSuppress, 0.0f, 1.0f);
+        float sLift = Math.Clamp(shadowLift, 0.0f, 1.0f);
+        float wLift = Math.Clamp(whiteCleanLift, 0.0f, 1.0f);
+        int pixels = width * height;
+        byte[] dst = new byte[albedoRgba.Length];
+
+        for (int i = 0; i < pixels; i = i + 1) {
+            int p = i * 4;
+            float sr = (float)albedoRgba[p + 0] / 255.0f;
+            float sg = (float)albedoRgba[p + 1] / 255.0f;
+            float sb = (float)albedoRgba[p + 2] / 255.0f;
+
+            float maxC = Math.Max(sr, Math.Max(sg, sb));
+            float minC = Math.Min(sr, Math.Min(sg, sb));
+            float chroma = maxC - minC;
+            float luma = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb;
+
+            // Protect warm gold/brass trim and human skin tones from glare subtraction.
+            bool isWarmGold = sr > 0.38f && sg > 0.26f && (sr - sb) > 0.14f && (sg - sb) > 0.07f && sr >= sg * 0.90f;
+            bool isSkinTone = sr > 0.42f && sg > 0.28f && sb > 0.20f
+                              && sr > sg && sg >= sb - 0.03f
+                              && chroma < 0.36f && (sr - sg) < 0.24f;
+
+            // 1. Baked Specular Glare Suppression on chromatic cloth (e.g. bleached pink-red -> royal crimson).
+            if (gSup > 1.0e-4f && !isWarmGold && !isSkinTone && chroma > 0.20f && minC > 0.22f) {
+                float cMask = AlbedoDelighter.Smoothstep(0.20f, 0.34f, chroma);
+                float wMask = AlbedoDelighter.Smoothstep(0.22f, 0.44f, minC);
+                float excessWhite = Math.Max(0.0f, minC - 0.16f);
+                float sub = excessWhite * gSup * cMask * wMask;
+                sr = Math.Clamp(sr - sub * 0.36f, 0.0f, 1.0f);
+                sg = Math.Clamp(sg - sub * 0.96f, 0.0f, 1.0f);
+                sb = Math.Clamp(sb - sub * 0.92f, 0.0f, 1.0f);
+            }
+
+            // Recompute stats after glare suppression.
+            maxC = Math.Max(sr, Math.Max(sg, sb));
+            minC = Math.Min(sr, Math.Min(sg, sb));
+            chroma = maxC - minC;
+            luma = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb;
+
+            // 2. Clean Shadow Lifting (chromatic folds -> vibrant hue-shifted shade, white cloth -> clean ivory).
+            if (chroma >= 0.12f && luma > 0.03f && luma < 0.30f && sLift > 1.0e-4f) {
+                float shMask = AlbedoDelighter.Smoothstep(0.03f, 0.12f, luma)
+                             * (1.0f - AlbedoDelighter.Smoothstep(0.20f, 0.30f, luma));
+                float targetL = luma + (0.30f - luma) * sLift * shMask;
+                float ratio = targetL / Math.Max(0.03f, luma);
+                sr = Math.Clamp(sr * ratio, 0.0f, 1.0f);
+                sg = Math.Clamp(sg * ratio, 0.0f, 1.0f);
+                sb = Math.Clamp(sb * ratio, 0.0f, 1.0f);
+                // Subtle cool-plum shift on deep red shadows so folds never read as muddy blood-brown.
+                if (sr > sg + 0.10f && sr > sb + 0.10f && (sg - sb) < 0.08f) {
+                    sb = Math.Clamp(sb + (targetL - luma) * 0.22f, 0.0f, 1.0f);
+                }
+            } else if (chroma < 0.14f && luma > 0.26f && luma < 0.80f && wLift > 1.0e-4f) {
+                // Lift muddy grey smudges on white silk toward pristine ivory-white while keeping dark seams.
+                float wClothMask = AlbedoDelighter.Smoothstep(0.26f, 0.42f, luma)
+                                 * (1.0f - AlbedoDelighter.Smoothstep(0.68f, 0.82f, luma));
+                float delta = (0.84f - luma) * wLift * wClothMask;
+                sr = Math.Clamp(sr + delta * 0.99f, 0.0f, 1.0f);
+                sg = Math.Clamp(sg + delta * 1.00f, 0.0f, 1.0f);
+                sb = Math.Clamp(sb + delta * 1.02f, 0.0f, 1.0f);
+            }
+
+            dst[p + 0] = (byte)Math.Clamp((int)(sr * 255.0f + 0.5f), 0, 255);
+            dst[p + 1] = (byte)Math.Clamp((int)(sg * 255.0f + 0.5f), 0, 255);
+            dst[p + 2] = (byte)Math.Clamp((int)(sb * 255.0f + 0.5f), 0, 255);
+            dst[p + 3] = albedoRgba[p + 3];
+        }
+        return dst;
+    }
+
+    // Calibrates a glTF 2.0 packed ORM RGBA8 buffer (R=AO, G=Roughness, B=Metallic) into
+    // physically valid ranges so AI-generated assets don't suffer from plastic glare or crushed AO.
+    public static byte[] CalibrateOrm(byte[]? ormRgba, int width, int height,
+                                      float roughMin = 0.25f, float roughMax = 0.90f,
+                                      float metalMin = 0.0f, float metalMax = 1.0f,
+                                      float aoFloor = 0.15f) {
+        if (ormRgba == null) { throw new ArgumentNullException("ormRgba"); }
+        if (width < 1 || height < 1 || ormRgba.Length != width * height * 4) {
+            throw new ArgumentException("ORM dimensions and byte length mismatch.");
+        }
+        float rLo = Math.Clamp(roughMin, 0.04f, 0.98f);
+        float rHi = Math.Clamp(roughMax, rLo, 1.0f);
+        float mLo = Math.Clamp(metalMin, 0.0f, 1.0f);
+        float mHi = Math.Clamp(metalMax, mLo, 1.0f);
+        float aoLo = Math.Clamp(aoFloor, 0.0f, 0.95f);
+
+        int pixels = width * height;
+        byte[] dst = new byte[ormRgba.Length];
+        for (int i = 0; i < pixels; i = i + 1) {
+            int p = i * 4;
+            float ao = (float)ormRgba[p + 0] / 255.0f;
+            float rough = (float)ormRgba[p + 1] / 255.0f;
+            float metal = (float)ormRgba[p + 2] / 255.0f;
+
+            float outAo = aoLo + (1.0f - aoLo) * ao;
+            float outRough = rLo + (rHi - rLo) * rough;
+            float outMetal = Math.Clamp(metal, mLo, mHi);
+
+            dst[p + 0] = (byte)Math.Clamp((int)(outAo * 255.0f + 0.5f), 0, 255);
+            dst[p + 1] = (byte)Math.Clamp((int)(outRough * 255.0f + 0.5f), 0, 255);
+            dst[p + 2] = (byte)Math.Clamp((int)(outMetal * 255.0f + 0.5f), 0, 255);
+            dst[p + 3] = 255;
+        }
+        return dst;
+    }
+
+    // Material-separating PBR ORM luster restoration for AI-3D models (Hunyuan3D / Tripo / etc.).
+    // Fixes the classic muddy-ORM problem where AI generators leak 0.13-0.24 metallic into silk/cloth
+    // (stealing diffuse color & disabling cloth sheen) while capping real gold/steel at 0.35-0.40
+    // metallic & 0.35-0.50 roughness.
+    //   - Dielectric pixels (cloth/silk/jade/leather): metallic cleaned to 0.0, roughness expanded
+    //     across [dielectricRoughMin..dielectricRoughMax] so silk/jade retains satin specular sheen.
+    //   - Metallic pixels (gold/brass/steel trim): metallic restored up to metalRestoreMax (0.92),
+    //     roughness sharpened into [metalRoughMin..metalRoughMax] (0.16..0.34).
+    //   - Flat AO (R >= 250 everywhere): synthesizes subtle local-cavity AO [aoFloor..1.0] from Albedo
+    //     high-pass concavity so folds and embroidery edges have crisp contact depth.
+    public static byte[] CalibrateOrmLuster(byte[]? ormRgba, int width, int height,
+                                            byte[]? albedoRgba = null, int albWidth = 0, int albHeight = 0,
+                                            float dielectricRoughMin = 0.30f, float dielectricRoughMax = 0.74f,
+                                            float metalRoughMin = 0.16f, float metalRoughMax = 0.32f,
+                                            float metalRestoreMax = 0.92f, float aoFloor = 0.58f) {
+        if (ormRgba == null) { throw new ArgumentNullException("ormRgba"); }
+        if (width < 1 || height < 1 || ormRgba.Length != width * height * 4) {
+            throw new ArgumentException("ORM dimensions and byte length mismatch.");
+        }
+        int pixels = width * height;
+        int[] rHist = new int[256];
+        int[] mHist = new int[256];
+        int flatAoCount = 0;
+
+        for (int i = 0; i < pixels; i = i + 1) {
+            int p = i * 4;
+            if (ormRgba[p + 0] >= 250) { flatAoCount = flatAoCount + 1; }
+            rHist[(int)ormRgba[p + 1]] = rHist[(int)ormRgba[p + 1]] + 1;
+            mHist[(int)ormRgba[p + 2]] = mHist[(int)ormRgba[p + 2]] + 1;
+        }
+
+        float rP05 = AlbedoDelighter.HistPercentile(rHist, pixels, 5);
+        float rP50 = AlbedoDelighter.HistPercentile(rHist, pixels, 50);
+        float rP95 = AlbedoDelighter.HistPercentile(rHist, pixels, 95);
+        float mP50 = AlbedoDelighter.HistPercentile(mHist, pixels, 50);
+        float mP75 = AlbedoDelighter.HistPercentile(mHist, pixels, 75);
+        float mP95 = AlbedoDelighter.HistPercentile(mHist, pixels, 95);
+
+        bool compressedAiMetal = mP95 < 0.65f && mP50 > 0.08f;
+        bool needSynthAo = (flatAoCount * 100 / Math.Max(1, pixels)) >= 95
+                           && albedoRgba != null && albWidth >= 4 && albHeight >= 4
+                           && albedoRgba!.Length == albWidth * albHeight * 4;
+
+        // Precompute luminance field for local-cavity AO synthesis when raw AO is flat white.
+        float[]? lumaField = null;
+        if (needSynthAo) {
+            lumaField = new float[pixels];
+            for (int y = 0; y < height; y = y + 1) {
+                int ay = Math.Clamp((y * albHeight) / height, 0, albHeight - 1);
+                for (int x = 0; x < width; x = x + 1) {
+                    int ax = Math.Clamp((x * albWidth) / width, 0, albWidth - 1);
+                    int ap = (ay * albWidth + ax) * 4;
+                    lumaField[y * width + x] =
+                        (0.2126f * (float)albedoRgba![ap + 0]
+                       + 0.7152f * (float)albedoRgba![ap + 1]
+                       + 0.0722f * (float)albedoRgba![ap + 2]) / 255.0f;
+                }
+            }
+        }
+
+        float dRLo = Math.Clamp(dielectricRoughMin, 0.08f, 0.90f);
+        float dRHi = Math.Clamp(dielectricRoughMax, dRLo + 0.05f, 0.96f);
+        float mRLo = Math.Clamp(metalRoughMin, 0.08f, 0.60f);
+        float mRHi = Math.Clamp(metalRoughMax, mRLo + 0.04f, 0.70f);
+        float mMax = Math.Clamp(metalRestoreMax, 0.50f, 1.0f);
+        float aoMin = Math.Clamp(aoFloor, 0.25f, 0.98f);
+
+        float rSpan = Math.Max(0.15f, rP95 - rP05);
+        float mLoThresh = Math.Max(mP50 + 0.035f, mP75 - 0.015f);
+        float mHiThresh = Math.Max(mP95, mLoThresh + 0.09f);
+
+        byte[] dst = new byte[ormRgba.Length];
+        bool hasAlb = albedoRgba != null && albWidth >= 1 && albHeight >= 1
+                      && albedoRgba!.Length == albWidth * albHeight * 4;
+        for (int y = 0; y < height; y = y + 1) {
+            int ay = hasAlb ? Math.Clamp((y * albHeight) / height, 0, albHeight - 1) : 0;
+            for (int x = 0; x < width; x = x + 1) {
+                int idx = y * width + x;
+                int p = idx * 4;
+                float ao = (float)ormRgba[p + 0] / 255.0f;
+                float r = (float)ormRgba[p + 1] / 255.0f;
+                float m = (float)ormRgba[p + 2] / 255.0f;
+
+                float sr = 0.5f; float sg = 0.5f; float sb = 0.5f;
+                if (hasAlb) {
+                    int ax = Math.Clamp((x * albWidth) / width, 0, albWidth - 1);
+                    int ap = (ay * albWidth + ax) * 4;
+                    sr = (float)albedoRgba![ap + 0] / 255.0f;
+                    sg = (float)albedoRgba![ap + 1] / 255.0f;
+                    sb = (float)albedoRgba![ap + 2] / 255.0f;
+                }
+                float maxC = Math.Max(sr, Math.Max(sg, sb));
+                float minC = Math.Min(sr, Math.Min(sg, sb));
+                float chroma = maxC - minC;
+                float luma = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb;
+
+                float outMetal = m;
+                float outRough = r;
+
+                if (compressedAiMetal) {
+                    // Dielectric roughness expands smoothly to preserve silk satin / jade gloss vs matte fold contrast.
+                    float rRel = Math.Clamp((r - rP05) / rSpan, 0.0f, 1.0f);
+                    float dRough = dRLo + (dRHi - dRLo) * rRel;
+
+                    float mConf = 0.0f;
+                    if (hasAlb) {
+                        // Rule A: Bright neutral pixels (white silk/linen/pearl) in compressed AI ORM
+                        // are specular-confused cloth, never dark mirror chrome.
+                        bool isBrightWhiteCloth = chroma < 0.16f && luma > 0.50f;
+
+                        // Rule B: Warm gold / brass / bronze trim band (hue ~22..62 deg, cleanly separated from crimson red).
+                        float gbDiff = sg - sb;
+                        float rbDiff = sr - sb;
+                        float goldCue = 0.0f;
+                        if (sr > 0.36f && sg > 0.24f && rbDiff > 0.14f && gbDiff > 0.06f && sr >= sg * 0.92f) {
+                            float yellowRatio = gbDiff / Math.Max(0.02f, rbDiff);
+                            // Crimson has yellowRatio < 0.20; gold/amber/brass sits in [0.28..0.85].
+                            float hueMask = AlbedoDelighter.Smoothstep(0.24f, 0.42f, yellowRatio)
+                                          * (1.0f - AlbedoDelighter.Smoothstep(0.84f, 0.96f, yellowRatio));
+                            float satMask = AlbedoDelighter.Smoothstep(0.14f, 0.32f, rbDiff);
+                            float valMask = AlbedoDelighter.Smoothstep(0.32f, 0.55f, sr);
+                            goldCue = hueMask * satMask * valMask;
+                        }
+
+                        // Rule C: Dark/mid-tone neutral steel/iron armor where AI ORM signals high metal + low rough.
+                        float steelCue = 0.0f;
+                        if (!isBrightWhiteCloth && chroma < 0.14f && luma <= 0.48f) {
+                            float mSig = AlbedoDelighter.Smoothstep(mLoThresh, mHiThresh, m);
+                            float shiny = AlbedoDelighter.Smoothstep(rP50, rP05, r);
+                            steelCue = mSig * (0.55f + 0.45f * shiny) * 0.80f;
+                        }
+
+                        if (isBrightWhiteCloth) {
+                            mConf = 0.0f;
+                        } else {
+                            mConf = Math.Max(goldCue, steelCue);
+                        }
+                    } else {
+                        float mSig = AlbedoDelighter.Smoothstep(mLoThresh, mHiThresh, m);
+                        float shinyBoost = AlbedoDelighter.Smoothstep(rP50, rP05, r);
+                        mConf = Math.Clamp(mSig * (0.78f + 0.32f * shinyBoost), 0.0f, 1.0f);
+                    }
+
+                    // Suppress low-level dielectric noise cleanly to 0.0 so cloth sheen triggers.
+                    if (mConf < 0.10f) {
+                        outMetal = 0.0f;
+                    } else {
+                        outMetal = AlbedoDelighter.Smoothstep(0.10f, 0.90f, mConf) * mMax;
+                    }
+
+                    // Metallic regions tighten into crisp polished/brushed metal roughness.
+                    float mRel = Math.Clamp((r - rP05) / Math.Max(0.12f, rP50 - rP05), 0.0f, 1.0f);
+                    float mRough = mRLo + (mRHi - mRLo) * mRel;
+
+                    float blend = Math.Clamp(outMetal / Math.Max(0.01f, mMax), 0.0f, 1.0f);
+                    outRough = dRough + (mRough - dRough) * blend;
+                } else {
+                    // Native AI PBR ORM (e.g. Hunyuan3D-2.1): guard skin and dyed silk from stray AI metallic/latex bleed.
+                    outMetal = m < 0.08f ? 0.0f : Math.Clamp(m, 0.0f, 1.0f);
+                    outRough = Math.Clamp(r, mRLo, 0.94f);
+                    if (hasAlb) {
+                        bool isSkin = sr > 0.42f && sg > 0.28f && sb > 0.20f
+                                      && sr > sg && sg >= sb - 0.03f
+                                      && chroma < 0.36f && (sr - sg) < 0.24f;
+                        bool isCrimsonSilk = sr > 0.34f && (sr - sg) > 0.22f && (sg - sb) < 0.14f;
+                        if (isSkin) {
+                            outMetal = 0.0f;
+                            outRough = Math.Clamp(outRough, 0.46f, 0.76f);
+                        } else if (isCrimsonSilk) {
+                            outMetal = 0.0f;
+                            outRough = Math.Clamp(outRough, 0.40f, 0.74f);
+                        }
+                    }
+                }
+
+                float outAo = ao;
+                if (needSynthAo && lumaField != null) {
+                    // 5-tap cross neighborhood average (radius 3px) for local crevice concavity.
+                    int xL = x >= 3 ? x - 3 : 0;
+                    int xR = x + 3 < width ? x + 3 : width - 1;
+                    int yU = y >= 3 ? y - 3 : 0;
+                    int yD = y + 3 < height ? y + 3 : height - 1;
+                    float localAvg = 0.25f * (lumaField[y * width + xL] + lumaField[y * width + xR]
+                                            + lumaField[yU * width + x] + lumaField[yD * width + x]);
+                    float curL = lumaField[idx];
+                    float cavity = Math.Clamp((localAvg - curL) * 2.2f, 0.0f, 1.0f);
+                    outAo = 1.0f - cavity * (1.0f - aoMin);
+                } else {
+                    outAo = Math.Max(aoMin * 0.5f, ao);
+                }
+
+                dst[p + 0] = (byte)Math.Clamp((int)(outAo * 255.0f + 0.5f), 0, 255);
+                dst[p + 1] = (byte)Math.Clamp((int)(outRough * 255.0f + 0.5f), 0, 255);
+                dst[p + 2] = (byte)Math.Clamp((int)(outMetal * 255.0f + 0.5f), 0, 255);
+                dst[p + 3] = 255;
+            }
+        }
+        return dst;
+    }
+
+    // Synthesizes a tangent-space RGBA8 Normal map (OpenGL/glTF +Y up, flat = (128, 128, 255))
+    // from Albedo luminance + optional ORM metallic elevation using a 3x3 Scharr gradient kernel.
+    // Restores crisp micro-specular breakup on gold embroidery, armor bevels, and silk folds
+    // when an AI-generated GLB lacks a Normal map.
+    public static byte[] SynthesizeDetailNormal(byte[]? albedoRgba, int width, int height,
+                                                byte[]? ormRgba = null, int ormWidth = 0, int ormHeight = 0,
+                                                float strength = 1.8f, bool highPassMetalWeighted = true) {
+        if (albedoRgba == null) { throw new ArgumentNullException("albedoRgba"); }
+        if (width < 2 || height < 2 || albedoRgba.Length != width * height * 4) {
+            throw new ArgumentException("Albedo dimensions and byte length mismatch.");
+        }
+        bool hasOrm = ormRgba != null && ormWidth >= 1 && ormHeight >= 1
+                      && ormRgba!.Length == ormWidth * ormHeight * 4;
+        int pixels = width * height;
+        float[] hRaw = new float[pixels];
+        float[] mMask = new float[pixels];
+
+        for (int y = 0; y < height; y = y + 1) {
+            int oy = hasOrm ? Math.Clamp((y * ormHeight) / height, 0, ormHeight - 1) : 0;
+            for (int x = 0; x < width; x = x + 1) {
+                int p = (y * width + x) * 4;
+                float luma = (0.2126f * (float)albedoRgba[p + 0]
+                            + 0.7152f * (float)albedoRgba[p + 1]
+                            + 0.0722f * (float)albedoRgba[p + 2]) / 255.0f;
+                float metalBoost = 0.0f;
+                if (hasOrm) {
+                    int ox = Math.Clamp((x * ormWidth) / width, 0, ormWidth - 1);
+                    metalBoost = (float)ormRgba![(oy * ormWidth + ox) * 4 + 2] / 255.0f;
+                }
+                hRaw[y * width + x] = 0.68f * luma + 0.32f * metalBoost;
+                mMask[y * width + x] = metalBoost;
+            }
+        }
+
+        // Single 3x3 binomial pre-smooth to suppress single-pixel AI texture grain while keeping embroidery crisp.
+        float[] hSmooth = new float[pixels];
+        for (int y = 0; y < height; y = y + 1) {
+            int ym = y > 0 ? y - 1 : 0;
+            int yp = y + 1 < height ? y + 1 : height - 1;
+            for (int x = 0; x < width; x = x + 1) {
+                int xm = x > 0 ? x - 1 : 0;
+                int xp = x + 1 < width ? x + 1 : width - 1;
+                float s =
+                    1.0f * hRaw[ym * width + xm] + 2.0f * hRaw[ym * width + x] + 1.0f * hRaw[ym * width + xp]
+                  + 2.0f * hRaw[y  * width + xm] + 4.0f * hRaw[y  * width + x] + 2.0f * hRaw[y  * width + xp]
+                  + 1.0f * hRaw[yp * width + xm] + 2.0f * hRaw[yp * width + x] + 1.0f * hRaw[yp * width + xp];
+                hSmooth[y * width + x] = s * 0.0625f;
+            }
+        }
+
+        // High-pass filtering prevents broad baked AI lighting gradients on silk from becoming bumpy plastic ridges.
+        float[] hField = hSmooth;
+        if (highPassMetalWeighted) {
+            float[] hHp = new float[pixels];
+            for (int y = 0; y < height; y = y + 1) {
+                int yU = y >= 4 ? y - 4 : 0;
+                int yD = y + 4 < height ? y + 4 : height - 1;
+                for (int x = 0; x < width; x = x + 1) {
+                    int xL = x >= 4 ? x - 4 : 0;
+                    int xR = x + 4 < width ? x + 4 : width - 1;
+                    float lowFreq = 0.25f * (hSmooth[y * width + xL] + hSmooth[y * width + xR]
+                                           + hSmooth[yU * width + x] + hSmooth[yD * width + x]);
+                    hHp[y * width + x] = hSmooth[y * width + x] - lowFreq;
+                }
+            }
+            hField = hHp;
+        }
+
+        float str = Math.Clamp(strength, 0.1f, 8.0f);
+        byte[] dst = new byte[pixels * 4];
+        for (int y = 0; y < height; y = y + 1) {
+            int ym = y > 0 ? y - 1 : 0;
+            int yp = y + 1 < height ? y + 1 : height - 1;
+            for (int x = 0; x < width; x = x + 1) {
+                int xm = x > 0 ? x - 1 : 0;
+                int xp = x + 1 < width ? x + 1 : width - 1;
+
+                float h00 = hField[ym * width + xm];
+                float h10 = hField[ym * width + x];
+                float h20 = hField[ym * width + xp];
+                float h01 = hField[y  * width + xm];
+                float h21 = hField[y  * width + xp];
+                float h02 = hField[yp * width + xm];
+                float h12 = hField[yp * width + x];
+                float h22 = hField[yp * width + xp];
+
+                // 3x3 Scharr operator normalized by 1/32
+                float dx = ((3.0f * h20 + 10.0f * h21 + 3.0f * h22) - (3.0f * h00 + 10.0f * h01 + 3.0f * h02)) * 0.03125f;
+                float dy = ((3.0f * h02 + 10.0f * h12 + 3.0f * h22) - (3.0f * h00 + 10.0f * h10 + 3.0f * h20)) * 0.03125f;
+
+                // Weight micro-relief strongly onto metal/embroidery while keeping smooth silk cloth clean.
+                float localStr = highPassMetalWeighted ? (str * (0.28f + 0.92f * mMask[y * width + x])) : str;
+                float nx = -dx * localStr;
+                float ny = -dy * localStr;
+                float nz = 1.0f;
+                float invLen = 1.0f / (float)Math.Sqrt((double)(nx * nx + ny * ny + nz * nz));
+                nx = nx * invLen;
+                ny = ny * invLen;
+                nz = nz * invLen;
+
+                int p = (y * width + x) * 4;
+                dst[p + 0] = (byte)Math.Clamp((int)((nx * 0.5f + 0.5f) * 255.0f + 0.5f), 0, 255);
+                dst[p + 1] = (byte)Math.Clamp((int)((ny * 0.5f + 0.5f) * 255.0f + 0.5f), 0, 255);
+                dst[p + 2] = (byte)Math.Clamp((int)((nz * 0.5f + 0.5f) * 255.0f + 0.5f), 0, 255);
+                dst[p + 3] = 255;
+            }
+        }
+        return dst;
+    }
+
+    // Measures Rec.709 sRGB luminance statistics across all opaque/non-transparent pixels (A > 16).
+    public static void MeasureAlbedoLuma(byte[]? albedoRgba, int width, int height,
+                                         out float meanLuma, out float minObservedLuma, out float maxObservedLuma,
+                                         out float crushedBlackRatio, out float blownHighlightRatio,
+                                         float minLuma = 0.05f, float maxLuma = 0.85f) {
+        meanLuma = 0.0f;
+        minObservedLuma = 1.0f;
+        maxObservedLuma = 0.0f;
+        crushedBlackRatio = 0.0f;
+        blownHighlightRatio = 0.0f;
+        if (albedoRgba == null || width < 1 || height < 1 || albedoRgba.Length != width * height * 4) {
+            return;
+        }
+        int pixels = width * height;
+        double sumLuma = 0.0;
+        int valid = 0;
+        int darkCount = 0;
+        int brightCount = 0;
+        for (int i = 0; i < pixels; i = i + 1) {
+            int p = i * 4;
+            if (albedoRgba[p + 3] <= 16) { continue; }
+            float sr = (float)albedoRgba[p + 0] / 255.0f;
+            float sg = (float)albedoRgba[p + 1] / 255.0f;
+            float sb = (float)albedoRgba[p + 2] / 255.0f;
+            float luma = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb;
+            sumLuma = sumLuma + (double)luma;
+            if (luma < minObservedLuma) { minObservedLuma = luma; }
+            if (luma > maxObservedLuma) { maxObservedLuma = luma; }
+            if (luma < minLuma - 0.005f) { darkCount = darkCount + 1; }
+            if (luma > maxLuma + 0.005f) { brightCount = brightCount + 1; }
+            valid = valid + 1;
+        }
+        if (valid > 0) {
+            meanLuma = (float)(sumLuma / (double)valid);
+            crushedBlackRatio = (float)darkCount / (float)valid;
+            blownHighlightRatio = (float)brightCount / (float)valid;
+        } else {
+            minObservedLuma = 0.0f;
+        }
+    }
+
+    // Measures PBR ORM channel statistics: mean AO/Roughness/Metallic, metallic pixel share (>0.5),
+    // clean dielectric share (<0.05), and shiny specular share (roughness < 0.38).
+    public static void MeasureOrmStats(byte[]? ormRgba, int width, int height,
+                                       out float meanAo, out float meanRough, out float meanMetal,
+                                       out float metalHighRatio, out float cleanDielectricRatio,
+                                       out float shinyRatio) {
+        meanAo = 1.0f;
+        meanRough = 0.5f;
+        meanMetal = 0.0f;
+        metalHighRatio = 0.0f;
+        cleanDielectricRatio = 0.0f;
+        shinyRatio = 0.0f;
+        if (ormRgba == null || width < 1 || height < 1 || ormRgba.Length != width * height * 4) {
+            return;
+        }
+        int pixels = width * height;
+        double sumAo = 0.0;
+        double sumR = 0.0;
+        double sumM = 0.0;
+        int metalHi = 0;
+        int dielClean = 0;
+        int shiny = 0;
+        for (int i = 0; i < pixels; i = i + 1) {
+            int p = i * 4;
+            int ao = (int)ormRgba[p + 0];
+            int r = (int)ormRgba[p + 1];
+            int m = (int)ormRgba[p + 2];
+            sumAo = sumAo + (double)ao;
+            sumR = sumR + (double)r;
+            sumM = sumM + (double)m;
+            if (m > 128) { metalHi = metalHi + 1; }
+            if (m < 13) { dielClean = dielClean + 1; }
+            if (r < 97) { shiny = shiny + 1; }
+        }
+        double inv = 1.0 / (double)Math.Max(1, pixels);
+        meanAo = (float)(sumAo * inv / 255.0);
+        meanRough = (float)(sumR * inv / 255.0);
+        meanMetal = (float)(sumM * inv / 255.0);
+        metalHighRatio = (float)metalHi / (float)Math.Max(1, pixels);
+        cleanDielectricRatio = (float)dielClean / (float)Math.Max(1, pixels);
+        shinyRatio = (float)shiny / (float)Math.Max(1, pixels);
+    }
+
+    private static float HistPercentile(int[] hist, int total, int pct) {
+        int target = Math.Max(1, (int)((long)total * (long)pct / 100L));
+        int acc = 0;
+        for (int v = 0; v < 256; v = v + 1) {
+            acc = acc + hist[v];
+            if (acc >= target) { return (float)v / 255.0f; }
+        }
+        return 1.0f;
+    }
+
+    private static float Smoothstep(float edge0, float edge1, float x) {
+        float denom = edge1 - edge0;
+        if (Math.Abs(denom) < 1.0e-6f) { return x >= edge1 ? 1.0f : 0.0f; }
+        float t = Math.Clamp((x - edge0) / denom, 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    }
+
+    private static float SrgbToLinear(float c) {
+        if (c <= 0.04045f) { return c / 12.92f; }
+        return (float)Math.Pow((double)((c + 0.055f) / 1.055f), 2.4);
+    }
+
+    private static float LinearToSrgb(float c) {
+        if (c <= 0.0031308f) { return c * 12.92f; }
+        return (float)(1.055 * Math.Pow((double)c, 1.0 / 2.4) - 0.055);
+    }
+}

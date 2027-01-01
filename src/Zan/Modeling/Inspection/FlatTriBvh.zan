@@ -472,6 +472,196 @@ internal sealed class FlatTriBvh {
         return bestSq;
     }
 
+    // Exact closest point on any triangle in the BVH, returning squared distance, original triangle index,
+    // and clamped barycentrics (outU for B, outV for C, 1 - outU - outV for A).
+    public float ClosestPointTriangle(float px, float py, float pz, float upperBoundSq,
+                                      out int outOrigTri, out float outU, out float outV) {
+        outOrigTri = -1;
+        outU = 0.0f;
+        outV = 0.0f;
+        if (this.TriCount <= 0) { return upperBoundSq; }
+        int[] stack = new int[64];
+        int sp = 0;
+        stack[sp] = 0;
+        sp = sp + 1;
+        float bestSq = upperBoundSq;
+        Vector3 query = new Vector3(px, py, pz);
+
+        while (sp > 0) {
+            sp = sp - 1;
+            int node = stack[sp];
+            float boxSq = FlatTriBvh.PointBoxDistSq(px, py, pz,
+                this.NMinX[node], this.NMinY[node], this.NMinZ[node],
+                this.NMaxX[node], this.NMaxY[node], this.NMaxZ[node]);
+            if (boxSq >= bestSq) { continue; }
+
+            int rc = this.RightOrCount[node];
+            if (rc <= 0) {
+                int first = this.LeftOrFirst[node];
+                int cnt = -rc;
+                for (int i = first; i < first + cnt; i = i + 1) {
+                    int t = this.TriOrder[i];
+                    float bu;
+                    float bv;
+                    float d2 = FlatTriBvh.PointTriClosestBary(
+                        query,
+                        new Vector3(this.Ax[t], this.Ay[t], this.Az[t]),
+                        new Vector3(this.Bx[t], this.By[t], this.Bz[t]),
+                        new Vector3(this.Cx[t], this.Cy[t], this.Cz[t]),
+                        out bu, out bv);
+                    if (d2 < bestSq) {
+                        bestSq = d2;
+                        outOrigTri = this.OrigTriIndex[t];
+                        outU = bu;
+                        outV = bv;
+                    }
+                }
+            } else {
+                int l = this.LeftOrFirst[node];
+                float dl = FlatTriBvh.PointBoxDistSq(px, py, pz,
+                    this.NMinX[l], this.NMinY[l], this.NMinZ[l],
+                    this.NMaxX[l], this.NMaxY[l], this.NMaxZ[l]);
+                float dr = FlatTriBvh.PointBoxDistSq(px, py, pz,
+                    this.NMinX[rc], this.NMinY[rc], this.NMinZ[rc],
+                    this.NMaxX[rc], this.NMaxY[rc], this.NMaxZ[rc]);
+                if (dl < dr) {
+                    if (dr < bestSq) { stack[sp] = rc; sp = sp + 1; }
+                    if (dl < bestSq) { stack[sp] = l; sp = sp + 1; }
+                } else {
+                    if (dl < bestSq) { stack[sp] = l; sp = sp + 1; }
+                    if (dr < bestSq) { stack[sp] = rc; sp = sp + 1; }
+                }
+            }
+        }
+        return bestSq;
+    }
+
+    // Normal-aware closest point query: prefers triangles with dot(faceNormal, refNormal) >= minNormalDot
+    // so thin garments and close limb gaps (inner thighs, armpits, hip seams) never snap to opposite-facing surfaces.
+    public float ClosestPointTriangleNormalAware(float px, float py, float pz,
+                                                 float nx, float ny, float nz,
+                                                 float minNormalDot, float upperBoundSq,
+                                                 out int outOrigTri, out float outU, out float outV) {
+        outOrigTri = -1;
+        outU = 0.0f;
+        outV = 0.0f;
+        if (this.TriCount <= 0) { return upperBoundSq; }
+        int[] stack = new int[64];
+        int sp = 0;
+        stack[sp] = 0;
+        sp = sp + 1;
+        float bestSq = upperBoundSq;
+        Vector3 query = new Vector3(px, py, pz);
+
+        while (sp > 0) {
+            sp = sp - 1;
+            int node = stack[sp];
+            float boxSq = FlatTriBvh.PointBoxDistSq(px, py, pz,
+                this.NMinX[node], this.NMinY[node], this.NMinZ[node],
+                this.NMaxX[node], this.NMaxY[node], this.NMaxZ[node]);
+            if (boxSq >= bestSq) { continue; }
+
+            int rc = this.RightOrCount[node];
+            if (rc <= 0) {
+                int first = this.LeftOrFirst[node];
+                int cnt = -rc;
+                for (int i = first; i < first + cnt; i = i + 1) {
+                    int t = this.TriOrder[i];
+                    float nd = this.Fnx[t] * nx + this.Fny[t] * ny + this.Fnz[t] * nz;
+                    if (nd < minNormalDot) { continue; }
+                    float bu;
+                    float bv;
+                    float d2 = FlatTriBvh.PointTriClosestBary(
+                        query,
+                        new Vector3(this.Ax[t], this.Ay[t], this.Az[t]),
+                        new Vector3(this.Bx[t], this.By[t], this.Bz[t]),
+                        new Vector3(this.Cx[t], this.Cy[t], this.Cz[t]),
+                        out bu, out bv);
+                    if (d2 < bestSq) {
+                        bestSq = d2;
+                        outOrigTri = this.OrigTriIndex[t];
+                        outU = bu;
+                        outV = bv;
+                    }
+                }
+            } else {
+                int l = this.LeftOrFirst[node];
+                float dl = FlatTriBvh.PointBoxDistSq(px, py, pz,
+                    this.NMinX[l], this.NMinY[l], this.NMinZ[l],
+                    this.NMaxX[l], this.NMaxY[l], this.NMaxZ[l]);
+                float dr = FlatTriBvh.PointBoxDistSq(px, py, pz,
+                    this.NMinX[rc], this.NMinY[rc], this.NMinZ[rc],
+                    this.NMaxX[rc], this.NMaxY[rc], this.NMaxZ[rc]);
+                if (dl < dr) {
+                    if (dr < bestSq) { stack[sp] = rc; sp = sp + 1; }
+                    if (dl < bestSq) { stack[sp] = l; sp = sp + 1; }
+                } else {
+                    if (dl < bestSq) { stack[sp] = l; sp = sp + 1; }
+                    if (dr < bestSq) { stack[sp] = rc; sp = sp + 1; }
+                }
+            }
+        }
+        return bestSq;
+    }
+
+    internal static float PointTriClosestBary(Vector3 p, Vector3 a, Vector3 b, Vector3 c,
+                                              out float outU, out float outV) {
+        Vector3 ab = Vector3.Subtract(b, a);
+        Vector3 ac = Vector3.Subtract(c, a);
+        Vector3 ap = Vector3.Subtract(p, a);
+        float d1 = Vector3.Dot(ab, ap);
+        float d2 = Vector3.Dot(ac, ap);
+        if (d1 <= 0.0f && d2 <= 0.0f) {
+            outU = 0.0f; outV = 0.0f;
+            return ap.LengthSquared();
+        }
+
+        Vector3 bp = Vector3.Subtract(p, b);
+        float d3 = Vector3.Dot(ab, bp);
+        float d4 = Vector3.Dot(ac, bp);
+        if (d3 >= 0.0f && d4 <= d3) {
+            outU = 1.0f; outV = 0.0f;
+            return bp.LengthSquared();
+        }
+
+        float vc = d1 * d4 - d3 * d2;
+        if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+            float v = d1 / Math.Max(d1 - d3, 1.0e-12f);
+            outU = v; outV = 0.0f;
+            return Vector3.Subtract(p, Vector3.Add(a, Vector3.Multiply(ab, v))).LengthSquared();
+        }
+
+        Vector3 cp = Vector3.Subtract(p, c);
+        float d5 = Vector3.Dot(ab, cp);
+        float d6 = Vector3.Dot(ac, cp);
+        if (d6 >= 0.0f && d5 <= d6) {
+            outU = 0.0f; outV = 1.0f;
+            return cp.LengthSquared();
+        }
+
+        float vb = d5 * d2 - d1 * d6;
+        if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+            float w = d2 / Math.Max(d2 - d6, 1.0e-12f);
+            outU = 0.0f; outV = w;
+            return Vector3.Subtract(p, Vector3.Add(a, Vector3.Multiply(ac, w))).LengthSquared();
+        }
+
+        float va = d3 * d6 - d5 * d4;
+        if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
+            float w = (d4 - d3) / Math.Max((d4 - d3) + (d5 - d6), 1.0e-12f);
+            outU = 1.0f - w; outV = w;
+            return Vector3.Subtract(p, Vector3.Add(b, Vector3.Multiply(Vector3.Subtract(c, b), w))).LengthSquared();
+        }
+
+        float denom = 1.0f / Math.Max(va + vb + vc, 1.0e-12f);
+        float vBary = vb * denom;
+        float wBary = vc * denom;
+        outU = vBary;
+        outV = wBary;
+        Vector3 q = Vector3.Add(a, Vector3.Add(Vector3.Multiply(ab, vBary), Vector3.Multiply(ac, wBary)));
+        return Vector3.Subtract(p, q).LengthSquared();
+    }
+
     public bool IsPointStrictlyInside(float px, float py, float pz, float clearanceTol) {
         if (this.TriCount <= 0) { return false; }
         if (px <= this.NMinX[0] + clearanceTol || px >= this.NMaxX[0] - clearanceTol
