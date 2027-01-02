@@ -1,0 +1,196 @@
+using System;
+using System.Numerics;
+using Zan.Game.Animation;
+
+namespace Zan.Modeling.Animation;
+
+// Standard action clip IDs for ArticulatedQuadrupedRig
+public static class QuadrupedActionId {
+    public const int Idle          = 0;
+    public const int Walk          = 1;
+    public const int Gallop        = 2;
+    public const int AttackCharge  = 3;
+    public const int HitReact      = 4;
+    public const int DeathCollapse = 5;
+    public const int Count         = 6;
+}
+
+// Parameterized 10-joint hierarchical FK quadruped rig driven directly by ProceduralMotionLibrary.
+// Supports elephants, warhorses, chariot mounts, lions, gazelles, and other 4-legged creatures
+// with zero per-frame allocations:
+//   Body -> FrontAppendage (elephant trunk / cavalry lance / neck-head)
+//        -> FLUpper -> FLLower
+//        -> FRUpper -> FRLower
+//        -> BLUpper -> BLLower
+//        -> BRUpper -> BRLower
+public sealed class ArticulatedQuadrupedRig {
+    public Skeleton Rig;
+    public PoseBuffer PoseBuf;
+    public AnimationClip[] Clips;
+
+    public int IdxBody;
+    public int IdxFrontAppendage;
+    public int IdxFLUpper;
+    public int IdxFLLower;
+    public int IdxFRUpper;
+    public int IdxFRLower;
+    public int IdxBLUpper;
+    public int IdxBLLower;
+    public int IdxBRUpper;
+    public int IdxBRLower;
+
+    public ArticulatedQuadrupedRig(
+        float bodyY,
+        float hipY,
+        float legSpanX,
+        float frontZ,
+        float backZ,
+        float upperLen,
+        float appOffX = 0.0f,
+        float appOffY = 0.0f,
+        float appOffZ = 0.0f
+    ) {
+        float hipRelY = hipY - bodyY;
+        Skeleton sk = new Skeleton();
+        sk.AddBone("Body",           -1, new Transform3D(new Vector3(0.0f, bodyY, 0.0f), Quaternion.Identity, Vector3.One));
+        sk.AddBone("FrontAppendage",  0, new Transform3D(new Vector3(appOffX, appOffY, appOffZ), Quaternion.Identity, Vector3.One));
+        sk.AddBone("FLUpper",         0, new Transform3D(new Vector3(-legSpanX, hipRelY, frontZ), Quaternion.Identity, Vector3.One));
+        sk.AddBone("FLLower",         2, new Transform3D(new Vector3(0.0f, -upperLen, 0.0f), Quaternion.Identity, Vector3.One));
+        sk.AddBone("FRUpper",         0, new Transform3D(new Vector3( legSpanX, hipRelY, frontZ), Quaternion.Identity, Vector3.One));
+        sk.AddBone("FRLower",         4, new Transform3D(new Vector3(0.0f, -upperLen, 0.0f), Quaternion.Identity, Vector3.One));
+        sk.AddBone("BLUpper",         0, new Transform3D(new Vector3(-legSpanX, hipRelY, backZ), Quaternion.Identity, Vector3.One));
+        sk.AddBone("BLLower",         6, new Transform3D(new Vector3(0.0f, -upperLen, 0.0f), Quaternion.Identity, Vector3.One));
+        sk.AddBone("BRUpper",         0, new Transform3D(new Vector3( legSpanX, hipRelY, backZ), Quaternion.Identity, Vector3.One));
+        sk.AddBone("BRLower",         8, new Transform3D(new Vector3(0.0f, -upperLen, 0.0f), Quaternion.Identity, Vector3.One));
+        sk.RefreshBind();
+
+        this.Rig = sk;
+        this.PoseBuf = new PoseBuffer(sk.Count());
+        this.IdxBody           = 0;
+        this.IdxFrontAppendage = 1;
+        this.IdxFLUpper        = 2;
+        this.IdxFLLower        = 3;
+        this.IdxFRUpper        = 4;
+        this.IdxFRLower        = 5;
+        this.IdxBLUpper        = 6;
+        this.IdxBLLower        = 7;
+        this.IdxBRUpper        = 8;
+        this.IdxBRLower        = 9;
+
+        this.Clips = new AnimationClip[QuadrupedActionId.Count];
+        this.Clips[QuadrupedActionId.Idle]          = ProceduralMotionLibrary.BuildQuadrupedIdle(sk);
+        this.Clips[QuadrupedActionId.Walk]          = ProceduralMotionLibrary.BuildQuadrupedWalk(sk);
+        this.Clips[QuadrupedActionId.Gallop]        = ProceduralMotionLibrary.BuildQuadrupedArticulatedGallop(sk);
+        this.Clips[QuadrupedActionId.AttackCharge]  = ProceduralMotionLibrary.BuildQuadrupedAttackCharge(sk);
+        this.Clips[QuadrupedActionId.HitReact]      = ProceduralMotionLibrary.BuildQuadrupedHitReact(sk);
+        this.Clips[QuadrupedActionId.DeathCollapse] = ProceduralMotionLibrary.BuildQuadrupedDeathCollapse(sk);
+    }
+
+    public float ClipDuration(int actionId) {
+        if (actionId < 0 || actionId >= this.Clips.Length) { return 1.0f; }
+        float d = this.Clips[actionId].Duration;
+        return d > 1.0e-4f ? d : 1.0f;
+    }
+
+    public void Evaluate(int actionId, float timeSec, bool loop = true) {
+        int id = (actionId >= 0 && actionId < this.Clips.Length) ? actionId : QuadrupedActionId.Idle;
+        AnimationClip clip = this.Clips[id];
+        float dur = clip.Duration > 1.0e-4f ? clip.Duration : 1.0f;
+        float t = timeSec;
+        if (loop) {
+            t = t - (float)Math.Floor((double)(t / dur)) * dur;
+        } else {
+            if (t < 0.0f) { t = 0.0f; }
+            if (t > dur)  { t = dur; }
+        }
+        clip.ApplyTo(this.Rig, t, this.PoseBuf);
+        this.Rig.ComputeWorldPoses();
+    }
+
+    public void WriteBoneMatrix(
+        int boneIdx,
+        float rootX, float rootY, float rootZ,
+        float yawRad, float scale,
+        float[] outColMajor16
+    ) {
+        Transform3D wp = this.Rig.WorldPose(boneIdx);
+        double halfY = (double)yawRad * 0.5;
+        Quaternion qYaw = new Quaternion(0.0f, (float)Math.Sin(halfY), 0.0f, (float)Math.Cos(halfY));
+
+        Vector3 lp = new Vector3(wp.Position.X * scale, wp.Position.Y * scale, wp.Position.Z * scale);
+        Vector3 rp = Quaternion.Rotate(lp, qYaw);
+        float tx = rootX + rp.X;
+        float ty = rootY + rp.Y;
+        float tz = rootZ + rp.Z;
+
+        Quaternion q = Quaternion.Multiply(qYaw, wp.Rotation);
+        float qLen = (float)Math.Sqrt((double)(q.X * q.X + q.Y * q.Y + q.Z * q.Z + q.W * q.W));
+        if (qLen > 1.0e-6f) {
+            float inv = 1.0f / qLen;
+            q = new Quaternion(q.X * inv, q.Y * inv, q.Z * inv, q.W * inv);
+        } else {
+            q = Quaternion.Identity;
+        }
+
+        float x = q.X; float y = q.Y; float z = q.Z; float w = q.W;
+        float r00 = 1.0f - 2.0f * (y * y + z * z);
+        float r01 = 2.0f * (x * y - z * w);
+        float r02 = 2.0f * (x * z + y * w);
+
+        float r10 = 2.0f * (x * y + z * w);
+        float r11 = 1.0f - 2.0f * (x * x + z * z);
+        float r12 = 2.0f * (y * z - x * w);
+
+        float r20 = 2.0f * (x * z - y * w);
+        float r21 = 2.0f * (y * z + x * w);
+        float r22 = 1.0f - 2.0f * (x * x + y * y);
+
+        outColMajor16[0]  = r00 * scale; outColMajor16[1]  = r10 * scale; outColMajor16[2]  = r20 * scale; outColMajor16[3]  = 0.0f;
+        outColMajor16[4]  = r01 * scale; outColMajor16[5]  = r11 * scale; outColMajor16[6]  = r21 * scale; outColMajor16[7]  = 0.0f;
+        outColMajor16[8]  = r02 * scale; outColMajor16[9]  = r12 * scale; outColMajor16[10] = r22 * scale; outColMajor16[11] = 0.0f;
+        outColMajor16[12] = tx;          outColMajor16[13] = ty;          outColMajor16[14] = tz;          outColMajor16[15] = 1.0f;
+    }
+
+    public void WriteAttachedMatrix(
+        int boneIdx,
+        float localOffX, float localOffY, float localOffZ,
+        float rootX, float rootY, float rootZ,
+        float yawRad, float scale,
+        float[] outColMajor16
+    ) {
+        Transform3D wp = this.Rig.WorldPose(boneIdx);
+        Vector3 offWorld = Quaternion.Rotate(new Vector3(localOffX, localOffY, localOffZ), wp.Rotation);
+        Vector3 combined = Vector3.Add(wp.Position, offWorld);
+
+        double halfY = (double)yawRad * 0.5;
+        Quaternion qYaw = new Quaternion(0.0f, (float)Math.Sin(halfY), 0.0f, (float)Math.Cos(halfY));
+        Vector3 rp = Quaternion.Rotate(new Vector3(combined.X * scale, combined.Y * scale, combined.Z * scale), qYaw);
+
+        Quaternion q = Quaternion.Multiply(qYaw, wp.Rotation);
+        float qLen = (float)Math.Sqrt((double)(q.X * q.X + q.Y * q.Y + q.Z * q.Z + q.W * q.W));
+        if (qLen > 1.0e-6f) {
+            float inv = 1.0f / qLen;
+            q = new Quaternion(q.X * inv, q.Y * inv, q.Z * inv, q.W * inv);
+        } else {
+            q = Quaternion.Identity;
+        }
+
+        float x = q.X; float y = q.Y; float z = q.Z; float w = q.W;
+        float r00 = 1.0f - 2.0f * (y * y + z * z);
+        float r01 = 2.0f * (x * y - z * w);
+        float r02 = 2.0f * (x * z + y * w);
+
+        float r10 = 2.0f * (x * y + z * w);
+        float r11 = 1.0f - 2.0f * (x * x + z * z);
+        float r12 = 2.0f * (y * z - x * w);
+
+        float r20 = 2.0f * (x * z - y * w);
+        float r21 = 2.0f * (y * z + x * w);
+        float r22 = 1.0f - 2.0f * (x * x + y * y);
+
+        outColMajor16[0]  = r00 * scale; outColMajor16[1]  = r10 * scale; outColMajor16[2]  = r20 * scale; outColMajor16[3]  = 0.0f;
+        outColMajor16[4]  = r01 * scale; outColMajor16[5]  = r11 * scale; outColMajor16[6]  = r21 * scale; outColMajor16[7]  = 0.0f;
+        outColMajor16[8]  = r02 * scale; outColMajor16[9]  = r12 * scale; outColMajor16[10] = r22 * scale; outColMajor16[11] = 0.0f;
+        outColMajor16[12] = rootX + rp.X; outColMajor16[13] = rootY + rp.Y; outColMajor16[14] = rootZ + rp.Z; outColMajor16[15] = 1.0f;
+    }
+}

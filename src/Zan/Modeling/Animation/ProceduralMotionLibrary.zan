@@ -488,4 +488,218 @@ public static class ProceduralMotionLibrary {
         }
         return clip;
     }
+
+    // Helper: direct bone-name lookup for ArticulatedQuadrupedRig (exact name match)
+    private static void AddQuadRot(AnimationClip clip, Skeleton rig, string boneName, float t, float px, float py, float pz) {
+        int idx = rig.IndexOf(boneName);
+        if (idx < 0) { return; }
+        Quaternion bindR = rig.BindPose(idx).Rotation;
+        clip.AddRotationKey(boneName, t, Quaternion.Multiply(bindR, ProceduralMotionLibrary.EulerDeg(px, py, pz)));
+    }
+
+    private static void AddQuadPosOffset(AnimationClip clip, Skeleton rig, string boneName, float t, Vector3 offset) {
+        int idx = rig.IndexOf(boneName);
+        if (idx < 0) { return; }
+        Vector3 bindP = rig.BindPose(idx).Position;
+        clip.AddPositionKey(boneName, t, Vector3.Add(bindP, offset));
+    }
+
+    private static float MeasureQuadBodyY(Skeleton rig) {
+        int idx = rig.IndexOf("Body");
+        if (idx < 0) { return 0.70f; }
+        float y = rig.BindPose(idx).Position.Y;
+        return y > 0.15f ? y : 0.70f;
+    }
+
+    // 10. Articulated Quadruped Idle (organic breathing heave, subtle weight shift, gentle trunk/appendage sway)
+    public static AnimationClip BuildQuadrupedIdle(Skeleton rig, float duration = 2.4f) {
+        float d = Math.Max(0.4f, duration);
+        AnimationClip clip = new AnimationClip("Quadruped_Idle", d);
+        float bodyY = ProceduralMotionLibrary.MeasureQuadBodyY(rig);
+        int samples = 12;
+        for (int i = 0; i <= samples; i = i + 1) {
+            float u = (float)i / (float)samples;
+            float t = u * d;
+            float ph = u * 6.2831853f;
+            float breath = (float)Math.Sin((double)ph);
+            float sway = (float)Math.Sin((double)(ph * 0.5f));
+
+            ProceduralMotionLibrary.AddQuadPosOffset(clip, rig, "Body", t, new Vector3(0.0f, breath * 0.012f * bodyY, 0.0f));
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "Body", t, breath * 1.4f, 0.0f, sway * 1.2f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FrontAppendage", t, breath * 5.0f, sway * 4.5f, 0.0f);
+        }
+        return clip;
+    }
+
+    // 11. Articulated Quadruped Walk (4-beat heavy stride with realistic knee flexion on swing phase)
+    public static AnimationClip BuildQuadrupedWalk(Skeleton rig, float duration = 1.05f) {
+        float d = Math.Max(0.35f, duration);
+        AnimationClip clip = new AnimationClip("Quadruped_Walk", d);
+        float bodyY = ProceduralMotionLibrary.MeasureQuadBodyY(rig);
+        int samples = 16;
+        for (int i = 0; i <= samples; i = i + 1) {
+            float u = (float)i / (float)samples;
+            float t = u * d;
+            float ph = u * 6.2831853f;
+            float s = (float)Math.Sin((double)ph);
+            float c = (float)Math.Cos((double)ph);
+            float bounce = Math.Abs(s) * 0.045f * bodyY;
+
+            ProceduralMotionLibrary.AddQuadPosOffset(clip, rig, "Body", t, new Vector3(0.0f, bounce - 0.015f * bodyY, 0.0f));
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "Body", t, c * 2.5f, 0.0f, s * 3.5f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FrontAppendage", t, s * 10.0f, c * 5.0f, 0.0f);
+
+            // 4-beat diagonal walk phase offsets
+            float pFL = ph;
+            float pBR = ph + 0.35f;
+            float pFR = ph + 3.14159265f;
+            float pBL = ph + 3.14159265f + 0.35f;
+
+            float flUp = (float)Math.Sin((double)pFL) * 24.0f;
+            float flLo = Math.Max(0.0f, -(float)Math.Cos((double)pFL)) * 36.0f;
+            float frUp = (float)Math.Sin((double)pFR) * 24.0f;
+            float frLo = Math.Max(0.0f, -(float)Math.Cos((double)pFR)) * 36.0f;
+            float blUp = (float)Math.Sin((double)pBL) * 24.0f;
+            float blLo = Math.Max(0.0f, -(float)Math.Cos((double)pBL)) * 36.0f;
+            float brUp = (float)Math.Sin((double)pBR) * 24.0f;
+            float brLo = Math.Max(0.0f, -(float)Math.Cos((double)pBR)) * 36.0f;
+
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FLUpper", t, flUp, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FLLower", t, flLo, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FRUpper", t, frUp, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FRLower", t, frLo, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "BLUpper", t, blUp, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "BLLower", t, blLo, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "BRUpper", t, brUp, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "BRLower", t, brLo, 0.0f, 0.0f);
+        }
+        return clip;
+    }
+
+    // 12. Articulated Quadruped Gallop (bounding transverse gallop with deep knee tuck & body pitch)
+    public static AnimationClip BuildQuadrupedArticulatedGallop(Skeleton rig, float duration = 0.62f) {
+        float d = Math.Max(0.25f, duration);
+        AnimationClip clip = new AnimationClip("Quadruped_ArticulatedGallop", d);
+        float bodyY = ProceduralMotionLibrary.MeasureQuadBodyY(rig);
+        int samples = 16;
+        for (int i = 0; i <= samples; i = i + 1) {
+            float u = (float)i / (float)samples;
+            float t = u * d;
+            float ph = u * 6.2831853f;
+            float s = (float)Math.Sin((double)ph);
+            float c = (float)Math.Cos((double)ph);
+            float lift = Math.Abs(s) * 0.11f * bodyY;
+
+            ProceduralMotionLibrary.AddQuadPosOffset(clip, rig, "Body", t, new Vector3(0.0f, lift - 0.03f * bodyY, 0.0f));
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "Body", t, s * 9.5f, 0.0f, c * 2.5f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FrontAppendage", t, -s * 12.0f, 0.0f, 0.0f);
+
+            // Transverse gallop: front pair leads, hind pair counter-drives
+            float pFL = ph;
+            float pFR = ph + 0.55f;
+            float pBL = ph + 3.14159265f;
+            float pBR = ph + 3.14159265f + 0.55f;
+
+            float flUp = (float)Math.Sin((double)pFL) * 38.0f - 4.0f;
+            float flLo = Math.Max(0.0f, -(float)Math.Cos((double)pFL)) * 58.0f + 6.0f;
+            float frUp = (float)Math.Sin((double)pFR) * 38.0f - 4.0f;
+            float frLo = Math.Max(0.0f, -(float)Math.Cos((double)pFR)) * 58.0f + 6.0f;
+            float blUp = (float)Math.Sin((double)pBL) * 40.0f + 4.0f;
+            float blLo = Math.Max(0.0f, -(float)Math.Cos((double)pBL)) * 52.0f + 8.0f;
+            float brUp = (float)Math.Sin((double)pBR) * 40.0f + 4.0f;
+            float brLo = Math.Max(0.0f, -(float)Math.Cos((double)pBR)) * 52.0f + 8.0f;
+
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FLUpper", t, flUp, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FLLower", t, flLo, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FRUpper", t, frUp, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FRLower", t, frLo, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "BLUpper", t, blUp, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "BLLower", t, blLo, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "BRUpper", t, brUp, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "BRLower", t, brLo, 0.0f, 0.0f);
+        }
+        return clip;
+    }
+
+    // 13. Articulated Quadruped Attack / Charge Slam (rear-up windup -> explosive stomp & trunk/lance thrust -> recovery)
+    public static AnimationClip BuildQuadrupedAttackCharge(Skeleton rig, float duration = 0.85f) {
+        float d = Math.Max(0.35f, duration);
+        AnimationClip clip = new AnimationClip("Quadruped_AttackCharge", d);
+        float bodyY = ProceduralMotionLibrary.MeasureQuadBodyY(rig);
+        float[] kt     = new float[] { 0.0f, 0.30f * d, 0.50f * d, 0.62f * d, 0.82f * d, d };
+        float[] bodyP  = new float[] { 0.0f, -15.0f, 7.5f, 8.0f, 2.0f, 0.0f };
+        float[] bodyDy = new float[] { 0.0f, 0.11f, -0.05f, -0.05f, -0.01f, 0.0f };
+        float[] bodyDz = new float[] { 0.0f, -0.06f, 0.14f, 0.14f, 0.04f, 0.0f };
+        float[] appP   = new float[] { 0.0f, -56.0f, 32.0f, 34.0f, 10.0f, 0.0f };
+        float[] fUp    = new float[] { 0.0f, -44.0f, 16.0f, 14.0f, 4.0f, 0.0f };
+        float[] fLo    = new float[] { 0.0f, 54.0f, 10.0f, 10.0f, 4.0f, 0.0f };
+        float[] bUp    = new float[] { 0.0f, 16.0f, -18.0f, -16.0f, -5.0f, 0.0f };
+        float[] bLo    = new float[] { 0.0f, 18.0f, 14.0f, 12.0f, 4.0f, 0.0f };
+
+        for (int i = 0; i < kt.Length; i = i + 1) {
+            float t = kt[i];
+            ProceduralMotionLibrary.AddQuadPosOffset(clip, rig, "Body", t, new Vector3(0.0f, bodyDy[i] * bodyY, bodyDz[i] * bodyY));
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "Body", t, bodyP[i], 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FrontAppendage", t, appP[i], 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FLUpper", t, fUp[i], 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FLLower", t, fLo[i], 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FRUpper", t, fUp[i] * 0.92f, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FRLower", t, fLo[i] * 0.92f, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "BLUpper", t, bUp[i], 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "BLLower", t, bLo[i], 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "BRUpper", t, bUp[i], 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "BRLower", t, bLo[i], 0.0f, 0.0f);
+        }
+        return clip;
+    }
+
+    // 14. Articulated Quadruped Hit-React (sharp recoil stagger & recovery)
+    public static AnimationClip BuildQuadrupedHitReact(Skeleton rig, float duration = 0.45f) {
+        float d = Math.Max(0.20f, duration);
+        AnimationClip clip = new AnimationClip("Quadruped_HitReact", d);
+        float bodyY = ProceduralMotionLibrary.MeasureQuadBodyY(rig);
+        float[] kt = new float[] { 0.0f, 0.28f * d, 0.62f * d, d };
+        float[] w  = new float[] { 0.0f, 1.0f, 0.42f, 0.0f };
+        for (int i = 0; i < kt.Length; i = i + 1) {
+            float k = w[i];
+            ProceduralMotionLibrary.AddQuadPosOffset(clip, rig, "Body", kt[i], new Vector3(0.0f, -0.05f * bodyY * k, -0.07f * bodyY * k));
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "Body", kt[i], -10.0f * k, 4.0f * k, 6.0f * k);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FrontAppendage", kt[i], -26.0f * k, 12.0f * k, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FLUpper", kt[i], -16.0f * k, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FLLower", kt[i],  24.0f * k, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FRUpper", kt[i], -12.0f * k, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FRLower", kt[i],  20.0f * k, 0.0f, 0.0f);
+        }
+        return clip;
+    }
+
+    // 15. Articulated Quadruped Death Collapse (knees buckle, body rolls onto its side on the ground)
+    public static AnimationClip BuildQuadrupedDeathCollapse(Skeleton rig, float duration = 0.90f) {
+        float d = Math.Max(0.35f, duration);
+        AnimationClip clip = new AnimationClip("Quadruped_DeathCollapse", d);
+        float bodyY = ProceduralMotionLibrary.MeasureQuadBodyY(rig);
+        float dropMax = bodyY * 0.62f;
+        float[] kt    = new float[] { 0.0f, 0.28f * d, 0.65f * d, d };
+        float[] drop  = new float[] { 0.0f, -0.22f * dropMax, -0.82f * dropMax, -dropMax };
+        float[] roll  = new float[] { 0.0f, 18.0f, 68.0f, 84.0f };
+        float[] pitch = new float[] { 0.0f, 10.0f, 8.0f, 5.0f };
+        float[] upAng = new float[] { 0.0f, -22.0f, -34.0f, -28.0f };
+        float[] loAng = new float[] { 0.0f, 48.0f, 64.0f, 52.0f };
+
+        for (int i = 0; i < kt.Length; i = i + 1) {
+            float t = kt[i];
+            ProceduralMotionLibrary.AddQuadPosOffset(clip, rig, "Body", t, new Vector3(0.0f, drop[i], 0.0f));
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "Body", t, pitch[i], 0.0f, roll[i]);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FrontAppendage", t, 28.0f * (float)i / 3.0f, 18.0f * (float)i / 3.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FLUpper", t, upAng[i], 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FLLower", t, loAng[i], 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FRUpper", t, upAng[i] * 0.75f, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "FRLower", t, loAng[i] * 0.85f, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "BLUpper", t, -upAng[i] * 0.70f, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "BLLower", t, loAng[i] * 0.90f, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "BRUpper", t, -upAng[i] * 0.55f, 0.0f, 0.0f);
+            ProceduralMotionLibrary.AddQuadRot(clip, rig, "BRLower", t, loAng[i] * 0.75f, 0.0f, 0.0f);
+        }
+        return clip;
+    }
 }
