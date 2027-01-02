@@ -1,0 +1,242 @@
+using System;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.MeshOps;
+using Zan.Modeling.MeshOps.Sculpting;
+
+namespace Zan.Modeling.Props;
+
+// Pure-Zan Parametric Armor Craft Workshop:
+// - CurvedPlate: Watertight multi-segment cylindrical curved shell (front, back, stitched 4 rims)
+//   for shields, shin greaves, helmet visors, neck guards, and cheek plates.
+// - BuildLoricaBand: Tapered elliptical revolved cuirass lames (Lorica Segmentata).
+// - BuildPauldronCap: Layered curved deltoid-hugging shoulder pauldron cap.
+// - BuildRomanScutum: Complete curved Imperial Roman Scutum with bronze binding rims,
+//   conformal gilded Eagle Wings (Alae), Thunderbolt (Fulmen) relief, spine, and revolved Umbo boss.
+// - BuildRomanGaleaHelmet: Complete Imperial Galea helmet with turned dome, curved visor/neck/cheek guards,
+//   gilded crest fork, and smooth organic horsehair Crista plume.
+public static class ArmorCraftBuilder {
+    public static Mesh3D CurvedPlate(float arcWidth, float height, float thickness, float radius, int segs = 14) {
+        int n = Math.Max(4, segs);
+        float rOut = Math.Max(0.05f, radius);
+        float rIn = Math.Max(0.02f, rOut - Math.Max(0.004f, thickness));
+        float halfAng = (arcWidth * 0.5f) / rOut;
+        float hy = height * 0.5f;
+        Mesh3D m = new Mesh3D();
+
+        int outBase = 0;
+        for (int i = 0; i <= n; i = i + 1) {
+            float u = (float)i / (float)n;
+            float ang = -halfAng + u * (2.0f * halfAng);
+            float sa = (float)Math.Sin((double)ang);
+            float ca = (float)Math.Cos((double)ang);
+            float x = sa * rOut;
+            float z = (ca - 1.0f) * rOut;
+            m.Vertex(x, -hy, z, sa, 0.0f, ca, u, 0.0f);
+            m.Vertex(x,  hy, z, sa, 0.0f, ca, u, 1.0f);
+        }
+        for (int i = 0; i < n; i = i + 1) {
+            int a = outBase + i * 2;
+            int b = a + 1;
+            int c = a + 2;
+            int d = a + 3;
+            m.Triangle(a, c, d);
+            m.Triangle(a, d, b);
+        }
+
+        int inBase = m.VertexCount();
+        for (int i = 0; i <= n; i = i + 1) {
+            float u = (float)i / (float)n;
+            float ang = -halfAng + u * (2.0f * halfAng);
+            float sa = (float)Math.Sin((double)ang);
+            float ca = (float)Math.Cos((double)ang);
+            float x = sa * rIn;
+            float z = (ca - 1.0f) * rIn - (rOut - rIn);
+            m.Vertex(x, -hy, z, -sa, 0.0f, -ca, u, 0.0f);
+            m.Vertex(x,  hy, z, -sa, 0.0f, -ca, u, 1.0f);
+        }
+        for (int i = 0; i < n; i = i + 1) {
+            int a = inBase + i * 2;
+            int b = a + 1;
+            int c = a + 2;
+            int d = a + 3;
+            m.Triangle(a, d, c);
+            m.Triangle(a, b, d);
+        }
+
+        for (int i = 0; i < n; i = i + 1) {
+            int ob0 = outBase + i * 2; int ot0 = ob0 + 1;
+            int ob1 = ob0 + 2;         int ot1 = ob1 + 1;
+            int ib0 = inBase + i * 2;  int it0 = ib0 + 1;
+            int ib1 = ib0 + 2;         int it1 = ib1 + 1;
+            m.Triangle(ot0, ot1, it1);
+            m.Triangle(ot0, it1, it0);
+            m.Triangle(ob0, ib1, ob1);
+            m.Triangle(ob0, ib0, ib1);
+        }
+        int oL0 = outBase; int oL1 = outBase + 1; int iL0 = inBase; int iL1 = inBase + 1;
+        m.Triangle(oL0, oL1, iL1); m.Triangle(oL0, iL1, iL0);
+        int oR0 = outBase + n * 2; int oR1 = oR0 + 1; int iR0 = inBase + n * 2; int iR1 = iR0 + 1;
+        m.Triangle(oR0, iR1, oR1); m.Triangle(oR0, iR0, iR1);
+        return m;
+    }
+
+    public static Mesh3D BuildLoricaBand(float rx, float rz, float bandHeight, int radialSegs = 28) {
+        float bh = Math.Max(0.01f, bandHeight);
+        Vector2[] prof = new Vector2[] {
+            new Vector2(0.95f, 0.00f),
+            new Vector2(1.02f, bh * 0.16f),
+            new Vector2(1.01f, bh * 0.86f),
+            new Vector2(0.94f, bh)
+        };
+        Mesh3D band = Shapes.Revolve(prof, Math.Max(12, radialSegs), true);
+        return MeshRefiner.TransformMesh(band, Vector3.Zero, Quaternion.Identity, new Vector3(rx, 1.0f, rz));
+    }
+
+    public static Mesh3D BuildPauldronCap(float baseRadius, float capHeight, int radialSegs = 24) {
+        float r = Math.Max(0.02f, baseRadius);
+        float ch = Math.Max(0.015f, capHeight);
+        Vector2[] prof = new Vector2[] {
+            new Vector2(r, 0.000f),
+            new Vector2(r * 0.95f, ch * 0.42f),
+            new Vector2(r * 0.66f, ch * 0.85f),
+            new Vector2(0.000f, ch)
+        };
+        return Shapes.Revolve(prof, Math.Max(12, radialSegs), true);
+    }
+
+    public static GamePropModel BuildRomanScutum(
+        string name = "RomanScutum",
+        float arcWidth = 0.58f,
+        float height = 0.92f,
+        float radius = 0.48f,
+        int boardColor = 0x921818,
+        int trimColor = 0xD4A446) {
+        GamePropModel shield = new GamePropModel();
+        shield.Name = name != null && name != "" ? name : "RomanScutum";
+        float scRad = Math.Max(0.16f, radius);
+        float w = Math.Max(0.24f, arcWidth);
+        float h = Math.Max(0.36f, height);
+
+        Mesh3D curvedBoard = ArmorCraftBuilder.CurvedPlate(w, h, 0.022f, scRad, 16);
+        shield.AddPart("ScutumBoard", curvedBoard, boardColor, 0.46f, 0.06f);
+
+        for (int s = -1; s <= 1; s = s + 2) {
+            Mesh3D rim = ArmorCraftBuilder.CurvedPlate(w + 0.02f, 0.032f, 0.030f, scRad, 16);
+            rim = MeshRefiner.TransformMesh(rim, new Vector3(0.0f, (float)s * (h * 0.498f), 0.0f), Quaternion.Identity, Vector3.One);
+            shield.AddPart(s < 0 ? "ScutumRimBot" : "ScutumRimTop", rim, trimColor, 0.26f, 0.92f);
+        }
+
+        float halfAng = (w * 0.5f) / scRad;
+        float edgeX = (float)Math.Sin((double)halfAng) * scRad;
+        float edgeZ = ((float)Math.Cos((double)halfAng) - 1.0f) * scRad;
+        for (int s = -1; s <= 1; s = s + 2) {
+            Mesh3D sideRim = Shapes.BeveledBox(0.026f, h, 0.030f, 0.005f);
+            sideRim = MeshRefiner.TransformMesh(sideRim,
+                new Vector3((float)s * edgeX, 0.0f, edgeZ),
+                Quaternion.FromEulerDegrees(0.0f, (float)s * -(halfAng * 57.29578f), 0.0f), Vector3.One);
+            shield.AddPart(s < 0 ? "ScutumRimL" : "ScutumRimR", sideRim, trimColor, 0.26f, 0.92f);
+        }
+
+        float sxScale = w / 0.58f;
+        float syScale = h / 0.92f;
+        for (int sx = -1; sx <= 1; sx = sx + 2) {
+            for (int sy = -1; sy <= 1; sy = sy + 2) {
+                float fsx = (float)sx;
+                float fsy = (float)sy;
+                float bx = fsx * 0.135f * sxScale;
+                float bAng = bx / scRad;
+                float bz = ((float)Math.Cos((double)bAng) - 1.0f) * scRad + 0.015f;
+                Mesh3D bolt = Shapes.BeveledBox(0.22f * sxScale, 0.022f * syScale, 0.012f, 0.004f);
+                bolt = MeshRefiner.TransformMesh(bolt,
+                    new Vector3(bx, fsy * 0.22f * syScale, bz),
+                    Quaternion.FromEulerDegrees(0.0f, fsx * -(Math.Abs(bAng) * 57.29578f), fsx * fsy * 48.0f), Vector3.One);
+                shield.AddPart("ScutumFulmen_" + sx.ToString() + "_" + sy.ToString(), bolt, trimColor, 0.24f, 0.94f);
+
+                float wx = fsx * 0.145f * sxScale;
+                float wAng = wx / scRad;
+                float wz = ((float)Math.Cos((double)wAng) - 1.0f) * scRad + 0.016f;
+                Mesh3D wing = Shapes.BeveledBox(0.17f * sxScale, 0.032f * syScale, 0.012f, 0.004f);
+                wing = MeshRefiner.TransformMesh(wing,
+                    new Vector3(wx, fsy * 0.09f * syScale, wz),
+                    Quaternion.FromEulerDegrees(0.0f, fsx * -(Math.Abs(wAng) * 57.29578f), fsx * fsy * 18.0f), Vector3.One);
+                shield.AddPart("ScutumWing_" + sx.ToString() + "_" + sy.ToString(), wing, trimColor, 0.24f, 0.94f);
+            }
+        }
+
+        Mesh3D spine = Shapes.BeveledBox(0.048f * sxScale, h * 0.85f, 0.024f, 0.006f);
+        spine = MeshRefiner.TransformMesh(spine, new Vector3(0.0f, 0.0f, 0.016f), Quaternion.Identity, Vector3.One);
+        shield.AddPart("ScutumSpine", spine, trimColor, 0.26f, 0.92f);
+
+        float bossR = 0.110f * sxScale;
+        Vector2[] bossProf = new Vector2[] {
+            new Vector2(bossR, 0.000f),
+            new Vector2(bossR * 0.87f, 0.022f),
+            new Vector2(bossR * 0.47f, 0.048f),
+            new Vector2(0.000f, 0.058f)
+        };
+        Mesh3D bossY = Shapes.Revolve(bossProf, 24, true);
+        Mesh3D bossZ = MeshRefiner.TransformMesh(bossY, new Vector3(0.0f, 0.0f, 0.016f),
+            Quaternion.FromEulerDegrees(90.0f, 0.0f, 0.0f), Vector3.One);
+        shield.AddPart("ScutumUmbo", bossZ, trimColor, 0.22f, 0.94f);
+
+        shield.SetSocket("Grip", new Vector3(0.0f, 0.0f, -0.045f));
+        return shield;
+    }
+
+    public static GamePropModel BuildRomanGaleaHelmet(
+        string name = "ImperialGalea",
+        int bronzeColor = 0xC29448,
+        int goldColor = 0xD2A44E,
+        int crestColor = 0xBC181A) {
+        GamePropModel helm = new GamePropModel();
+        helm.Name = name != null && name != "" ? name : "ImperialGalea";
+
+        Vector2[] domeProf = new Vector2[] {
+            new Vector2(0.144f, -0.018f),
+            new Vector2(0.138f,  0.018f),
+            new Vector2(0.134f,  0.074f),
+            new Vector2(0.114f,  0.124f),
+            new Vector2(0.068f,  0.160f),
+            new Vector2(0.000f,  0.172f)
+        };
+        Mesh3D dome = Shapes.Revolve(domeProf, 28, true);
+        helm.AddPart("GaleaDome", dome, bronzeColor, 0.28f, 0.92f);
+
+        Mesh3D visor = ArmorCraftBuilder.CurvedPlate(0.24f, 0.036f, 0.014f, 0.142f, 14);
+        visor = MeshRefiner.TransformMesh(visor, new Vector3(0.0f, 0.036f, 0.144f), Quaternion.FromEulerDegrees(-56.0f, 0.0f, 0.0f), Vector3.One);
+        helm.AddPart("GaleaVisor", visor, goldColor, 0.24f, 0.94f);
+
+        Mesh3D neckGuard = ArmorCraftBuilder.CurvedPlate(0.26f, 0.088f, 0.014f, 0.150f, 14);
+        neckGuard = MeshRefiner.TransformMesh(neckGuard, new Vector3(0.0f, -0.026f, -0.148f), Quaternion.FromEulerDegrees(-42.0f, 180.0f, 0.0f), Vector3.One);
+        helm.AddPart("GaleaNeckGuard", neckGuard, bronzeColor, 0.30f, 0.90f);
+
+        for (int s = -1; s <= 1; s = s + 2) {
+            Mesh3D cheek = ArmorCraftBuilder.CurvedPlate(0.072f, 0.092f, 0.012f, 0.120f, 8);
+            cheek = MeshRefiner.TransformMesh(cheek, new Vector3((float)s * 0.120f, -0.044f, 0.026f),
+                Quaternion.FromEulerDegrees(0.0f, (float)s * 76.0f, (float)s * 12.0f), Vector3.One);
+            helm.AddPart(s < 0 ? "CheekGuardL" : "CheekGuardR", cheek, bronzeColor, 0.28f, 0.92f);
+        }
+
+        Mesh3D crestStem = Shapes.BeveledBox(0.026f, 0.058f, 0.040f, 0.006f);
+        crestStem = MeshRefiner.TransformMesh(crestStem, new Vector3(0.0f, 0.186f, 0.0f), Quaternion.Identity, Vector3.One);
+        helm.AddPart("CrestStem", crestStem, goldColor, 0.20f, 0.96f);
+
+        Vector3[] plumePts = new Vector3[] {
+            new Vector3(0.0f, 0.085f, -0.190f),
+            new Vector3(0.0f, 0.195f, -0.152f),
+            new Vector3(0.0f, 0.265f, -0.060f),
+            new Vector3(0.0f, 0.280f,  0.048f),
+            new Vector3(0.0f, 0.240f,  0.135f),
+            new Vector3(0.0f, 0.175f,  0.155f)
+        };
+        float[] plumeRad = new float[] { 0.018f, 0.044f, 0.056f, 0.054f, 0.040f, 0.016f };
+        Mesh3D crista = OrganicStructureBuilder.BuildZSphereChain(plumePts, plumeRad, 18, 6, true, 0.09f, 18.0f, 38.0f);
+        crista = MeshRefiner.TransformMesh(crista, Vector3.Zero, Quaternion.Identity, new Vector3(0.56f, 1.12f, 1.0f));
+        helm.AddPart("CrimsonCrista", crista, crestColor, 0.66f, 0.0f);
+
+        helm.SetSocket("HeadMount", Vector3.Zero);
+        return helm;
+    }
+}

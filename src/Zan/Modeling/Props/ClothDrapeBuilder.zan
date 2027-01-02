@@ -1,0 +1,172 @@
+using System;
+using System.Numerics;
+using Zan.Game.Render3D;
+
+namespace Zan.Modeling.Props;
+
+// Pure-Zan Parametric Cloth & Drapery Builder:
+// - BuildDrapedCloak: Double-sided shoulder-to-calf draped military cloak with harmonic pleats & flared hem.
+// - BuildPleatedSkirt: Closed elliptical pleated war-skirt / tunic hem with smooth vertical folds.
+// - BuildDrapedBanner: Double-sided waving architectural/military banner with natural folds.
+public static class ClothDrapeBuilder {
+    private static Vector3 SafeUnit(Vector3 v) {
+        float ls = v.LengthSquared();
+        return ls > 1.0e-10f ? Vector3.Multiply(v, 1.0f / (float)Math.Sqrt((double)ls)) : Vector3.UnitZ;
+    }
+
+    // Double-sided pleated cloak draped from top edge (y = 0) down to y = -length, sweeping toward -Z
+    public static Mesh3D BuildDrapedCloak(
+        float topWidth, float botWidth, float length,
+        int segX = 18, int segY = 14,
+        float pleatCount = 5.0f, float pleatDepth = 0.014f, float sweepZ = 0.165f) {
+        int nx = Math.Max(6, segX);
+        int ny = Math.Max(6, segY);
+        int cols = nx + 1;
+        Vector3[] pts = new Vector3[(ny + 1) * cols];
+        for (int iy = 0; iy <= ny; iy = iy + 1) {
+            float v = (float)iy / (float)ny;
+            float w = topWidth + (botWidth - topWidth) * (float)Math.Pow((double)v, 0.85);
+            float y = -v * length;
+            float zSweep = -0.025f - v * sweepZ - v * v * 0.045f;
+            for (int ix = 0; ix <= nx; ix = ix + 1) {
+                float u = (float)ix / (float)nx;
+                float su = u * 2.0f - 1.0f;
+                float x = su * w * 0.5f;
+                float wrap = (1.0f - su * su) * 0.032f * (1.0f - 0.5f * v);
+                float pleat = (float)Math.Sin((double)(u * pleatCount * 6.2831853f)) * pleatDepth * (0.25f + 0.75f * v);
+                float z = zSweep - wrap + pleat;
+                pts[iy * cols + ix] = new Vector3(x, y, z);
+            }
+        }
+
+        return ClothDrapeBuilder.BuildDoubleSidedSheet(pts, nx, ny, 0.008f, -1.0f);
+    }
+
+    // Closed elliptical pleated skirt / war tunic hem from y = 0 (hem) up to y = height (waist)
+    public static Mesh3D BuildPleatedSkirt(
+        float topRx, float topRz, float botRx, float botRz, float height,
+        int radialSegs = 36, int heightSegs = 12,
+        int pleatCount = 12, float pleatDepth = 0.014f) {
+        int nr = Math.Max(16, radialSegs);
+        int nh = Math.Max(4, heightSegs);
+        int cols = nr + 1;
+        Vector3[] pts = new Vector3[(nh + 1) * cols];
+        for (int ih = 0; ih <= nh; ih = ih + 1) {
+            float v = (float)ih / (float)nh; // 0=hem, 1=waist
+            float y = v * height;
+            float flare = 1.0f - v;
+            float rx = topRx + (botRx - topRx) * (float)Math.Pow((double)flare, 0.88);
+            float rz = topRz + (botRz - topRz) * (float)Math.Pow((double)flare, 0.88);
+            float pAmp = pleatDepth * (0.18f + 0.82f * flare);
+            for (int ir = 0; ir <= nr; ir = ir + 1) {
+                float u = (float)ir / (float)nr;
+                double ang = (double)u * 6.28318530718;
+                float pleat = (float)Math.Sin(ang * (double)pleatCount) * pAmp;
+                float ca = (float)Math.Cos(ang);
+                float sa = (float)Math.Sin(ang);
+                pts[ih * cols + ir] = new Vector3(ca * (rx + pleat), y, sa * (rz + pleat));
+            }
+        }
+
+        Mesh3D m = new Mesh3D();
+        for (int ih = 0; ih <= nh; ih = ih + 1) {
+            float v = (float)ih / (float)nh;
+            for (int ir = 0; ir <= nr; ir = ir + 1) {
+                float u = (float)ir / (float)nr;
+                Vector3 p = pts[ih * cols + ir];
+                int irL = ir == 0 ? (nr - 1) : (ir - 1);
+                int irR = ir == nr ? 1 : (ir + 1);
+                Vector3 pL = pts[ih * cols + irL];
+                Vector3 pR = pts[ih * cols + irR];
+                Vector3 pD = pts[Math.Max(0, ih - 1) * cols + ir];
+                Vector3 pU = pts[Math.Min(nh, ih + 1) * cols + ir];
+                Vector3 tAng = Vector3.Subtract(pR, pL);
+                Vector3 tUp = Vector3.Subtract(pU, pD);
+                Vector3 n = ClothDrapeBuilder.SafeUnit(Vector3.Cross(tUp, tAng));
+                if (n.X * p.X + n.Z * p.Z < 0.0f) { n = Vector3.Multiply(n, -1.0f); }
+                m.Vertex(p.X, p.Y, p.Z, n.X, n.Y, n.Z, u, v);
+            }
+        }
+        for (int ih = 0; ih < nh; ih = ih + 1) {
+            for (int ir = 0; ir < nr; ir = ir + 1) {
+                int a = ih * cols + ir;
+                int b = a + 1;
+                int c = a + cols;
+                int d = c + 1;
+                m.Triangle(a, c, d);
+                m.Triangle(a, d, b);
+            }
+        }
+        return m;
+    }
+
+    // Double-sided draped banner hanging from y = 0 down to y = -length, facing +Z
+    public static Mesh3D BuildDrapedBanner(
+        float width, float length,
+        int segX = 10, int segY = 12, float waveAmp = 0.024f) {
+        int nx = Math.Max(4, segX);
+        int ny = Math.Max(4, segY);
+        int cols = nx + 1;
+        Vector3[] pts = new Vector3[(ny + 1) * cols];
+        for (int iy = 0; iy <= ny; iy = iy + 1) {
+            float v = (float)iy / (float)ny;
+            float w = width * (1.0f - 0.10f * v);
+            for (int ix = 0; ix <= nx; ix = ix + 1) {
+                float u = (float)ix / (float)nx;
+                float su = u * 2.0f - 1.0f;
+                float x = su * w * 0.5f;
+                // Gentle swallowtail notch at bottom center
+                float notch = (v > 0.72f) ? ((v - 0.72f) / 0.28f) * (1.0f - Math.Abs(su)) * length * 0.16f : 0.0f;
+                float y = -v * length + notch;
+                float wave = (float)Math.Sin((double)(v * 4.5f + u * 2.2f)) * waveAmp * v
+                           + (float)Math.Sin((double)(u * 3.0f * 6.2831853f)) * (waveAmp * 0.35f) * (0.2f + 0.8f * v);
+                pts[iy * cols + ix] = new Vector3(x, y, wave);
+            }
+        }
+
+        return ClothDrapeBuilder.BuildDoubleSidedSheet(pts, nx, ny, 0.010f, 1.0f);
+    }
+
+    private static Mesh3D BuildDoubleSidedSheet(Vector3[] pts, int nx, int ny, float thick, float primaryZDir) {
+        int cols = nx + 1;
+        Mesh3D m = new Mesh3D();
+        for (int face = 0; face < 2; face = face + 1) {
+            float dir = face == 0 ? primaryZDir : -primaryZDir;
+            int vBase = m.VertexCount();
+            for (int iy = 0; iy <= ny; iy = iy + 1) {
+                float v = (float)iy / (float)ny;
+                for (int ix = 0; ix <= nx; ix = ix + 1) {
+                    float u = (float)ix / (float)nx;
+                    Vector3 p = pts[iy * cols + ix];
+                    Vector3 pL = pts[iy * cols + Math.Max(0, ix - 1)];
+                    Vector3 pR = pts[iy * cols + Math.Min(nx, ix + 1)];
+                    Vector3 pU = pts[Math.Max(0, iy - 1) * cols + ix];
+                    Vector3 pD = pts[Math.Min(ny, iy + 1) * cols + ix];
+                    Vector3 tx = Vector3.Subtract(pR, pL);
+                    Vector3 ty = Vector3.Subtract(pD, pU);
+                    Vector3 n = ClothDrapeBuilder.SafeUnit(Vector3.Cross(tx, ty));
+                    if (n.Z * dir < 0.0f) { n = Vector3.Multiply(n, -1.0f); }
+                    Vector3 po = Vector3.Add(p, Vector3.Multiply(n, thick * 0.5f));
+                    m.Vertex(po.X, po.Y, po.Z, n.X, n.Y, n.Z, u, v);
+                }
+            }
+            for (int iy = 0; iy < ny; iy = iy + 1) {
+                for (int ix = 0; ix < nx; ix = ix + 1) {
+                    int a = vBase + iy * cols + ix;
+                    int b = a + 1;
+                    int c = a + cols;
+                    int d = c + 1;
+                    bool flip = (face == 0 && primaryZDir < 0.0f) || (face == 1 && primaryZDir > 0.0f);
+                    if (flip) {
+                        m.Triangle(a, b, d);
+                        m.Triangle(a, d, c);
+                    } else {
+                        m.Triangle(a, d, b);
+                        m.Triangle(a, c, d);
+                    }
+                }
+            }
+        }
+        return m;
+    }
+}

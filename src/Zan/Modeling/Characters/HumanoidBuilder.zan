@@ -870,11 +870,12 @@ public static class HumanoidBuilder {
                                           Vector3[] sh, Vector3[] el, Vector3[] wr, Vector3[] ht,
                                           bool lowPoly) {
         float fem = Math.Clamp(p.ChestCurve, 0.0f, 1.0f);
-        float armScale = (0.86f + 0.18f * build) * (1.02f - 0.12f * fem);
-        double shR = (double)h * 0.0305 * armScale;
-        double bicR = (double)h * 0.0262 * armScale;
-        double elbR = (double)h * 0.0225 * armScale;
-        double foreR = (double)h * 0.0238 * armScale;
+        float athBoost = Math.Max(0.0f, build - 1.0f);
+        float armScale = (0.86f + 0.18f * build + 0.10f * athBoost) * (1.02f - 0.12f * fem);
+        double shR = (double)h * (0.0305 + 0.0040 * (double)athBoost) * armScale;
+        double bicR = (double)h * (0.0262 + 0.0036 * (double)athBoost) * armScale;
+        double elbR = (double)h * (0.0225 + 0.0018 * (double)athBoost) * armScale;
+        double foreR = (double)h * (0.0238 + 0.0026 * (double)athBoost) * armScale;
         float wristRx = h * 0.0158f * (0.88f + 0.12f * armScale);
         float wristRz = h * 0.0126f * (0.88f + 0.12f * armScale);
 
@@ -1073,13 +1074,14 @@ public static class HumanoidBuilder {
         bool isDress = isQipao || isFittedDress;
         bool isShorts = p.OutfitStyle == HumanoidOutfitStyle.AthleticWear;
 
-        double legScale = (0.86 + 0.15 * build) * (1.01 - 0.07 * fem);
-        double thighRx = (double)h * 0.041 * legScale * p.HipWidth;
-        double thighRz = (double)h * 0.045 * legScale * p.HipWidth;
+        double athLegBoost = Math.Max(0.0, (double)(build - 1.0f));
+        double legScale = (0.86 + 0.15 * build + 0.06 * athLegBoost) * (1.01 - 0.07 * fem);
+        double thighRx = (double)h * (0.041 + 0.003 * athLegBoost) * legScale * p.HipWidth;
+        double thighRz = (double)h * (0.045 + 0.003 * athLegBoost) * legScale * p.HipWidth;
         double kneeRx = (double)h * 0.028 * legScale;
         double kneeRz = (double)h * 0.030 * legScale;
-        double calfRx = (double)h * 0.030 * legScale;
-        double calfRz = (double)h * 0.033 * legScale;
+        double calfRx = (double)h * (0.030 + 0.0025 * athLegBoost) * legScale;
+        double calfRz = (double)h * (0.033 + 0.0030 * athLegBoost) * legScale;
         double ankleRx = (double)h * (isDress ? 0.0165 : 0.0185) * (0.90 + 0.10 * legScale);
         double ankleRz = (double)h * (isDress ? 0.0190 : 0.0215) * (0.90 + 0.10 * legScale);
 
