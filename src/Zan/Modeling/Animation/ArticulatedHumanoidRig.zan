@@ -1,0 +1,208 @@
+using System;
+using System.Numerics;
+using Zan.Game.Animation;
+
+namespace Zan.Modeling.Animation;
+
+// Standard action clip IDs for ArticulatedHumanoidRig
+public static class HumanoidActionId {
+    public const int Idle          = 0;
+    public const int Walk          = 1;
+    public const int Run           = 2;
+    public const int AttackSlash   = 3;
+    public const int BlockGuard    = 4;
+    public const int CastSpell     = 5;
+    public const int ChopWork      = 6;
+    public const int HammerBuild   = 7;
+    public const int CarryWalk     = 8;
+    public const int BowDraw       = 9;
+    public const int HitReact      = 10;
+    public const int DeathCollapse = 11;
+    public const int Count         = 12;
+}
+
+// Reusable 12-joint hierarchical FK humanoid rig driven directly by ProceduralMotionLibrary.
+// Designed for zero-allocation-per-frame RTS/RPG multi-part articulated rendering:
+//   Hips -> Spine -> Spine2 -> Head
+//        -> LeftUpLeg -> LeftLeg
+//        -> RightUpLeg -> RightLeg
+//        -> (under Spine2) LeftArm -> LeftForeArm
+//        -> (under Spine2) RightArm -> RightForeArm
+public sealed class ArticulatedHumanoidRig {
+    public Skeleton Rig;
+    public PoseBuffer PoseBuf;
+    public AnimationClip[] Clips;
+
+    public int IdxHips;
+    public int IdxSpine;
+    public int IdxSpine2;
+    public int IdxHead;
+    public int IdxLeftUpLeg;
+    public int IdxLeftLeg;
+    public int IdxRightUpLeg;
+    public int IdxRightLeg;
+    public int IdxLeftArm;
+    public int IdxLeftForeArm;
+    public int IdxRightArm;
+    public int IdxRightForeArm;
+
+    public ArticulatedHumanoidRig(float scale = 1.0f) {
+        float s = Math.Max(0.1f, scale);
+        Skeleton sk = new Skeleton();
+        // Natural arms-down bind pose (Y-up, +Z forward, -X left, +X right)
+        // Total standing height ~1.22 * s: hips=0.44, spine2=0.72, shoulder=0.94, headBase=1.00
+        sk.AddBone("Hips",         -1, new Transform3D(new Vector3(0.0f, 0.44f * s, 0.0f), Quaternion.Identity, Vector3.One));
+        sk.AddBone("Spine",         0, new Transform3D(new Vector3(0.0f, 0.14f * s, 0.0f), Quaternion.Identity, Vector3.One));
+        sk.AddBone("Spine2",        1, new Transform3D(new Vector3(0.0f, 0.14f * s, 0.0f), Quaternion.Identity, Vector3.One));
+        sk.AddBone("Head",          2, new Transform3D(new Vector3(0.0f, 0.28f * s, 0.0f), Quaternion.Identity, Vector3.One));
+        sk.AddBone("LeftUpLeg",     0, new Transform3D(new Vector3(-0.11f * s, 0.0f, 0.0f), Quaternion.Identity, Vector3.One));
+        sk.AddBone("LeftLeg",       4, new Transform3D(new Vector3(0.0f, -0.22f * s, 0.0f), Quaternion.Identity, Vector3.One));
+        sk.AddBone("RightUpLeg",    0, new Transform3D(new Vector3(0.11f * s, 0.0f, 0.0f), Quaternion.Identity, Vector3.One));
+        sk.AddBone("RightLeg",      6, new Transform3D(new Vector3(0.0f, -0.22f * s, 0.0f), Quaternion.Identity, Vector3.One));
+        sk.AddBone("LeftArm",       2, new Transform3D(new Vector3(-0.21f * s, 0.22f * s, 0.0f), Quaternion.Identity, Vector3.One));
+        sk.AddBone("LeftForeArm",   8, new Transform3D(new Vector3(0.0f, -0.20f * s, 0.0f), Quaternion.Identity, Vector3.One));
+        sk.AddBone("RightArm",      2, new Transform3D(new Vector3(0.21f * s, 0.22f * s, 0.0f), Quaternion.Identity, Vector3.One));
+        sk.AddBone("RightForeArm", 10, new Transform3D(new Vector3(0.0f, -0.20f * s, 0.0f), Quaternion.Identity, Vector3.One));
+        sk.RefreshBind();
+
+        this.Rig = sk;
+        this.PoseBuf = new PoseBuffer(sk.Count());
+        this.IdxHips         = 0;
+        this.IdxSpine        = 1;
+        this.IdxSpine2       = 2;
+        this.IdxHead         = 3;
+        this.IdxLeftUpLeg    = 4;
+        this.IdxLeftLeg      = 5;
+        this.IdxRightUpLeg   = 6;
+        this.IdxRightLeg     = 7;
+        this.IdxLeftArm      = 8;
+        this.IdxLeftForeArm  = 9;
+        this.IdxRightArm     = 10;
+        this.IdxRightForeArm = 11;
+
+        this.Clips = new AnimationClip[HumanoidActionId.Count];
+        this.Clips[HumanoidActionId.Idle]          = ProceduralMotionLibrary.BuildHumanoidIdle(sk);
+        this.Clips[HumanoidActionId.Walk]          = ProceduralMotionLibrary.BuildHumanoidWalk(sk);
+        this.Clips[HumanoidActionId.Run]           = ProceduralMotionLibrary.BuildHumanoidRun(sk);
+        this.Clips[HumanoidActionId.AttackSlash]   = ProceduralMotionLibrary.BuildHumanoidAttackSlash(sk);
+        this.Clips[HumanoidActionId.BlockGuard]    = ProceduralMotionLibrary.BuildHumanoidBlockGuard(sk);
+        this.Clips[HumanoidActionId.CastSpell]     = ProceduralMotionLibrary.BuildHumanoidCastSpell(sk);
+        this.Clips[HumanoidActionId.ChopWork]      = ProceduralMotionLibrary.BuildHumanoidChopWork(sk);
+        this.Clips[HumanoidActionId.HammerBuild]   = ProceduralMotionLibrary.BuildHumanoidHammerBuild(sk);
+        this.Clips[HumanoidActionId.CarryWalk]     = ProceduralMotionLibrary.BuildHumanoidCarryWalk(sk);
+        this.Clips[HumanoidActionId.BowDraw]       = ProceduralMotionLibrary.BuildHumanoidBowDraw(sk);
+        this.Clips[HumanoidActionId.HitReact]      = ProceduralMotionLibrary.BuildHumanoidHitReact(sk);
+        this.Clips[HumanoidActionId.DeathCollapse] = ProceduralMotionLibrary.BuildHumanoidDeathCollapse(sk);
+    }
+
+    public float ClipDuration(int actionId) {
+        if (actionId < 0 || actionId >= this.Clips.Length) { return 1.0f; }
+        float d = this.Clips[actionId].Duration;
+        return d > 1.0e-4f ? d : 1.0f;
+    }
+
+    // Evaluates the specified action clip at `timeSec` and updates all 12 bone world transforms.
+    public void Evaluate(int actionId, float timeSec, bool loop = true) {
+        int id = (actionId >= 0 && actionId < this.Clips.Length) ? actionId : HumanoidActionId.Idle;
+        AnimationClip clip = this.Clips[id];
+        float dur = clip.Duration > 1.0e-4f ? clip.Duration : 1.0f;
+        float t = timeSec;
+        if (loop) {
+            t = t - (float)Math.Floor((double)(t / dur)) * dur;
+        } else {
+            if (t < 0.0f) { t = 0.0f; }
+            if (t > dur)  { t = dur; }
+        }
+        clip.ApplyTo(this.Rig, t, this.PoseBuf);
+        this.Rig.ComputeWorldPoses();
+    }
+
+    // Writes a column-major 4x4 world matrix for bone `boneIdx` placed at (rootX, rootY, rootZ) with `yawRad` facing.
+    public void WriteBoneMatrix(
+        int boneIdx,
+        float rootX, float rootY, float rootZ,
+        float yawRad, float scale,
+        float[] outColMajor16
+    ) {
+        Transform3D wp = this.Rig.WorldPose(boneIdx);
+        double halfY = (double)yawRad * 0.5;
+        Quaternion qYaw = new Quaternion(0.0f, (float)Math.Sin(halfY), 0.0f, (float)Math.Cos(halfY));
+
+        Vector3 lp = new Vector3(wp.Position.X * scale, wp.Position.Y * scale, wp.Position.Z * scale);
+        Vector3 rp = Quaternion.Rotate(lp, qYaw);
+        float tx = rootX + rp.X;
+        float ty = rootY + rp.Y;
+        float tz = rootZ + rp.Z;
+
+        Quaternion q = Quaternion.Multiply(qYaw, wp.Rotation);
+        float qLen = (float)Math.Sqrt((double)(q.X * q.X + q.Y * q.Y + q.Z * q.Z + q.W * q.W));
+        if (qLen > 1.0e-6f) {
+            float inv = 1.0f / qLen;
+            q = new Quaternion(q.X * inv, q.Y * inv, q.Z * inv, q.W * inv);
+        } else {
+            q = Quaternion.Identity;
+        }
+
+        float x = q.X; float y = q.Y; float z = q.Z; float w = q.W;
+        float r00 = 1.0f - 2.0f * (y * y + z * z);
+        float r01 = 2.0f * (x * y - z * w);
+        float r02 = 2.0f * (x * z + y * w);
+
+        float r10 = 2.0f * (x * y + z * w);
+        float r11 = 1.0f - 2.0f * (x * x + z * z);
+        float r12 = 2.0f * (y * z - x * w);
+
+        float r20 = 2.0f * (x * z - y * w);
+        float r21 = 2.0f * (y * z + x * w);
+        float r22 = 1.0f - 2.0f * (x * x + y * y);
+
+        outColMajor16[0]  = r00 * scale; outColMajor16[1]  = r10 * scale; outColMajor16[2]  = r20 * scale; outColMajor16[3]  = 0.0f;
+        outColMajor16[4]  = r01 * scale; outColMajor16[5]  = r11 * scale; outColMajor16[6]  = r21 * scale; outColMajor16[7]  = 0.0f;
+        outColMajor16[8]  = r02 * scale; outColMajor16[9]  = r12 * scale; outColMajor16[10] = r22 * scale; outColMajor16[11] = 0.0f;
+        outColMajor16[12] = tx;          outColMajor16[13] = ty;          outColMajor16[14] = tz;          outColMajor16[15] = 1.0f;
+    }
+
+    // Writes a column-major 4x4 matrix attached to `boneIdx` with an extra local offset (e.g. carried cargo prop).
+    public void WriteAttachedMatrix(
+        int boneIdx,
+        float localOffX, float localOffY, float localOffZ,
+        float rootX, float rootY, float rootZ,
+        float yawRad, float scale,
+        float[] outColMajor16
+    ) {
+        Transform3D wp = this.Rig.WorldPose(boneIdx);
+        Vector3 offWorld = Quaternion.Rotate(new Vector3(localOffX, localOffY, localOffZ), wp.Rotation);
+        Vector3 combined = Vector3.Add(wp.Position, offWorld);
+
+        double halfY = (double)yawRad * 0.5;
+        Quaternion qYaw = new Quaternion(0.0f, (float)Math.Sin(halfY), 0.0f, (float)Math.Cos(halfY));
+        Vector3 rp = Quaternion.Rotate(new Vector3(combined.X * scale, combined.Y * scale, combined.Z * scale), qYaw);
+
+        Quaternion q = Quaternion.Multiply(qYaw, wp.Rotation);
+        float qLen = (float)Math.Sqrt((double)(q.X * q.X + q.Y * q.Y + q.Z * q.Z + q.W * q.W));
+        if (qLen > 1.0e-6f) {
+            float inv = 1.0f / qLen;
+            q = new Quaternion(q.X * inv, q.Y * inv, q.Z * inv, q.W * inv);
+        } else {
+            q = Quaternion.Identity;
+        }
+
+        float x = q.X; float y = q.Y; float z = q.Z; float w = q.W;
+        float r00 = 1.0f - 2.0f * (y * y + z * z);
+        float r01 = 2.0f * (x * y - z * w);
+        float r02 = 2.0f * (x * z + y * w);
+
+        float r10 = 2.0f * (x * y + z * w);
+        float r11 = 1.0f - 2.0f * (x * x + z * z);
+        float r12 = 2.0f * (y * z - x * w);
+
+        float r20 = 2.0f * (x * z - y * w);
+        float r21 = 2.0f * (y * z + x * w);
+        float r22 = 1.0f - 2.0f * (x * x + y * y);
+
+        outColMajor16[0]  = r00 * scale; outColMajor16[1]  = r10 * scale; outColMajor16[2]  = r20 * scale; outColMajor16[3]  = 0.0f;
+        outColMajor16[4]  = r01 * scale; outColMajor16[5]  = r11 * scale; outColMajor16[6]  = r21 * scale; outColMajor16[7]  = 0.0f;
+        outColMajor16[8]  = r02 * scale; outColMajor16[9]  = r12 * scale; outColMajor16[10] = r22 * scale; outColMajor16[11] = 0.0f;
+        outColMajor16[12] = rootX + rp.X; outColMajor16[13] = rootY + rp.Y; outColMajor16[14] = rootZ + rp.Z; outColMajor16[15] = 1.0f;
+    }
+}
