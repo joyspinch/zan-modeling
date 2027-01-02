@@ -181,4 +181,113 @@ public static class MountAndChariotBuilder {
 
         return barding;
     }
+
+    // 4. Carthaginian / Hellenistic War Elephant Crenellated Cedar Howdah Tower (Base sits at Y = 0)
+    public static GamePropModel BuildElephantHowdah(
+        string name = "CarthaginianHowdah",
+        float width = 0.84f,
+        float length = 0.92f,
+        float height = 0.54f,
+        int woodColor = 0x9C7242,
+        int bronzeColor = 0xE6BE52) {
+        GamePropModel howdah = new GamePropModel();
+        howdah.Name = name != null && name != "" ? name : "CarthaginianHowdah";
+        float w = Math.Max(0.42f, width);
+        float l = Math.Max(0.46f, length);
+        float h = Math.Max(0.30f, height);
+        float hw = w * 0.45f;
+        float hl = l * 0.45f;
+
+        // 1. Beveled cedar platform floor
+        Mesh3D floor = Shapes.BeveledBox(w, 0.095f, l, 0.016f);
+        floor = MeshRefiner.TransformMesh(floor, new Vector3(0.0f, 0.048f, 0.0f), Quaternion.Identity, Vector3.One);
+        howdah.AddPart("HowdahFloor", floor, woodColor, 0.66f, 0.04f);
+
+        // 2. Four corner posts + upper & lower bronze corner brackets
+        float[] cx = new float[] { -hw, hw, -hw, hw };
+        float[] cz = new float[] {  hl, hl, -hl, -hl };
+        for (int i = 0; i < 4; i = i + 1) {
+            Mesh3D post = Shapes.BeveledBox(0.095f, h + 0.08f, 0.095f, 0.014f);
+            post = MeshRefiner.TransformMesh(post, new Vector3(cx[i], (h + 0.08f) * 0.5f, cz[i]), Quaternion.Identity, Vector3.One);
+            howdah.AddPart("HowdahPost_" + i.ToString(), post, woodColor, 0.64f, 0.04f);
+
+            Mesh3D brTop = Shapes.BeveledBox(0.118f, 0.075f, 0.118f, 0.012f);
+            brTop = MeshRefiner.TransformMesh(brTop, new Vector3(cx[i], h * 0.82f, cz[i]), Quaternion.Identity, Vector3.One);
+            howdah.AddPart("HowdahBracketTop_" + i.ToString(), brTop, bronzeColor, 0.24f, 0.94f);
+
+            Mesh3D brBot = Shapes.BeveledBox(0.118f, 0.075f, 0.118f, 0.012f);
+            brBot = MeshRefiner.TransformMesh(brBot, new Vector3(cx[i], h * 0.24f, cz[i]), Quaternion.Identity, Vector3.One);
+            howdah.AddPart("HowdahBracketBot_" + i.ToString(), brBot, bronzeColor, 0.26f, 0.92f);
+        }
+
+        // 3. Four beveled parapet walls
+        float wallH = h * 0.76f;
+        float wallY = 0.08f + wallH * 0.5f;
+        Mesh3D frontW = Shapes.BeveledBox(w * 0.90f, wallH, 0.075f, 0.012f);
+        howdah.AddPart("HowdahWallFront", MeshRefiner.TransformMesh(frontW, new Vector3(0.0f, wallY,  hl), Quaternion.Identity, Vector3.One), woodColor, 0.64f, 0.04f);
+        howdah.AddPart("HowdahWallBack",  MeshRefiner.TransformMesh(frontW, new Vector3(0.0f, wallY, -hl), Quaternion.Identity, Vector3.One), woodColor, 0.64f, 0.04f);
+
+        Mesh3D sideW = Shapes.BeveledBox(0.075f, wallH, l * 0.90f, 0.012f);
+        howdah.AddPart("HowdahWallL", MeshRefiner.TransformMesh(sideW, new Vector3(-hw, wallY, 0.0f), Quaternion.Identity, Vector3.One), woodColor, 0.64f, 0.04f);
+        howdah.AddPart("HowdahWallR", MeshRefiner.TransformMesh(sideW, new Vector3( hw, wallY, 0.0f), Quaternion.Identity, Vector3.One), woodColor, 0.64f, 0.04f);
+
+        // 4. Eight crenellated merlons crowning the parapet
+        float merlonY = 0.08f + wallH + 0.055f;
+        for (int s = -1; s <= 1; s = s + 2) {
+            float mx = (float)s * (w * 0.17f);
+            float mz = (float)s * (l * 0.18f);
+            Mesh3D mFB = Shapes.BeveledBox(0.155f, 0.11f, 0.088f, 0.012f);
+            howdah.AddPart("MerlonF_" + (s < 0 ? "L" : "R"), MeshRefiner.TransformMesh(mFB, new Vector3(mx, merlonY,  hl), Quaternion.Identity, Vector3.One), woodColor, 0.62f, 0.04f);
+            howdah.AddPart("MerlonB_" + (s < 0 ? "L" : "R"), MeshRefiner.TransformMesh(mFB, new Vector3(mx, merlonY, -hl), Quaternion.Identity, Vector3.One), woodColor, 0.62f, 0.04f);
+
+            Mesh3D mLR = Shapes.BeveledBox(0.088f, 0.11f, 0.155f, 0.012f);
+            howdah.AddPart("MerlonL_" + (s < 0 ? "B" : "F"), MeshRefiner.TransformMesh(mLR, new Vector3(-hw, merlonY, mz), Quaternion.Identity, Vector3.One), woodColor, 0.62f, 0.04f);
+            howdah.AddPart("MerlonR_" + (s < 0 ? "B" : "F"), MeshRefiner.TransformMesh(mLR, new Vector3( hw, merlonY, mz), Quaternion.Identity, Vector3.One), woodColor, 0.62f, 0.04f);
+        }
+
+        return howdah;
+    }
+
+    // 5. War Elephant Gilded Bronze Chamfron (Brow Cap, Curved Nasal Plate & Twin Tusk War Rings)
+    public static GamePropModel BuildElephantChamfron(
+        string name = "ElephantChamfron",
+        int bronzeColor = 0xE6BE52,
+        int goldColor = 0xF5D260) {
+        GamePropModel chamfron = new GamePropModel();
+        chamfron.Name = name != null && name != "" ? name : "ElephantChamfron";
+
+        // 1. Sculpted bronze brow dome (strictly increasing Y for Shapes.Revolve)
+        Vector2[] browProf = new Vector2[] {
+            new Vector2(0.32f, 0.00f),
+            new Vector2(0.31f, 0.08f),
+            new Vector2(0.27f, 0.17f),
+            new Vector2(0.18f, 0.24f),
+            new Vector2(0.00f, 0.27f)
+        };
+        Mesh3D brow = Shapes.Revolve(browProf, 16, true);
+        brow = MeshRefiner.TransformMesh(brow, new Vector3(0.0f, 0.30f, 0.98f), Quaternion.Identity, new Vector3(1.0f, 1.0f, 0.94f));
+        chamfron.AddPart("ElephantBrowDome", brow, bronzeColor, 0.24f, 0.94f);
+
+        // 2. Curved bronze nasal guard plate + gilded center crest ridge
+        Mesh3D nasal = ArmorCraftBuilder.CurvedPlate(0.28f, 0.34f, 0.024f, 0.22f, 12);
+        nasal = MeshRefiner.TransformMesh(nasal, new Vector3(0.0f, 0.18f, 1.24f),
+            Quaternion.FromEulerDegrees(-10.0f, 0.0f, 0.0f), Vector3.One);
+        chamfron.AddPart("ElephantNasalPlate", nasal, bronzeColor, 0.24f, 0.94f);
+
+        Mesh3D ridge = Shapes.BeveledBox(0.042f, 0.32f, 0.042f, 0.008f);
+        ridge = MeshRefiner.TransformMesh(ridge, new Vector3(0.0f, 0.20f, 1.27f),
+            Quaternion.FromEulerDegrees(-10.0f, 0.0f, 0.0f), Vector3.One);
+        chamfron.AddPart("ElephantNasalRidge", ridge, goldColor, 0.20f, 0.96f);
+
+        // 3. Twin gilded bronze tusk war-rings
+        for (int s = -1; s <= 1; s = s + 2) {
+            Mesh3D ring = ArmorCraftBuilder.BuildTorusRing(0.068f, 0.020f, 14, 8);
+            ring = MeshRefiner.TransformMesh(ring,
+                new Vector3((float)s * 0.26f, -0.145f, 1.36f),
+                Quaternion.FromEulerDegrees(76.0f, (float)s * 12.0f, 0.0f), Vector3.One);
+            chamfron.AddPart(s < 0 ? "TuskRingL" : "TuskRingR", ring, goldColor, 0.22f, 0.95f);
+        }
+
+        return chamfron;
+    }
 }

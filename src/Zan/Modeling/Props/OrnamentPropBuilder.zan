@@ -217,4 +217,238 @@ public static class OrnamentPropBuilder {
         prop.SetSocket("Crown", new Vector3(0.0f, h * 1.08f, 0.0f));
         return prop;
     }
+
+    // 5. Classical Roman Tripod Brazier (Base sits at Y = 0)
+    public static GamePropModel BuildTripodBrazier(
+        string name = "RomanBrazier",
+        float height = 0.56f,
+        float bowlRadius = 0.16f,
+        int bronzeColor = 0xC4943E,
+        int flameColor = 0xFF9E24) {
+        float h = Math.Clamp(height, 0.22f, 2.2f);
+        float br = Math.Clamp(bowlRadius, 0.06f, 0.8f);
+        GamePropModel prop = new GamePropModel();
+        prop.Name = name != null && name != "" ? name : "RomanBrazier";
+
+        // 3 sculpted bronze tripod legs + lion-paw feet spaced 120 degrees apart
+        for (int i = 0; i < 3; i = i + 1) {
+            float deg = (float)i * 120.0f;
+            float rad = deg * 0.0174532925f;
+            float ca = (float)Math.Cos((double)rad);
+            float sa = (float)Math.Sin((double)rad);
+            float legW = Math.Max(0.018f, br * 0.16f);
+            float legH = h * 0.62f;
+
+            Mesh3D leg = Shapes.BeveledBox(legW, legH, legW * 1.25f, legW * 0.22f);
+            leg = MeshRefiner.TransformMesh(leg,
+                new Vector3(ca * br * 0.68f, legH * 0.48f, sa * br * 0.68f),
+                Quaternion.FromEulerDegrees(0.0f, -deg, 10.0f), Vector3.One);
+            prop.AddPart("TripodLeg_" + i.ToString(), leg, bronzeColor, 0.30f, 0.90f);
+
+            Mesh3D paw = Shapes.BeveledBox(legW * 1.7f, legW * 0.9f, legW * 1.9f, legW * 0.25f);
+            paw = MeshRefiner.TransformMesh(paw,
+                new Vector3(ca * br * 0.78f, legW * 0.45f, sa * br * 0.78f),
+                Quaternion.FromEulerDegrees(0.0f, -deg, 0.0f), Vector3.One);
+            prop.AddPart("TripodFoot_" + i.ToString(), paw, bronzeColor, 0.32f, 0.88f);
+        }
+
+        // Bronze lower stretcher ring uniting tripod legs
+        Mesh3D brace = ArmorCraftBuilder.BuildTorusRing(br * 0.64f, Math.Max(0.010f, br * 0.075f), 16, 8);
+        brace = OrnamentPropBuilder.TranslateMesh(brace, new Vector3(0.0f, h * 0.24f, 0.0f));
+        prop.AddPart("TripodRing", brace, bronzeColor, 0.28f, 0.92f);
+
+        // Revolved flared bronze fire basin (strictly increasing Y heights)
+        Vector2[] bowlProf = new Vector2[] {
+            new Vector2(0.000f, h * 0.44f),
+            new Vector2(br * 0.48f, h * 0.48f),
+            new Vector2(br * 0.84f, h * 0.60f),
+            new Vector2(br * 1.04f, h * 0.72f),
+            new Vector2(br * 1.12f, h * 0.77f),
+            new Vector2(br * 0.90f, h * 0.79f),
+            new Vector2(0.000f, h * 0.80f)
+        };
+        Mesh3D basin = Shapes.Revolve(bowlProf, 18, true);
+        prop.AddPart("BrazierBasin", basin, bronzeColor, 0.26f, 0.92f);
+
+        // Sculpted multi-tongue sacred flame crown
+        Vector2[] flameProf = new Vector2[] {
+            new Vector2(0.000f, h * 0.74f),
+            new Vector2(br * 0.68f, h * 0.82f),
+            new Vector2(br * 0.50f, h * 0.96f),
+            new Vector2(br * 0.22f, h * 1.12f),
+            new Vector2(0.000f, h * 1.24f)
+        };
+        Mesh3D flameCore = Shapes.Revolve(flameProf, 12, true);
+        prop.AddPart("BrazierFlame", flameCore, flameColor, 0.12f, 0.05f, new Vector3(1.10f, 0.55f, 0.12f));
+
+        prop.SetSocket("Base", Vector3.Zero);
+        prop.SetSocket("FlameTop", new Vector3(0.0f, h * 1.24f, 0.0f));
+        return prop;
+    }
+
+    // 6. Classical Roman Two-Handled Terracotta / Bronze Amphora (Base sits at Y = 0)
+    public static GamePropModel BuildRomanAmphora(
+        string name = "RomanAmphora",
+        float height = 0.42f,
+        float bellyRadius = 0.11f,
+        int clayColor = 0xD27E4E) {
+        float h = Math.Clamp(height, 0.16f, 1.8f);
+        float r = Math.Clamp(bellyRadius, 0.04f, 0.6f);
+        GamePropModel prop = new GamePropModel();
+        prop.Name = name != null && name != "" ? name : "RomanAmphora";
+
+        // Turned amphora body (strictly increasing Y heights for Shapes.Revolve)
+        Vector2[] bodyProf = new Vector2[] {
+            new Vector2(0.000f, 0.000f),
+            new Vector2(r * 0.46f, h * 0.04f),
+            new Vector2(r * 0.54f, h * 0.14f),
+            new Vector2(r * 0.94f, h * 0.36f),
+            new Vector2(r * 1.00f, h * 0.54f),
+            new Vector2(r * 0.78f, h * 0.69f),
+            new Vector2(r * 0.38f, h * 0.78f),
+            new Vector2(r * 0.36f, h * 0.92f),
+            new Vector2(r * 0.52f, h * 0.97f),
+            new Vector2(r * 0.42f, h * 1.00f)
+        };
+        Mesh3D body = Shapes.Revolve(bodyProf, 18, true);
+        prop.AddPart("AmphoraBody", body, clayColor, 0.72f, 0.06f);
+
+        // Twin graceful curved handles from shoulder to neck
+        Vector3[] hPts = new Vector3[] {
+            new Vector3(r * 0.36f, h * 0.90f, 0.0f),
+            new Vector3(r * 0.92f, h * 0.85f, 0.0f),
+            new Vector3(r * 0.96f, h * 0.68f, 0.0f),
+            new Vector3(r * 0.72f, h * 0.60f, 0.0f)
+        };
+        float hr = Math.Max(0.008f, r * 0.13f);
+        float[] hRads = new float[] { hr, hr * 0.92f, hr * 0.92f, hr * 1.05f };
+        Mesh3D handles = ImageGuidedSculptor.MirrorSymmetryX(
+            OrganicStructureBuilder.BuildZSphereChain(hPts, hRads, 6, 3, true, 0.0f, 0.0f, 38.0f), true);
+        prop.AddPart("AmphoraHandles", handles, clayColor, 0.74f, 0.06f);
+
+        prop.SetSocket("Base", Vector3.Zero);
+        prop.SetSocket("Lip", new Vector3(0.0f, h, 0.0f));
+        return prop;
+    }
+
+    // 7. Classical Gilded Corinthian Capital (Base sits at Y = 0, top at Y = height)
+    public static GamePropModel BuildCorinthianCapital(
+        string name = "CorinthianCapital",
+        float radius = 0.092f,
+        float height = 0.17f,
+        int goldColor = 0xF0C64E) {
+        float r = Math.Clamp(radius, 0.03f, 0.6f);
+        float h = Math.Clamp(height, 0.06f, 1.0f);
+        GamePropModel prop = new GamePropModel();
+        prop.Name = name != null && name != "" ? name : "CorinthianCapital";
+
+        // Turned acanthus bell (strictly increasing Y heights)
+        Vector2[] bellProf = new Vector2[] {
+            new Vector2(r * 0.84f, 0.000f),
+            new Vector2(r * 0.96f, h * 0.18f),
+            new Vector2(r * 1.08f, h * 0.42f),
+            new Vector2(r * 1.24f, h * 0.66f),
+            new Vector2(r * 1.36f, h * 0.78f)
+        };
+        Mesh3D bell = Shapes.Revolve(bellProf, 14, true);
+        prop.AddPart("CapitalBell", bell, goldColor, 0.24f, 0.94f);
+
+        // Astragal torus necking ring
+        Mesh3D astragal = ArmorCraftBuilder.BuildTorusRing(r * 0.94f, Math.Max(0.008f, r * 0.13f), 14, 6);
+        astragal = OrnamentPropBuilder.TranslateMesh(astragal, new Vector3(0.0f, h * 0.08f, 0.0f));
+        prop.AddPart("CapitalAstragal", astragal, goldColor, 0.22f, 0.95f);
+
+        // 4 corner volute scrolls beneath abacus corners
+        for (int i = 0; i < 4; i = i + 1) {
+            float deg = 45.0f + (float)i * 90.0f;
+            float rad = deg * 0.0174532925f;
+            float cx = (float)Math.Cos((double)rad) * r * 1.32f;
+            float cz = (float)Math.Sin((double)rad) * r * 1.32f;
+            Mesh3D scroll = ArmorCraftBuilder.BuildTorusRing(r * 0.22f, Math.Max(0.006f, r * 0.09f), 10, 6);
+            scroll = MeshRefiner.TransformMesh(scroll,
+                new Vector3(cx, h * 0.72f, cz),
+                Quaternion.FromEulerDegrees(90.0f, -deg, 0.0f), Vector3.One);
+            prop.AddPart("Volute_" + i.ToString(), scroll, goldColor, 0.22f, 0.95f);
+        }
+
+        // Beveled square abacus cap
+        Mesh3D abacus = Shapes.BeveledBox(r * 2.38f, h * 0.24f, r * 2.38f, r * 0.08f);
+        abacus = OrnamentPropBuilder.TranslateMesh(abacus, new Vector3(0.0f, h * 0.88f, 0.0f));
+        prop.AddPart("CapitalAbacus", abacus, goldColor, 0.20f, 0.96f);
+
+        prop.SetSocket("Base", Vector3.Zero);
+        prop.SetSocket("Top", new Vector3(0.0f, h, 0.0f));
+        return prop;
+    }
+
+    // 8. Imperial Roman Perched Eagle Crest / Aquila (Base sits at Y = 0, faces +Z)
+    public static GamePropModel BuildRomanEagleCrest(
+        string name = "ImperialAquila",
+        float wingspan = 0.68f,
+        int goldColor = 0xF2C644) {
+        float ws = Math.Clamp(wingspan, 0.20f, 2.4f);
+        float s = ws / 0.68f;
+        GamePropModel prop = new GamePropModel();
+        prop.Name = name != null && name != "" ? name : "ImperialAquila";
+
+        // Pedestal orb & laurel perch base (strictly increasing Y)
+        Vector2[] orbProf = new Vector2[] {
+            new Vector2(0.000f, 0.000f),
+            new Vector2(0.068f * s, 0.025f * s),
+            new Vector2(0.072f * s, 0.075f * s),
+            new Vector2(0.048f * s, 0.110f * s),
+            new Vector2(0.000f, 0.125f * s)
+        };
+        Mesh3D orb = Shapes.Revolve(orbProf, 14, true);
+        prop.AddPart("AquilaOrb", orb, goldColor, 0.22f, 0.96f);
+
+        // Sculpted eagle torso & puffed chest
+        Vector2[] bodyProf = new Vector2[] {
+            new Vector2(0.000f, 0.110f * s),
+            new Vector2(0.078f * s, 0.150f * s),
+            new Vector2(0.095f * s, 0.230f * s),
+            new Vector2(0.076f * s, 0.305f * s),
+            new Vector2(0.048f * s, 0.345f * s),
+            new Vector2(0.000f, 0.365f * s)
+        };
+        Mesh3D torso = Shapes.Revolve(bodyProf, 14, true);
+        prop.AddPart("AquilaTorso", torso, goldColor, 0.20f, 0.96f);
+
+        // Eagle head + hooked imperial beak facing +Z
+        Mesh3D head = Shapes.BeveledBox(0.078f * s, 0.082f * s, 0.105f * s, 0.028f * s);
+        head = OrnamentPropBuilder.TranslateMesh(head, new Vector3(0.0f, 0.370f * s, 0.025f * s));
+        prop.AddPart("AquilaHead", head, goldColor, 0.20f, 0.96f);
+
+        Mesh3D beak = Shapes.BeveledBox(0.026f * s, 0.028f * s, 0.058f * s, 0.008f * s);
+        beak = MeshRefiner.TransformMesh(beak,
+            new Vector3(0.0f, 0.360f * s, 0.085f * s),
+            Quaternion.FromEulerDegrees(24.0f, 0.0f, 0.0f), Vector3.One);
+        prop.AddPart("AquilaBeak", beak, goldColor, 0.18f, 0.98f);
+
+        // Swept arched spread wings (mirrored sculpted feather plates)
+        Mesh3D wingUpperR = ArmorCraftBuilder.CurvedPlate(0.30f * s, 0.12f * s, 0.028f * s, 0.36f * s, 10);
+        wingUpperR = MeshRefiner.TransformMesh(wingUpperR,
+            new Vector3(0.18f * s, 0.31f * s, -0.02f * s),
+            Quaternion.FromEulerDegrees(8.0f, -14.0f, 24.0f), Vector3.One);
+        Mesh3D wingsUpper = ImageGuidedSculptor.MirrorSymmetryX(wingUpperR, true);
+        prop.AddPart("AquilaWingsUpper", wingsUpper, goldColor, 0.20f, 0.96f);
+
+        Mesh3D wingLowerR = ArmorCraftBuilder.CurvedPlate(0.24f * s, 0.085f * s, 0.022f * s, 0.32f * s, 8);
+        wingLowerR = MeshRefiner.TransformMesh(wingLowerR,
+            new Vector3(0.15f * s, 0.23f * s, -0.04f * s),
+            Quaternion.FromEulerDegrees(12.0f, -18.0f, 14.0f), Vector3.One);
+        Mesh3D wingsLower = ImageGuidedSculptor.MirrorSymmetryX(wingLowerR, true);
+        prop.AddPart("AquilaWingsLower", wingsLower, goldColor, 0.22f, 0.94f);
+
+        // Fanned tail feathers
+        Mesh3D tail = Shapes.BeveledBox(0.13f * s, 0.026f * s, 0.12f * s, 0.008f * s);
+        tail = MeshRefiner.TransformMesh(tail,
+            new Vector3(0.0f, 0.145f * s, -0.085f * s),
+            Quaternion.FromEulerDegrees(-32.0f, 0.0f, 0.0f), Vector3.One);
+        prop.AddPart("AquilaTail", tail, goldColor, 0.22f, 0.94f);
+
+        prop.SetSocket("Base", Vector3.Zero);
+        prop.SetSocket("Crown", new Vector3(0.0f, 0.42f * s, 0.0f));
+        return prop;
+    }
 }
