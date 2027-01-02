@@ -286,4 +286,54 @@ public static class WeaponBuilder {
         prop.SetSocket("BackMount", new Vector3(0.0f, len * 0.12f, -0.025f));
         return prop;
     }
+
+    // 5. Classical Composite Recurve Bow (Grip at origin, bow limbs along +/-Y, belly facing +Z, string toward -Z)
+    public static GamePropModel BuildRecurveBow(
+        string name = "CompositeRecurveBow",
+        float height = 0.96f,
+        float braceDepth = 0.24f,
+        int woodColor = 0x8A5A32,
+        int stringColor = 0xE6D8B8,
+        int tipColor = 0xD4A84E) {
+        float h = Math.Clamp(height, 0.55f, 1.80f);
+        float halfH = h * 0.5f;
+        float depth = Math.Clamp(braceDepth, 0.12f, h * 0.42f);
+
+        GamePropModel prop = new GamePropModel();
+        prop.Name = name != null && name != "" ? name : "RecurveBow";
+
+        Vector3[] limbPts = new Vector3[] {
+            new Vector3(0.0f, -halfH,         -depth),
+            new Vector3(0.0f, -halfH * 0.72f, -depth * 0.42f),
+            new Vector3(0.0f, -halfH * 0.34f, -depth * 0.08f),
+            new Vector3(0.0f,  0.0f,           0.0f),
+            new Vector3(0.0f,  halfH * 0.34f, -depth * 0.08f),
+            new Vector3(0.0f,  halfH * 0.72f, -depth * 0.42f),
+            new Vector3(0.0f,  halfH,         -depth)
+        };
+        float[] limbRads = new float[] {
+            h * 0.011f, h * 0.017f, h * 0.021f, h * 0.024f, h * 0.021f, h * 0.017f, h * 0.011f
+        };
+        Mesh3D limbs = OrganicStructureBuilder.BuildZSphereChain(limbPts, limbRads, 10, 4, true, 0.0f, 0.0f, 38.0f);
+        prop.AddPart("BowLimbs", limbs, woodColor, 0.68f, 0.08f);
+
+        for (int s = -1; s <= 1; s = s + 2) {
+            Mesh3D tip = Shapes.BeveledBox(h * 0.022f, h * 0.048f, h * 0.024f, h * 0.005f);
+            tip = WeaponBuilder.TranslateMesh(tip, new Vector3(0.0f, (float)s * halfH, -depth));
+            prop.AddPart(s < 0 ? "BowTipBot" : "BowTipTop", tip, tipColor, 0.28f, 0.88f);
+        }
+
+        Vector3[] strPts = new Vector3[] {
+            new Vector3(0.0f, -halfH, -depth),
+            new Vector3(0.0f,  0.0f,  -depth),
+            new Vector3(0.0f,  halfH, -depth)
+        };
+        float[] strRads = new float[] { h * 0.0045f, h * 0.0045f, h * 0.0045f };
+        Mesh3D bowString = OrganicStructureBuilder.BuildZSphereChain(strPts, strRads, 6, 2, true, 0.0f, 0.0f, 36.0f);
+        prop.AddPart("BowString", bowString, stringColor, 0.84f, 0.0f);
+
+        prop.SetSocket("Grip", Vector3.Zero);
+        prop.SetSocket("NockPoint", new Vector3(0.0f, 0.0f, -depth));
+        return prop;
+    }
 }

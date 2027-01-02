@@ -403,4 +403,74 @@ public static class ArmorCraftBuilder {
         helm.SetSocket("HeadMount", Vector3.Zero);
         return helm;
     }
+
+    public static GamePropModel BuildConicalHelm(
+        string name = "ConicalArcherHelm",
+        float radius = 0.142f,
+        float height = 0.21f,
+        int bronzeColor = 0xC89A48,
+        int goldColor = 0xDFB452) {
+        GamePropModel helm = new GamePropModel();
+        helm.Name = name != null && name != "" ? name : "ConicalArcherHelm";
+        float r = Math.Max(0.08f, radius);
+        float h = Math.Max(0.12f, height);
+
+        Vector2[] coneProf = new Vector2[] {
+            new Vector2(r * 1.03f, -0.014f),
+            new Vector2(r * 0.99f,  h * 0.16f),
+            new Vector2(r * 0.84f,  h * 0.44f),
+            new Vector2(r * 0.56f,  h * 0.72f),
+            new Vector2(r * 0.24f,  h * 0.92f),
+            new Vector2(0.000f,     h)
+        };
+        Mesh3D dome = Shapes.Revolve(coneProf, 20, true);
+        helm.AddPart("ConicalDome", dome, bronzeColor, 0.28f, 0.92f);
+
+        Mesh3D browBand = ArmorCraftBuilder.BuildTorusRing(r * 1.01f, 0.012f, 20, 8);
+        browBand = MeshRefiner.TransformMesh(browBand, new Vector3(0.0f, 0.002f, 0.0f), Quaternion.Identity, Vector3.One);
+        helm.AddPart("ConicalBrowBand", browBand, goldColor, 0.22f, 0.95f);
+
+        Mesh3D nasal = Shapes.BeveledBox(0.026f, 0.082f, 0.016f, 0.004f);
+        nasal = MeshRefiner.TransformMesh(nasal, new Vector3(0.0f, -0.036f, r * 0.98f), Quaternion.Identity, Vector3.One);
+        helm.AddPart("ConicalNasal", nasal, goldColor, 0.24f, 0.94f);
+
+        Mesh3D neck = ArmorCraftBuilder.CurvedPlate(r * 1.55f, 0.056f, 0.010f, r * 1.04f, 10);
+        neck = MeshRefiner.TransformMesh(neck, new Vector3(0.0f, -0.024f, -r * 1.02f), Quaternion.FromEulerDegrees(-28.0f, 180.0f, 0.0f), Vector3.One);
+        helm.AddPart("ConicalNeckGuard", neck, bronzeColor, 0.30f, 0.90f);
+
+        helm.SetSocket("HeadMount", Vector3.Zero);
+        return helm;
+    }
+
+    public static GamePropModel BuildSunHat(
+        string name = "MediterraneanPetasos",
+        float brimRadius = 0.23f,
+        float crownRadius = 0.135f,
+        float height = 0.11f,
+        int strawColor = 0xD8B86A,
+        int bandColor = 0x7A4E28) {
+        GamePropModel hat = new GamePropModel();
+        hat.Name = name != null && name != "" ? name : "MediterraneanPetasos";
+        float br = Math.Max(0.14f, brimRadius);
+        float cr = Math.Clamp(crownRadius, 0.07f, br * 0.78f);
+        float h = Math.Max(0.06f, height);
+
+        Vector2[] hatProf = new Vector2[] {
+            new Vector2(br,          0.000f),
+            new Vector2(br * 0.84f,  h * 0.14f),
+            new Vector2(cr * 1.04f,  h * 0.28f),
+            new Vector2(cr * 0.94f,  h * 0.62f),
+            new Vector2(cr * 0.56f,  h * 0.90f),
+            new Vector2(0.000f,      h)
+        };
+        Mesh3D body = Shapes.Revolve(hatProf, 22, true);
+        hat.AddPart("SunHatStraw", body, strawColor, 0.84f, 0.0f);
+
+        Mesh3D band = ArmorCraftBuilder.BuildTorusRing(cr * 1.02f, 0.011f, 20, 8);
+        band = MeshRefiner.TransformMesh(band, new Vector3(0.0f, h * 0.30f, 0.0f), Quaternion.Identity, Vector3.One);
+        hat.AddPart("SunHatBand", band, bandColor, 0.76f, 0.04f);
+
+        hat.SetSocket("HeadMount", Vector3.Zero);
+        return hat;
+    }
 }

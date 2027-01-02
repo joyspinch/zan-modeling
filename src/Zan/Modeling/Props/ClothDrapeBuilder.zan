@@ -127,6 +127,94 @@ public static class ClothDrapeBuilder {
         return ClothDrapeBuilder.BuildDoubleSidedSheet(pts, nx, ny, 0.010f, 1.0f);
     }
 
+    // Double-sided billowing square sail hanging from yardarm (y = 0) down to y = -height, bulging toward +Z
+    public static Mesh3D BuildBillowingSail(
+        float width, float height, float bellyDepth,
+        int segX = 12, int segY = 10) {
+        int nx = Math.Max(6, segX);
+        int ny = Math.Max(6, segY);
+        int cols = nx + 1;
+        Vector3[] pts = new Vector3[(ny + 1) * cols];
+        for (int iy = 0; iy <= ny; iy = iy + 1) {
+            float v = (float)iy / (float)ny;
+            float w = width * (1.0f + 0.04f * (float)Math.Sin((double)v * 3.14159265) - 0.08f * v * v);
+            float bellyV = (float)Math.Sin((double)v * 3.14159265);
+            for (int ix = 0; ix <= nx; ix = ix + 1) {
+                float u = (float)ix / (float)nx;
+                float su = u * 2.0f - 1.0f;
+                float x = su * w * 0.5f;
+                float edgeArch = (1.0f - su * su) * height * 0.055f * v;
+                float y = -v * height + edgeArch;
+                float bellyU = 0.28f + 0.72f * (float)Math.Sin((double)u * 3.14159265);
+                float ripple = (float)Math.Sin((double)(u * 5.0f * 3.14159265)) * bellyDepth * 0.035f * bellyV;
+                float z = bellyDepth * bellyV * bellyU + ripple;
+                pts[iy * cols + ix] = new Vector3(x, y, z);
+            }
+        }
+
+        return ClothDrapeBuilder.BuildDoubleSidedSheet(pts, nx, ny, 0.012f, 1.0f);
+    }
+
+    // Full-length classical toga / priest robe from y = 0 (hem) up to y = height (shoulders) with waist cinch & vertical folds
+    public static Mesh3D BuildTogaRobe(
+        float topRx, float topRz, float botRx, float botRz, float height,
+        int radialSegs = 24, int heightSegs = 10,
+        int foldCount = 10, float foldDepth = 0.014f) {
+        int nr = Math.Max(14, radialSegs);
+        int nh = Math.Max(6, heightSegs);
+        int cols = nr + 1;
+        Vector3[] pts = new Vector3[(nh + 1) * cols];
+        for (int ih = 0; ih <= nh; ih = ih + 1) {
+            float v = (float)ih / (float)nh; // 0=hem, 1=shoulders
+            float y = v * height;
+            float cinch = 1.0f - 0.16f * (float)Math.Exp((double)(-((v - 0.58f) * (v - 0.58f)) / 0.045f));
+            float shoulderTaper = (v > 0.88f) ? (1.0f - 0.22f * ((v - 0.88f) / 0.12f)) : 1.0f;
+            float rx = (botRx + (topRx - botRx) * v) * cinch * shoulderTaper;
+            float rz = (botRz + (topRz - botRz) * v) * cinch * shoulderTaper;
+            float fAmp = foldDepth * (0.20f + 0.80f * (1.0f - v));
+            for (int ir = 0; ir <= nr; ir = ir + 1) {
+                float u = (float)ir / (float)nr;
+                double ang = (double)u * 6.28318530718;
+                float fold = (float)Math.Sin(ang * (double)foldCount) * fAmp
+                           + (float)Math.Cos(ang * (double)(foldCount / 2) + (double)(v * 2.4f)) * (fAmp * 0.35f);
+                float ca = (float)Math.Cos(ang);
+                float sa = (float)Math.Sin(ang);
+                pts[ih * cols + ir] = new Vector3(ca * (rx + fold), y, sa * (rz + fold));
+            }
+        }
+
+        Mesh3D m = new Mesh3D();
+        for (int ih = 0; ih <= nh; ih = ih + 1) {
+            float v = (float)ih / (float)nh;
+            for (int ir = 0; ir <= nr; ir = ir + 1) {
+                float u = (float)ir / (float)nr;
+                Vector3 p = pts[ih * cols + ir];
+                int irL = ir == 0 ? (nr - 1) : (ir - 1);
+                int irR = ir == nr ? 1 : (ir + 1);
+                Vector3 pL = pts[ih * cols + irL];
+                Vector3 pR = pts[ih * cols + irR];
+                Vector3 pD = pts[Math.Max(0, ih - 1) * cols + ir];
+                Vector3 pU = pts[Math.Min(nh, ih + 1) * cols + ir];
+                Vector3 tAng = Vector3.Subtract(pR, pL);
+                Vector3 tUp = Vector3.Subtract(pU, pD);
+                Vector3 n = ClothDrapeBuilder.SafeUnit(Vector3.Cross(tUp, tAng));
+                if (n.X * p.X + n.Z * p.Z < 0.0f) { n = Vector3.Multiply(n, -1.0f); }
+                m.Vertex(p.X, p.Y, p.Z, n.X, n.Y, n.Z, u, v);
+            }
+        }
+        for (int ih = 0; ih < nh; ih = ih + 1) {
+            for (int ir = 0; ir < nr; ir = ir + 1) {
+                int a = ih * cols + ir;
+                int b = a + 1;
+                int c = a + cols;
+                int d = c + 1;
+                m.Triangle(a, c, d);
+                m.Triangle(a, d, b);
+            }
+        }
+        return m;
+    }
+
     private static Mesh3D BuildDoubleSidedSheet(Vector3[] pts, int nx, int ny, float thick, float primaryZDir) {
         int cols = nx + 1;
         Mesh3D m = new Mesh3D();
