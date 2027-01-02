@@ -3,7 +3,7 @@ namespace Zan.Modeling.MeshOps;
 // Configuration for lossless-texture AI GLB sanitization (UV-preserving topology welding,
 // stray-debris removal, cross-seam Taubin denoising, seam-preserving QEM decimation,
 // pixel-level ORM calibration or material-separating luster restoration, missing detail normal
-// synthesis, and optional 23-bone humanoid AutoRigger skinning).
+// synthesis, and optional 23-bone humanoid AutoRigger / Master-Rig weight transfer skinning).
 public sealed class AiGlbSanitizeOptions {
     public int TargetTriangles = 24000;
     public float NormalizeHeight = 0.0f;
@@ -22,6 +22,9 @@ public sealed class AiGlbSanitizeOptions {
     public int MaxHoleLoopEdges = 16;
     public int BakeHighPolyNormalResolution = 0;
     public bool AutoRigHumanoid = false;
+    public bool AutoAlignHumanoidFront = false;
+    public string MasterRigGlbPath = "";
+    public bool EmbedDefaultHumanoidAnimations = false;
     public bool GenerateSubLods = false;
 
     // Physically-based AI-3D PBR luster restoration (replaces legacy matte-clamp ORM remap):
@@ -48,6 +51,22 @@ public sealed class AiGlbSanitizeOptions {
         opts.SynthesizeMissingNormal = true;
         opts.DetailNormalStrength = 1.8f;
         opts.ClothSheen = 0.40f;
+        return opts;
+    }
+
+    // Production preset for AI-generated humanoid characters (Tripo / Hunyuan3D high-poly or mid-poly):
+    // auto-aligns Z-arm-span humanoids to canonical +Z-forward / +/-X-arms, preserves PBR textures & luster,
+    // binds a 23-bone Zan humanoid skeleton (via Mixamo Master Rig weight transfer when masterRigGlbPath
+    // is supplied, or anatomical AutoRigger otherwise), and optionally embeds default procedural animations.
+    public static AiGlbSanitizeOptions ForHumanoidAsset(int targetTriangles = 18000,
+                                                        float normalizeHeight = 1.72f,
+                                                        string masterRigGlbPath = "",
+                                                        bool embedAnimations = true) {
+        AiGlbSanitizeOptions opts = AiGlbSanitizeOptions.ForGameAsset(targetTriangles, normalizeHeight);
+        opts.AutoAlignHumanoidFront = true;
+        opts.AutoRigHumanoid = true;
+        opts.MasterRigGlbPath = masterRigGlbPath != null ? masterRigGlbPath : "";
+        opts.EmbedDefaultHumanoidAnimations = embedAnimations;
         return opts;
     }
 }

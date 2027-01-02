@@ -29,6 +29,12 @@ public sealed class SceneBuilder {
     public string Name = "ZanScene";
     public List<ScenePbrMaterial> Materials = new List<ScenePbrMaterial>();
     public List<SceneEntry> Entries = new List<SceneEntry>();
+    public List<AnimationClip> Animations = new List<AnimationClip>();
+
+    public void AddAnimationClip(AnimationClip clip) {
+        if (clip == null) { throw new ArgumentNullException("clip"); }
+        this.Animations.Add(clip);
+    }
 
     // Lazily baked & shared micro-structure maps (AlbedoRgba = null so vertex chromophores remain 100% accurate,
     // deduplicated automatically by GlbExporter and GpuPbrSceneRenderer across multiple characters in the same scene).

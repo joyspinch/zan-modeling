@@ -134,6 +134,10 @@ public static class GlbExporter {
         JsonValue textures = JsonValue.NewArray();
         JsonValue nodes = JsonValue.NewArray();
         JsonValue skins = JsonValue.NewArray();
+        JsonValue animations = JsonValue.NewArray();
+        List<string> exportedJointNames = new List<string>();
+        List<int> exportedJointNodes = new List<int>();
+        List<Transform3D> exportedJointBinds = new List<Transform3D>();
         BinWriter bin = new BinWriter();
 
         bool usesClearcoat = false;
@@ -222,6 +226,7 @@ public static class GlbExporter {
                 int jointBaseNode = entryCount + extraJointNodes.Count;
                 int skinIdx = skins.Count();
                 skins.Append(GlbExporter.EmitSkeletonSkin(e.Name, e.Rig, jointBaseNode, extraJointNodes, rootNodes,
+                                                          exportedJointNames, exportedJointNodes, exportedJointBinds,
                                                           bin, bufferViews, accessors));
                 int meshIdx = meshes.Count();
                 meshes.Append(GlbExporter.EmitSkinnedMesh(e.Name, e.SkinnedMesh, matIdx, emitTan, bin, bufferViews, accessors));
@@ -241,6 +246,19 @@ public static class GlbExporter {
 
         for (int i = 0; i < entryCount; i = i + 1) { nodes.Append(nodeObjs[i]); }
         for (int i = 0; i < extraJointNodes.Count; i = i + 1) { nodes.Append(extraJointNodes[i]); }
+
+        if (scene.Animations != null && scene.Animations.Count > 0 && exportedJointNames.Count > 0) {
+            for (int ai = 0; ai < scene.Animations.Count; ai = ai + 1) {
+                AnimationClip clip = scene.Animations[ai];
+                if (clip == null) { continue; }
+                JsonValue? animJson = GlbExporter.EmitAnimationClip(
+                    clip, exportedJointNames, exportedJointNodes, exportedJointBinds,
+                    bin, bufferViews, accessors);
+                if (animJson != null) {
+                    animations.Append(animJson);
+                }
+            }
+        }
 
         byte[] binPadded = bin.ToPaddedArray();
         JsonValue buffers = JsonValue.NewArray();
@@ -263,6 +281,7 @@ public static class GlbExporter {
         if (samplers.Count() > 0) { root.Put("samplers", samplers); }
         if (images.Count() > 0) { root.Put("images", images); }
         if (skins.Count() > 0) { root.Put("skins", skins); }
+        if (animations.Count() > 0) { root.Put("animations", animations); }
         if (accessors.Count() > 0) { root.Put("accessors", accessors); }
         if (bufferViews.Count() > 0) { root.Put("bufferViews", bufferViews); }
         if (binPadded.Length > 0) { root.Put("buffers", buffers); }
@@ -723,6 +742,8 @@ public static class GlbExporter {
 
     private static JsonValue EmitSkeletonSkin(string name, Skeleton? rig, int jointBaseNode,
                                               List<JsonValue> extraJointNodes, JsonValue rootNodes,
+                                              List<string> exportedJointNames, List<int> exportedJointNodes,
+                                              List<Transform3D> exportedJointBinds,
                                               BinWriter bin, JsonValue bufferViews, JsonValue accessors) {
         rig!.RefreshBind();
         int bCount = rig!.Count();
@@ -741,6 +762,11 @@ public static class GlbExporter {
             if (b == null) { continue; }
             int nodeIdx = jointBaseNode + i;
             jointsArr.AppendInt(nodeIdx);
+            if (b.Name != null && b.Name != "") {
+                exportedJointNames.Add(b.Name);
+                exportedJointNodes.Add(nodeIdx);
+                exportedJointBinds.Add(b.BindPose);
+            }
 
             JsonValue jNode = JsonValue.NewObject();
             jNode.PutStr("name", b.Name);
@@ -778,6 +804,157 @@ public static class GlbExporter {
             skinObj.PutInt("skeleton", jointBaseNode);
         }
         return skinObj;
+    }
+
+    private static JsonValue? EmitAnimationClip(AnimationClip clip,
+                                                List<string> jointNames, List<int> jointNodes,
+                                                List<Transform3D> jointBinds,
+                                                BinWriter bin, JsonValue bufferViews, JsonValue accessors) {
+        float duration = clip.Duration;
+        if (duration <= 1.0e-4f) {
+            for (int i = 0; i < jointNames.Count; i = i + 1) {
+                AnimationTrack? trk = clip.Track(jointNames[i]);
+                if (trk != null && trk!.EndTime() > duration) {
+                    duration = trk!.EndTime();
+                }
+            }
+        }
+        if (duration <= 1.0e-4f) { duration = 1.0f; }
+
+        int steps = Math.Clamp((int)Math.Ceiling((double)(duration * 24.0f)) + 1, 2, 120);
+        float[] times = new float[steps];
+        for (int s = 0; s < steps; s = s + 1) {
+            times[s] = duration * ((float)s / (float)(steps - 1));
+        }
+
+        bool anyTrack = false;
+        for (int i = 0; i < jointNames.Count; i = i + 1) {
+            AnimationTrack? trk = clip.Track(jointNames[i]);
+            if (trk != null && (trk!.HasPosition() || trk!.HasRotation() || trk!.HasScale())) {
+                anyTrack = true;
+                break;
+            }
+        }
+        if (!anyTrack) { return null; }
+
+        bin.Align4();
+        int timeOff = bin.Length;
+        for (int s = 0; s < steps; s = s + 1) {
+            bin.WriteF32(times[s]);
+        }
+        int timeAcc = GlbExporter.AddAccessor(bufferViews, accessors, timeOff, steps * 4, 0,
+                                              CompFloat, steps, "SCALAR");
+        JsonValue? timeAccObj = accessors.At(timeAcc);
+        if (timeAccObj != null) {
+            JsonValue tMin = JsonValue.NewArray();
+            tMin.AppendDouble(0.0);
+            JsonValue tMax = JsonValue.NewArray();
+            tMax.AppendDouble((double)duration);
+            timeAccObj!.Put("min", tMin);
+            timeAccObj!.Put("max", tMax);
+        }
+
+        JsonValue samplers = JsonValue.NewArray();
+        JsonValue channels = JsonValue.NewArray();
+        HashSet<int> emittedNodes = new HashSet<int>();
+
+        for (int i = 0; i < jointNames.Count; i = i + 1) {
+            int nodeIdx = jointNodes[i];
+            if (!emittedNodes.Add(nodeIdx)) { continue; }
+            AnimationTrack? trk = clip.Track(jointNames[i]);
+            if (trk == null) { continue; }
+            Transform3D bind = jointBinds[i];
+
+            if (trk!.HasPosition()) {
+                bin.Align4();
+                int posOff = bin.Length;
+                for (int s = 0; s < steps; s = s + 1) {
+                    Transform3D smp = trk!.Sample(times[s], bind);
+                    bin.WriteF32(smp.Position.X);
+                    bin.WriteF32(smp.Position.Y);
+                    bin.WriteF32(smp.Position.Z);
+                }
+                int outAcc = GlbExporter.AddAccessor(bufferViews, accessors, posOff, steps * 12, 0,
+                                                     CompFloat, steps, "VEC3");
+                int smpIdx = samplers.Count();
+                JsonValue smpObj = JsonValue.NewObject();
+                smpObj.PutInt("input", timeAcc);
+                smpObj.PutStr("interpolation", "LINEAR");
+                smpObj.PutInt("output", outAcc);
+                samplers.Append(smpObj);
+
+                JsonValue tgt = JsonValue.NewObject();
+                tgt.PutInt("node", nodeIdx);
+                tgt.PutStr("path", "translation");
+                JsonValue chObj = JsonValue.NewObject();
+                chObj.PutInt("sampler", smpIdx);
+                chObj.Put("target", tgt);
+                channels.Append(chObj);
+            }
+
+            if (trk!.HasRotation()) {
+                bin.Align4();
+                int rotOff = bin.Length;
+                for (int s = 0; s < steps; s = s + 1) {
+                    Transform3D smp = trk!.Sample(times[s], bind);
+                    Quaternion q = Quaternion.Normalize(smp.Rotation);
+                    bin.WriteF32(q.X);
+                    bin.WriteF32(q.Y);
+                    bin.WriteF32(q.Z);
+                    bin.WriteF32(q.W);
+                }
+                int outAcc = GlbExporter.AddAccessor(bufferViews, accessors, rotOff, steps * 16, 0,
+                                                     CompFloat, steps, "VEC4");
+                int smpIdx = samplers.Count();
+                JsonValue smpObj = JsonValue.NewObject();
+                smpObj.PutInt("input", timeAcc);
+                smpObj.PutStr("interpolation", "LINEAR");
+                smpObj.PutInt("output", outAcc);
+                samplers.Append(smpObj);
+
+                JsonValue tgt = JsonValue.NewObject();
+                tgt.PutInt("node", nodeIdx);
+                tgt.PutStr("path", "rotation");
+                JsonValue chObj = JsonValue.NewObject();
+                chObj.PutInt("sampler", smpIdx);
+                chObj.Put("target", tgt);
+                channels.Append(chObj);
+            }
+
+            if (trk!.HasScale()) {
+                bin.Align4();
+                int scOff = bin.Length;
+                for (int s = 0; s < steps; s = s + 1) {
+                    Transform3D smp = trk!.Sample(times[s], bind);
+                    bin.WriteF32(smp.Scale.X);
+                    bin.WriteF32(smp.Scale.Y);
+                    bin.WriteF32(smp.Scale.Z);
+                }
+                int outAcc = GlbExporter.AddAccessor(bufferViews, accessors, scOff, steps * 12, 0,
+                                                     CompFloat, steps, "VEC3");
+                int smpIdx = samplers.Count();
+                JsonValue smpObj = JsonValue.NewObject();
+                smpObj.PutInt("input", timeAcc);
+                smpObj.PutStr("interpolation", "LINEAR");
+                smpObj.PutInt("output", outAcc);
+                samplers.Append(smpObj);
+
+                JsonValue tgt = JsonValue.NewObject();
+                tgt.PutInt("node", nodeIdx);
+                tgt.PutStr("path", "scale");
+                JsonValue chObj = JsonValue.NewObject();
+                chObj.PutInt("sampler", smpIdx);
+                chObj.Put("target", tgt);
+                channels.Append(chObj);
+            }
+        }
+
+        if (channels.Count() == 0) { return null; }
+        JsonValue animObj = JsonValue.NewObject();
+        animObj.PutStr("name", clip.Name != null && clip.Name != "" ? clip.Name : "Clip");
+        animObj.Put("samplers", samplers);
+        animObj.Put("channels", channels);
+        return animObj;
     }
 
     private static int AddAccessor(JsonValue bufferViews, JsonValue accessors,

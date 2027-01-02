@@ -1,0 +1,399 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Numerics;
+using Zan.Game.Animation;
+using Zan.Game.Assets;
+using Zan.Game.Render3D;
+
+namespace Zan.Modeling.Characters;
+
+// Pure-Zan Humanoid Rig Retargeter & Mixamo-to-Zan23 Converter:
+// Loads a rigged humanoid GLB (including 65-joint Mixamo `mixamorig:*` rigs or standard Zan rigs),
+// auto-aligns Z-arm-span meshes into canonical Zan +Z-forward / +/-X-arm-span orientation,
+// normalizes metric height & ground contact, and collapses arbitrary bone hierarchies cleanly
+// onto Zan's standard 23-bone HumanoidBones skeleton with renormalized 4-bone vertex weights.
+public static class HumanoidRigRetargeter {
+    // Detects if an upright humanoid mesh has its arm-span along Z instead of X (e.g. Tripo / Mixamo)
+    // and returns the yaw angle in degrees (0, +90, or -90) required to align it to +Z-forward / +/-X-arms.
+    public static float DetectCanonicalYawDeg(List<Vector3> positions) {
+        if (positions == null || positions.Count < 16) { return 0.0f; }
+        float minX = float.MaxValue; float maxX = -float.MaxValue;
+        float minY = float.MaxValue; float maxY = -float.MaxValue;
+        float minZ = float.MaxValue; float maxZ = -float.MaxValue;
+        for (int i = 0; i < positions.Count; i = i + 1) {
+            Vector3 p = positions[i];
+            if (!float.IsFinite(p.X) || !float.IsFinite(p.Y) || !float.IsFinite(p.Z)) { continue; }
+            if (p.X < minX) { minX = p.X; } if (p.X > maxX) { maxX = p.X; }
+            if (p.Y < minY) { minY = p.Y; } if (p.Y > maxY) { maxY = p.Y; }
+            if (p.Z < minZ) { minZ = p.Z; } if (p.Z > maxZ) { maxZ = p.Z; }
+        }
+        float h = maxY - minY;
+        if (h < 1.0e-4f) { return 0.0f; }
+
+        // Measure upper-body horizontal spread (y in [0.42*H, 0.85*H]) to distinguish arm span from depth
+        float uMinX = float.MaxValue; float uMaxX = -float.MaxValue;
+        float uMinZ = float.MaxValue; float uMaxZ = -float.MaxValue;
+        float footXSum = 0.0f; float footZSum = 0.0f; int footCnt = 0;
+        float torsoXSum = 0.0f; float torsoZSum = 0.0f; int torsoCnt = 0;
+
+        for (int i = 0; i < positions.Count; i = i + 1) {
+            Vector3 p = positions[i];
+            if (!float.IsFinite(p.X) || !float.IsFinite(p.Y) || !float.IsFinite(p.Z)) { continue; }
+            float ny = (p.Y - minY) / h;
+            if (ny >= 0.42f && ny <= 0.85f) {
+                if (p.X < uMinX) { uMinX = p.X; } if (p.X > uMaxX) { uMaxX = p.X; }
+                if (p.Z < uMinZ) { uMinZ = p.Z; } if (p.Z > uMaxZ) { uMaxZ = p.Z; }
+            }
+            if (ny >= 0.50f && ny <= 0.78f) {
+                torsoXSum = torsoXSum + p.X;
+                torsoZSum = torsoZSum + p.Z;
+                torsoCnt = torsoCnt + 1;
+            }
+            if (ny >= 0.00f && ny <= 0.08f) {
+                footXSum = footXSum + p.X;
+                footZSum = footZSum + p.Z;
+                footCnt = footCnt + 1;
+            }
+        }
+
+        float spanX = uMaxX > uMinX ? (uMaxX - uMinX) : (maxX - minX);
+        float spanZ = uMaxZ > uMinZ ? (uMaxZ - uMinZ) : (maxZ - minZ);
+        if (spanZ > spanX * 1.25f) {
+            // Arms span along Z, so front faces either +X or -X.
+            // Feet protrude forward from the torso centerline along the facing axis.
+            float torsoX = torsoCnt > 0 ? (torsoXSum / (float)torsoCnt) : (0.5f * (minX + maxX));
+            float footX = footCnt > 0 ? (footXSum / (float)footCnt) : torsoX;
+            // Rotate +X -> +Z requires yaw = -90 deg; rotate -X -> +Z requires yaw = +90 deg.
+            return (footX >= torsoX) ? -90.0f : 90.0f;
+        }
+        return 0.0f;
+    }
+
+    // Loads a rigged humanoid GLB (e.g. Mixamo 65-joint rigged GLB or Zan rigged GLB),
+    // aligns it to canonical +Z-forward / +/-X-arms & ground Y=0, optionally scales to `targetHeight`,
+    // and remaps its skeleton & skin weights onto Zan's standard 23-bone HumanoidBones hierarchy.
+    public static bool LoadRiggedGlbAsZan23(string glbPath, float targetHeight,
+                                            out Skeleton outRig, out SkinnedMesh3D outMesh) {
+        outRig = new Skeleton();
+        outMesh = new SkinnedMesh3D();
+        if (glbPath == null || glbPath == "" || !File.Exists(glbPath)) { return false; }
+        byte[] bytes = File.ReadAllBytes(glbPath);
+        return HumanoidRigRetargeter.LoadRiggedGlbBytesAsZan23(bytes, targetHeight, out outRig, out outMesh);
+    }
+
+    public static bool LoadRiggedGlbBytesAsZan23(byte[] glbBytes, float targetHeight,
+                                                 out Skeleton outRig, out SkinnedMesh3D outMesh) {
+        outRig = new Skeleton();
+        outMesh = new SkinnedMesh3D();
+        if (glbBytes == null || glbBytes.Length < 20) { return false; }
+
+        GltfModel? model = GltfLoader.LoadGlb(glbBytes);
+        if (model == null || model.Skeleton == null || model.Skeleton!.Count() < 10) { return false; }
+
+        // Find primary skinned primitive
+        SkinnedMesh3D? srcSkinned = null;
+        for (int i = 0; i < model.Primitives.Count; i = i + 1) {
+            GltfPrimitive gp = model.Primitives[i];
+            if (gp != null && gp.IsSkinned && gp.SkinnedMesh != null && gp.SkinnedMesh!.VertexCount() >= 3) {
+                srcSkinned = gp.SkinnedMesh;
+                break;
+            }
+        }
+        if (srcSkinned == null) { return false; }
+
+        Skeleton srcSkel = model.Skeleton!;
+        srcSkel.RefreshBind();
+        int srcBoneCount = srcSkel.Count();
+
+        // Extract raw vertex positions to detect orientation & bounds
+        float[] sv = srcSkinned.VertexArray();
+        ushort[] six = srcSkinned.IndexArray();
+        int vCount = srcSkinned.VertexCount();
+        List<Vector3> pts = new List<Vector3>(vCount);
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * 16;
+            pts.Add(new Vector3(sv[o], sv[o + 1], sv[o + 2]));
+        }
+
+        float yawDeg = HumanoidRigRetargeter.DetectCanonicalYawDeg(pts);
+        Quaternion rotQ = Math.Abs(yawDeg) > 1.0f
+            ? Quaternion.FromEulerDegrees(0.0f, yawDeg, 0.0f)
+            : Quaternion.Identity;
+
+        // Compute rotated bounds for centering XZ, grounding Y=0, and height normalization
+        Vector3 minB = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 maxB = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+        for (int i = 0; i < vCount; i = i + 1) {
+            Vector3 rp = Quaternion.Rotate(pts[i], rotQ);
+            minB = Vector3.Min(minB, rp);
+            maxB = Vector3.Max(maxB, rp);
+        }
+        float curH = Math.Max(1.0e-4f, maxB.Y - minB.Y);
+        float scale = (targetHeight > 0.01f) ? (targetHeight / curH) : 1.0f;
+        float cx = 0.5f * (minB.X + maxB.X);
+        float cz = 0.5f * (minB.Z + maxB.Z);
+
+        // Compute transformed world bind positions of every source bone
+        Vector3[] srcBoneWorldPos = new Vector3[srcBoneCount];
+        for (int b = 0; b < srcBoneCount; b = b + 1) {
+            Vector3 wp = srcSkel.BindWorldPose(b).Position;
+            Vector3 rp = Quaternion.Rotate(wp, rotQ);
+            srcBoneWorldPos[b] = new Vector3((rp.X - cx) * scale, (rp.Y - minB.Y) * scale, (rp.Z - cz) * scale);
+        }
+
+        // Map each source bone index -> Zan 23-bone index [0..22]
+        // Zan 23-bone order:
+        //  0:Hips, 1:Spine, 2:Spine1, 3:Spine2, 4:Neck, 5:Head, 6:HeadTop,
+        //  7:LeftArm, 8:LeftForeArm, 9:LeftHand, 10:LeftHandTip,
+        // 11:RightArm, 12:RightForeArm, 13:RightHand, 14:RightHandTip,
+        // 15:LeftUpLeg, 16:LeftLeg, 17:LeftFoot, 18:LeftToe,
+        // 19:RightUpLeg, 20:RightLeg, 21:RightFoot, 22:RightToe
+        int[] srcToZan = new int[srcBoneCount];
+        int[] zanBestSrc = new int[23];
+        for (int z = 0; z < 23; z = z + 1) { zanBestSrc[z] = -1; }
+
+        for (int b = 0; b < srcBoneCount; b = b + 1) {
+            Bone? bone = srcSkel.At(b);
+            string rawName = (bone != null && bone.Name != null) ? bone.Name : "";
+            int mapped = HumanoidRigRetargeter.MapBoneNameToZan23(rawName);
+            srcToZan[b] = mapped;
+            if (mapped >= 0 && mapped < 23) {
+                if (zanBestSrc[mapped] < 0 || HumanoidRigRetargeter.IsExactPrimaryBoneName(rawName, mapped)) {
+                    zanBestSrc[mapped] = b;
+                }
+            }
+        }
+
+        // If a source bone wasn't recognized by name, inherit its nearest mapped ancestor
+        for (int b = 0; b < srcBoneCount; b = b + 1) {
+            if (srcToZan[b] >= 0) { continue; }
+            int cur = b;
+            int guard = 0;
+            while (cur >= 0 && cur < srcBoneCount && guard < 32) {
+                if (srcToZan[cur] >= 0) { srcToZan[b] = srcToZan[cur]; break; }
+                Bone? cb = srcSkel.At(cur);
+                cur = cb != null ? cb.ParentIndex : -1;
+                guard = guard + 1;
+            }
+            if (srcToZan[b] < 0) { srcToZan[b] = 0; }
+        }
+
+        // Verify left/right anatomical parity after yaw rotation:
+        // In Zan space, LeftArm should be at -X and RightArm at +X.
+        // If Mixamo's LeftArm landed on +X (mirrored), swap left/right bone indices so motion matches!
+        if (zanBestSrc[7] >= 0 && zanBestSrc[11] >= 0) {
+            float lX = srcBoneWorldPos[zanBestSrc[7]].X;
+            float rX = srcBoneWorldPos[zanBestSrc[11]].X;
+            if (lX > rX) {
+                HumanoidRigRetargeter.SwapLeftRightMapping(srcToZan, zanBestSrc);
+            }
+        }
+
+        // Build canonical 23-bone Zan skeleton using exact transformed world joint positions
+        float h = (maxB.Y - minB.Y) * scale;
+        Vector3[] zPos = new Vector3[23];
+        zPos[0]  = zanBestSrc[0]  >= 0 ? srcBoneWorldPos[zanBestSrc[0]]  : new Vector3(0.0f, h * 0.51f, 0.0f);
+        zPos[1]  = zanBestSrc[1]  >= 0 ? srcBoneWorldPos[zanBestSrc[1]]  : new Vector3(0.0f, h * 0.59f, 0.0f);
+        zPos[2]  = zanBestSrc[2]  >= 0 ? srcBoneWorldPos[zanBestSrc[2]]  : new Vector3(0.0f, h * 0.69f, 0.0f);
+        zPos[3]  = zanBestSrc[3]  >= 0 ? srcBoneWorldPos[zanBestSrc[3]]  : new Vector3(0.0f, h * 0.78f, 0.0f);
+        zPos[4]  = zanBestSrc[4]  >= 0 ? srcBoneWorldPos[zanBestSrc[4]]  : new Vector3(0.0f, h * 0.835f, 0.0f);
+        zPos[5]  = zanBestSrc[5]  >= 0 ? srcBoneWorldPos[zanBestSrc[5]]  : new Vector3(0.0f, h * 0.895f, 0.0f);
+        zPos[6]  = zanBestSrc[6]  >= 0 ? srcBoneWorldPos[zanBestSrc[6]]  : Vector3.Add(zPos[5], new Vector3(0.0f, h * 0.09f, 0.0f));
+
+        zPos[7]  = zanBestSrc[7]  >= 0 ? srcBoneWorldPos[zanBestSrc[7]]  : new Vector3(-h * 0.10f, h * 0.79f, 0.0f);
+        zPos[8]  = zanBestSrc[8]  >= 0 ? srcBoneWorldPos[zanBestSrc[8]]  : new Vector3(-h * 0.24f, h * 0.70f, 0.0f);
+        zPos[9]  = zanBestSrc[9]  >= 0 ? srcBoneWorldPos[zanBestSrc[9]]  : new Vector3(-h * 0.36f, h * 0.60f, 0.0f);
+        zPos[10] = zanBestSrc[10] >= 0 ? srcBoneWorldPos[zanBestSrc[10]] : Vector3.Add(zPos[9], new Vector3(-h * 0.06f, -h * 0.04f, 0.0f));
+
+        zPos[11] = zanBestSrc[11] >= 0 ? srcBoneWorldPos[zanBestSrc[11]] : new Vector3(h * 0.10f, h * 0.79f, 0.0f);
+        zPos[12] = zanBestSrc[12] >= 0 ? srcBoneWorldPos[zanBestSrc[12]] : new Vector3(h * 0.24f, h * 0.70f, 0.0f);
+        zPos[13] = zanBestSrc[13] >= 0 ? srcBoneWorldPos[zanBestSrc[13]] : new Vector3(h * 0.36f, h * 0.60f, 0.0f);
+        zPos[14] = zanBestSrc[14] >= 0 ? srcBoneWorldPos[zanBestSrc[14]] : Vector3.Add(zPos[13], new Vector3(h * 0.06f, -h * 0.04f, 0.0f));
+
+        zPos[15] = zanBestSrc[15] >= 0 ? srcBoneWorldPos[zanBestSrc[15]] : new Vector3(-h * 0.06f, h * 0.50f, 0.0f);
+        zPos[16] = zanBestSrc[16] >= 0 ? srcBoneWorldPos[zanBestSrc[16]] : new Vector3(-h * 0.06f, h * 0.27f, 0.0f);
+        zPos[17] = zanBestSrc[17] >= 0 ? srcBoneWorldPos[zanBestSrc[17]] : new Vector3(-h * 0.06f, h * 0.055f, 0.0f);
+        zPos[18] = zanBestSrc[18] >= 0 ? srcBoneWorldPos[zanBestSrc[18]] : Vector3.Add(zPos[17], new Vector3(0.0f, -h * 0.035f, h * 0.065f));
+
+        zPos[19] = zanBestSrc[19] >= 0 ? srcBoneWorldPos[zanBestSrc[19]] : new Vector3(h * 0.06f, h * 0.50f, 0.0f);
+        zPos[20] = zanBestSrc[20] >= 0 ? srcBoneWorldPos[zanBestSrc[20]] : new Vector3(h * 0.06f, h * 0.27f, 0.0f);
+        zPos[21] = zanBestSrc[21] >= 0 ? srcBoneWorldPos[zanBestSrc[21]] : new Vector3(h * 0.06f, h * 0.055f, 0.0f);
+        zPos[22] = zanBestSrc[22] >= 0 ? srcBoneWorldPos[zanBestSrc[22]] : Vector3.Add(zPos[21], new Vector3(0.0f, -h * 0.035f, h * 0.065f));
+
+        HumanoidBones hb = new HumanoidBones();
+        string[] zNames = new string[] {
+            hb.Hips, hb.SpineLow, hb.SpineMid, hb.SpineHigh, "Neck", "Head", "HeadTop",
+            hb.LeftArm, hb.LeftForeArm, hb.LeftHand, "LeftHandTip",
+            hb.RightArm, hb.RightForeArm, hb.RightHand, "RightHandTip",
+            hb.LeftUpLeg, hb.LeftLeg, hb.LeftFoot, "LeftToe",
+            hb.RightUpLeg, hb.RightLeg, hb.RightFoot, "RightToe"
+        };
+        int[] zParents = new int[] {
+            -1, 0, 1, 2, 3, 4, 5,
+            3, 7, 8, 9,
+            3, 11, 12, 13,
+            0, 15, 16, 17,
+            0, 19, 20, 21
+        };
+
+        Skeleton rig = new Skeleton();
+        for (int z = 0; z < 23; z = z + 1) {
+            int pIdx = zParents[z];
+            Vector3 localP = pIdx < 0 ? zPos[z] : Vector3.Subtract(zPos[z], zPos[pIdx]);
+            rig.AddBone(zNames[z], pIdx, new Transform3D(localP, Quaternion.Identity, Vector3.One));
+        }
+        rig.RefreshBind();
+
+        // Build remapped SkinnedMesh3D with collapsed & renormalized top-4 weights in Zan 23-bone space
+        SkinnedMesh3D dstMesh = new SkinnedMesh3D();
+        float[] accumW = new float[23];
+        for (int i = 0; i < vCount; i = i + 1) {
+            int o = i * 16;
+            Vector3 p = Quaternion.Rotate(new Vector3(sv[o], sv[o + 1], sv[o + 2]), rotQ);
+            Vector3 tp = new Vector3((p.X - cx) * scale, (p.Y - minB.Y) * scale, (p.Z - cz) * scale);
+            Vector3 n = Quaternion.Rotate(new Vector3(sv[o + 3], sv[o + 4], sv[o + 5]), rotQ);
+            if (n.LengthSquared() > 1.0e-8f) { n = Vector3.Normalize(n); } else { n = Vector3.UnitY; }
+
+            for (int z = 0; z < 23; z = z + 1) { accumW[z] = 0.0f; }
+            for (int k = 0; k < 4; k = k + 1) {
+                int sb = (int)(sv[o + 8 + k] + 0.5f);
+                float sw = sv[o + 12 + k];
+                if (sb >= 0 && sb < srcBoneCount && sw > 0.0f) {
+                    int zb = srcToZan[sb];
+                    if (zb >= 0 && zb < 23) { accumW[zb] = accumW[zb] + sw; }
+                }
+            }
+
+            int b0 = 0; int b1 = 0; int b2 = 0; int b3 = 0;
+            float w0 = -1.0f; float w1 = -1.0f; float w2 = -1.0f; float w3 = -1.0f;
+            for (int z = 0; z < 23; z = z + 1) {
+                float val = accumW[z];
+                if (val <= 1.0e-5f) { continue; }
+                if (val > w0) {
+                    w3 = w2; b3 = b2; w2 = w1; b2 = b1; w1 = w0; b1 = b0; w0 = val; b0 = z;
+                } else if (val > w1) {
+                    w3 = w2; b3 = b2; w2 = w1; b2 = b1; w1 = val; b1 = z;
+                } else if (val > w2) {
+                    w3 = w2; b3 = b2; w2 = val; b2 = z;
+                } else if (val > w3) {
+                    w3 = val; b3 = z;
+                }
+            }
+            if (w0 <= 0.0f) { w0 = 1.0f; b0 = 0; }
+            if (w1 < 0.0f) { w1 = 0.0f; b1 = 0; }
+            if (w2 < 0.0f) { w2 = 0.0f; b2 = 0; }
+            if (w3 < 0.0f) { w3 = 0.0f; b3 = 0; }
+            float wSum = w0 + w1 + w2 + w3;
+            if (wSum > 1.0e-8f) {
+                float inv = 1.0f / wSum;
+                w0 = w0 * inv; w1 = w1 * inv; w2 = w2 * inv; w3 = w3 * inv;
+            } else {
+                w0 = 1.0f; w1 = 0.0f; w2 = 0.0f; w3 = 0.0f;
+            }
+
+            dstMesh.Vertex(tp.X, tp.Y, tp.Z, n.X, n.Y, n.Z, sv[o + 6], sv[o + 7],
+                           b0, b1, b2, b3, w0, w1, w2, w3);
+        }
+        for (int t = 0; t + 2 < six.Length; t = t + 3) {
+            dstMesh.Triangle((int)six[t], (int)six[t + 1], (int)six[t + 2]);
+        }
+
+        outRig = rig;
+        outMesh = dstMesh;
+        return true;
+    }
+
+    private static string NormalizeBoneKey(string name) {
+        if (name == null) { return ""; }
+        string s = name.Trim().ToLower();
+        int colon = s.LastIndexOf(":");
+        if (colon >= 0 && colon + 1 < s.Length) {
+            s = s.Substring(colon + 1);
+        }
+        return s;
+    }
+
+    private static bool IsExactPrimaryBoneName(string rawName, int zanIdx) {
+        string k = HumanoidRigRetargeter.NormalizeBoneKey(rawName);
+        if (zanIdx == 0) { return k == "hips" || k == "pelvis"; }
+        if (zanIdx == 1) { return k == "spine"; }
+        if (zanIdx == 2) { return k == "spine1"; }
+        if (zanIdx == 3) { return k == "spine2" || k == "chest"; }
+        if (zanIdx == 4) { return k == "neck"; }
+        if (zanIdx == 5) { return k == "head"; }
+        if (zanIdx == 6) { return k == "headtop" || k == "headtop_end"; }
+        if (zanIdx == 7) { return k == "leftarm" || k == "leftupperarm"; }
+        if (zanIdx == 8) { return k == "leftforearm" || k == "leftlowerarm"; }
+        if (zanIdx == 9) { return k == "lefthand"; }
+        if (zanIdx == 11) { return k == "rightarm" || k == "rightupperarm"; }
+        if (zanIdx == 12) { return k == "rightforearm" || k == "rightlowerarm"; }
+        if (zanIdx == 13) { return k == "righthand"; }
+        if (zanIdx == 15) { return k == "leftupleg" || k == "leftthigh"; }
+        if (zanIdx == 16) { return k == "leftleg" || k == "leftcalf" || k == "leftshin"; }
+        if (zanIdx == 17) { return k == "leftfoot"; }
+        if (zanIdx == 18) { return k == "lefttoebase" || k == "lefttoe"; }
+        if (zanIdx == 19) { return k == "rightupleg" || k == "rightthigh"; }
+        if (zanIdx == 20) { return k == "rightleg" || k == "rightcalf" || k == "rightshin"; }
+        if (zanIdx == 21) { return k == "rightfoot"; }
+        if (zanIdx == 22) { return k == "righttoebase" || k == "righttoe"; }
+        return false;
+    }
+
+    private static int MapBoneNameToZan23(string rawName) {
+        string k = HumanoidRigRetargeter.NormalizeBoneKey(rawName);
+        if (k == "") { return -1; }
+        if (k == "hips" || k == "pelvis" || k == "root") { return 0; }
+        if (k == "spine") { return 1; }
+        if (k == "spine1") { return 2; }
+        if (k == "spine2" || k == "chest" || k == "upperchest" || k == "leftshoulder" || k == "rightshoulder"
+            || k == "leftclavicle" || k == "rightclavicle") { return 3; }
+        if (k == "neck" || k.StartsWith("neck")) { return 4; }
+        if (k == "headtop" || k == "headtop_end") { return 6; }
+        if (k == "head" || k.StartsWith("head")) { return 5; }
+
+        bool isLeft = k.StartsWith("left") || k.StartsWith("l_") || k.EndsWith("_l") || k.EndsWith(".l");
+        bool isRight = k.StartsWith("right") || k.StartsWith("r_") || k.EndsWith("_r") || k.EndsWith(".r");
+
+        if (isLeft) {
+            if (k.Contains("handtip")) { return 10; }
+            if (k.Contains("hand") || k.Contains("thumb") || k.Contains("index")
+                || k.Contains("middle") || k.Contains("ring") || k.Contains("pinky")) { return 9; }
+            if (k.Contains("forearm") || k.Contains("lowerarm") || k.Contains("elbow")) { return 8; }
+            if (k.Contains("arm") || k.Contains("upperarm")) { return 7; }
+            if (k.Contains("toe")) { return 18; }
+            if (k.Contains("foot") || k.Contains("ankle")) { return 17; }
+            if (k.Contains("upleg") || k.Contains("thigh")) { return 15; }
+            if (k.Contains("leg") || k.Contains("calf") || k.Contains("shin") || k.Contains("knee")) { return 16; }
+        }
+        if (isRight) {
+            if (k.Contains("handtip")) { return 14; }
+            if (k.Contains("hand") || k.Contains("thumb") || k.Contains("index")
+                || k.Contains("middle") || k.Contains("ring") || k.Contains("pinky")) { return 13; }
+            if (k.Contains("forearm") || k.Contains("lowerarm") || k.Contains("elbow")) { return 12; }
+            if (k.Contains("arm") || k.Contains("upperarm")) { return 11; }
+            if (k.Contains("toe")) { return 22; }
+            if (k.Contains("foot") || k.Contains("ankle")) { return 21; }
+            if (k.Contains("upleg") || k.Contains("thigh")) { return 19; }
+            if (k.Contains("leg") || k.Contains("calf") || k.Contains("shin") || k.Contains("knee")) { return 20; }
+        }
+        return -1;
+    }
+
+    private static void SwapLeftRightMapping(int[] srcToZan, int[] zanBestSrc) {
+        int[] swapA = new int[] { 7, 8, 9, 10, 15, 16, 17, 18 };
+        int[] swapB = new int[] { 11, 12, 13, 14, 19, 20, 21, 22 };
+        for (int i = 0; i < swapA.Length; i = i + 1) {
+            int tmp = zanBestSrc[swapA[i]];
+            zanBestSrc[swapA[i]] = zanBestSrc[swapB[i]];
+            zanBestSrc[swapB[i]] = tmp;
+        }
+        for (int b = 0; b < srcToZan.Length; b = b + 1) {
+            int z = srcToZan[b];
+            for (int i = 0; i < swapA.Length; i = i + 1) {
+                if (z == swapA[i]) { srcToZan[b] = swapB[i]; break; }
+                if (z == swapB[i]) { srcToZan[b] = swapA[i]; break; }
+            }
+        }
+    }
+}

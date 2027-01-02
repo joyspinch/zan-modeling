@@ -7,6 +7,7 @@ using Zan.Game.Animation;
 using Zan.Game.Assets;
 using Zan.Game.Render3D;
 using Zan.Json;
+using Zan.Modeling.Animation;
 using Zan.Modeling.Characters;
 using Zan.Modeling.Scene;
 using Zan.Modeling.Textures;
@@ -19,16 +20,34 @@ namespace Zan.Modeling.MeshOps;
 //   1. 32-bit GLB extraction preserving full original BaseColor/Normal/MetallicRoughness textures
 //   2. Spatial 3x3x3-neighborhood vertex welding (eliminating UV-split island fragmentation without tearing UVs)
 //   3. Stray debris island removal + half-edge manifold BFS winding unification & outward normal repair
-//   4. Cross-seam volume-preserving Taubin denoising + metric height/ground normalization
+//   4. Cross-seam volume-preserving Taubin denoising + metric height/ground normalization + canonical yaw alignment
 //   5. Seam-preserving QEM decimation (MeshSimplifier) + cross-seam area-weighted smooth normal rebuild
-//   6. Zero-loss BaseColor/Normal PNG pass-through + pixel-level MetallicRoughness de-glare remapping
-//   7. Optional point-cloud-fitted 23-bone Zan Humanoid Skeleton + AutoRigger BVH-occluded heat skinning.
+//   6. Zero-loss BaseColor/Normal PNG pass-through + pixel-level MetallicRoughness luster/de-glare remapping
+//   7. Optional 23-bone Zan Humanoid Skeleton (Mixamo Master Rig weight transfer or AutoRigger) + embedded clips.
 public static class AiGlbSanitizer {
     private sealed class ExtractedImage {
         public int Width;
         public int Height;
         public byte[] PngBytes = new byte[0];
         public byte[] RgbaBytes = new byte[0];
+    }
+
+    private sealed class HighPolyMaterialInfo {
+        public bool Valid;
+        public float BaseColorR = 1.0f;
+        public float BaseColorG = 1.0f;
+        public float BaseColorB = 1.0f;
+        public float BaseColorA = 1.0f;
+        public float RoughnessFactor = 0.62f;
+        public float MetallicFactor = 0.05f;
+        public float NormalScale = 1.0f;
+        public float EmissiveR;
+        public float EmissiveG;
+        public float EmissiveB;
+        public bool DoubleSided;
+        public byte[]? AlbedoBytes;
+        public byte[]? NormalBytes;
+        public byte[]? OrmBytes;
     }
 
     public static AiPostProcessResult SanitizeFile(string glbPath,
@@ -60,8 +79,9 @@ public static class AiGlbSanitizer {
         List<int> rawTris = new List<int>(98304);
         int primaryMatIdx = -1;
         GltfModel? model = null;
+        HighPolyMaterialInfo hpMat = new HighPolyMaterialInfo();
 
-        bool usedHighPoly32 = AiGlbSanitizer.TryExtractHighPolyGlb32(glbBytes, rawPos, rawUv, rawTris);
+        bool usedHighPoly32 = AiGlbSanitizer.TryExtractHighPolyGlb32(glbBytes, rawPos, rawUv, rawTris, hpMat);
         if (!usedHighPoly32) {
             model = GltfLoader.LoadGlb(glbBytes);
             if (model == null) {
@@ -286,10 +306,10 @@ public static class AiGlbSanitizer {
             cornerUvs.Add(rawUv[r0]); cornerUvs.Add(rawUv[r1]); cornerUvs.Add(rawUv[r2]);
         }
         res.DegenerateTrianglesRemoved = degRemoved;
-        return SanitizeTail(opts, res, rawPos, rawTris, primaryMatIdx, model, usedHighPoly32, wPos, rawNorm, tris, cornerUvs);
+        return SanitizeTail(opts, res, rawPos, rawTris, primaryMatIdx, model, hpMat, usedHighPoly32, wPos, rawNorm, tris, cornerUvs);
     }
 
-    private static AiPostProcessResult SanitizeTail(AiGlbSanitizeOptions opts, AiPostProcessResult res, List<Vector3> rawPos, List<int> rawTris, int primaryMatIdx, GltfModel? model, bool usedHighPoly32, List<Vector3> wPos, Vector3[]? rawNorm, List<int> tris, List<Vector2> cornerUvs) {
+    private static AiPostProcessResult SanitizeTail(AiGlbSanitizeOptions opts, AiPostProcessResult res, List<Vector3> rawPos, List<int> rawTris, int primaryMatIdx, GltfModel? model, HighPolyMaterialInfo hpMat, bool usedHighPoly32, List<Vector3> wPos, Vector3[]? rawNorm, List<int> tris, List<Vector2> cornerUvs) {
         if (tris.Count < 3) {
             throw new ArgumentException("Mesh collapsed to zero valid triangles after welding.");
         }
@@ -329,6 +349,26 @@ public static class AiGlbSanitizer {
             AiGlbSanitizer.ApplyCrossSeamTaubin(
                 wPos, tris, Math.Clamp(opts.TaubinPasses, 1, 16),
                 opts.TaubinLambda, opts.TaubinMu, opts.CreaseAngleDeg);
+        }
+
+        if (opts.AutoAlignHumanoidFront || opts.AutoRigHumanoid) {
+            float yawDeg = HumanoidRigRetargeter.DetectCanonicalYawDeg(wPos);
+            if (Math.Abs(yawDeg) > 1.0f) {
+                Quaternion yawQ = Quaternion.FromEulerDegrees(0.0f, yawDeg, 0.0f);
+                for (int i = 0; i < wPos.Count; i = i + 1) {
+                    wPos[i] = Quaternion.Rotate(wPos[i], yawQ);
+                }
+                if (opts.BakeHighPolyNormalResolution >= 64) {
+                    for (int i = 0; i < rawPos.Count; i = i + 1) {
+                        rawPos[i] = Quaternion.Rotate(rawPos[i], yawQ);
+                    }
+                    if (rawNorm != null) {
+                        for (int i = 0; i < rawNorm.Length; i = i + 1) {
+                            rawNorm[i] = Quaternion.Rotate(rawNorm[i], yawQ);
+                        }
+                    }
+                }
+            }
         }
 
         if (opts.NormalizeHeight > 0.01f) {
@@ -419,25 +459,52 @@ public static class AiGlbSanitizer {
         mat.Metallic = 0.05f;
         mat.NormalScale = 1.0f;
 
-        if (model != null && opts.PreserveOriginalTextures && primaryMatIdx >= 0 && primaryMatIdx < model.Materials.Count) {
-            GltfMaterial gm = model.Materials[primaryMatIdx];
-            mat.BaseColorR = gm.BaseColorR;
-            mat.BaseColorG = gm.BaseColorG;
-            mat.BaseColorB = gm.BaseColorB;
-            mat.BaseColorA = gm.BaseColorA;
-            mat.DoubleSided = gm.DoubleSided;
-            mat.EmissiveR = gm.EmissiveR;
-            mat.EmissiveG = gm.EmissiveG;
-            mat.EmissiveB = gm.EmissiveB;
-            mat.NormalScale = gm.NormalScale > 0.0f ? gm.NormalScale : 1.0f;
-
+        bool hasSrcMat = opts.PreserveOriginalTextures &&
+            ((model != null && primaryMatIdx >= 0 && primaryMatIdx < model.Materials.Count) || (usedHighPoly32 && hpMat.Valid));
+        if (hasSrcMat) {
             bool wantLuster = opts.RestoreAiPbrLuster;
             bool needRemapOrm = !wantLuster && opts.RemapRoughnessMin >= 0.0f && opts.RemapRoughnessMax > opts.RemapRoughnessMin;
             bool needResizeOrm = opts.OrmMaxResolution > 0;
             bool needDecodeAlb = wantLuster || opts.SynthesizeMissingNormal;
-            ExtractedImage? albImg = AiGlbSanitizer.ExtractTextureImage(model, gm.BaseColorTextureIndex, needDecodeAlb);
-            ExtractedImage? nrmImg = AiGlbSanitizer.ExtractTextureImage(model, gm.NormalTextureIndex, false);
-            ExtractedImage? ormImg = AiGlbSanitizer.ExtractTextureImage(model, gm.MetallicRoughnessTextureIndex, wantLuster || needRemapOrm || needResizeOrm);
+
+            float srcRough = 0.62f;
+            float srcMetal = 0.05f;
+            ExtractedImage? albImg = null;
+            ExtractedImage? nrmImg = null;
+            ExtractedImage? ormImg = null;
+
+            if (model != null && primaryMatIdx >= 0 && primaryMatIdx < model.Materials.Count) {
+                GltfMaterial gm = model.Materials[primaryMatIdx];
+                mat.BaseColorR = gm.BaseColorR;
+                mat.BaseColorG = gm.BaseColorG;
+                mat.BaseColorB = gm.BaseColorB;
+                mat.BaseColorA = gm.BaseColorA;
+                mat.DoubleSided = gm.DoubleSided;
+                mat.EmissiveR = gm.EmissiveR;
+                mat.EmissiveG = gm.EmissiveG;
+                mat.EmissiveB = gm.EmissiveB;
+                mat.NormalScale = gm.NormalScale > 0.0f ? gm.NormalScale : 1.0f;
+                srcRough = gm.RoughnessFactor;
+                srcMetal = gm.MetallicFactor;
+                albImg = AiGlbSanitizer.ExtractTextureImage(model, gm.BaseColorTextureIndex, needDecodeAlb);
+                nrmImg = AiGlbSanitizer.ExtractTextureImage(model, gm.NormalTextureIndex, false);
+                ormImg = AiGlbSanitizer.ExtractTextureImage(model, gm.MetallicRoughnessTextureIndex, wantLuster || needRemapOrm || needResizeOrm);
+            } else if (usedHighPoly32 && hpMat.Valid) {
+                mat.BaseColorR = hpMat.BaseColorR;
+                mat.BaseColorG = hpMat.BaseColorG;
+                mat.BaseColorB = hpMat.BaseColorB;
+                mat.BaseColorA = hpMat.BaseColorA;
+                mat.DoubleSided = hpMat.DoubleSided;
+                mat.EmissiveR = hpMat.EmissiveR;
+                mat.EmissiveG = hpMat.EmissiveG;
+                mat.EmissiveB = hpMat.EmissiveB;
+                mat.NormalScale = hpMat.NormalScale > 0.0f ? hpMat.NormalScale : 1.0f;
+                srcRough = hpMat.RoughnessFactor;
+                srcMetal = hpMat.MetallicFactor;
+                albImg = AiGlbSanitizer.ExtractTextureBytes(hpMat.AlbedoBytes, needDecodeAlb);
+                nrmImg = AiGlbSanitizer.ExtractTextureBytes(hpMat.NormalBytes, false);
+                ormImg = AiGlbSanitizer.ExtractTextureBytes(hpMat.OrmBytes, wantLuster || needRemapOrm || needResizeOrm);
+            }
 
             byte[]? albPng = albImg != null ? albImg.PngBytes : null;
             byte[]? nrmPng = nrmImg != null ? nrmImg.PngBytes : null;
@@ -483,11 +550,11 @@ public static class AiGlbSanitizer {
                 mat.ScaleOrmWithFactors = false;
             } else {
                 mat.Roughness = needRemapOrm
-                    ? Math.Clamp(gm.RoughnessFactor, opts.RemapRoughnessMin, opts.RemapRoughnessMax)
-                    : gm.RoughnessFactor;
+                    ? Math.Clamp(srcRough, opts.RemapRoughnessMin, opts.RemapRoughnessMax)
+                    : srcRough;
                 mat.Metallic = opts.RemapMetallicMax >= 0.0f
-                    ? Math.Min(gm.MetallicFactor, opts.RemapMetallicMax)
-                    : gm.MetallicFactor;
+                    ? Math.Min(srcMetal, opts.RemapMetallicMax)
+                    : srcMetal;
             }
 
             if (opts.ClothSheen > 0.0f) {
@@ -549,12 +616,45 @@ public static class AiGlbSanitizer {
         int matIdx = scene.AddMaterial(mat);
 
         if (opts.AutoRigHumanoid) {
-            Skeleton rig = AiGlbSanitizer.FitHumanoidSkeleton(lod0);
-            SkinnedMesh3D skinned = AutoRigger.BindSkeleton(lod0, rig, 2.2f, 8, true);
+            Skeleton rig = new Skeleton();
+            SkinnedMesh3D skinned = new SkinnedMesh3D();
+            bool usedMasterRig = false;
+            if (opts.MasterRigGlbPath != null && opts.MasterRigGlbPath != "" && File.Exists(opts.MasterRigGlbPath)) {
+                float targetH = opts.NormalizeHeight > 0.01f ? opts.NormalizeHeight : 0.0f;
+                if (targetH <= 0.01f) {
+                    Vector3 mMin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+                    Vector3 mMax = new Vector3(-float.MaxValue, -float.MaxValue, -float.MaxValue);
+                    float[] lv = lod0!.VertexArray();
+                    int lStep = lod0!.StrideFloats();
+                    for (int i = 0; i < lod0!.VertexCount(); i = i + 1) {
+                        Vector3 p = new Vector3(lv[i * lStep], lv[i * lStep + 1], lv[i * lStep + 2]);
+                        mMin = Vector3.Min(mMin, p); mMax = Vector3.Max(mMax, p);
+                    }
+                    targetH = Math.Max(0.2f, mMax.Y - mMin.Y);
+                }
+                Skeleton masterRig;
+                SkinnedMesh3D masterMesh;
+                if (HumanoidRigRetargeter.LoadRiggedGlbAsZan23(opts.MasterRigGlbPath, targetH, out masterRig, out masterMesh)) {
+                    rig = masterRig;
+                    skinned = WeightTransfer.TransferFromMaster(lod0, masterMesh, rig, 3);
+                    usedMasterRig = true;
+                }
+            }
+            if (!usedMasterRig) {
+                rig = AiGlbSanitizer.FitHumanoidSkeleton(lod0);
+                skinned = AutoRigger.BindSkeleton(lod0, rig, 2.2f, 8, true);
+            }
             res.Rig = rig;
             res.SkinnedLod0 = skinned;
             res.BoneCount = rig.Count();
             scene.AddSkinnedCharacter(res.Name + "_Rigged", skinned, rig, Transform3D.Identity, matIdx, -1);
+            if (opts.EmbedDefaultHumanoidAnimations) {
+                scene.AddAnimationClip(ProceduralMotionLibrary.BuildHumanoidIdle(rig));
+                scene.AddAnimationClip(ProceduralMotionLibrary.BuildHumanoidWalk(rig));
+                scene.AddAnimationClip(ProceduralMotionLibrary.BuildHumanoidRun(rig));
+                scene.AddAnimationClip(ProceduralMotionLibrary.BuildHumanoidAttackSlash(rig));
+                scene.AddAnimationClip(ProceduralMotionLibrary.BuildHumanoidBlockGuard(rig));
+            }
         } else {
             scene.AddMesh(res.Name + "_LOD0", lod0, Transform3D.Identity, matIdx, -1);
         }
@@ -1193,7 +1293,10 @@ public static class AiGlbSanitizer {
         if (texIdx < 0 || texIdx >= model.Textures.Count) { return null; }
         int imgIdx = model.Textures[texIdx].ImageIndex;
         if (imgIdx < 0 || imgIdx >= model.Images.Count) { return null; }
-        byte[] raw = model.Images[imgIdx].Bytes;
+        return AiGlbSanitizer.ExtractTextureBytes(model.Images[imgIdx].Bytes, forceDecodeRgba);
+    }
+
+    private static ExtractedImage? ExtractTextureBytes(byte[]? raw, bool forceDecodeRgba) {
         if (raw == null || raw.Length < 16) { return null; }
 
         bool isPng = raw[0] == 137 && raw[1] == 80 && raw[2] == 78 && raw[3] == 71;
@@ -1719,7 +1822,7 @@ public static class AiGlbSanitizer {
     // PHASE 3: 32-bit High-Poly GLB Direct Reader (>65.5k verts), Adaptive Voxel Clustering & Hole Sealing
     // ----------------------------------------------------------------------------------------------------
 
-    private static bool TryExtractHighPolyGlb32(byte[] glb, List<Vector3> outPos, List<Vector2> outUv, List<int> outTris) {
+    private static bool TryExtractHighPolyGlb32(byte[] glb, List<Vector3> outPos, List<Vector2> outUv, List<int> outTris, HighPolyMaterialInfo outMat) {
         if (glb == null || glb.Length < 20) { return false; }
         uint magic = AiGlbSanitizer.ReadU32Le(glb, 0);
         uint version = AiGlbSanitizer.ReadU32Le(glb, 4);
@@ -1880,23 +1983,113 @@ public static class AiGlbSanitizer {
             mc = doc.NextSibling(mc);
         }
 
+        int primaryMatIdx = -1;
         bool anyNodeMesh = false;
         for (int ni = 0; ni < nodes.Count; ni = ni + 1) {
             int mIdx = nodes[ni].MeshIndex;
             if (mIdx >= 0 && mIdx < mCount) {
                 anyNodeMesh = true;
                 Transform3D world = AiGlbSanitizer.ComputeNodeWorld32(nodes, ni);
-                AiGlbSanitizer.AppendMeshSlot32(doc, meshSlots[mIdx], glb, binOff, binLen,
+                int matFound = AiGlbSanitizer.AppendMeshSlot32(doc, meshSlots[mIdx], glb, binOff, binLen,
                     bvOff, bvStride, accBv, accOff, accComp, accCnt, world, outPos, outUv, outTris);
+                if (primaryMatIdx < 0 && matFound >= 0) { primaryMatIdx = matFound; }
             }
         }
         if (!anyNodeMesh) {
             for (int mi = 0; mi < mCount; mi = mi + 1) {
-                AiGlbSanitizer.AppendMeshSlot32(doc, meshSlots[mi], glb, binOff, binLen,
+                int matFound = AiGlbSanitizer.AppendMeshSlot32(doc, meshSlots[mi], glb, binOff, binLen,
                     bvOff, bvStride, accBv, accOff, accComp, accCnt, Transform3D.Identity, outPos, outUv, outTris);
+                if (primaryMatIdx < 0 && matFound >= 0) { primaryMatIdx = matFound; }
             }
         }
+        if (outPos.Count >= 3 && outTris.Count >= 3 && outMat != null) {
+            AiGlbSanitizer.ExtractHighPolyMaterial32(doc, glb, binOff, binLen, bvOff, bvLen, primaryMatIdx >= 0 ? primaryMatIdx : 0, outMat);
+        }
         return outPos.Count >= 3 && outTris.Count >= 3;
+    }
+
+    private static void ExtractHighPolyMaterial32(JsonDoc doc, byte[] glb, int binOff, int binLen,
+                                                  int[] bvOff, int[] bvLen, int matIdx, HighPolyMaterialInfo outMat) {
+        int matsArr = doc.Get("materials");
+        if (matsArr < 0 || matIdx < 0 || matIdx >= doc.Count(matsArr)) { return; }
+        int mSlot = doc.FirstChild(matsArr);
+        for (int i = 0; i < matIdx && mSlot >= 0; i = i + 1) { mSlot = doc.NextSibling(mSlot); }
+        if (mSlot < 0) { return; }
+
+        int[] texToImg = new int[0];
+        int texArr = doc.Get("textures");
+        if (texArr >= 0) {
+            int tc = doc.Count(texArr);
+            texToImg = new int[tc];
+            int tSlot = doc.FirstChild(texArr);
+            for (int i = 0; i < tc && tSlot >= 0; i = i + 1) {
+                texToImg[i] = doc.IntAt(doc.Get(tSlot, "source"), -1);
+                tSlot = doc.NextSibling(tSlot);
+            }
+        }
+
+        int[] imgToBv = new int[0];
+        int imgArr = doc.Get("images");
+        if (imgArr >= 0) {
+            int ic = doc.Count(imgArr);
+            imgToBv = new int[ic];
+            int iSlot = doc.FirstChild(imgArr);
+            for (int i = 0; i < ic && iSlot >= 0; i = i + 1) {
+                imgToBv[i] = doc.IntAt(doc.Get(iSlot, "bufferView"), -1);
+                iSlot = doc.NextSibling(iSlot);
+            }
+        }
+
+        outMat.Valid = true;
+        outMat.DoubleSided = doc.BoolAt(doc.Get(mSlot, "doubleSided"), false);
+        int pbr = doc.Get(mSlot, "pbrMetallicRoughness");
+        if (pbr >= 0) {
+            int bc = doc.Get(pbr, "baseColorFactor");
+            if (bc >= 0 && doc.Count(bc) >= 4) {
+                int c0 = doc.FirstChild(bc); int c1 = doc.NextSibling(c0); int c2 = doc.NextSibling(c1); int c3 = doc.NextSibling(c2);
+                outMat.BaseColorR = (float)doc.DoubleAt(c0, 1.0);
+                outMat.BaseColorG = (float)doc.DoubleAt(c1, 1.0);
+                outMat.BaseColorB = (float)doc.DoubleAt(c2, 1.0);
+                outMat.BaseColorA = (float)doc.DoubleAt(c3, 1.0);
+            }
+            outMat.MetallicFactor = (float)doc.DoubleAt(doc.Get(pbr, "metallicFactor"), 0.05);
+            outMat.RoughnessFactor = (float)doc.DoubleAt(doc.Get(pbr, "roughnessFactor"), 0.62);
+            int bct = doc.Get(pbr, "baseColorTexture");
+            if (bct >= 0) {
+                outMat.AlbedoBytes = AiGlbSanitizer.SliceTextureBytes32(glb, binOff, binLen, bvOff, bvLen, texToImg, imgToBv, doc.IntAt(doc.Get(bct, "index"), -1));
+            }
+            int mrt = doc.Get(pbr, "metallicRoughnessTexture");
+            if (mrt >= 0) {
+                outMat.OrmBytes = AiGlbSanitizer.SliceTextureBytes32(glb, binOff, binLen, bvOff, bvLen, texToImg, imgToBv, doc.IntAt(doc.Get(mrt, "index"), -1));
+            }
+        }
+        int nt = doc.Get(mSlot, "normalTexture");
+        if (nt >= 0) {
+            outMat.NormalScale = (float)doc.DoubleAt(doc.Get(nt, "scale"), 1.0);
+            outMat.NormalBytes = AiGlbSanitizer.SliceTextureBytes32(glb, binOff, binLen, bvOff, bvLen, texToImg, imgToBv, doc.IntAt(doc.Get(nt, "index"), -1));
+        }
+        int em = doc.Get(mSlot, "emissiveFactor");
+        if (em >= 0 && doc.Count(em) >= 3) {
+            int c0 = doc.FirstChild(em); int c1 = doc.NextSibling(c0); int c2 = doc.NextSibling(c1);
+            outMat.EmissiveR = (float)doc.DoubleAt(c0, 0.0);
+            outMat.EmissiveG = (float)doc.DoubleAt(c1, 0.0);
+            outMat.EmissiveB = (float)doc.DoubleAt(c2, 0.0);
+        }
+    }
+
+    private static byte[]? SliceTextureBytes32(byte[] glb, int binOff, int binLen, int[] bvOff, int[] bvLen,
+                                               int[] texToImg, int[] imgToBv, int texIdx) {
+        if (texIdx < 0 || texIdx >= texToImg.Length) { return null; }
+        int imgIdx = texToImg[texIdx];
+        if (imgIdx < 0 || imgIdx >= imgToBv.Length) { return null; }
+        int bvIdx = imgToBv[imgIdx];
+        if (bvIdx < 0 || bvIdx >= bvOff.Length) { return null; }
+        long start = (long)binOff + (long)bvOff[bvIdx];
+        int len = bvLen[bvIdx];
+        if (len < 16 || start < (long)binOff || start + (long)len > (long)(binOff + binLen)) { return null; }
+        byte[] copy = new byte[len];
+        NativeMemory.Copy((nint)copy, (nint)glb + (nint)start, len);
+        return copy;
     }
 
     private static Transform3D ComputeNodeWorld32(List<GltfSceneNode> nodes, int idx) {
@@ -1911,12 +2104,13 @@ public static class AiGlbSanitizer {
         return acc;
     }
 
-    private static void AppendMeshSlot32(JsonDoc doc, int meshSlot, byte[] glb, int binOff, int binLen,
-                                         int[] bvOff, int[] bvStride, int[] accBv, int[] accOff,
-                                         int[] accComp, int[] accCnt, Transform3D world,
-                                         List<Vector3> outPos, List<Vector2> outUv, List<int> outTris) {
+    private static int AppendMeshSlot32(JsonDoc doc, int meshSlot, byte[] glb, int binOff, int binLen,
+                                        int[] bvOff, int[] bvStride, int[] accBv, int[] accOff,
+                                        int[] accComp, int[] accCnt, Transform3D world,
+                                        List<Vector3> outPos, List<Vector2> outUv, List<int> outTris) {
+        int firstMat = -1;
         int prims = doc.Get(meshSlot, "primitives");
-        if (prims < 0) { return; }
+        if (prims < 0) { return -1; }
         int pCount = doc.Count(prims);
         int pc = doc.FirstChild(prims);
         bool oddFlip = (world.Scale.X * world.Scale.Y * world.Scale.Z) < 0.0f;
@@ -1926,6 +2120,10 @@ public static class AiGlbSanitizer {
             && Math.Abs(world.Rotation.W - 1.0f) < 1.0e-5f;
 
         for (int pi = 0; pi < pCount && pc >= 0; pi = pi + 1) {
+            if (firstMat < 0) {
+                int m = doc.IntAt(doc.Get(pc, "material"), -1);
+                if (m >= 0) { firstMat = m; }
+            }
             int attrs = doc.Get(pc, "attributes");
             if (attrs >= 0) {
                 int pAcc = doc.IntAt(doc.Get(attrs, "POSITION"), -1);
@@ -2004,6 +2202,7 @@ public static class AiGlbSanitizer {
             }
             pc = doc.NextSibling(pc);
         }
+        return firstMat;
     }
 
     private static uint ReadU32Le(byte[] b, int off) {
